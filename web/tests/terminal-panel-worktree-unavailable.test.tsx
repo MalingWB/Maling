@@ -31,8 +31,8 @@ vi.mock('@/api', () => ({
   listTerminalSessions: () => Promise.resolve(h.state.sessionList),
   listServerConnections: vi.fn().mockResolvedValue([]),
   createServerConnection: vi.fn().mockResolvedValue({ id: 'saved', name: 'Saved', host: 'example.invalid', port: 22 }),
-  listDetachedWindows: () => Promise.resolve([]),
-  subscribeDetachedWindowClosed: () => Promise.resolve(() => {}),
+  listDetachedWindows: vi.fn().mockResolvedValue([]),
+  subscribeDetachedWindowClosed: vi.fn().mockResolvedValue(() => {}),
   subscribeTerminalEvents: (listener: (event: Record<string, unknown>) => void) => {
     h.state.listeners.push(listener);
     return Promise.resolve(() => {
@@ -49,7 +49,7 @@ vi.mock('@/api', () => ({
   },
   openRemoteTerminal: () => Promise.reject(new Error('not used')),
   closeTerminalSession: () => Promise.resolve(),
-  openDetachedWindow: () => Promise.resolve(),
+  openDetachedWindow: vi.fn().mockResolvedValue(undefined),
   pickDirectory: () => {
     h.state.pickCalls += 1;
     return Promise.resolve(h.state.pickResult);
@@ -94,7 +94,7 @@ vi.mock('@xterm/addon-fit', () => ({ FitAddon: class { loadAddon() {} fit() {} d
 vi.mock('@/components/connections/ConnectionDialog', () => ({
   ConnectionDialog: ({ onSave }: { onSave: (input: object) => void }) => <button data-save onClick={() => onSave({})} />,
 }));
-import { listServerConnections } from '@/api';
+import { listServerConnections, openDetachedWindow, listDetachedWindows } from '@/api';
 import { ComposerRunConnections } from '@/components/conversation/ComposerAddMenu';
 import { TerminalPanel } from '@/components/terminal/TerminalPanel';
 import { TooltipProvider } from '@/components/ui/tooltip';
@@ -130,6 +130,57 @@ const render = async (props: Parameters<typeof TerminalPanel>[0]) => {
     );
   });
 };
+
+it('blocks panel transfer until the session and authentication state is known', async () => {
+  const action = vi.fn(() => null);
+  await render({ windowAction: action });
+  try {
+    expect(action.mock.calls[0]).toEqual([null, true]);
+    expect(action).toHaveBeenLastCalledWith(null, false);
+  } finally { await act(async () => root.unmount()); }
+});
+
+it('does not overwrite the transferred selection while loading the detached panel', async () => {
+  h.setSessionList([{ sessionId: 'two', kind: 'remote', status: 'Connected', label: 'server' }]);
+  const onSelection = vi.fn();
+  await render({ detached: true, initialSessionId: 'two', onSelection });
+  try {
+    expect(onSelection.mock.calls).toEqual([['two']]);
+    expect(host.querySelector('header')).toBeNull();
+  } finally { await act(async () => root.unmount()); }
+});
+
+it('does not filter panel sessions through the legacy single-window registry', async () => {
+  h.setSessionList([{ sessionId: 'one', kind: 'local', status: 'Connected', cwd: '/repo/one' }]);
+  vi.mocked(listDetachedWindows).mockResolvedValue([{ label: 'detached-terminal-one' }]);
+  await render({});
+  try {
+    expect(listDetachedWindows).not.toHaveBeenCalled();
+    expect(host.querySelector('button[aria-pressed]')).not.toBeNull();
+  } finally { await act(async () => root.unmount()); }
+});
+
+it('distinguishes local and remote sessions and has no single-session window control', async () => {
+  h.setSessionList([{sessionId:'one',kind:'local',cwd:'/repo',status:'Connected'}, {sessionId:'two',kind:'remote',label:'server',status:'Connected'}]);
+  await render({});
+  try {
+    expect(host.querySelectorAll('button[aria-pressed] .lucide-square-terminal')).toHaveLength(1);
+    expect(host.querySelectorAll('button[aria-pressed] .lucide-plug')).toHaveLength(1);
+    expect(host.querySelector('[data-window-action]')).toBeNull();
+  } finally { await act(async () => root.unmount()); }
+});
+
+it('restores a panel selection without reopening the PTY or hiding its siblings', async () => {
+  h.setSessionList(['one', 'two'].map(sessionId => ({ sessionId, kind: 'local', status: 'Connected', cwd: `/repo/${sessionId}` })));
+  await render({ initialSessionId: 'two' });
+  try {
+    const tabs = host.querySelectorAll<HTMLButtonElement>('button[aria-pressed]');
+    expect(tabs).toHaveLength(2);
+    expect(tabs[1].getAttribute('aria-pressed')).toBe('true');
+    expect(openDetachedWindow).not.toHaveBeenCalled();
+    expect(h.state.openLocalCalls).toHaveLength(0);
+  } finally { await act(async () => root.unmount()); }
+});
 
 const flush = async () => {
   await act(async () => {
@@ -250,13 +301,12 @@ describe('TerminalPanel worktree-unavailable fallback guard (fix 06)', () => {
 
   it('shows the full workspace path and session label in a shared tooltip on focus', async () => {
     const path = '/workspace/a-very-long-worktree-name';
-    const workspaceName = 'Another workspace';
     try {
-      await render({ scopeKey: 'project-1', workspaceName, activeWorkspacePath: path });
+      await render({ scopeKey: 'project-1', activeWorkspacePath: path });
       await act(async () => newLocalButton().click());
 
-      const workspace = Array.from(host.querySelectorAll<HTMLElement>('[data-slot="tooltip-trigger"]'))
-        .find(trigger => trigger.textContent === workspaceName)!;
+      const workspace = host.querySelector<HTMLElement>('header h1')!;
+      expect(workspace.textContent).toBe('terminal.panelTitle');
       await act(async () => workspace.focus());
       const description = () => document.querySelector('[role="tooltip"]')?.textContent;
       expect(description()).toBe(path);

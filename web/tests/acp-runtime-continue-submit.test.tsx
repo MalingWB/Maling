@@ -982,7 +982,7 @@ describe('ACP runtime continue submission', () => {
         expect(container.querySelector('[data-attachment-workspace-path]')?.getAttribute('data-attachment-workspace-path')).toBe(paths[index]);
         expect(container.querySelector('[data-workspace-image-canvas] img')?.getAttribute('src')).toBe(images[index]);
         expect(container.querySelector('[data-attachment-workspace-count]')?.getAttribute('data-attachment-workspace-count')).toBe(String(index + 1));
-        expect(container.querySelectorAll('[data-right-workspace-rail-dynamic]')).toHaveLength(index + 1);
+        expect(container.querySelectorAll('[data-right-workspace-rail-option="file-browser"][aria-pressed="true"]')).toHaveLength(1);
         expect(apiMocks.showConversationMessageAttachment).toHaveBeenLastCalledWith(
           `project-${id}`, `task-${id}`, `run-${id}`, session.roundId, session.nodeId, session.attemptId,
           'image.png', paths[index], undefined, undefined,
@@ -993,9 +993,13 @@ describe('ACP runtime continue submission', () => {
       expect(container.querySelector('[data-attachment-workspace-count]')?.getAttribute('data-attachment-workspace-count')).toBe('3');
       expect(container.querySelector('[data-workspace-image-canvas] img')?.getAttribute('src')).toBe(images[0]);
       expect(apiMocks.showConversationMessageAttachment).toHaveBeenCalledTimes(4);
-      const dynamicIcons = Array.from(container.querySelectorAll<HTMLElement>('[data-right-workspace-rail-dynamic]'));
       for (const index of [2, 1, 0]) {
-        await flushInteraction(() => dynamicIcons[index]!.click());
+        await flushInteraction(() => {
+          container.querySelector('[data-right-workspace-rail-preview]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2 }));
+        });
+        const items = document.querySelectorAll<HTMLElement>('[data-preview-select]');
+        expect(items).toHaveLength(3);
+        await flushInteraction(() => items[index]!.click());
         expect(container.querySelector('[data-workspace-image-canvas] img')?.getAttribute('src')).toBe(images[index]);
         expect(container.querySelector('[data-attachment-workspace-count]')?.getAttribute('data-attachment-workspace-count')).toBe('3');
       }
@@ -1014,8 +1018,8 @@ describe('ACP runtime continue submission', () => {
       await render(pausedLifecycle(), otherBranch);
       await flushInteraction(() => container.querySelector<HTMLButtonElement>('[data-acp-attachment-row="images"] button')!.click());
       expect(container.querySelector('[data-attachment-workspace-count]')?.getAttribute('data-attachment-workspace-count')).toBe('5');
-      const activeIcon = container.querySelector<HTMLElement>('[data-right-workspace-rail-dynamic][aria-pressed="true"]');
-      expect(activeIcon?.getAttribute('data-right-workspace-rail-dynamic')).toContain(':branch-other:');
+      const activeIcon = container.querySelector<HTMLElement>('[data-file-key][aria-pressed="true"]');
+      expect(activeIcon?.dataset.fileKey).toContain(':branch-other:');
       expect(container.querySelector('[data-workspace-image-canvas] img')?.getAttribute('src')).toBe(images[0]);
       await render(pausedLifecycle(), session);
       await flushInteraction(() => container.querySelector<HTMLButtonElement>('[data-acp-attachment-row="images"] button')!.click());

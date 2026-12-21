@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ArrowDownToLine, Plug } from 'lucide-react';
+import { WindowAction } from '@/components/workspace/WorkspaceWindowActions';
 import { closeDetachedWindow, getAppBootstrap } from '@/api';
 import { isTauriRuntime } from '@/api/shared';
 import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -8,8 +8,6 @@ import { loadI18nLanguage } from '@/i18n';
 import { FeatureAvailabilityProvider } from '@/lib/feature-availability';
 import { DetachedTerminal } from '@/components/terminal/DetachedTerminal';
 import { ConnectionsTerminalPage } from '@/pages/ConnectionsTerminalPage';
-import { Button } from '@/components/ui/button';
-import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import type { AppInfoVm, DetachedWindowKind } from '@/types';
 
 function currentWindowLabel(): string {
@@ -54,34 +52,26 @@ export function DetachedApp({ kind, sessionId }: { kind: DetachedWindowKind; ses
   const { t } = useTranslation();
   const appInfo = useDetachedBootstrap();
 
+  const [returning, setReturning] = useState(false);
+  const [failed, setFailed] = useState(false);
   const returnToMain = async () => {
-    await closeDetachedWindow(currentWindowLabel());
+    if (returning) return;
+    setReturning(true);
+    setFailed(false);
+    try { await closeDetachedWindow(currentWindowLabel()); }
+    catch { setFailed(true); }
+    finally { setReturning(false); }
   };
 
   return (
     <FeatureAvailabilityProvider remoteConnectionsEnabled={appInfo?.remoteConnectionsEnabled ?? false}>
       <div className="flex h-screen flex-col bg-background text-foreground">
-        <div className="flex h-9 shrink-0 items-center gap-2 border-b border-border/60 bg-muted/40 px-3" data-detached-titlebar>
-          <Plug className="size-3.5 text-muted-foreground" />
-          <span className="min-w-0 flex-1 truncate text-xs font-medium">
-            {kind === 'connections' ? t('connections.management.title') : t('terminal.panelTitle')}
-          </span>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button variant="ghost" size="icon" className="size-7" onClick={() => void returnToMain()} aria-label={t('terminal.returnToMain')}>
-                <ArrowDownToLine className="size-3.5" />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent>{t('terminal.returnToMain')}</TooltipContent>
-          </Tooltip>
-        </div>
-        <div className="min-h-0 flex-1">
-          {kind === 'connections' ? (
-            <ConnectionsTerminalPage />
-          ) : (
-            <DetachedTerminal sessionId={sessionId ?? ''} />
-          )}
-        </div>
+        {failed && <p role="alert" className="px-3 text-sm text-destructive">{t('workspace.windows.failed')}</p>}
+        {kind === 'connections' ? (
+          <div className="min-h-0 flex-1">
+            <ConnectionsTerminalPage returnAction={<WindowAction action="return" busy={returning} onAction={returnToMain} />} />
+          </div>
+        ) : <DetachedTerminal key={sessionId} sessionId={sessionId ?? ''} onReturn={returnToMain} returning={returning} />}
       </div>
     </FeatureAvailabilityProvider>
   );

@@ -67,6 +67,27 @@ describe('right workspace resource model', () => {
     expect(state.activeTabKey).toBe(first.key);
     expect((state.tabs[1] as ConversationAssetWorkspaceResource).locator.attemptId).toBe('attempt-b');
   });
+  it('bounds read-only conversation previews and keeps the recently revisited file', () => {
+    let state = createInitialRightWorkspaceState();
+    const open = (key: string) => {
+      state = rightWorkspaceReducer(state, { type: 'open', resource: {
+        kind: 'file-version', key, scopeKey: 'draft:default', title: 'report.md', attention: false,
+        locator: locator('main'), changeSetId: 'set', changeId: key,
+      } });
+    };
+    state = rightWorkspaceReducer(state, { type: 'open', resource: {
+      kind: 'turn-attachment', key: 'editable', scopeKey: 'draft:default', title: 'report.md', attention: false,
+      locator: locator('main'), changeSetId: 'set', attachmentId: 'editable',
+    } });
+    for (let i = 0; i < 100; i++) open(String(i));
+    state = rightWorkspaceReducer(state, { type: 'activate', key: '88' });
+    open('100');
+    expect(state.tabs.filter(tab => tab.kind === 'file-version')).toHaveLength(12);
+    expect(state.tabs.some(tab => tab.key === 'editable')).toBe(true);
+    expect(state.tabs.some(tab => tab.key === '88')).toBe(true);
+    expect(state.tabs.some(tab => tab.key === '89')).toBe(false);
+    expect(state.activeTabKey).toBe('100');
+  });
   it('keeps one source-control tab and only projects a different workspace identity', () => {
     const resource: RightWorkspaceResource = {
       kind: 'source-control',

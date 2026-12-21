@@ -218,6 +218,7 @@ export type MermaidDiagramWorkspaceResource = RightWorkspaceResourceBase & {
 
 export type TerminalWorkspaceResource = RightWorkspaceResourceBase & {
   kind: 'terminal';
+  selection?: { scopeKey: string | null; sessionId: string | null };
 };
 
 export type RightWorkspaceResource =
@@ -246,6 +247,8 @@ export type RightWorkspaceResource =
   | TerminalWorkspaceResource;
 
 export interface RightWorkspaceSessionState {
+  /** Most recent first, local to this conversation. Never used as file identity. */
+  previewKeys?: readonly string[];
   tabs: RightWorkspaceResource[];
   activeTabKey: string | null;
 }
@@ -465,6 +468,7 @@ export class ConversationWorkspaceStore {
     this.put(conversation.key, {
       scope: conversation,
       state: {
+        ...draftWorkspace.state,
         tabs: promotedTabs,
         activeTabKey: promotedActiveTabKey,
       },
@@ -491,6 +495,7 @@ export class ConversationWorkspaceStore {
     this.put(next.key, {
       scope: next,
       state: {
+        ...source.state,
         tabs: source.state.tabs.map((resource) => rebindWorkspaceResourceScope(resource, next.key)),
         activeTabKey: source.state.activeTabKey,
       },
@@ -538,7 +543,7 @@ export class ConversationWorkspaceStore {
     tabs[index] = { ...current, previewAliasKey };
     this.put(scopeKey, {
       scope: stored.scope,
-      state: { tabs, activeTabKey: stored.state.activeTabKey },
+      state: { ...stored.state, tabs },
       presentation: stored.presentation,
     });
     return true;
@@ -558,6 +563,35 @@ export class ConversationWorkspaceStore {
   keys() {
     return this.entries.keys();
   }
+}
+
+export function isFileSurface(tab: RightWorkspaceResource) {
+  return tab.kind === 'file' || tab.kind === 'file-browser' || tab.kind === 'file-version' || tab.kind === 'file-diff'
+    || tab.kind === 'turn-attachment' || tab.kind === 'conversation-asset' || tab.kind === 'acp-image';
+}
+
+const READONLY_PREVIEW_LIMIT = 12;
+
+function selectResource(state: RightWorkspaceSessionState, resource: RightWorkspaceResource): RightWorkspaceSessionState {
+  if (!isFileSurface(resource)) return { ...state, activeTabKey: resource.key };
+  const previews = state.tabs.filter(isFileSurface);
+  const byKey = new Map(previews.map(tab => [tab.key, tab]));
+  const recent = new Set([resource.key, ...(state.previewKeys ?? []), ...byKey.keys()]);
+  let remaining = READONLY_PREVIEW_LIMIT;
+  const previewKeys: string[] = [];
+  for (const key of recent) {
+    const tab = byKey.get(key);
+    if (!tab) continue;
+    // Editable attachments must always pass through their close guard.
+    if (tab.kind !== 'turn-attachment' && tab.kind !== 'file-browser' && tab.kind !== 'file' && !('gitSource' in tab)) {
+      if (!remaining) { byKey.delete(key); continue; }
+      remaining--;
+    }
+    previewKeys.push(key);
+  }
+  const tabs = byKey.size === previews.length ? state.tabs
+    : state.tabs.filter(tab => !isFileSurface(tab) || byKey.has(tab.key));
+  return { ...state, tabs, previewKeys, activeTabKey: resource.key };
 }
 
 export function rightWorkspaceReducer(state: RightWorkspaceSessionState, action: RightWorkspaceAction): RightWorkspaceSessionState {
@@ -586,11 +620,7 @@ export function rightWorkspaceReducer(state: RightWorkspaceSessionState, action:
       const tabs = existing < 0
         ? [...state.tabs, resource]
         : state.tabs.map((tab, index) => index === existing ? resource : tab);
-      return {
-        ...state,
-        tabs,
-        activeTabKey: resource.key,
-      };
+      return selectResource({ ...state, tabs }, resource);
     }
     case 'synchronize': {
       const existing = state.tabs.findIndex((tab) => tab.key === action.resource.key);
@@ -600,22 +630,23 @@ export function rightWorkspaceReducer(state: RightWorkspaceSessionState, action:
         tabs: state.tabs.map((tab, index) => index === existing ? action.resource : tab),
       };
     }
-    case 'activate':
-      return state.tabs.some((tab) => tab.key === action.key)
-        ? { ...state, activeTabKey: action.key }
-        : state;
+    case 'activate': {
+      const target = state.tabs.find(tab => tab.key === action.key);
+      return target ? selectResource(state, target) : state;
+    }
     case 'close': {
       const index = state.tabs.findIndex((tab) => tab.key === action.key);
       if (index < 0) return state;
       const tabs = state.tabs.filter((tab) => tab.key !== action.key);
+      const previewKeys = state.previewKeys?.filter(key => key !== action.key);
+      const nextPreview = isFileSurface(state.tabs[index]) ? previewKeys?.[0] : null;
       const activeTabKey = state.activeTabKey === action.key
-        ? (tabs[Math.min(index, tabs.length - 1)]?.key ?? null)
+        ? (nextPreview ?? tabs[Math.min(index, tabs.length - 1)]?.key ?? null)
         : state.activeTabKey;
-      return {
-        ...state,
-        tabs,
-        activeTabKey,
-      };
+      const next = { ...state, tabs, previewKeys, activeTabKey };
+      const active = tabs.find(tab => tab.key === activeTabKey);
+      return active && isFileSurface(active) && active.key !== previewKeys?.[0]
+        ? selectResource(next, active) : next;
     }
   }
 }

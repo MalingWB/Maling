@@ -1,7 +1,8 @@
 import { AlarmClock, Bot, Braces, FileCode2, FileDiff, FileText, FolderOpen, GitBranch, Globe, Hammer, PanelRightClose, PencilLine, Settings2, SquareTerminal, TriangleAlert, Workflow } from 'lucide-react';
 
-import { memo, type ReactNode, useMemo } from 'react';
-import { ExternalLink, LoaderCircle, X } from 'lucide-react';
+import { memo, type ReactNode, useLayoutEffect, useMemo, useRef } from 'react';
+import { PanelRightOpen, X } from 'lucide-react';
+import { WindowAction, WindowHeader } from './WorkspaceWindowActions';
 import { isTauriRuntime } from '@/api/shared';
 import { isPanelResource, useWorkspaceWindow } from '@/lib/workspace-detached';
 import { Tooltip, TooltipTrigger, TooltipContent } from '@/components/ui/tooltip';
@@ -10,15 +11,16 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import { RightWorkspaceFileMenu } from './RightWorkspaceFileMenu';
+import { ContextMenuItem, ContextMenuSeparator } from '@/components/ui/context-menu';
+import { isFileSurface } from './right-workspace-context';
 import { useFileContentEntry } from './files/file-content-store';
 import { useConversationBranchLiveSnapshot } from '@/lib/conversation-event-router';
 import { AgentConversationPanel } from './AgentConversationPanel';
 import { MAIN_WORKSPACE_TAB_ROOT, conversationDirectoryWorkspaceResourceKey, fileBrowserWorkspaceResourceKey, browserWorkspaceResourceKey, sourceControlWorkspaceResourceKey, useRightWorkspace, type RightWorkspaceResource } from './right-workspace-context';
 
 /**
- * The drawer renders only the active resource. Tabs stay an internal store
- * concern (dedupe, LRU, scope restore) — all navigation and closing happens
- * through the persistent icon rail, so no tab strip is mounted.
+ * The rail selects a tool. File documents share a strip inside that tool;
+ * only the active document mounts its content.
  */
 export const RightWorkspaceDock = memo(function RightWorkspaceDock({
   acpChatEventPageSize,
@@ -41,15 +43,12 @@ export const RightWorkspaceDock = memo(function RightWorkspaceDock({
       data-right-workspace-dock="true"
       data-theme-role="panel"
     >
-      {detachEntry ? (
-        <div className="flex h-9 shrink-0 items-center justify-end border-b border-border/60 bg-muted/10 px-1">
-          <Tooltip><TooltipTrigger asChild><Button variant="ghost" size="icon" className="size-8 shrink-0"
-            aria-label={t(panelWindow.detached ? 'workspace.windows.focus' : 'workspace.windows.open')}
-            disabled={panelWindow.busy}
-            onClick={() => void (panelWindow.detached ? panelWindow.focus() : panelWindow.open())}>
-            {panelWindow.busy ? <LoaderCircle className="size-4 animate-spin" /> : <ExternalLink className="size-4" />}
-          </Button></TooltipTrigger><TooltipContent>{t(panelWindow.detached ? 'workspace.windows.focus' : 'workspace.windows.open')}</TooltipContent></Tooltip>
-        </div>
+      {active && isFileSurface(active) && <DocumentStrip active={active} />}
+      {detachEntry && (active.kind !== 'terminal' || panelWindow.detached) ? (
+        <WindowHeader title={active.title} icon={workspaceTabIcon(active)}>
+          <WindowAction action={panelWindow.detached ? 'focus' : 'open'} busy={panelWindow.busy}
+            onAction={panelWindow.detached ? panelWindow.focus : panelWindow.open} />
+        </WindowHeader>
       ) : null}
       <div className="flex min-h-0 flex-1 flex-col">
         <ErrorBoundary FallbackComponent={RightWorkspacePanelFallback} resetKeys={[active?.key]}>
@@ -218,12 +217,15 @@ export const RightWorkspaceIconRail = memo(function RightWorkspaceIconRail({
   onToggleExpanded?: () => void;
 }) {
   const { t } = useTranslation();
-  const { tabs, activeTabKey, activateTab, closeTab, closeWorkspace } = useRightWorkspace();
+  const { tabs, activeTabKey, previewKeys, activateTab, closeWorkspace } = useRightWorkspace();
   const options = useWorkspaceEntryOptions();
-  const activeResource = expanded ? tabs.find(tab => tab.key === activeTabKey) : undefined;
-  const closeLabel = `${t('common.close')} ${activeResource?.title ?? ''}`;
+  const ToggleIcon = expanded ? PanelRightClose : PanelRightOpen;
   const iconClass = 'workspace-rail-icon relative grid size-9 shrink-0 place-items-center rounded-xl text-muted-foreground hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring';
-  const dynamicTabs = tabs.filter(tab => !options.some(option => option.key === tab.key));
+  const files = tabs.filter(isFileSurface);
+  const previews = files.filter(tab => tab.kind !== 'file-browser');
+  const selectedFile = files.find(tab => tab.key === activeTabKey)
+    ?? files.find(tab => tab.key === previewKeys?.[0]) ?? files[0];
+  const dynamicTabs = tabs.filter(tab => !isFileSurface(tab) && !options.some(option => option.key === tab.key));
   const selectTab = (key: string) => {
     if (expanded && activeTabKey === key) void closeWorkspace();
     else void activateTab(key);
@@ -231,36 +233,40 @@ export const RightWorkspaceIconRail = memo(function RightWorkspaceIconRail({
 
   return (
     <div
-      className="flex h-full min-h-0 shrink-0 flex-col items-center gap-1 overflow-y-auto bg-sidebar py-3 [scrollbar-width:none]"
+      className="flex h-full min-h-0 shrink-0 flex-col items-center bg-sidebar pb-1.5"
       style={{ width: RIGHT_WORKSPACE_ICON_RAIL_WIDTH }}
       aria-label={t('workspace.rightWorkspace')}
       data-right-workspace-icon-rail="true"
       data-state={expanded ? 'open' : 'closed'}
       data-theme-role="sidebar"
     >
+      <div className="flex min-h-0 w-full flex-1 flex-col items-center gap-1 overflow-y-auto py-1.5 [scrollbar-width:none]">
       {options.map((option) => {
         const Icon = option.icon;
-        const active = activeTabKey === option.key;
+        const folder = option.id === 'file-browser';
+        const target = folder ? selectedFile : tabs.find(tab => tab.key === option.key);
+        const count = folder ? previews.length : 0;
+        const button = <TooltipTrigger asChild>
+          <button type="button" className={iconClass}
+            onClick={() => target ? selectTab(target.key) : option.open()}
+            aria-label={option.label} aria-pressed={!!target && activeTabKey === target.key && expanded}
+            data-right-workspace-rail-option={option.id} data-file-key={folder ? target?.key : undefined}
+            data-right-workspace-rail-preview={count || undefined}>
+            <RailAttentionDot shown={folder && files.some(item => item.attention)}><Icon className="size-4" aria-hidden="true" /></RailAttentionDot>
+            {count > 1 && <span aria-hidden="true" className="absolute bottom-0 right-0 rounded-full bg-card px-1 text-[10px] leading-3 text-card-foreground">{count > 99 ? '99+' : count}</span>}
+          </button>
+        </TooltipTrigger>;
         return (
           <Tooltip key={option.id}>
-            <TooltipTrigger asChild>
-              <button
-                type="button"
-                className={iconClass}
-                onClick={() => tabs.some(tab => tab.key === option.key) ? selectTab(option.key) : option.open()}
-                aria-label={option.label}
-                aria-pressed={active && expanded}
-                data-right-workspace-rail-option={option.id}
-              >
-                <Icon className="size-4" aria-hidden="true" />
-              </button>
-            </TooltipTrigger>
-            <TooltipContent side="left">{option.description}</TooltipContent>
+            {folder && target && target.kind !== 'file-browser' ? <RightWorkspaceFileMenu tab={target}
+              switchItems={count > 1 ? <PreviewChoices tabs={previews} selected={target.key} /> : null}>{button}</RightWorkspaceFileMenu> : button}
+            <TooltipContent side="left" className="max-w-72 break-words">{option.description}{count > 1 && target?.kind !== 'file-browser' ? ` · ${t('workspace.switchPreview')}` : ''}</TooltipContent>
           </Tooltip>
         );
       })}
       {dynamicTabs.map((tab) => {
         const active = activeTabKey === tab.key;
+        const label = tab.title;
         return (
           <Tooltip key={tab.key}>
             <RightWorkspaceFileMenu tab={tab}>
@@ -269,7 +275,8 @@ export const RightWorkspaceIconRail = memo(function RightWorkspaceIconRail({
                   type="button"
                   className={iconClass}
                   onClick={() => selectTab(tab.key)}
-                  aria-label={tab.title}
+                  aria-label={label}
+                  aria-haspopup="menu"
                   aria-pressed={active && expanded}
                   data-right-workspace-rail-dynamic={tab.key}
                 >
@@ -277,23 +284,11 @@ export const RightWorkspaceIconRail = memo(function RightWorkspaceIconRail({
                 </button>
               </TooltipTrigger>
             </RightWorkspaceFileMenu>
-            <TooltipContent side="left">{tab.title}</TooltipContent>
+            <TooltipContent side="left" className="max-w-72 break-words">{label}</TooltipContent>
           </Tooltip>
         );
       })}
-      <div className="mt-auto" />
-      {activeResource && (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button variant="ghost" size="icon" className="size-9 shrink-0 text-muted-foreground"
-              data-right-workspace-rail-close="true" aria-label={closeLabel}
-              onClick={() => void closeTab(activeResource.key)}>
-              <X className="size-4" />
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent side="left">{closeLabel}</TooltipContent>
-        </Tooltip>
-      )}
+      </div>
       {onToggleExpanded ? (
         <Tooltip>
           <TooltipTrigger asChild>
@@ -308,7 +303,7 @@ export const RightWorkspaceIconRail = memo(function RightWorkspaceIconRail({
               aria-pressed={expanded}
               data-right-workspace-rail-toggle="true"
             >
-              <PanelRightClose className="size-4" aria-hidden="true" />
+              <ToggleIcon className="size-4" aria-hidden="true" />
             </button>
           </TooltipTrigger>
           <TooltipContent side="left">
@@ -319,6 +314,59 @@ export const RightWorkspaceIconRail = memo(function RightWorkspaceIconRail({
     </div>
   );
 });
+
+function DocumentStrip({ active }: { active: RightWorkspaceResource }) {
+  const { tabs, activateTab, closeTab } = useRightWorkspace();
+  const tree = useWorkspaceEntryOptions().find(option => option.id === 'file-browser');
+  const documents = tabs.filter(tab => isFileSurface(tab) && tab.kind !== 'file-browser');
+  const selected = useRef<HTMLButtonElement>(null);
+  const { t } = useTranslation();
+  useLayoutEffect(() => { selected.current?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' }); }, [active.key]);
+  if (!tree || !documents.length) return null;
+  const browsing = active.kind === 'file-browser';
+  return <nav className="flex min-w-0 shrink-0 items-center gap-1 border-b px-2 py-1" aria-label={tree.label}>
+    <Button size="sm" variant={browsing ? 'secondary' : 'ghost'} className="h-7 shrink-0 text-xs" data-document-tree aria-pressed={browsing}
+      onClick={() => tabs.some(item => item.key === tree.key) ? void activateTab(tree.key) : tree.open()}>
+      <FolderOpen className="size-3.5" />{tree.label}
+    </Button>
+    <div className="flex min-w-0 flex-1 gap-1 overflow-x-auto [scrollbar-width:thin]">
+      {documents.map(tab => {
+        const current = active.key === tab.key;
+        const detail = tab.kind === 'conversation-asset' ? tab.path ?? tab.description : tab.description;
+        const label = 'gitSource' in tab ? `Git · ${tab.title}` : tab.title;
+        return <RightWorkspaceFileMenu key={tab.key} tab={tab}>
+          <div className={cn('flex shrink-0 items-center rounded-md', current && 'bg-accent text-accent-foreground')}>
+            <Tooltip><TooltipTrigger asChild>
+              <button type="button" ref={current ? selected : undefined} data-document-key={tab.key} aria-pressed={current}
+                className="flex h-7 max-w-44 items-center gap-1 rounded-md px-2 text-xs hover:bg-accent" onClick={() => void activateTab(tab.key)}>
+                <ResourceIcon tab={tab} /><span className="truncate">{label}</span>
+              </button>
+            </TooltipTrigger><TooltipContent className="max-w-72 break-all">{label}{detail && detail !== tab.title ? ` · ${detail}` : ''}</TooltipContent></Tooltip>
+            <Tooltip><TooltipTrigger asChild><Button size="icon" variant="ghost" className="size-6" aria-label={`${t('common.close')} ${label}`} onClick={() => void closeTab(tab.key)}><X className="size-3" /></Button></TooltipTrigger><TooltipContent>{t('common.close')}</TooltipContent></Tooltip>
+          </div>
+        </RightWorkspaceFileMenu>;
+      })}
+    </div>
+  </nav>;
+}
+
+function PreviewChoices({ tabs, selected }: { tabs: RightWorkspaceResource[]; selected: string }) {
+  const { activateTab } = useRightWorkspace();
+  return <>
+    <ContextMenuSeparator />
+    {tabs.map((tab, index) => {
+      const detail = tab.kind === 'conversation-asset' ? tab.path ?? tab.description : tab.description;
+      return <ContextMenuItem key={tab.key} data-preview-select={tab.key} aria-current={tab.key === selected}
+        className="max-w-72 text-xs aria-current:bg-accent" onSelect={() => void activateTab(tab.key)}>
+        <span className="shrink-0 text-muted-foreground">{index + 1}</span>
+        {workspaceTabIcon(tab)}
+        <span className="min-w-0 truncate">{tab.title}
+          {detail && detail !== tab.title && <span dir="ltr" className="block truncate text-[11px] text-muted-foreground">{detail}</span>}
+        </span>
+      </ContextMenuItem>;
+    })}
+  </>;
+}
 
 function ResourceIcon({ tab }: { tab: RightWorkspaceResource }) {
   if (tab.kind === 'agent-transcript') return <AgentIcon tab={tab} />;

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, ExternalLink, FilePlus2, FileQuestion, FolderOpen, Globe, ImageIcon, LoaderCircle, Pause, Play, RefreshCw, SearchX, ShieldAlert } from 'lucide-react';
+import { WindowAction } from '../WorkspaceWindowActions';
+import { AlertTriangle, AppWindow, PictureInPicture2, FilePlus2, FileQuestion, FolderOpen, Globe, ImageIcon, LoaderCircle, Pause, Play, RefreshCw, SearchX, ShieldAlert } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { openExternalUrl, resolveWorkspaceFileLink, workspaceFilePreviewUrl } from '@/api';
 import { Button } from '@/components/ui/button';
@@ -306,7 +307,7 @@ export function FileContent({ resource, embedded = false }: { resource: FileWork
     return (
       <div className="flex h-full items-center justify-center">
         <Button size="sm" variant="outline" disabled={fileWindow.busy} onClick={() => void fileWindow.focus()}>
-          {fileWindow.busy ? <LoaderCircle className="size-4 animate-spin" /> : <ExternalLink className="size-4" />}
+          {fileWindow.busy ? <LoaderCircle className="size-4 animate-spin" /> : <AppWindow className="size-4" />}
           {t(fileWindow.busy ? 'workspace.windows.busy' : 'workspace.windows.focus')}
         </Button>
       </div>
@@ -320,7 +321,7 @@ function DetachedTreeFileLink({ resource }: { resource: FileWorkspaceResource })
   const { t } = useTranslation();
   return <div className="flex h-full items-center justify-center">
     <Button variant="outline" size="sm" onClick={() => void workspace.openResource(resource)}>
-      <ExternalLink className="size-4" />{resource.title}<span className="sr-only">{t('workspace.windows.open')}</span>
+      <PictureInPicture2 className="size-4" />{resource.title}<span className="sr-only">{t('workspace.windows.open')}</span>
     </Button>
   </div>;
 }
@@ -376,16 +377,7 @@ function LocalFileContent({ resource, openWindow, windowError }: { resource: Fil
         {entry.saveState.kind === 'clean' && entry.status === 'ready' && entry.snapshot?.kind === 'text' ? <span className="text-ui-micro text-muted-foreground">{t('workspace.filesPanel.saved')}</span> : null}
         {locationAdjusted ? <span className="text-ui-micro text-amber-600 dark:text-amber-400">{t('workspace.filesPanel.locationAdjusted')}</span> : null}
         {windowError ? <span role="alert" className="text-xs text-destructive">{t('workspace.windows.failed')}</span> : null}
-        {openWindow ? (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button size="icon" variant="ghost" className="size-7" onClick={() => void openWindow()} aria-label={t('workspace.windows.open')}>
-                <ExternalLink className="size-3.5" />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent>{t('workspace.windows.open')}</TooltipContent>
-          </Tooltip>
-        ) : null}
+        {openWindow && <WindowAction action="open" onAction={openWindow} />}
         {workspaceReference ? (
           <Tooltip>
             <TooltipTrigger asChild>

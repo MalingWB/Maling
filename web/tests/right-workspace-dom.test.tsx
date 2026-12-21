@@ -196,13 +196,65 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
+async function closeRailResource(container: HTMLElement) {
+  const icon = container.querySelector<HTMLElement>('[data-right-workspace-rail-dynamic][aria-pressed="true"], [data-file-key][aria-pressed="true"]')!;
+  await act(async () => { icon.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2 })); });
+  await act(async () => document.querySelector<HTMLElement>('[data-resource-close]')!.click());
+}
+
 function LifecycleRail() {
   const w = useRightWorkspace();
-  return <><RightWorkspaceIconRail expanded={w.requestedOpen} onToggleExpanded={() => void w.closeWorkspace()} />
+  return <><RightWorkspaceIconRail expanded={w.requestedOpen} onToggleExpanded={() => w.requestedOpen ? void w.closeWorkspace() : w.openWorkspace()} />
     {w.requestedOpen && <RightWorkspaceDock />}<WorkspaceProbe /></>;
 }
 
 describe('right workspace DOM lifecycle', () => {
+  it('shares the folder across conversation files and Git without merging their identities', async () => {
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    let w!: ReturnType<typeof useRightWorkspace>;
+    function Probe() { w = useRightWorkspace(); return <LifecycleRail />; }
+    const base = { scopeKey: 'draft:default', title: 'report.md', attention: false };
+    const turn = { ...base, locator: locator('main'), changeSetId: 'set', changeId: 'one' };
+    const icon = () => host.querySelector<HTMLElement>('[data-right-workspace-rail-preview]')!;
+    try {
+      await act(async () => root.render(<TooltipProvider><RightWorkspaceProvider><Probe /></RightWorkspaceProvider></TooltipProvider>));
+      await act(async () => w.openResource({ ...turn, key: 'one', kind: 'file-version' }));
+      await act(async () => w.openResource({ ...turn, key: 'two', kind: 'file-diff', changeId: 'two' }));
+      await act(async () => w.openResource({ ...turn, key: 'three', kind: 'turn-attachment', attachmentId: 'three' }));
+      expect(host.querySelectorAll('[data-right-workspace-rail-dynamic]')).toHaveLength(0);
+      expect(icon().dataset.fileKey).toBe('three');
+      const chooseFirst = async () => {
+        await act(async () => { icon().dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2 })); });
+        await act(async () => document.querySelector<HTMLElement>('[data-preview-select="one"]')!.click());
+      };
+      const guard = vi.fn().mockResolvedValue(false);
+      const unregister = w.registerResourceCloseResolver('turn-attachment', guard);
+      await chooseFirst();
+      expect(w.activeTabKey).toBe('three');
+      await closeRailResource(host);
+      expect(guard).toHaveBeenLastCalledWith(expect.objectContaining({ key: 'three' }), 'close');
+      expect(w.tabs).toHaveLength(3);
+      unregister();
+      await chooseFirst();
+      expect(w.activeTabKey).toBe('one');
+      await act(async () => w.openResource({ ...base, key: 'git', kind: 'file-diff', projectId: 'default', gitSource: { kind: 'workspace', workspacePath: null, path: 'report.md', area: 'unstaged' } }));
+      expect(icon().dataset.rightWorkspaceRailOption).toBe('file-browser');
+      expect(host.querySelectorAll('[data-right-workspace-rail-dynamic]')).toHaveLength(0);
+      expect(host.querySelectorAll('[data-document-key]')).toHaveLength(4);
+      await act(async () => host.querySelector<HTMLElement>('[data-document-key="one"]')!.click());
+      expect(w.activeTabKey).toBe('one');
+      await act(async () => icon().click());
+      expect(w.requestedOpen).toBe(false);
+      await act(async () => icon().click());
+      await closeRailResource(host);
+      expect(w.activeTabKey).toBe('git');
+      expect(w.tabs.map(tab => tab.key)).not.toContain('one');
+      await act(async () => host.querySelector<HTMLElement>('[data-document-tree]')!.click());
+      expect(w.tabs.find(tab => tab.key === w.activeTabKey)?.kind).toBe('file-browser');
+      expect(icon().getAttribute('aria-pressed')).toBe('true');
+    } finally { await act(async () => root.unmount()); }
+  });
   it.each(['browser', 'dynamic', 'last'])('preserves presentation and close semantics: %s', async kind => {
     const container = document.body.appendChild(document.createElement('div'));
     const root = createRoot(container);
@@ -382,7 +434,7 @@ describe('right workspace DOM lifecycle', () => {
     function PreviewHost() {
       const workspace = useRightWorkspace();
       useEffect(() => workspace.registerResourceRenderer('forge-preview', (active) => (
-        <output data-preview-scope={active.scopeKey}>{active.key}</output>
+        <output key={active.key} data-preview-scope={active.scopeKey}>{active.key}</output>
       )), [workspace.registerResourceRenderer]);
       return <>{workspace.tabs.map((tab) => workspace.renderResource(tab))}</>;
     }
@@ -646,8 +698,8 @@ describe('right workspace DOM lifecycle', () => {
         );
       });
       expect(container.querySelector('[data-rendered-resource="workflow-view"]')?.textContent).toBe('Workflow');
-      const closeButton = container.querySelector<HTMLButtonElement>('[data-right-workspace-rail-close]');
-      await act(async () => closeButton!.click());
+      expect(container.querySelector('[data-right-workspace-rail-close]')).toBeNull();
+      await closeRailResource(container);
       expect(container.querySelector('output')?.getAttribute('data-workspace-tab-count')).toBe('1');
     } finally {
       await act(async () => root.unmount());
@@ -707,7 +759,13 @@ describe('right workspace DOM lifecycle', () => {
       expect(container.querySelectorAll('[data-right-workspace-rail-dynamic]')).toHaveLength(2);
       await act(async () => iconFor('agent-a')!.click());
       expect(container.querySelector('[data-rendered-agent-branch="agent-a"]')).not.toBeNull();
-      const closeActive = () => act(async () => container.querySelector<HTMLButtonElement>('[data-right-workspace-rail-close]')!.click());
+      const toggle = () => container.querySelector<HTMLButtonElement>('[data-right-workspace-rail-toggle]')!.click();
+      await act(async () => toggle());
+      expect(container.querySelector('[data-right-workspace-dock]')).toBeNull();
+      await act(async () => toggle());
+      expect(container.querySelector('[data-rendered-agent-branch="agent-a"]')).not.toBeNull();
+      expect(container.querySelectorAll('[data-right-workspace-rail-dynamic]')).toHaveLength(2);
+      const closeActive = () => closeRailResource(container);
       await closeActive();
       expect(container.querySelectorAll('[data-right-workspace-rail-dynamic]')).toHaveLength(1);
       expect(container.querySelector('[data-rendered-agent-branch="agent-b"]')).not.toBeNull();

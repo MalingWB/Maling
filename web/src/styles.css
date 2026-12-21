@@ -656,36 +656,28 @@
   }
 }
 
-/* Keep the glyph centered on the rail while the selected surface meets the dock. */
-.workspace-rail-icon[aria-pressed='true'] {
-  align-self: stretch;
-  width: auto;
-  margin-right: 4px;
-  padding-left: 4px;
-  border-radius: 0 999px 999px 0;
-  background: var(--card);
-  color: var(--card-foreground);
+:root[data-theme] [data-right-workspace-icon-rail][data-state='open'] {
+  background-color: color-mix(in srgb, var(--sidebar) 92%, var(--sidebar-foreground));
 }
 
-.workspace-rail-icon[aria-pressed='true']::before,
-.workspace-rail-icon[aria-pressed='true']::after {
+/* One silhouette: two concave shoulders and a round end. The button stays
+   36px wide and centered even at fractional device scale factors. */
+.workspace-rail-icon[aria-pressed='true'] {
+  isolation: isolate;
+  background: transparent;
+  color: var(--card-foreground);
+}
+.workspace-rail-icon[aria-pressed='true']::before {
   content: '';
   position: absolute;
   pointer-events: none;
-  left: 0;
-  width: 10px;
-  height: 10px;
-  background: radial-gradient(circle at var(--rail-corner), transparent 9px, var(--card) 10px);
-}
-
-.workspace-rail-icon[aria-pressed='true']::before {
-  bottom: 100%;
-  --rail-corner: top right;
-}
-
-.workspace-rail-icon[aria-pressed='true']::after {
-  top: 100%;
-  --rail-corner: bottom right;
+  z-index: -1;
+  left: -6px;
+  top: -6px;
+  width: 42px;
+  height: 48px;
+  background: var(--card);
+  clip-path: path('M0 0 Q0 6 6 6 H24 A18 18 0 0 1 24 42 H6 Q0 42 0 48 Z');
 }
 
 .workflow-graph {

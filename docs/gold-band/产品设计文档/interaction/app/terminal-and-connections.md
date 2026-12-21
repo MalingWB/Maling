@@ -220,14 +220,14 @@ Gold Band 是 EXE 桌面产品，主路径保持任务编排 / 会话心智，�
 - 动态 / 一次性口令（含跳板机策略轮换的密码）：新建连接时口令可留空不保存，连接时由 SSH 层键盘交互实时弹窗询问，不落盘（`AuthPrompt`/`provide_terminal_auth`，已修复前置校验误挡该路径的 bug）。
 - 跳板机内部（SSH 认证已成功后）菜单/脚本再次要求密码：视为普通终端文本 I/O，直接在终端窗口输入，不做识别/接管引擎；表单内提供辅助说明引导这一习惯。
 - 连接管理保存/删除失败的错误提示必须在触发它的弹窗内部展示、常驻直到用户手动关闭，不允许被弹窗遮挡或自动清除；错误文案统一走结构化错误码 `errors.<code>` 渲染，后端只返回 code + params。
-- 拖出独立窗口（终端会话 / 连接管理页）：范围限定这两处，不泛化到其他 dock 面板；通过菜单动作（非真实拖拽手势）触发 Tauri 独立 `WebviewWindow`；终端拖出后主窗口对应标签消失，独立窗口关闭即等同于关闭该终端标签（结束会话、释放上限额度），与现有"关闭=终止"心智一致；连接管理页拖出是"搬走"（主窗口视图清空，避免双写竞态），关闭后自动归位。
+- 拖出独立窗口（终端会话 / 连接管理页）：范围限定这两处，不泛化到其他 dock 面板；通过菜单动作（非真实拖拽手势）触发 Tauri 独立 `WebviewWindow`；终端拖出后主窗口对应标签消失，独立窗口关闭只收回会话，不结束进程或释放配额；连接管理页拖出是"搬走"（主窗口视图清空，避免双写竞态），关闭后自动归位。
 
 ## 独立窗口实现细节（2026-09-03）
 
 - 新增后端命令：`open_detached_window(kind, session_id?)` / `close_detached_window(label)` / `list_detached_windows()`（`src-tauri/src/detached_window/terminal.rs`）。窗口标签形态 `detached-<kind>[-<sessionId>]`，`WebviewWindowBuilder` 运行时创建，加载 `index.html?window=<kind>[&session=<id>]`。`DetachedWindowRegistry` 跟踪已开窗口；`spawn_cleanup` 关闭所有 detached 窗口；`emit_to("main", gold-band://detached-window-closed)` 通知主窗口重新吸附。
 - capability：新增 `src-tauri/capabilities/detached.json`，`"windows": ["detached-*"]`（glob 匹配），含 `core:default` + 窗口创建/关闭权限。主窗口的 `default.json` 仍限 `["main"]`，互不影响。
 - 前端隔离入口：`web/src/main.tsx` 依据 `window.location.search`（`parse_detached_route`）分流：detached 则渲染 `<DetachedApp>`（Terminal 或 Connections 的独立 UI，不含完整 Shell/`WindowCloseCoordinator`）。会话/事件均复用全局后端状态与 `app.emit` 广播，无需额外同步。
-- 交互：终端会话标签栏每个标签新增「在新窗口打开」（ExternalLink 图标）；连接管理页标题栏「在新窗口打开」。拖出后该会话从主窗口面板过滤隐藏（`detachedIds`），detached 窗口关闭（事件）后重新吸附出现。detached 窗口内提供「收回到主窗口」（`close_detached_window`，会话不结束）与原生关闭（=结束会话）。
+- 当前交互：右侧「终端&远程连接」通过工作区面板窗口协议整体弹出，不再使用上述单会话入口。保留可见会话、新建及切换操作，传递工作位置和选中会话 ID，不迁移 PTY。创建中、连接编辑中或等待认证时暂停弹出。独立窗口只显示一行功能标题；收回或关闭窗口均不终止会话。本地用命令行图标，远程用插头图标，溢出菜单保持一致。连接管理页仍使用原独立窗口。
 
 ## 跨窗口会话历史持久化（2026-09-03）
 
@@ -372,7 +372,7 @@ Gold Band 是 EXE 桌面产品，主路径保持任务编排 / 会话心智，�
 - **T08 wire format 修正（P2）**：`TerminalSessionView` 加 `#[serde(rename_all = "PascalCase")]`——状态枚举序列化为 `Connecting/AwaitingAuth/Connected/Closed`，与前端 `types.ts` 契约拼写一致（此前全小写，前端状态匹配静默失败）。回归：`session_status_serializes_with_the_frontend_contract_spellings`（钉死真实 serde 输出）。
 - **T09 名额释放一致性（P2）**：随 T03 死会话路径统一（close/fail/on_shell_exit 三路径均释放 slot + 记录归属），测试覆盖 eof 读路径。
 - **T10 独立窗口 bootstrap（P2）**：`DetachedApp` 增加 `useDetachedBootstrap`——独立加载 i18n 语言 + 包裹 `FeatureAvailabilityProvider`，pop-out 窗口不再缺上下文。
-- **T11 Destroyed 生命周期（P2）**：`DetachedWindowRegistry` 改 `Arc<Mutex<HashSet>>` 共享；`WindowEvent::Destroyed` 时 `remove(label)` 返回值判别「原生关闭」（仍注册 → 结束会话，fire-and-forget 线程）与「返回主窗口」路径（`close_detached_window` 先注销 → 不重复结束）。修复原生关闭后注册表泄漏 + 会话泄漏。
+- **Destroyed 生命周期**：原生关闭与收回均在 `WindowEvent::Destroyed` 时从共享注册表移除标签，成功移除后通知主窗口刷新。窗口不持有终端进程的关闭权限；终止走显式会话命令。
 - **T13 有界历史 + 绝对游标（P2，输出超 512KiB 后游标失效）**：新建 `src/app/terminal_history.rs`——`BoundedTerminalHistory{base, buffer}`（`MAX_TERMINAL_HISTORY_BYTES=512KiB`，前裁剪 + base 前移，`slice_from` 绝对游标切片）；下沉到 gold-band crate 供 desktop 与 MCP 两侧共享。桌面命令 `get_terminal_history` 返回 `TerminalHistorySnapshot{base64, base, end, trimmed}`（新增可选 `from` 游标参数）；MCP `read_output` 的 `fromOffset` 语义改为**绝对流游标**（缓冲下标会漂移，绝对游标跨会话全生命周期稳定），`ConnectionOutputChunk` 新增 `nextOffset`（接续点）与 `trimmed`（请求游标早于保留窗口 → 有缺口）。回归：terminal_history 4 项（append/cursor/trim/slice）+ `runtime_read_output_tracks_the_absolute_cursor_across_trimming`（链式轮询不重读不跳读、超窗空帧）。
 - **T14 前端游标交接（P2）**：`TerminalEvent::Output` 增加 `endOffset`（绝对游标，reader 线程本地计数——单生产者天然精确；本地 pty 与 SSH channel 双路径同改）；前端 `getTerminalHistory` 签名更新为 Snapshot；`TerminalView` 重写交接逻辑——快照与实时流共用绝对游标，快照在途时 live 分块缓冲、落地后按游标去重刷入（`writtenTo` 判重，快照已覆盖的分块丢弃），`trimmed` 快照回放保留窗口并在 scrollback 标注 `[older output trimmed]`。修复历史回放与实时流的重复/缺口竞态。回归：`terminal-view-lifecycle.test.tsx` 扩到 4 项（新增 T14 游标交接：快照覆盖分块只渲染一次、`writtenTo` 之下去重、新分块照写）。
 - **T15 resize 顺序（P2）**：`terminal_sessions.rs::resize` 先 SSH `window-change` 再本地 pty，顺序与语义一致。

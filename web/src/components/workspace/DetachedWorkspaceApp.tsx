@@ -1,10 +1,9 @@
 import { flushSync } from 'react-dom';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { LoaderCircle, PanelRightClose } from 'lucide-react';
-import { Button } from '@/components/ui/button';
+import { WindowAction, WindowHeader } from './WorkspaceWindowActions';
 import { invokeCommand } from '@/api/shared';
 import { displayAppError, loadI18nLanguage } from '@/i18n';
 import { supportedLocaleTag } from '@/languages';
@@ -19,6 +18,8 @@ import { WorkspaceFileLinkProvider } from './files/WorkspaceFileLinkProvider';
 import { MarkdownLocalImageConfigProvider } from '@/components/prompt-kit/markdown-local-images';
 import { fileContentStore } from './files/file-content-store';
 import { fileExplorerStore } from './files/file-explorer-store';
+import { FeatureAvailabilityProvider } from '@/lib/feature-availability';
+const TerminalPanel = lazy(() => import('../terminal/TerminalPanel').then(module => ({ default: module.TerminalPanel })));
 
 interface LoadedWindow { data: PanelTransfer; dispose: () => void }
 
@@ -97,6 +98,9 @@ function PanelView({ data, resource }: { data: PanelTransfer; resource: PanelRes
   const { t } = useTranslation();
   const { renderResource } = useRightWorkspace();
   const latest = useRef(resource);
+  const selected = useRef(resource.kind === 'terminal' ? resource.selection?.sessionId : null);
+  const terminal = data.environment.terminal;
+  const rememberSession = useCallback((sessionId: string | null) => { selected.current = sessionId; }, []);
   latest.current = resource;
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
@@ -126,7 +130,11 @@ function PanelView({ data, resource }: { data: PanelTransfer; resource: PanelRes
     setBusy(true);
     setFailure(null);
     try {
-      const snapshot = await capturePanel(latest.current, data.environment);
+      const current = latest.current;
+      const context = data.environment.terminal;
+      const snapshot = await capturePanel(current.kind === 'terminal' && context
+        ? { ...current, selection: { scopeKey: context.scopeKey, sessionId: selected.current ?? null } }
+        : current, data.environment);
       request.snapshot = snapshot;
       // Unmount first so React releases this WebView's native watches before it is destroyed.
       flushSync(() => setReleased(true));
@@ -160,16 +168,20 @@ function PanelView({ data, resource }: { data: PanelTransfer; resource: PanelRes
   }, [returnToMain]);
   return (
     <main className="flex h-screen min-h-0 min-w-0 flex-col bg-background text-foreground">
-      <header className="flex min-h-10 shrink-0 items-center gap-2 border-b px-3">
-        <h1 className="min-w-0 flex-1 truncate text-sm font-medium">{resource.title}</h1>
-        <Button variant="ghost" size="sm" disabled={busy} onClick={() => browserRecovery.current ? retryBrowserRecovery() : void returnToMain(true)}>
-          {busy ? <LoaderCircle className="size-4 animate-spin" /> : <PanelRightClose className="size-4" />}
-          {t(browserRecovery.current ? 'common.retry' : 'workspace.windows.return')}
-        </Button>
-      </header>
+      <WindowHeader detached title={resource.title} detail={resource.kind === 'terminal' ? terminal?.activeWorkspacePath ?? undefined : undefined}>
+        <WindowAction action={browserRecovery.current ? 'retry' : 'return'} busy={busy}
+          onAction={() => browserRecovery.current ? retryBrowserRecovery() : void returnToMain(true)} />
+      </WindowHeader>
       {failure && <p role="alert" className="px-3 text-xs text-destructive">{failure}</p>}
       <div className="flex min-h-0 flex-1 flex-col" inert={busy}>
-        {released ? null : resource.kind === 'file' ? <DetachedFileContent resource={resource} /> : renderResource(resource)}
+        {released ? null : resource.kind === 'terminal' && terminal ? (
+          <FeatureAvailabilityProvider remoteConnectionsEnabled={terminal.remoteConnectionsEnabled}>
+            <Suspense fallback={<span role="status">…</span>}>
+              <TerminalPanel detached scopeKey={terminal.scopeKey} workspaces={terminal.workspaces}
+                activeWorkspacePath={terminal.activeWorkspacePath} initialSessionId={selected.current} onSelection={rememberSession} />
+            </Suspense>
+          </FeatureAvailabilityProvider>
+        ) : resource.kind === 'file' ? <DetachedFileContent resource={resource} /> : renderResource(resource)}
       </div>
     </main>
   );

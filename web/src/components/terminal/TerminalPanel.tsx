@@ -1,23 +1,21 @@
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ExternalLink, ListX, MoreHorizontal, Plug, Plus, Router, SquareTerminal, X } from 'lucide-react';
+import { WindowHeader } from '@/components/workspace/WorkspaceWindowActions';
+import type { ReactNode } from 'react';
+import { ListX, MoreHorizontal, Plug, Plus, Router, SquareTerminal, X } from 'lucide-react';
 import {
   closeTerminalSession,
   createServerConnection,
-  listDetachedWindows,
   listTerminalSessions,
-  openDetachedWindow,
   openLocalTerminal,
   openRemoteTerminal,
   pickDirectory,
   provideTerminalAuth,
-  subscribeDetachedWindowClosed,
   subscribeTerminalEvents,
 } from '@/api';
 import { changeCandidate, useConnectionCandidates } from '@/lib/connection-candidates';
 import { useTerminalOtpRequests } from '@/lib/terminal-otp-bus';
-import { detachedTerminalSessionId } from '@/lib/detached';
 import { normalizeAuthPromptEvent } from '@/lib/terminal-auth-prompt';
 import { emitTerminalQuote } from '@/lib/terminal-quote-bus';
 import { useFeatureAvailability } from '@/lib/feature-availability';
@@ -37,7 +35,10 @@ import type { ServerConnectionInput, ServerConnectionVm, TerminalAuthPromptVm, T
 
 type TerminalPanelProps = {
   scopeKey?: string | null;
-  workspaceName?: string;
+  initialSessionId?: string | null;
+  onSelection?: (id: string | null) => void;
+  windowAction?: (id: string | null, blocked: boolean) => ReactNode;
+  detached?: boolean;
   workspaces?: readonly { projectId: string; name: string }[];
   workspaceRoot?: string | null;
   activeWorkspacePath?: string | null;
@@ -48,16 +49,21 @@ type TerminalPanelProps = {
 const lastLocalTab = new Map<string, string>();
 const localOpened = new EventTarget();
 
-export function TerminalPanel({ scopeKey = null, workspaceName, workspaces, workspaceRoot, activeWorkspacePath, activeWorkspaceUnavailable = false }: TerminalPanelProps) {
+function SessionIcon({ session, className }: { session: TerminalSessionVm; className: string }) {
+  const Icon = session.kind === 'remote' ? Plug : SquareTerminal;
+  return <Icon className={className} aria-hidden="true" />;
+}
+
+export function TerminalPanel({ scopeKey = null, detached, windowAction, initialSessionId, onSelection, workspaces, workspaceRoot, activeWorkspacePath, activeWorkspaceUnavailable = false }: TerminalPanelProps) {
   const { t } = useTranslation();
   const { remoteConnectionsEnabled } = useFeatureAvailability();
   const [sessions, setSessions] = useState<TerminalSessionVm[]>([]);
+  const [sessionsLoaded, setSessionsLoaded] = useState(false);
   const connections = useConnectionCandidates(remoteConnectionsEnabled);
   const otpRequests = useTerminalOtpRequests();
   const localGeneration = useRef(0);
   const currentScope = useRef(scopeKey);
-  const [detachedIds, setDetachedIds] = useState<Set<string>>(new Set());
-  const [activeSessionId, setActiveSessionId] = useState<string | null>(() => scopeKey ? lastLocalTab.get(scopeKey) ?? null : null);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(() => initialSessionId ?? (scopeKey ? lastLocalTab.get(scopeKey) ?? null : null));
   const listVersion = useRef(0);
   const mounted = useRef(false);
   useLayoutEffect(() => {
@@ -94,6 +100,7 @@ export function TerminalPanel({ scopeKey = null, workspaceName, workspaces, work
       .then((next) => {
         if (version !== listVersion.current) return;
         setSessions(next);
+        setSessionsLoaded(true);
         setActiveSessionId(current => current && next.some(item => item.sessionId === current) ? current
           : next.find(item => item.kind === 'local' && (item.scopeKey ?? null) === scopeKey && item.status !== 'Closed')?.sessionId
             ?? next.find(item => item.kind === 'remote' && item.status !== 'Closed')?.sessionId ?? null);
@@ -131,22 +138,6 @@ export function TerminalPanel({ scopeKey = null, workspaceName, workspaces, work
     setActiveSessionId(id => sessionsRef.current.some(s => s.sessionId === id && s.kind === 'remote')
       ? id : (scopeKey && lastLocalTab.get(scopeKey)) || null);
   }, [scopeKey]);
-
-  // A session popped out to its own OS window is hidden from this panel (its tab
-  // "disappears"); when that window closes it re-attaches and reappears.
-  const refreshDetached = useCallback(() => {
-    return listDetachedWindows()
-      .then((windows) => {
-        setDetachedIds(new Set(windows
-          .map((window) => detachedTerminalSessionId(window.label))
-          .filter((id): id is string => Boolean(id))));
-      })
-      .catch(() => {});
-  }, []);
-
-  useEffect(() => {
-    void refreshDetached();
-  }, [refreshDetached]);
 
   useEffect(() => {
     let disposed = false;
@@ -212,10 +203,6 @@ export function TerminalPanel({ scopeKey = null, workspaceName, workspaces, work
           delete next[event.sessionId];
           return next;
         });
-        // T11: a session whose detached window was natively closed (or that
-        // ended while popped out) may still sit in `detachedIds` and silently
-        // hide whatever remains of it. Re-sync the window registry on exit.
-        void refreshDetached();
       }
     }).then((fn) => {
       if (disposed) fn();
@@ -226,24 +213,6 @@ export function TerminalPanel({ scopeKey = null, workspaceName, workspaces, work
       unlisten?.();
     };
   }, [refreshIfUnknownSession, scopeKey]);
-
-  // Re-attach when a detached window closes: refresh the detached set + session
-  // list so the session's tab reappears (it never ended, just came back).
-  useEffect(() => {
-    let disposed = false;
-    let unlisten: (() => void) | null = null;
-    void subscribeDetachedWindowClosed(() => {
-      void refreshDetached();
-      void loadSessions();
-    }).then((fn) => {
-      if (disposed) fn();
-      else unlisten = fn;
-    });
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, [refreshDetached, loadSessions]);
 
   const [invalidPath, setInvalidPath] = useState<string | null>(null);
   const openLocalSession = async () => {
@@ -422,12 +391,8 @@ export function TerminalPanel({ scopeKey = null, workspaceName, workspaces, work
     }
   };
 
-  // Sessions currently popped out to their own window are hidden here; they are
-  // still live in the backend and reappear when the detached window closes.
-  const visibleSessions = sessions.filter(session => !detachedIds.has(session.sessionId)
-    && (scopeKey === null || session.kind === 'remote' || session.scopeKey === scopeKey));
-  const otherLocals = sessions.filter(s => scopeKey !== null && s.kind === 'local'
-    && s.scopeKey !== scopeKey && !detachedIds.has(s.sessionId));
+  const visibleSessions = sessions.filter(session => scopeKey === null || session.kind === 'remote' || session.scopeKey === scopeKey);
+  const otherLocals = sessions.filter(s => scopeKey !== null && s.kind === 'local' && s.scopeKey !== scopeKey);
   const [closeTarget, setCloseTarget] = useState<string | null>(null);
   const closing = otherLocals.find(session => session.sessionId === closeTarget);
   const projectId = closing?.scopeKey?.split('\0', 1)[0];
@@ -464,10 +429,11 @@ export function TerminalPanel({ scopeKey = null, workspaceName, workspaces, work
     && activeSession?.kind === 'remote'
     && activeSession.status === 'AwaitingAuth';
 
-  const openInNewWindow = async (sessionId: string) => {
-    await openDetachedWindow('terminal', sessionId);
-    await refreshDetached();
-  };
+  useLayoutEffect(() => {
+    // A just-mounted window has not yet resolved its transferred session.
+    if (sessionsLoaded || effectiveActiveSessionId) onSelection?.(effectiveActiveSessionId);
+  }, [onSelection, sessionsLoaded, effectiveActiveSessionId]);
+  const blockTransfer = !sessionsLoaded || terminalLoading || connectionDialogOpen || visibleSessions.some(s => s.status === 'AwaitingAuth');
 
   // TAB OVERFLOW: the tab row gets a fixed per-tab width budget instead of a
   // horizontal scrollbar — hidden sessions move into an overflow dropdown
@@ -514,7 +480,7 @@ export function TerminalPanel({ scopeKey = null, workspaceName, workspaces, work
             style={{ width: tabWidth }}
             className={`group flex min-w-0 items-center gap-1 rounded-t-md border border-b-0 px-2.5 py-1.5 text-xs ${active ? 'border-border bg-muted text-foreground' : 'border-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground'}`}
           >
-            <SquareTerminal className="size-3" />
+            <SessionIcon session={session} className="size-3.5 shrink-0" />
             <span className="max-w-36 truncate">{label}</span>
             {session.kind === 'remote' && session.status !== 'Connected' ? (
               <span
@@ -525,16 +491,6 @@ export function TerminalPanel({ scopeKey = null, workspaceName, workspaces, work
                 {session.status === 'AwaitingAuth' ? t('terminal.awaitingAuth') : t('terminal.connecting')}
               </span>
             ) : null}
-            <span
-              role="button"
-              tabIndex={0}
-              className="rounded p-0.5 text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
-              onClick={(event) => { event.preventDefault(); event.stopPropagation(); void openInNewWindow(session.sessionId); }}
-              onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); event.stopPropagation(); void openInNewWindow(session.sessionId); } }}
-              aria-label={t('terminal.openInNewWindow')}
-            >
-              <ExternalLink className="size-3" />
-            </span>
             <span
               role="button"
               tabIndex={0}
@@ -570,14 +526,9 @@ export function TerminalPanel({ scopeKey = null, workspaceName, workspaces, work
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>}
-      {workspaceName && (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <div className="truncate px-3 pt-1 text-xs text-muted-foreground" tabIndex={0}>{workspaceName}</div>
-          </TooltipTrigger>
-          <TooltipContent className="max-w-72 break-all">{activeWorkspacePath ?? workspaceName}</TooltipContent>
-        </Tooltip>
-      )}
+      {!detached && <WindowHeader title={t('terminal.panelTitle')} detail={activeWorkspacePath ?? undefined} icon={<SquareTerminal className="size-4" />}>
+        {windowAction?.(effectiveActiveSessionId, blockTransfer)}
+      </WindowHeader>}
       {/* Session tab bar + compact actions in one row. The dock's own tab already
           labels the panel, so there is no separate heading. Tabs beyond the row
           width collapse into the overflow dropdown instead of scrolling. */}
@@ -608,23 +559,13 @@ export function TerminalPanel({ scopeKey = null, workspaceName, workspaces, work
                         className="gap-2"
                         onSelect={() => { setActiveSessionId(session.sessionId); setOverflowMenuOpen(false); }}
                       >
-                        <SquareTerminal className="size-3.5 shrink-0" />
+                        <SessionIcon session={session} className="size-3.5 shrink-0" />
                         <span className="min-w-0 flex-1 truncate">{sessionLabel(t, session, visibleSessions.indexOf(session))}</span>
                         {session.kind === 'remote' && session.status !== 'Connected' ? (
                           <span className="min-w-0 truncate text-[10px] text-amber-600 dark:text-amber-400" data-status={session.status}>
                             {session.status === 'AwaitingAuth' ? t('terminal.awaitingAuth') : t('terminal.connecting')}
                           </span>
                         ) : null}
-                        <span
-                          role="button"
-                          tabIndex={0}
-                          className="rounded p-0.5 text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
-                          onClick={(event) => { event.preventDefault(); event.stopPropagation(); void openInNewWindow(session.sessionId); }}
-                          onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); event.stopPropagation(); void openInNewWindow(session.sessionId); } }}
-                          aria-label={t('terminal.openInNewWindow')}
-                        >
-                          <ExternalLink className="size-3" />
-                        </span>
                         <span
                           role="button"
                           tabIndex={0}
@@ -854,7 +795,7 @@ export function TerminalPanel({ scopeKey = null, workspaceName, workspaces, work
                 <TerminalView
                   sessionId={session.sessionId}
                   active={active}
-                  onSelectionQuote={(text) => emitTerminalQuote(text)}
+                  onSelectionQuote={detached ? undefined : emitTerminalQuote}
                 />
               </div>
             );

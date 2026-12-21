@@ -1,91 +1,73 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { getCurrentWindow } from '@tauri-apps/api/window';
-import { ArrowDownToLine, SquareTerminal as TerminalIcon, X } from 'lucide-react';
-import { closeDetachedWindow, closeTerminalSession, listTerminalSessions } from '@/api';
-import { isTauriRuntime } from '@/api/shared';
-import { TerminalView } from '@/components/terminal/TerminalView';
+import { MoreHorizontal, SquareTerminal } from 'lucide-react';
+import { closeTerminalSession, listTerminalSessions } from '@/api';
+import { TerminalView } from './TerminalView';
+import { sessionLabel } from './sessionModel';
 import { Button } from '@/components/ui/button';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { WindowAction, WindowHeader } from '@/components/workspace/WorkspaceWindowActions';
 import type { TerminalSessionVm } from '@/types';
 
-function currentWindowLabel(): string {
-  return isTauriRuntime() ? getCurrentWindow().label : '';
-}
-
-/**
- * Pop-out window hosting a single terminal session. It renders the SAME global
- * session (the backend state + event broadcast are window-agnostic) through the
- * reusable `<TerminalView>`. The session stays alive while the window is open.
- *
- * Two distinct actions (semantics per the agreed design):
- * - "收回到主窗口" (return-to-main): just closes this window; the session keeps
- *   running and the main dock tab reappears (it never ended).
- * - The native OS close (✕) also closes the window, but the session is NOT
- *   automatically ended here — the session ends when it is closed in the main
- *   window or via the terminal's own close action. We surface a "close this
- *   session" affordance here so the user can end it from the detached window too.
- */
-export function DetachedTerminal({ sessionId, label }: { sessionId: string; label?: string | null }) {
+export function DetachedTerminal({ sessionId, onReturn, returning }: {
+  sessionId: string; onReturn: () => void; returning: boolean;
+}) {
   const { t } = useTranslation();
-  const [session, setSession] = useState<TerminalSessionVm | null>(null);
-  const [notFound, setNotFound] = useState(false);
-
+  const [session, setSession] = useState<TerminalSessionVm | null>();
+  const [confirm, setConfirm] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [failed, setFailed] = useState(false);
   useEffect(() => {
-    let disposed = false;
-    void listTerminalSessions()
-      .then((sessions) => {
-        if (disposed) return;
-        const found = sessions.find((s) => s.sessionId === sessionId) ?? null;
-        setSession(found);
-        setNotFound(!found);
-      })
-      .catch(() => {
-        if (!disposed) setNotFound(true);
-      });
-    return () => {
-      disposed = true;
-    };
+    let live = true;
+    void listTerminalSessions().then(rows => {
+      if (live) setSession(rows.find(row => row.sessionId === sessionId) ?? null);
+    }, () => { if (live) setSession(null); });
+    return () => { live = false; };
   }, [sessionId]);
 
-  const returnToMain = async () => {
-    // Session keeps running; the main window refreshes and the dock tab is
-    // restored. Just close this window.
-    await closeDetachedWindow(currentWindowLabel());
+  const title = session ? [...new Set([session.label?.trim(), sessionLabel(t, session, 0)].filter(Boolean))].join(' · ') : t('terminal.panelTitle');
+  const stop = async () => {
+    if (!session || stopping || returning) return;
+    setStopping(true);
+    setFailed(false);
+    try {
+      await closeTerminalSession(session.sessionId);
+      setSession(null);
+      setConfirm(false);
+      onReturn();
+    } catch { setFailed(true); } finally { setStopping(false); }
   };
-
-  return (
-    <div className="flex h-full min-h-0 flex-col">
-      <div className="flex h-9 shrink-0 items-center gap-2 border-b border-border/60 bg-muted/40 px-3" data-detached-terminal-titlebar>
-        <TerminalIcon className="size-3.5 text-muted-foreground" />
-        <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
-          {label ?? session?.label ?? t('terminal.panelTitle')}
-        </span>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button variant="ghost" size="icon" className="size-7" onClick={() => void returnToMain()} aria-label={t('terminal.returnToMain')}>
-              <ArrowDownToLine className="size-3.5" />
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent>{t('terminal.returnToMain')}</TooltipContent>
-        </Tooltip>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button variant="ghost" size="icon" className="size-7" onClick={() => void closeTerminalSession(sessionId)} aria-label={t('terminal.close')}>
-              <X className="size-3.5" />
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent>{t('terminal.close')}</TooltipContent>
-        </Tooltip>
-      </div>
-
-      <div className="min-h-0 flex-1 bg-background">
-        {notFound ? (
-          <div className="flex h-full items-center justify-center px-4 text-sm text-muted-foreground">{t('terminal.detachedSessionNotFound')}</div>
-        ) : (
-          <TerminalView sessionId={sessionId} active />
-        )}
-      </div>
+  return <>
+    <WindowHeader detached title={title} icon={<SquareTerminal className="size-4 shrink-0" />}>
+      {session && <DropdownMenu>
+        <Tooltip><TooltipTrigger asChild><DropdownMenuTrigger asChild>
+          <Button variant="ghost" size="icon" className="size-8" disabled={returning || stopping} data-terminal-actions aria-label={t('roundDetail.moreActions')}>
+            <MoreHorizontal className="size-4" />
+          </Button>
+        </DropdownMenuTrigger></TooltipTrigger><TooltipContent>{t('roundDetail.moreActions')}</TooltipContent></Tooltip>
+        <DropdownMenuContent align="end"><DropdownMenuItem variant="destructive" onSelect={() => { setFailed(false); setConfirm(true); }}>{t('terminal.close')}</DropdownMenuItem></DropdownMenuContent>
+      </DropdownMenu>}
+      <WindowAction action="return" busy={returning} disabled={stopping} onAction={onReturn} />
+    </WindowHeader>
+    <AlertDialog open={confirm} onOpenChange={open => { if (!stopping) setConfirm(open); }}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle className="break-all">{t('terminal.close')} · {title}</AlertDialogTitle>
+          <AlertDialogDescription>{t('terminal.stopProcess')}</AlertDialogDescription>
+        </AlertDialogHeader>
+        {failed && <p role="alert" className="text-sm text-destructive">{t('terminal.failed.io')}</p>}
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={stopping}>{t('common.cancel')}</AlertDialogCancel>
+          <AlertDialogAction variant="destructive" disabled={stopping} onClick={event => { event.preventDefault(); void stop(); }}>
+            {t(stopping ? 'common.loading' : 'terminal.close')}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+    <div className="min-h-0 flex-1 bg-background">
+      {session === null ? <div className="flex h-full items-center justify-center px-4 text-sm text-muted-foreground">{t('terminal.detachedSessionNotFound')}</div> : <TerminalView sessionId={sessionId} active />}
     </div>
-  );
+  </>;
 }
