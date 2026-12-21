@@ -69,7 +69,7 @@ pub(super) struct Attachment {
     pub(super) field: String,
     pub(super) name: String,
     pub(super) bytes: u64,
-    digest: [u8; 32],
+    pub(super) digest: [u8; 32],
 }
 
 // A field occurs once in the validated object. Neither its key nor the Agent's
@@ -600,16 +600,16 @@ fn directory(parent: &File, name: &Path) -> Result<File, FileError> {
 }
 
 #[derive(PartialEq, Eq)]
-struct Stamp {
+pub(super) struct Stamp {
     identity: (u64, u64),
-    bytes: u64,
+    pub(super) bytes: u64,
     modified: SystemTime,
     #[cfg(unix)]
     changed: (i64, i64),
 }
 
 impl Stamp {
-    fn get(file: &File) -> Result<Self, FileError> {
+    pub(super) fn get(file: &File) -> Result<Self, FileError> {
         let meta = file.metadata()?;
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;

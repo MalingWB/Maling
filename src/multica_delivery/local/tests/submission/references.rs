@@ -8,7 +8,7 @@ use std::time::Instant;
 use uuid::Uuid;
 
 // The fixture, not the verifier's input, supplies the expected task, version and bindings.
-fn evidence(
+pub(super) fn evidence(
     task: &DeliveryTask,
     revision: u64,
     references: &[ResourceRef],
@@ -37,9 +37,7 @@ fn assert_verification_error(
 ) {
     let mut called = false;
     let result = store.submit(
-        &live.task,
-        revision,
-        Automatic,
+        command(&live.task, revision, Automatic),
         || Some(live.clone()),
         |request| {
             called = true;
@@ -47,6 +45,7 @@ fn assert_verification_error(
             assert_eq!(request.revision, revision);
             reply
         },
+        never_upload,
         never_send,
     );
     assert!(called);
@@ -118,9 +117,7 @@ fn every_conclusion_requires_exact_issue_evidence_before_sending_the_original_dr
         let mut sent = None;
         let accepted = store
             .submit(
-                &task,
-                revision,
-                Automatic,
+                command(&task, revision, Automatic),
                 || Some(live.clone()),
                 |request| {
                     assert_eq!(request.task, &task);
@@ -129,6 +126,7 @@ fn every_conclusion_requires_exact_issue_evidence_before_sending_the_original_dr
                     verified.set(true);
                     Ok(evidence(&task, revision, &expected))
                 },
+                never_upload,
                 |request| {
                     assert!(verified.get());
                     assert_eq!(request.task, &task);
@@ -239,8 +237,8 @@ fn invalid_claim_or_schema_fails_before_verifying_even_a_valid_bug_id() {
 }
 
 #[test]
-fn mixed_local_files_materials_and_new_defects_stop_before_any_existing_resource_lookup() {
-    for kind in ["file", "material_id", "defects"] {
+fn new_defects_stop_mixed_drafts_before_any_resource_lookup_or_upload() {
+    for kind in ["file", "material_id", "existing"] {
         let (_tmp, paths, task) = setup();
         let store = DeliveryStore::open(&paths).unwrap();
         let f = DirectFixture::new(&task.owner, "prompt-1", 0);
@@ -258,12 +256,11 @@ fn mixed_local_files_materials_and_new_defects_stop_before_any_existing_resource
                 result["fields"]["report"] = json!({"material_id":set.files.attachments[0].field});
                 turn = turn.with_materials(set).unwrap();
             }
-            "defects" => {
-                result["defects"] =
-                    json!([{"title":"wrong total", "severity":"major", "found_stage":"test"}])
-            }
+            "existing" => {}
             _ => unreachable!(),
         }
+        result["defects"] =
+            json!([{"title":"wrong total", "severity":"major", "found_stage":"test"}]);
         write_result(&turn, result.to_string().as_bytes());
         let revision = store.promote(turn, &f.finish()).unwrap();
         let before = record(&store, &task);
@@ -294,9 +291,7 @@ fn a_near_limit_bug_list_is_verified_in_one_batch_and_sent_in_original_order() {
     let start = Instant::now();
     let accepted = store
         .submit(
-            &task,
-            revision,
-            Automatic,
+            command(&task, revision, Automatic),
             || Some(live.clone()),
             |request| {
                 batches += 1;
@@ -304,6 +299,7 @@ fn a_near_limit_bug_list_is_verified_in_one_batch_and_sent_in_original_order() {
                 assert!(request.references == &expected);
                 Ok(reply)
             },
+            never_upload,
             |request| {
                 assert!(
                     matches!(request.delivery, Delivery::Fail { bug_ids, .. } if bug_ids == &ids)
@@ -347,9 +343,7 @@ fn verification_releases_the_connection_and_writer_and_cannot_submit_a_supersede
         let store = &store;
         let task = &task;
         store.submit(
-            task,
-            revision,
-            Automatic,
+            command(task, revision, Automatic),
             || Some(live.clone()),
             |_| {
                 // Use the same connection with a bounded wait, then replace using another writer.
@@ -372,6 +366,7 @@ fn verification_releases_the_connection_and_writer_and_cannot_submit_a_supersede
                 peer.promote(turn, &retry.finish()).unwrap();
                 Ok(attachment_evidence(task, revision))
             },
+            never_upload,
             never_send,
         )
     });
@@ -389,14 +384,13 @@ fn verification_cannot_outlive_revocation_or_be_reused_after_reopening() {
     let (live, revision) = publish_attachment(&store, &task);
     let valid = Cell::new(true);
     let result = store.submit(
-        &task,
-        revision,
-        Automatic,
+        command(&task, revision, Automatic),
         || valid.get().then(|| live.clone()),
         |_| {
             valid.set(false);
             Ok(attachment_evidence(&task, revision))
         },
+        never_upload,
         never_send,
     );
     assert!(!valid.get());
@@ -420,18 +414,15 @@ fn two_read_only_preflights_share_the_winners_operation_and_never_replay() {
     let mut sent = None;
     let observed = store
         .submit(
-            &task,
-            revision,
-            Automatic,
+            command(&task, revision, Automatic),
             || Some(live.clone()),
             |_| {
                 let winner = peer
                     .submit(
-                        &task,
-                        revision,
-                        Explicit,
+                        command(&task, revision, Explicit),
                         || Some(live.clone()),
                         |_| Ok(attachment_evidence(&task, revision)),
+                        never_upload,
                         |request| {
                             sent = Some(request.operation_id);
                             SubmissionReply::Unknown
@@ -441,6 +432,7 @@ fn two_read_only_preflights_share_the_winners_operation_and_never_replay() {
                 assert_eq!(winner.state, SubmissionState::Unknown);
                 Ok(attachment_evidence(&task, revision))
             },
+            never_upload,
             never_send,
         )
         .unwrap();
@@ -458,11 +450,10 @@ fn losing_an_observed_operation_under_the_writer_never_bypasses_verification() {
     let (live, revision) = publish_attachment(&store, &task);
     let op = store
         .submit(
-            &task,
-            revision,
-            Automatic,
+            command(&task, revision, Automatic),
             || (!has_operation(&peer)).then(|| live.clone()),
             |_| Ok(attachment_evidence(&task, revision)),
+            never_upload,
             never_send,
         )
         .unwrap();
@@ -475,11 +466,10 @@ fn losing_an_observed_operation_under_the_writer_never_bypasses_verification() {
         || inject_fault(&peer, "DELETE FROM delivery_operations"),
         || {
             store.submit(
-                &task,
-                revision,
-                Explicit,
+                command(&task, revision, Explicit),
                 || Some(live.clone()),
                 never_verify,
+                never_upload,
                 never_send,
             )
         },
@@ -512,9 +502,7 @@ fn assert_late_verification(
     let mut winner = None;
     let mut outer_send = None;
     let result = store.submit(
-        &task,
-        revision,
-        Automatic,
+        command(&task, revision, Automatic),
         || valid.get().then(|| live.clone()),
         |request| {
             assert_eq!(request.revision, revision);
@@ -536,11 +524,10 @@ fn assert_late_verification(
             let mut sent = None;
             let op = peer
                 .submit(
-                    &task,
-                    version,
-                    Explicit,
+                    command(&task, version, Explicit),
                     || Some(claim.clone()),
                     |_| Ok(attachment_evidence(&task, version)),
+                    never_upload,
                     |request| {
                         sent = Some(request.operation_id);
                         reply
@@ -562,6 +549,7 @@ fn assert_late_verification(
                 Unverified => Ok(evidence(&task, revision, &[])),
             }
         },
+        never_upload,
         |request| {
             outer_send = Some(request.operation_id);
             SubmissionReply::Accepted
@@ -633,11 +621,10 @@ fn assert_self_block_denied(issue: &str, blocker: &str) {
     let (live, revision) = publish(&store, &task, None, body.to_string().as_bytes());
     let mut sent = None;
     let result = store.submit(
-        &task,
-        revision,
-        Automatic,
+        command(&task, revision, Automatic),
         || Some(live.clone()),
         |_| Ok(evidence(&task, revision, &[BlockingIssue(id)])),
+        never_upload,
         |request| {
             sent = Some(request.operation_id);
             SubmissionReply::Accepted

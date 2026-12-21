@@ -7,6 +7,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 mod references;
+mod uploads;
 
 const WATCHDOG: Duration = Duration::from_secs(5);
 const ID: &str = "153154f9-aa5f-49ea-b808-bb495d4614d7";
@@ -33,6 +34,22 @@ fn publish(
     (authority(task, &f, schema), revision)
 }
 
+fn command(
+    task: &DeliveryTask,
+    expected_revision: u64,
+    mode: SubmissionMode,
+) -> SubmissionCommand<'_> {
+    SubmissionCommand {
+        task,
+        expected_revision,
+        mode,
+    }
+}
+
+fn never_upload(_: UploadRequest<'_>) -> UploadReply {
+    panic!("unexpected attachment upload")
+}
+
 fn never_verify(_: VerificationRequest<'_>) -> Result<VerificationEvidence, VerificationError> {
     panic!("unexpected resource verification")
 }
@@ -41,7 +58,7 @@ fn never_send(_: SubmissionRequest<'_>) -> SubmissionReply {
     panic!("unexpected delivery transmission")
 }
 
-// Each isolated database in this module has at most one submitted task.
+// Only use this global check in fixtures with at most one submitted task.
 fn has_operation(store: &DeliveryStore) -> bool {
     store
         .connection()
@@ -62,11 +79,10 @@ fn assert_denied(
     live: Option<&SubmissionAuthority>,
 ) -> StoreError {
     let result = store.submit(
-        task,
-        revision,
-        Automatic,
+        command(task, revision, Automatic),
         || live.cloned(),
         never_verify,
+        never_upload,
         never_send,
     );
     let error = result.expect_err("unexpected admission");
@@ -87,11 +103,10 @@ fn assert_unsupported(store: &DeliveryStore, live: &SubmissionAuthority, revisio
 fn observe(store: &DeliveryStore, live: &SubmissionAuthority, revision: u64) -> Submission {
     store
         .submit(
-            &live.task,
-            revision,
-            Explicit,
+            command(&live.task, revision, Explicit),
             || Some(live.clone()),
             never_verify,
+            never_upload,
             never_send,
         )
         .unwrap()
@@ -116,7 +131,9 @@ fn v2_upgrade_preserves_the_published_file_and_quota_without_creating_an_intent(
     store
         .connection()
         .unwrap()
-        .execute_batch("DROP TABLE delivery_operations; PRAGMA user_version=2;")
+        .execute_batch(
+            "DROP TABLE delivery_uploads; DROP TABLE delivery_operations; PRAGMA user_version=2;",
+        )
         .unwrap();
     drop(store);
 
@@ -130,7 +147,7 @@ fn v2_upgrade_preserves_the_published_file_and_quota_without_creating_an_intent(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    assert_eq!((version, used), (3, contents.len()));
+    assert_eq!((version, used), (4, contents.len()));
     assert!(!has_operation(&reopened));
     let after = record(&reopened, &task);
     assert_eq!(after.task, task);
@@ -147,7 +164,7 @@ fn v2_upgrade_preserves_the_published_file_and_quota_without_creating_an_intent(
         contents
     );
     let live = authority(&task, &f, Some(REPORT_SCHEMA));
-    assert_unsupported(&reopened, &live, revision);
+    uploads::assert_report_uploaded(&reopened, &live, revision, contents);
 }
 
 #[test]
@@ -171,11 +188,10 @@ fn admission_requires_confirmed_start_exact_schema_and_current_finished_source()
     }
     let op = store
         .submit(
-            &task,
-            revision,
-            Automatic,
+            command(&task, revision, Automatic),
             || Some(live.clone()),
             never_verify,
+            never_upload,
             |_| SubmissionReply::Accepted,
         )
         .unwrap();
@@ -280,11 +296,10 @@ fn file_links_and_an_ordinary_text_uuid_are_sent_verbatim_as_values() {
     let mut sent = None;
     let op = store
         .submit(
-            &task,
-            revision,
-            Explicit,
+            command(&task, revision, Explicit),
             || Some(live.clone()),
             never_verify,
+            never_upload,
             |request| {
                 sent = Some(request.operation_id);
                 assert_eq!(request.task, &task);
@@ -354,11 +369,10 @@ fn fail_and_blocked_reports_keep_their_exact_conclusion_and_payload_after_accept
         let mut sent = None;
         let op = store
             .submit(
-                &task,
-                revision,
-                Automatic,
+                command(&task, revision, Automatic),
                 || Some(live.clone()),
                 never_verify,
+                never_upload,
                 |request| {
                     assert_eq!(request.task, &task);
                     assert_eq!(request.revision, revision);
@@ -393,7 +407,7 @@ fn proposed_defects_are_not_stripped_or_sent() {
 }
 
 #[test]
-fn a_published_material_is_not_a_remote_file_value() {
+fn a_published_material_uploads_from_its_own_snapshot_after_reopening() {
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
     let f = DirectFixture::new(&task.owner, "prompt-1", 0);
@@ -409,7 +423,9 @@ fn a_published_material_is_not_a_remote_file_value() {
     write_result(&turn, result.to_string().as_bytes());
     let revision = store.promote(turn, &f.finish()).unwrap();
     let live = authority(&task, &f, Some(REPORT_SCHEMA));
-    assert_unsupported(&store, &live, revision);
+    drop(store);
+    let reopened = DeliveryStore::open(&paths).unwrap();
+    uploads::assert_report_uploaded(&reopened, &live, revision, b"producer bytes");
 }
 
 #[test]
@@ -468,11 +484,10 @@ fn a_damaged_operation_is_not_absent_and_only_its_owner_sees_the_error() {
         let (live, revision) = publish(&store, &task, None, PASS);
         let op = store
             .submit(
-                &task,
-                revision,
-                Automatic,
+                command(&task, revision, Automatic),
                 || Some(live.clone()),
                 never_verify,
+                never_upload,
                 |_| SubmissionReply::Unknown,
             )
             .unwrap();
@@ -496,11 +511,10 @@ fn a_damaged_operation_is_not_absent_and_only_its_owner_sees_the_error() {
         assert!(
             matches!(
                 store.submit(
-                    &task,
-                    revision,
-                    Explicit,
+                    command(&task, revision, Explicit),
                     || Some(live.clone()),
                     never_verify,
+                    never_upload,
                     never_send
                 ),
                 Err(StoreError::Corrupt)
@@ -522,11 +536,10 @@ fn detail_load_uses_one_read_only_statement_with_two_primary_key_lookups() {
     let (live, revision) = publish(&store, &task, None, PASS);
     let op = store
         .submit(
-            &task,
-            revision,
-            Automatic,
+            command(&task, revision, Automatic),
             || Some(live.clone()),
             never_verify,
+            never_upload,
             |_| SubmissionReply::Accepted,
         )
         .unwrap();
@@ -663,11 +676,10 @@ fn automatic_and_explicit_racing_after_preflight_share_one_operation() {
         || {
             store
                 .submit(
-                    &task,
-                    revision,
-                    Automatic,
+                    command(&task, revision, Automatic),
                     || Some(live.clone()),
                     never_verify,
+                    never_upload,
                     |request| {
                         sent = Some(request.operation_id);
                         SubmissionReply::Accepted
@@ -702,11 +714,10 @@ fn replacement_winning_the_writer_fences_a_previously_read_pass() {
         },
         || {
             store.submit(
-                &task,
-                revision,
-                Automatic,
+                command(&task, revision, Automatic),
                 || Some(live.clone()),
                 never_verify,
+                never_upload,
                 never_send,
             )
         },
@@ -733,9 +744,7 @@ fn losing_authority_while_waiting_for_the_writer_leaves_no_intent() {
         || valid.store(false, Ordering::SeqCst),
         || {
             store.submit(
-                &task,
-                revision,
-                Automatic,
+                command(&task, revision, Automatic),
                 || {
                     if valid.load(Ordering::SeqCst) {
                         Some(live.clone())
@@ -745,6 +754,7 @@ fn losing_authority_while_waiting_for_the_writer_leaves_no_intent() {
                     }
                 },
                 never_verify,
+                never_upload,
                 never_send,
             )
         },
@@ -769,11 +779,10 @@ fn transport_releases_the_connection_and_writer_but_the_intent_fences_replacemen
         let store = &store;
         let task = &task;
         store.submit(
-            task,
-            revision,
-            Automatic,
+            command(task, revision, Automatic),
             || Some(live.clone()),
             never_verify,
+            never_upload,
             |request| {
                 sent = Some(request.operation_id);
                 let (tx, rx) = mpsc::channel();
@@ -853,11 +862,10 @@ fn assert_replaceable(store: &DeliveryStore, live: &SubmissionAuthority, previou
     let mut sent = None;
     let fresh = store
         .submit(
-            task,
-            latest,
-            Explicit,
+            command(task, latest, Explicit),
             || Some(authority(task, &retry, None)),
             never_verify,
+            never_upload,
             |request| {
                 assert_eq!(request.revision, latest);
                 assert_eq!(Some(request.delivery), replacement.draft.as_ref());
@@ -882,11 +890,10 @@ fn authority_lost_after_durable_intent_is_not_sent_and_only_a_new_revision_can_s
     let (live, revision) = publish(&store, &task, None, PASS);
     let op = store
         .submit(
-            &task,
-            revision,
-            Automatic,
+            command(&task, revision, Automatic),
             || (!has_operation(&peer)).then(|| live.clone()),
             never_verify,
+            never_upload,
             never_send,
         )
         .unwrap();
@@ -903,11 +910,10 @@ fn confirmed_rejection_survives_reopen_and_allows_only_atomic_replacement() {
     let mut sent = None;
     let op = store
         .submit(
-            &task,
-            revision,
-            Automatic,
+            command(&task, revision, Automatic),
             || Some(live.clone()),
             never_verify,
+            never_upload,
             |request| {
                 sent = Some(request.operation_id);
                 SubmissionReply::Rejected
@@ -933,11 +939,10 @@ fn accepted_and_unknown_remain_bound_after_loss_of_authority_in_transport() {
         let sent = Cell::new(None);
         let op = store
             .submit(
-                &task,
-                revision,
-                Automatic,
+                command(&task, revision, Automatic),
                 || sent.get().is_none().then(|| live.clone()),
                 never_verify,
+                never_upload,
                 |request| {
                     sent.set(Some(request.operation_id));
                     reply
@@ -977,11 +982,10 @@ fn failed_intent_commit_never_reaches_transport() {
     let (live, revision) = publish(&store, &task, None, PASS);
     let veto = veto_next_commit(&store, true);
     let result = store.submit(
-        &task,
-        revision,
-        Automatic,
+        command(&task, revision, Automatic),
         || Some(live.clone()),
         never_verify,
+        never_upload,
         never_send,
     );
     assert!(!veto.load(Ordering::SeqCst));
@@ -1025,11 +1029,10 @@ fn failed_receipt_commit_cannot_report_acceptance_or_replay_on_reopen() {
     let veto = veto_next_commit(&store, false);
     let mut sent = None;
     let result = store.submit(
-        &task,
-        revision,
-        Automatic,
+        command(&task, revision, Automatic),
         || Some(live.clone()),
         never_verify,
+        never_upload,
         |request| {
             sent = Some(request.operation_id);
             veto.store(true, Ordering::SeqCst);
@@ -1049,11 +1052,10 @@ fn interruption_inside_transport_leaves_only_the_original_intent_on_restart() {
     let (live, revision) = publish(&store, &task, None, PASS);
     let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         store.submit(
-            &task,
-            revision,
-            Automatic,
+            command(&task, revision, Automatic),
             || Some(live.clone()),
             never_verify,
+            never_upload,
             |request| std::panic::panic_any(request.operation_id),
         )
     }))
@@ -1074,11 +1076,10 @@ fn publish_with_reply(
     let (live, revision) = publish(store, task, None, PASS);
     let op = store
         .submit(
-            task,
-            revision,
-            Automatic,
+            command(task, revision, Automatic),
             || Some(live.clone()),
             never_verify,
+            never_upload,
             |_| reply,
         )
         .unwrap();
@@ -1091,11 +1092,10 @@ fn assert_corrupt_binding(store: &DeliveryStore, live: &SubmissionAuthority, rev
     let task = &live.task;
     let detail = store.load(&task.owner, &task.remote_task_id);
     let repeated = store.submit(
-        task,
-        revision,
-        Explicit,
+        command(task, revision, Explicit),
         || Some(live.clone()),
         never_verify,
+        never_upload,
         never_send,
     );
     assert!(
@@ -1187,11 +1187,10 @@ fn inconsistent_projection_after_preflight_is_rechecked_by_the_writer() {
         || inject_fault(&peer, WRONG_REMOTE_ID),
         || {
             store.submit(
-                &task,
-                op.revision,
-                Explicit,
+                command(&task, op.revision, Explicit),
                 || Some(live.clone()),
                 never_verify,
+                never_upload,
                 never_send,
             )
         },
@@ -1235,11 +1234,10 @@ fn inconsistent_unsent_operation_cannot_be_erased_by_replacement() {
     let (live, revision) = publish(&store, &task, None, PASS);
     let op = store
         .submit(
-            &task,
-            revision,
-            Automatic,
+            command(&task, revision, Automatic),
             || (!has_operation(&peer)).then(|| live.clone()),
             never_verify,
+            never_upload,
             never_send,
         )
         .unwrap();

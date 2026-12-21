@@ -252,7 +252,7 @@ const DELIVERY_DETAIL_SQL: &str =
     "SELECT deliveries.task_key IS NOT NULL AS has_delivery,
             task, output_schema, deliveries.revision AS delivery_revision, source, result,
             delivery_operations.task_key IS NOT NULL AS has_operation,
-            scope, remote_task_id, operation_id, delivery_operations.revision AS revision, mode, state
+            scope, remote_task_id, operation_id, delivery_operations.revision AS revision, mode, state, step_field
      FROM (VALUES(?1)) AS requested
      LEFT JOIN deliveries ON deliveries.task_key=requested.column1
      LEFT JOIN delivery_operations ON delivery_operations.task_key=requested.column1";

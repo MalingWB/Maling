@@ -84,7 +84,7 @@ pub(super) fn open(root: &Path) -> Result<Connection, StoreError> {
     )?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
-    if !(0..=3).contains(&version) {
+    if !(0..=4).contains(&version) {
         return Err(StoreError::Unavailable);
     }
     if version == 0 {
@@ -103,9 +103,25 @@ pub(super) fn open(root: &Path) -> Result<Connection, StoreError> {
     if version < 2 {
         resources::create_table(&tx)?;
     }
-    if version < 3 {
+    if version < 4 {
+        // v3's CHECK and generated category both predate the Ready boundary.
+        if version == 3 {
+            tx.execute_batch(
+                "DROP INDEX delivery_operations_pending;
+                 ALTER TABLE delivery_operations RENAME TO delivery_operations_v3;",
+            )?;
+        }
         submission::create_table(&tx)?;
-        tx.pragma_update(None, "user_version", 3)?;
+        if version == 3 {
+            tx.execute_batch(
+                "INSERT INTO delivery_operations
+                    (task_key,scope,remote_task_id,operation_id,revision,mode,state,updated_at,step_field)
+                 SELECT task_key,scope,remote_task_id,operation_id,revision,mode,state,updated_at,NULL
+                 FROM delivery_operations_v3;
+                 DROP TABLE delivery_operations_v3;",
+            )?;
+        }
+        tx.pragma_update(None, "user_version", 4)?;
     }
     tx.commit()?;
     Ok(conn)

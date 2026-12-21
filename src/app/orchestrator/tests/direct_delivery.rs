@@ -20,8 +20,8 @@ use crate::config::{ConversationDirectConfig, ConversationRunMode};
 use crate::multica_delivery::{
     Delivery,
     local::{
-        DeliveryStore, DeliveryTask, StoreError, SubmissionAuthority, SubmissionMode,
-        SubmissionReply, SubmissionState,
+        DeliveryStore, DeliveryTask, StoreError, SubmissionAuthority, SubmissionCommand,
+        SubmissionMode, SubmissionReply, SubmissionState, SubmissionStep,
     },
 };
 
@@ -777,14 +777,18 @@ fn run_direct_first_turn(case: Case) {
                 start_confirmed: true,
             })
         };
+        let command = |mode| SubmissionCommand {
+            task: &claim,
+            expected_revision: record.revision,
+            mode,
+        };
         let mut sent = None;
         let accepted = store
             .submit(
-                &claim,
-                record.revision,
-                SubmissionMode::Automatic,
+                command(SubmissionMode::Automatic),
                 live,
                 |_| panic!("the retry draft has no references to verify"),
+                |_| panic!("the retry draft has no attachments to upload"),
                 |request| {
                     assert_eq!(request.task, &claim);
                     assert_eq!(request.revision, record.revision);
@@ -801,6 +805,7 @@ fn run_direct_first_turn(case: Case) {
         assert_eq!(sent, Some(accepted.operation_id));
         assert_eq!(accepted.revision, record.revision);
         assert_eq!(accepted.mode, SubmissionMode::Automatic);
+        assert_eq!(accepted.step, SubmissionStep::Conclusion);
         assert_eq!(accepted.state, SubmissionState::Accepted);
         drop(store);
         let reopened = DeliveryStore::open(&paths).unwrap();
@@ -816,11 +821,10 @@ fn run_direct_first_turn(case: Case) {
         assert_eq!(detail.submission.as_ref(), Some(&accepted));
         let observed = reopened
             .submit(
-                &claim,
-                record.revision,
-                SubmissionMode::Explicit,
+                command(SubmissionMode::Explicit),
                 live,
                 |_| panic!("the accepted retry was verified again"),
+                |_| panic!("the accepted retry triggered an upload"),
                 |_| panic!("the accepted retry was sent twice"),
             )
             .unwrap();

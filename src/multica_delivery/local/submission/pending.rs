@@ -32,6 +32,8 @@ pub(super) fn scope_key(
 pub enum PendingCategory {
     Verify,
     Revise,
+    /// Last upload confirmed; listing does not authorize the next step.
+    Continue,
 }
 
 /// Opaque continuation of one listing. Never a source of authorization.
@@ -164,7 +166,7 @@ fn page_sql(after: Option<&PendingCursor>) -> String {
     // The fetch bound is fixed. A bound LIMIT makes SQLite STAT4 reprepare on step.
     let limit = PAGE_SIZE + 1;
     format!(
-        "SELECT task_key, remote_task_id, operation_id, revision, mode, state, updated_at
+        "SELECT task_key, remote_task_id, operation_id, revision, mode, state, step_field, updated_at
          FROM delivery_operations WHERE scope = ?1 AND category = ?2 {seek}
          ORDER BY updated_at DESC, task_key DESC LIMIT {limit}"
     )
@@ -179,6 +181,7 @@ fn page_rows<'stmt>(
     let category = match category {
         PendingCategory::Verify => "verify",
         PendingCategory::Revise => "revise",
+        PendingCategory::Continue => "continue",
     };
     match after {
         Some(cursor) => stmt.query(params![scope, category, cursor.updated_at, cursor.task_key]),

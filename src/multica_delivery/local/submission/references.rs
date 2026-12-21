@@ -65,7 +65,7 @@ impl VerificationEvidence {
 
 pub(super) fn checked_draft(
     record: &DeliveryRecord,
-) -> Result<(&Delivery, BTreeSet<ResourceRef>), StoreError> {
+) -> Result<(bool, BTreeSet<ResourceRef>), StoreError> {
     let draft = record.draft.as_ref().ok_or(StoreError::NotFound)?;
     let (schema, _) = checked_schema(record.output_schema.as_deref())?;
     let mut required = BTreeSet::new();
@@ -80,11 +80,12 @@ pub(super) fn checked_draft(
             }
         })
         .map_err(FileError::Schema)?;
-    if local || matches!(draft, Delivery::Fail { defects, .. } if !defects.is_empty()) {
+    // New defects require whole-draft confirmation before even the first upload.
+    if matches!(draft, Delivery::Fail { defects, .. } if !defects.is_empty()) {
         return Err(StoreError::UnsupportedSubmission);
     }
     if record.submission.is_some() {
-        return Ok((draft, required));
+        return Ok((false, required));
     }
     match draft {
         Delivery::Fail { bug_ids, .. } => {
@@ -105,14 +106,17 @@ pub(super) fn checked_draft(
         }
         Delivery::Pass { .. } | Delivery::Blocked { .. } => {}
     }
-    Ok((draft, required))
+    Ok((local, required))
 }
 
 pub(super) fn verify_batch(
     record: &DeliveryRecord,
-    required: BTreeSet<ResourceRef>,
+    mut required: BTreeSet<ResourceRef>,
+    reused: impl Iterator<Item = Uuid>,
     verify: impl FnOnce(VerificationRequest<'_>) -> Result<VerificationEvidence, VerificationError>,
 ) -> Result<(), VerificationError> {
+    // Content identity proves reuse is possible, not that the Issue still owns it.
+    required.extend(reused.map(ResourceRef::Attachment));
     if required.is_empty() {
         return Ok(());
     }

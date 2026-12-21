@@ -10,10 +10,10 @@ use uuid::Uuid;
 use super::*;
 use crate::config::RemoteRetryOwner;
 use crate::multica_delivery::local::{
-    SubmissionAuthority, SubmissionMode, SubmissionReply, SubmissionState, source::DirectFixture,
-    tests::setup,
+    SubmissionAuthority, SubmissionCommand, SubmissionMode, SubmissionReply, SubmissionState,
+    SubmissionStep, source::DirectFixture, tests::setup,
 };
-use PendingCategory::{Revise, Verify};
+use PendingCategory::{Continue, Revise, Verify};
 
 fn scope(owner: &RemoteRetryOwner) -> PendingScope {
     PendingScope {
@@ -46,14 +46,18 @@ fn unknown_submission_reopens_as_the_same_operation_for_verification() {
     };
     let submission = store
         .submit(
-            &task,
-            revision,
-            SubmissionMode::Automatic,
+            SubmissionCommand {
+                task: &task,
+                expected_revision: revision,
+                mode: SubmissionMode::Automatic,
+            },
             || Some(live.clone()),
             |_| panic!("a link is not a resource reference"),
+            |_| panic!("a link has no local attachment"),
             |_| SubmissionReply::Unknown,
         )
         .unwrap();
+    assert_eq!(submission.step, SubmissionStep::Conclusion);
     assert_eq!(submission.state, SubmissionState::Unknown);
     drop(store);
 
@@ -81,13 +85,18 @@ fn seed(db: &DeliveryStore, owner: &RemoteRetryOwner, count: usize) {
     let mut insert = tx
         .prepare(
             "INSERT INTO delivery_operations
-         (task_key, scope, remote_task_id, operation_id, revision, mode, state, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'explicit', ?6, ?7)",
+         (task_key, scope, remote_task_id, operation_id, revision, mode, state, updated_at, step_field)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'explicit', ?6, ?7, ?8)",
         )
         .unwrap();
     for n in 0..count {
         let id = format!("task-{n:04}");
-        let state = ["intent", "unknown", "not_sent", "rejected", "accepted"][n % 5];
+        let state = if n % 10 == 9 {
+            "ready"
+        } else {
+            ["intent", "unknown", "not_sent", "rejected", "accepted"][n % 5]
+        };
+        let step_field = (n % 10 >= 5).then(|| format!("report-{n}"));
         insert
             .execute(params![
                 store::key(owner, &id).unwrap(),
@@ -97,6 +106,7 @@ fn seed(db: &DeliveryStore, owner: &RemoteRetryOwner, count: usize) {
                 n + 1,
                 state,
                 1_700_000_000_000_i64 + (n % 3) as i64,
+                step_field,
             ])
             .unwrap();
     }
@@ -109,7 +119,7 @@ fn cursor_cannot_authorize_or_cross_category_server_account_workspace_or_runtime
     let (_tmp, paths, task) = setup();
     let db = DeliveryStore::open(&paths).unwrap();
     let owner = task.owner;
-    seed(&db, &owner, 126); // 51 to verify, 50 to revise, 25 accepted.
+    seed(&db, &owner, 126); // 51 to verify, 50 to revise, 12 ready, 13 accepted.
     let current = || Some(scope(&owner));
     let first = db.pending_submissions(current, Verify, None).unwrap();
     let cursor = first.next_cursor.as_ref();
@@ -118,10 +128,12 @@ fn cursor_cannot_authorize_or_cross_category_server_account_workspace_or_runtime
         db.pending_submissions(|| None, Verify, cursor),
         Err(StoreError::InvalidClaim)
     ));
-    assert!(matches!(
-        db.pending_submissions(current, Revise, cursor),
-        Err(StoreError::Conflict)
-    ));
+    for category in [Revise, Continue] {
+        assert!(matches!(
+            db.pending_submissions(current, category, cursor),
+            Err(StoreError::Conflict)
+        ));
+    }
 
     let mut others: [RemoteRetryOwner; 4] = std::array::from_fn(|_| owner.clone());
     others[0].origin.server = "https://other.test".into();
@@ -234,7 +246,7 @@ fn allow_summary_only(db: &DeliveryStore) -> Arc<AtomicUsize> {
                 table_name: "delivery_operations",
                 column_name:
                     "scope" | "category" | "task_key" | "remote_task_id" | "operation_id" | "revision"
-                    | "mode" | "state" | "updated_at",
+                    | "mode" | "state" | "step_field" | "updated_at",
             } => Authorization::Allow,
             _ => Authorization::Deny,
         }));
@@ -291,7 +303,7 @@ fn five_thousand_mixed_operations_page_by_index_without_details_or_timestamp_gap
     seed(&db, &owner, 5_000);
     let select_authorizations = allow_summary_only(&db);
     let key = scope_key(&owner.origin, &owner.workspace_id, &owner.runtime_id).unwrap();
-    for category in [Verify, Revise] {
+    for category in [Verify, Revise, Continue] {
         let mut expected: Vec<_> = (0..5_000_usize)
             .filter_map(|n| {
                 let state = match (category, n % 5) {
@@ -299,6 +311,7 @@ fn five_thousand_mixed_operations_page_by_index_without_details_or_timestamp_gap
                     (Verify, 1) => SubmissionState::Unknown,
                     (Revise, 2) => SubmissionState::NotSent,
                     (Revise, 3) => SubmissionState::Rejected,
+                    (Continue, 4) if n % 10 == 9 => SubmissionState::Ready,
                     _ => return None,
                 };
                 Some((n, state))
@@ -332,6 +345,14 @@ fn five_thousand_mixed_operations_page_by_index_without_details_or_timestamp_gap
                 assert_eq!(submission.revision, (*n + 1) as u64);
                 assert_eq!(submission.mode, SubmissionMode::Explicit);
                 assert_eq!(submission.state, *state);
+                let step = if n % 10 < 5 {
+                    SubmissionStep::Conclusion
+                } else {
+                    SubmissionStep::Upload {
+                        field: format!("report-{n}"),
+                    }
+                };
+                assert_eq!(submission.step, step);
             }
             cursor = page.next_cursor;
             assert_eq!(cursor.is_some(), index + 1 < total);

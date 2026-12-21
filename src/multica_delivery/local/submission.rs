@@ -1,5 +1,5 @@
 //! One durable, non-replayable operation on the current published revision of T.
-//! Only the caller that committed the intent may enter the injected transport.
+//! Only the caller that committed a step's intent may enter its injected transport.
 
 use chrono::Utc;
 use rusqlite::{
@@ -7,14 +7,21 @@ use rusqlite::{
 };
 use uuid::Uuid;
 
-use super::{
-    Delivery, DeliverySource, DeliveryStore, DeliveryTask, RemoteRetryOwner, StoreError, store,
-};
+use super::{Delivery, DeliverySource, DeliveryTask, RemoteRetryOwner, StoreError, valid_key};
 
 mod pending;
 pub use pending::*;
 mod references;
 pub use references::*;
+mod steps;
+mod uploads;
+pub use uploads::*;
+
+pub struct SubmissionCommand<'a> {
+    pub task: &'a DeliveryTask,
+    pub expected_revision: u64,
+    pub mode: SubmissionMode,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmissionMode {
@@ -22,10 +29,36 @@ pub enum SubmissionMode {
     Explicit,
 }
 
+impl SubmissionMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Automatic => "automatic",
+            Self::Explicit => "explicit",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubmissionStep {
+    Upload { field: String },
+    Conclusion,
+}
+
+impl SubmissionStep {
+    fn field(&self) -> Option<&str> {
+        match self {
+            Self::Upload { field } => Some(field),
+            Self::Conclusion => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmissionState {
     /// May already have reached the transport. Never replay after interruption.
     Intent,
+    /// This upload is confirmed. No intent exists for the next step yet.
+    Ready,
     NotSent,
     /// This report was accepted. A blocked report does not end the task.
     Accepted,
@@ -47,6 +80,7 @@ pub struct Submission {
     pub operation_id: Uuid,
     pub revision: u64,
     pub mode: SubmissionMode,
+    pub step: SubmissionStep,
     pub state: SubmissionState,
 }
 
@@ -77,16 +111,21 @@ pub(super) fn create_table(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             operation_id TEXT NOT NULL,
             revision INTEGER NOT NULL CHECK(revision > 0),
             mode TEXT NOT NULL CHECK(mode IN ('automatic','explicit')),
-            state TEXT NOT NULL CHECK(state IN ('intent','not_sent','accepted','rejected','unknown')),
+            step_field TEXT CHECK(step_field IS NULL OR length(step_field) > 0),
+            state TEXT NOT NULL CHECK(state IN ('intent','ready','not_sent','accepted','rejected','unknown')),
             updated_at INTEGER NOT NULL CHECK(updated_at >= 0),
             category TEXT GENERATED ALWAYS AS (CASE
                 WHEN state IN ('intent','unknown') THEN 'verify'
                 WHEN state IN ('not_sent','rejected') THEN 'revise'
-            END) VIRTUAL
+                WHEN state = 'ready' THEN 'continue'
+            END) VIRTUAL,
+            CHECK(state != 'ready' OR step_field IS NOT NULL),
+            CHECK(state != 'accepted' OR step_field IS NULL)
         ) STRICT;
         CREATE INDEX delivery_operations_pending ON delivery_operations
             (scope, category, updated_at DESC, task_key DESC);",
-    )
+    )?;
+    uploads::create_table(tx)
 }
 
 fn read_submission(row: &Row<'_>) -> rusqlite::Result<Submission> {
@@ -118,16 +157,32 @@ fn read_submission(row: &Row<'_>) -> rusqlite::Result<Submission> {
     };
     let state = match row.get_ref("state")?.as_str()? {
         "intent" => SubmissionState::Intent,
+        "ready" => SubmissionState::Ready,
         "not_sent" => SubmissionState::NotSent,
         "accepted" => SubmissionState::Accepted,
         "rejected" => SubmissionState::Rejected,
         "unknown" => SubmissionState::Unknown,
         _ => return invalid(row, "state"),
     };
+    let step = match row.get_ref("step_field")? {
+        ValueRef::Null if state != SubmissionState::Ready => SubmissionStep::Conclusion,
+        raw @ ValueRef::Text(_) if state != SubmissionState::Accepted => {
+            let field = raw.as_str()?;
+            // A real key fits in its schema. Bound even a corrupt summary before copying.
+            if field.len() > super::MAX_SCHEMA_BYTES || !valid_key(field) {
+                return invalid(row, "step_field");
+            }
+            SubmissionStep::Upload {
+                field: field.to_owned(),
+            }
+        }
+        _ => return invalid(row, "step_field"),
+    };
     Ok(Submission {
         operation_id,
         revision,
         mode,
+        step,
         state,
     })
 }
@@ -164,7 +219,7 @@ fn current(
     published_revision: Option<u64>,
 ) -> Result<Option<Submission>, StoreError> {
     db.query_row(
-        "SELECT scope,remote_task_id,operation_id,revision,mode,state
+        "SELECT scope,remote_task_id,operation_id,revision,mode,state,step_field
          FROM delivery_operations WHERE task_key=?1",
         [key],
         |row| {
@@ -182,6 +237,7 @@ fn current(
 
 /// The deletion and replacement share PendingTurn's transaction. A failed CAS,
 /// capacity check or admission restores both the old draft and its operation.
+/// Confirmed remote attachments outlive even a replaceable operation.
 pub(super) fn release_for_replacement(
     tx: &Transaction<'_>,
     key: &[u8],
@@ -192,8 +248,13 @@ pub(super) fn release_for_replacement(
     if let Some(operation) = current(tx, key, scope, remote_task_id, published_revision)?
         && tx.execute(
             "DELETE FROM delivery_operations WHERE task_key=?1 AND revision=?2 AND operation_id=?3
-             AND state IN ('not_sent','rejected')",
-            params![key, operation.revision, operation.operation_id.to_string()],
+             AND step_field IS ?4 AND state IN ('not_sent','rejected')",
+            params![
+                key,
+                operation.revision,
+                operation.operation_id.to_string(),
+                operation.step.field()
+            ],
         )? != 1
     {
         return Err(StoreError::Conflict);
@@ -201,172 +262,47 @@ pub(super) fn release_for_replacement(
     Ok(())
 }
 
-impl DeliveryStore {
-    /// Backend only. `live` must be a short, independent local lookup, without
-    /// network or delivery DB access. It runs again after acquiring the writer,
-    /// then immediately before the single simulated send, outside all store locks.
-    /// `verify` is a read-only batch lookup outside the transaction. Competing
-    /// callers may both verify, but only one can commit an intent and send.
-    pub fn submit(
-        &self,
-        task: &DeliveryTask,
-        expected_revision: u64,
-        mode: SubmissionMode,
-        mut live: impl FnMut() -> Option<SubmissionAuthority>,
-        verify: impl FnOnce(VerificationRequest<'_>) -> Result<VerificationEvidence, VerificationError>,
-        send: impl FnOnce(SubmissionRequest<'_>) -> SubmissionReply,
-    ) -> Result<Submission, StoreError> {
-        task.validate()?;
-        store::check_root(&self.root)?;
-        let owner = &task.owner;
-        let record = self
-            .load(owner, &task.remote_task_id)?
-            .ok_or(StoreError::NotFound)?;
-        if record.task != *task {
-            return Err(StoreError::InvalidClaim);
-        }
-        if record.revision != expected_revision {
-            return Err(StoreError::Conflict);
-        }
-        if !record.source.validate(owner) {
-            return Err(StoreError::InvalidSource);
-        }
-        let authorized = |authority: Option<SubmissionAuthority>| {
-            authority.is_some_and(|a| {
-                a.start_confirmed
-                    && a.task == record.task
-                    && a.source == record.source
-                    && a.output_schema == record.output_schema
-            })
-        };
-        if !authorized(live()) {
-            return Err(StoreError::InvalidClaim);
-        }
-        let (draft, required) = references::checked_draft(&record)?;
-        let verification = references::verify_batch(&record, required, verify);
-
-        // A published revision is immutable. Only recheck its binding and publication
-        // marker under the writer; never read or parse the body a second time.
-        let key = store::key(owner, &task.remote_task_id)?;
-        let scope = operation_scope(owner)?;
-        let binding = store::encode(task)?;
-        let source = store::encode(&record.source)?;
-        let operation_id = Uuid::new_v4();
-        {
-            let mut db = self.connection()?;
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let published: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM deliveries WHERE task_key=?1 AND revision=?2
-                 AND task=?3 AND source=?4 AND output_schema IS ?5 AND result IS NOT NULL)",
-                params![
-                    key,
-                    expected_revision,
-                    binding,
-                    source,
-                    record.output_schema
-                ],
-                |row| row.get(0),
-            )?;
-            if !published {
-                return Err(StoreError::Conflict);
-            }
-            if !authorized(live()) {
-                return Err(StoreError::InvalidClaim);
-            }
-            let existing = current(
-                &tx,
-                &key,
-                &scope,
-                &task.remote_task_id,
-                Some(expected_revision),
-            )?;
-            // An observer skipped verification. Its operation can settle while
-            // waiting, but cannot disappear or be replaced on the same revision.
-            if let Some(observed) = &record.submission
-                && existing
-                    .as_ref()
-                    .is_none_or(|op| op.operation_id != observed.operation_id)
-            {
-                return Err(StoreError::Corrupt);
-            }
-            if let Some(existing) = existing {
-                return Ok(existing);
-            }
-            // Evidence gates a new intent, not observation of a concurrent winner.
-            verification?;
-            let initiation = match mode {
-                SubmissionMode::Automatic => "automatic",
-                SubmissionMode::Explicit => "explicit",
-            };
-            if tx.execute(
-                "INSERT INTO delivery_operations
-                    (task_key,scope,remote_task_id,operation_id,revision,mode,state,updated_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,'intent',?7)",
-                params![
-                    key,
-                    scope,
-                    task.remote_task_id,
-                    operation_id.to_string(),
-                    expected_revision,
-                    initiation,
-                    Utc::now().timestamp_millis()
-                ],
-            )? != 1
-            {
-                return Err(StoreError::Conflict);
-            }
-            tx.commit()?;
-        }
-        let state = if authorized(live()) {
-            match send(SubmissionRequest {
-                task: &record.task,
-                revision: expected_revision,
-                operation_id,
-                delivery: draft,
-            }) {
-                SubmissionReply::Accepted => SubmissionState::Accepted,
-                SubmissionReply::Rejected => SubmissionState::Rejected,
-                SubmissionReply::Unknown => SubmissionState::Unknown,
-            }
-        } else {
-            SubmissionState::NotSent
-        };
-        // Revocation after entering the transport cannot redirect or discard a
-        // receipt. A failed commit leaves the original intent for verification.
-        let result = Submission {
-            operation_id,
-            revision: expected_revision,
-            mode,
-            state,
-        };
-        let mut db = self.connection()?;
-        record_result(&mut db, &key, &result)?;
-        Ok(result)
-    }
-}
-
-fn record_result(db: &mut Connection, key: &[u8], result: &Submission) -> Result<(), StoreError> {
-    let state = match result.state {
-        SubmissionState::Intent => return Err(StoreError::Conflict),
-        SubmissionState::NotSent => "not_sent",
-        SubmissionState::Accepted => "accepted",
-        SubmissionState::Rejected => "rejected",
-        SubmissionState::Unknown => "unknown",
+/// No new claim is consulted for a reply. Settle only the exact original intent;
+/// if saving its attachment fails the transition to Ready must roll back too.
+fn record_result(
+    db: &mut Connection,
+    key: &[u8],
+    scope: &[u8],
+    remote_task_id: &str,
+    result: &Submission,
+    confirmation: Option<(&uploads::PreparedUpload, Uuid)>,
+) -> Result<(), StoreError> {
+    let field = result.step.field();
+    let state = match (result.state, confirmation) {
+        (SubmissionState::Ready, Some((file, _))) if field == Some(file.field()) => "ready",
+        (SubmissionState::NotSent, None) => "not_sent",
+        (SubmissionState::Accepted, None) if field.is_none() => "accepted",
+        (SubmissionState::Rejected, None) => "rejected",
+        (SubmissionState::Unknown, None) => "unknown",
+        _ => return Err(StoreError::Conflict),
     };
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if tx.execute(
         "UPDATE delivery_operations SET state=?4, updated_at=?5
-         WHERE task_key=?1 AND revision=?2 AND operation_id=?3 AND state='intent'",
+         WHERE task_key=?1 AND revision=?2 AND operation_id=?3 AND state='intent'
+         AND step_field IS ?6 AND scope=?7 AND remote_task_id=?8 AND mode=?9",
         params![
             key,
             result.revision,
             result.operation_id.to_string(),
             state,
-            Utc::now().timestamp_millis()
+            Utc::now().timestamp_millis(),
+            field,
+            scope,
+            remote_task_id,
+            result.mode.as_str(),
         ],
     )? != 1
     {
         return Err(StoreError::Conflict);
+    }
+    if let Some((file, id)) = confirmation {
+        file.confirm(&tx, key, result.revision, id)?;
     }
     tx.commit()?;
     Ok(())
@@ -378,6 +314,14 @@ mod tests {
 
     #[test]
     fn only_the_original_intent_can_settle_once_even_for_an_unknown_reply() {
+        // A late report upload cannot settle another upload or the final conclusion.
+        assert_exclusive_receipt(SubmissionStep::Upload {
+            field: "summary".into(),
+        });
+        assert_exclusive_receipt(SubmissionStep::Conclusion);
+    }
+
+    fn assert_exclusive_receipt(step: SubmissionStep) {
         let mut db = Connection::open_in_memory().unwrap();
         let tx = db.transaction().unwrap();
         create_table(&tx).unwrap();
@@ -385,16 +329,19 @@ mod tests {
         let operation_id = Uuid::new_v4();
         tx.execute(
             "INSERT INTO delivery_operations
-                (task_key,scope,remote_task_id,operation_id,revision,mode,state,updated_at)
-             VALUES (?1,X'01','task',?2,4,'automatic','intent',0)",
-            params![key, operation_id.to_string()],
+                (task_key,scope,remote_task_id,operation_id,revision,mode,state,updated_at,step_field)
+             VALUES (?1,X'01','task',?2,4,'automatic','intent',0,?3)",
+            params![key, operation_id.to_string(), step.field()],
         )
         .unwrap();
         tx.commit().unwrap();
+        let mut settle =
+            |result: &Submission| record_result(&mut db, key, &[1], "task", result, None);
         let result = Submission {
             operation_id,
             revision: 4,
             mode: SubmissionMode::Automatic,
+            step,
             state: SubmissionState::Unknown,
         };
         for stale in [
@@ -406,13 +353,16 @@ mod tests {
                 operation_id: Uuid::new_v4(),
                 ..result.clone()
             },
+            Submission {
+                step: SubmissionStep::Upload {
+                    field: "report".into(),
+                },
+                ..result.clone()
+            },
         ] {
-            assert!(matches!(
-                record_result(&mut db, key, &stale),
-                Err(StoreError::Conflict)
-            ));
+            assert!(matches!(settle(&stale), Err(StoreError::Conflict)));
         }
-        record_result(&mut db, key, &result).unwrap();
+        settle(&result).unwrap();
         for state in [
             SubmissionState::Unknown,
             SubmissionState::Accepted,
@@ -422,10 +372,7 @@ mod tests {
                 state,
                 ..result.clone()
             };
-            assert!(matches!(
-                record_result(&mut db, key, &late),
-                Err(StoreError::Conflict)
-            ));
+            assert!(matches!(settle(&late), Err(StoreError::Conflict)));
         }
         assert_eq!(
             current(&db, key, &[1], "task", Some(result.revision)).unwrap(),
