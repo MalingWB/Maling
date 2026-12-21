@@ -29,6 +29,7 @@ const MATERIALS: &str = "materials.json";
 const RESULT: &str = "result.json";
 const FILES: &str = "files";
 const SNAPSHOT_PREFIX: &str = "snapshot-";
+pub(super) const EXECUTION_LOCK: &str = ".submission.lock";
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum FileError {
@@ -583,6 +584,10 @@ pub(super) fn try_slot_lock(
     if !file.metadata()?.is_file() || Stamp::get(&file).is_err() {
         return Err(StoreError::UntrustedRoot);
     }
+    try_exclusive(file)
+}
+
+fn try_exclusive(file: File) -> Result<Option<File>, StoreError> {
     match fs2::FileExt::try_lock_exclusive(&file) {
         Ok(()) => Ok(Some(file)),
         Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Ok(None),
@@ -599,7 +604,101 @@ fn directory(parent: &File, name: &Path) -> Result<File, FileError> {
     Ok(dir)
 }
 
-#[derive(PartialEq, Eq)]
+/// The temporary registry slot is released at publication. Pin the published
+/// directory and a separate, empty file for the lifetime of one upload chain.
+pub(super) struct ExecutionLock {
+    _dir: File,
+    _file: File,
+    pub(super) identity: blake3::Hash,
+}
+
+impl ExecutionLock {
+    pub(super) fn acquire(root: &Path, id: &str, create: bool) -> Result<Self, StoreError> {
+        super::store::check_root(root)?;
+        let (dir, file, identity) = Self::open(root, id, create)?;
+        let file = try_exclusive(file)?.ok_or(StoreError::Conflict)?;
+        if create {
+            file.sync_all()?;
+            #[cfg(unix)]
+            {
+                // cap's no-follow directory handle can be O_PATH, not fsync-able.
+                use rustix::fs::{Mode, OFlags, openat};
+                let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+                File::from(openat(&dir, ".", flags, Mode::empty()).map_err(io::Error::from)?)
+                    .sync_all()?;
+            }
+        }
+        let lock = Self {
+            _dir: dir,
+            _file: file,
+            identity,
+        };
+        lock.check(root, id)?;
+        Ok(lock)
+    }
+
+    /// A pathname alone does not prove that a contender locked the same inode.
+    pub(super) fn check(&self, root: &Path, id: &str) -> Result<(), StoreError> {
+        if Self::open(root, id, false)?.2 != self.identity {
+            return Err(StoreError::Corrupt);
+        }
+        Ok(())
+    }
+
+    fn open(root: &Path, id: &str, create: bool) -> Result<(File, File, blake3::Hash), StoreError> {
+        let name = managed_name(id, false)?;
+        let parent = cap::open_ambient_dir(root, cap_std::ambient_authority())?;
+        let dir = directory(&parent, name.as_ref()).map_err(|_| StoreError::Corrupt)?;
+        if !create
+            && !cap::stat(&dir, EXECUTION_LOCK.as_ref(), cap::FollowSymlinks::No)
+                .is_ok_and(|meta| meta.is_file())
+        {
+            return Err(StoreError::Corrupt);
+        }
+        #[cfg(unix)]
+        let opened = {
+            use rustix::fs::{Mode, OFlags, openat};
+            let mut flags = OFlags::RDWR
+                | OFlags::NONBLOCK
+                | OFlags::NOFOLLOW
+                | OFlags::NOCTTY
+                | OFlags::CLOEXEC;
+            if create {
+                flags |= OFlags::CREATE | OFlags::EXCL;
+            }
+            openat(&dir, EXECUTION_LOCK, flags, Mode::RUSR | Mode::WUSR)
+                .map(File::from)
+                .map_err(io::Error::from)
+        };
+        #[cfg(windows)]
+        let opened = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            };
+            // Both directories are pinned without FILE_SHARE_DELETE above.
+            fs::OpenOptions::new()
+                .create_new(create)
+                .read(true)
+                .write(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .open(root.join(name).join(EXECUTION_LOCK))
+        };
+        let file = opened.map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists => StoreError::Corrupt,
+            _ => e.into(),
+        })?;
+        let stamp = Stamp::get(&file).map_err(|_| StoreError::Corrupt)?;
+        if stamp.bytes != 0 || !file.metadata()?.is_file() {
+            return Err(StoreError::Corrupt);
+        }
+        let identity = super::store::encode(&(Stamp::get(&dir)?.identity, stamp))?;
+        Ok((dir, file, blake3::hash(&identity)))
+    }
+}
+
+#[derive(PartialEq, Eq, Serialize)]
 pub(super) struct Stamp {
     identity: (u64, u64),
     pub(super) bytes: u64,

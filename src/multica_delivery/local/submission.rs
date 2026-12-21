@@ -23,6 +23,14 @@ pub struct SubmissionCommand<'a> {
     pub mode: SubmissionMode,
 }
 
+/// Explicitly continue this confirmed upload, not whichever step is current later.
+pub struct ResumeReadyCommand<'a> {
+    pub task: &'a DeliveryTask,
+    pub expected_revision: u64,
+    pub operation_id: Uuid,
+    pub expected_field: &'a str,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmissionMode {
     Automatic,
@@ -102,8 +110,10 @@ pub struct SubmissionRequest<'a> {
     pub delivery: &'a Delivery,
 }
 
-pub(super) fn create_table(tx: &Transaction<'_>) -> rusqlite::Result<()> {
-    tx.execute_batch(
+type ReadyProof = [u8; blake3::OUT_LEN];
+
+pub(super) fn create_table(tx: &Transaction<'_>, version: i64) -> rusqlite::Result<()> {
+    tx.execute_batch(&format!(
         "CREATE TABLE delivery_operations (
             task_key BLOB PRIMARY KEY NOT NULL,
             scope BLOB NOT NULL,
@@ -114,18 +124,23 @@ pub(super) fn create_table(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             step_field TEXT CHECK(step_field IS NULL OR length(step_field) > 0),
             state TEXT NOT NULL CHECK(state IN ('intent','ready','not_sent','accepted','rejected','unknown')),
             updated_at INTEGER NOT NULL CHECK(updated_at >= 0),
+            ready_proof BLOB,
             category TEXT GENERATED ALWAYS AS (CASE
-                WHEN state IN ('intent','unknown') THEN 'verify'
+                WHEN state = 'ready' AND length(ready_proof)={} THEN 'continue'
+                WHEN state IN ('intent','unknown','ready') THEN 'verify'
                 WHEN state IN ('not_sent','rejected') THEN 'revise'
-                WHEN state = 'ready' THEN 'continue'
             END) VIRTUAL,
             CHECK(state != 'ready' OR step_field IS NOT NULL),
             CHECK(state != 'accepted' OR step_field IS NULL)
         ) STRICT;
         CREATE INDEX delivery_operations_pending ON delivery_operations
             (scope, category, updated_at DESC, task_key DESC);",
-    )?;
-    uploads::create_table(tx)
+        blake3::OUT_LEN,
+    ))?;
+    if version < 4 {
+        uploads::create_table(tx)?;
+    }
+    Ok(())
 }
 
 fn read_submission(row: &Row<'_>) -> rusqlite::Result<Submission> {
@@ -270,11 +285,11 @@ fn record_result(
     scope: &[u8],
     remote_task_id: &str,
     result: &Submission,
-    confirmation: Option<(&uploads::PreparedUpload, Uuid)>,
+    confirmation: Option<(&uploads::PreparedUpload, Uuid, ReadyProof)>,
 ) -> Result<(), StoreError> {
     let field = result.step.field();
     let state = match (result.state, confirmation) {
-        (SubmissionState::Ready, Some((file, _))) if field == Some(file.field()) => "ready",
+        (SubmissionState::Ready, Some((file, _, _))) if field == Some(file.field()) => "ready",
         (SubmissionState::NotSent, None) => "not_sent",
         (SubmissionState::Accepted, None) if field.is_none() => "accepted",
         (SubmissionState::Rejected, None) => "rejected",
@@ -283,9 +298,9 @@ fn record_result(
     };
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if tx.execute(
-        "UPDATE delivery_operations SET state=?4, updated_at=?5
+        "UPDATE delivery_operations SET state=?4, updated_at=?5, ready_proof=?10
          WHERE task_key=?1 AND revision=?2 AND operation_id=?3 AND state='intent'
-         AND step_field IS ?6 AND scope=?7 AND remote_task_id=?8 AND mode=?9",
+         AND step_field IS ?6 AND scope=?7 AND remote_task_id=?8 AND mode=?9 AND ready_proof IS NULL",
         params![
             key,
             result.revision,
@@ -296,12 +311,13 @@ fn record_result(
             scope,
             remote_task_id,
             result.mode.as_str(),
+            confirmation.map(|(_, _, proof)| proof),
         ],
     )? != 1
     {
         return Err(StoreError::Conflict);
     }
-    if let Some((file, id)) = confirmation {
+    if let Some((file, id, _)) = confirmation {
         file.confirm(&tx, key, result.revision, id)?;
     }
     tx.commit()?;
@@ -324,7 +340,7 @@ mod tests {
     fn assert_exclusive_receipt(step: SubmissionStep) {
         let mut db = Connection::open_in_memory().unwrap();
         let tx = db.transaction().unwrap();
-        create_table(&tx).unwrap();
+        create_table(&tx, 0).unwrap();
         let key = b"task".as_slice();
         let operation_id = Uuid::new_v4();
         tx.execute(

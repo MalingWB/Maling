@@ -65,6 +65,7 @@ impl VerificationEvidence {
 
 pub(super) fn checked_draft(
     record: &DeliveryRecord,
+    observe_only: bool,
 ) -> Result<(bool, BTreeSet<ResourceRef>), StoreError> {
     let draft = record.draft.as_ref().ok_or(StoreError::NotFound)?;
     let (schema, _) = checked_schema(record.output_schema.as_deref())?;
@@ -74,7 +75,7 @@ pub(super) fn checked_draft(
         .validate_with_attachments(draft, |attachment| match attachment {
             AttachmentRef::Local => local = true,
             AttachmentRef::Existing(id) => {
-                if record.submission.is_none() {
+                if !observe_only {
                     required.insert(ResourceRef::Attachment(id));
                 }
             }
@@ -84,7 +85,7 @@ pub(super) fn checked_draft(
     if matches!(draft, Delivery::Fail { defects, .. } if !defects.is_empty()) {
         return Err(StoreError::UnsupportedSubmission);
     }
-    if record.submission.is_some() {
+    if observe_only {
         return Ok((false, required));
     }
     match draft {

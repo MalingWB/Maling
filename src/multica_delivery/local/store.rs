@@ -84,7 +84,7 @@ pub(super) fn open(root: &Path) -> Result<Connection, StoreError> {
     )?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
-    if !(0..=4).contains(&version) {
+    if !(0..=5).contains(&version) {
         return Err(StoreError::Unavailable);
     }
     if version == 0 {
@@ -103,25 +103,27 @@ pub(super) fn open(root: &Path) -> Result<Connection, StoreError> {
     if version < 2 {
         resources::create_table(&tx)?;
     }
-    if version < 4 {
-        // v3's CHECK and generated category both predate the Ready boundary.
-        if version == 3 {
+    if version < 5 {
+        // Rebuild the generated category, never the v4 upload ledger. Old Ready
+        // rows lack a trustworthy baseline: retain them for verification only.
+        if version >= 3 {
             tx.execute_batch(
                 "DROP INDEX delivery_operations_pending;
-                 ALTER TABLE delivery_operations RENAME TO delivery_operations_v3;",
+                 ALTER TABLE delivery_operations RENAME TO delivery_operations_old;",
             )?;
         }
-        submission::create_table(&tx)?;
-        if version == 3 {
-            tx.execute_batch(
+        submission::create_table(&tx, version)?;
+        if version >= 3 {
+            let field = if version == 3 { "NULL" } else { "step_field" };
+            tx.execute_batch(&format!(
                 "INSERT INTO delivery_operations
                     (task_key,scope,remote_task_id,operation_id,revision,mode,state,updated_at,step_field)
-                 SELECT task_key,scope,remote_task_id,operation_id,revision,mode,state,updated_at,NULL
-                 FROM delivery_operations_v3;
-                 DROP TABLE delivery_operations_v3;",
-            )?;
+                 SELECT task_key,scope,remote_task_id,operation_id,revision,mode,state,updated_at,{field}
+                 FROM delivery_operations_old;
+                 DROP TABLE delivery_operations_old;",
+            ))?;
         }
-        tx.pragma_update(None, "user_version", 4)?;
+        tx.pragma_update(None, "user_version", 5)?;
     }
     tx.commit()?;
     Ok(conn)

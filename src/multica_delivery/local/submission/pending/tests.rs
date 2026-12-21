@@ -85,16 +85,21 @@ fn seed(db: &DeliveryStore, owner: &RemoteRetryOwner, count: usize) {
     let mut insert = tx
         .prepare(
             "INSERT INTO delivery_operations
-         (task_key, scope, remote_task_id, operation_id, revision, mode, state, updated_at, step_field)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'explicit', ?6, ?7, ?8)",
+         (task_key, scope, remote_task_id, operation_id, revision, mode, state, updated_at, step_field, ready_proof)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'explicit', ?6, ?7, ?8, ?9)",
         )
         .unwrap();
     for n in 0..count {
         let id = format!("task-{n:04}");
-        let state = if n % 10 == 9 {
-            "ready"
-        } else {
-            ["intent", "unknown", "not_sent", "rejected", "accepted"][n % 5]
+        // Replace some Unknown uploads with v4 Ready rows in the same Verify window.
+        // The index only needs the proof length; listing cannot validate its contents.
+        let (state, proof) = match n % 20 {
+            9 | 19 => ("ready", Some([1_u8; blake3::OUT_LEN])),
+            16 => ("ready", None),
+            _ => (
+                ["intent", "unknown", "not_sent", "rejected", "accepted"][n % 5],
+                None,
+            ),
         };
         let step_field = (n % 10 >= 5).then(|| format!("report-{n}"));
         insert
@@ -107,6 +112,7 @@ fn seed(db: &DeliveryStore, owner: &RemoteRetryOwner, count: usize) {
                 state,
                 1_700_000_000_000_i64 + (n % 3) as i64,
                 step_field,
+                proof,
             ])
             .unwrap();
     }
@@ -119,7 +125,7 @@ fn cursor_cannot_authorize_or_cross_category_server_account_workspace_or_runtime
     let (_tmp, paths, task) = setup();
     let db = DeliveryStore::open(&paths).unwrap();
     let owner = task.owner;
-    seed(&db, &owner, 126); // 51 to verify, 50 to revise, 12 ready, 13 accepted.
+    seed(&db, &owner, 126); // 51 to verify, 50 to revise, 12 to continue, 13 accepted.
     let current = || Some(scope(&owner));
     let first = db.pending_submissions(current, Verify, None).unwrap();
     let cursor = first.next_cursor.as_ref();
@@ -308,6 +314,7 @@ fn five_thousand_mixed_operations_page_by_index_without_details_or_timestamp_gap
             .filter_map(|n| {
                 let state = match (category, n % 5) {
                     (Verify, 0) => SubmissionState::Intent,
+                    (Verify, 1) if n % 20 == 16 => SubmissionState::Ready,
                     (Verify, 1) => SubmissionState::Unknown,
                     (Revise, 2) => SubmissionState::NotSent,
                     (Revise, 3) => SubmissionState::Rejected,

@@ -7,6 +7,7 @@ use std::time::Instant;
 use uuid::Uuid;
 
 mod migration;
+mod ready;
 mod recovery;
 
 const REPORT: &[u8] = br#"{"conclusion":"pass","fields":{"report":{"file":"report.html"}}}"#;

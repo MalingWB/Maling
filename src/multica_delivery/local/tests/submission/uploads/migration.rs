@@ -31,6 +31,38 @@ const RESTORE_V3: &str = "
     DROP TABLE prior;
     PRAGMA user_version=3;";
 
+// v4 (28836cfa8) had an upload ledger but no proof column. Keep the ledger in place.
+const RESTORE_V4: &str = "
+    CREATE TEMP TABLE prior AS
+        SELECT task_key,scope,remote_task_id,operation_id,revision,mode,step_field,state,updated_at
+        FROM delivery_operations;
+    DROP TABLE delivery_operations;
+    CREATE TABLE delivery_operations (
+        task_key BLOB PRIMARY KEY NOT NULL,
+        scope BLOB NOT NULL,
+        remote_task_id TEXT NOT NULL,
+        operation_id TEXT NOT NULL,
+        revision INTEGER NOT NULL CHECK(revision > 0),
+        mode TEXT NOT NULL CHECK(mode IN ('automatic','explicit')),
+        step_field TEXT CHECK(step_field IS NULL OR length(step_field) > 0),
+        state TEXT NOT NULL CHECK(state IN ('intent','ready','not_sent','accepted','rejected','unknown')),
+        updated_at INTEGER NOT NULL CHECK(updated_at >= 0),
+        category TEXT GENERATED ALWAYS AS (CASE
+            WHEN state IN ('intent','unknown') THEN 'verify'
+            WHEN state IN ('not_sent','rejected') THEN 'revise'
+            WHEN state = 'ready' THEN 'continue'
+        END) VIRTUAL,
+        CHECK(state != 'ready' OR step_field IS NOT NULL),
+        CHECK(state != 'accepted' OR step_field IS NULL)
+    ) STRICT;
+    CREATE INDEX delivery_operations_pending ON delivery_operations
+        (scope, category, updated_at DESC, task_key DESC);
+    INSERT INTO delivery_operations
+        (task_key,scope,remote_task_id,operation_id,revision,mode,step_field,state,updated_at)
+        SELECT * FROM prior;
+    DROP TABLE prior;
+    PRAGMA user_version=4;";
+
 fn updated_at(store: &DeliveryStore, task: &DeliveryTask) -> i64 {
     store
         .connection()
@@ -45,10 +77,19 @@ fn updated_at(store: &DeliveryStore, task: &DeliveryTask) -> i64 {
 
 #[test]
 fn v3_upgrade_keeps_all_conclusion_states_pending_evidence_and_the_published_snapshot() {
+    check_conclusion_upgrade(RESTORE_V3);
+}
+
+#[test]
+fn v4_upgrade_keeps_all_conclusion_states_pending_evidence_and_the_published_snapshot() {
+    check_conclusion_upgrade(RESTORE_V4);
+}
+
+fn check_conclusion_upgrade(restore: &str) {
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
     let peer = DeliveryStore::open(&paths).unwrap();
-    let contents = b"published in v3";
+    let contents = b"published before upgrade";
     let (report, version) = publish_report(&store, &task, 0, 0, contents);
     let original = record(&store, &task);
     let mut history = Vec::new();
@@ -100,11 +141,7 @@ fn v3_upgrade_keeps_all_conclusion_states_pending_evidence_and_the_published_sna
         history.push((live, op, category, updated_at(&peer, &other)));
     }
     drop(peer);
-    store
-        .connection()
-        .unwrap()
-        .execute_batch(RESTORE_V3)
-        .unwrap();
+    store.connection().unwrap().execute_batch(restore).unwrap();
     drop(store);
 
     let reopened = DeliveryStore::open(&paths).unwrap();
@@ -117,7 +154,7 @@ fn v3_upgrade_keeps_all_conclusion_states_pending_evidence_and_the_published_sna
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
-    assert_eq!(stats, (4, contents.len()));
+    assert_eq!(stats, (5, contents.len()));
     assert_eq!(receipts(&reopened), 0);
     let detail = record(&reopened, &task);
     assert_eq!(detail.revision, version);
@@ -160,4 +197,107 @@ fn v3_upgrade_keeps_all_conclusion_states_pending_evidence_and_the_published_sna
         assert!(expected.is_empty());
     }
     assert_report_uploaded(&reopened, &report, version, contents);
+}
+
+#[test]
+fn v4_ready_preserves_the_receipt_for_verification_without_reconstructing_authority() {
+    let (tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let contents = b"confirmed in v4";
+    let (live, revision) = publish_report(&store, &task, 0, 0, contents);
+    let id = Uuid::new_v4();
+    let valid = Cell::new(true);
+    let ready = store
+        .submit(
+            command(&task, revision, Automatic),
+            || valid.get().then(|| live.clone()),
+            never_verify,
+            |request| {
+                let reply = consume(request, contents, id);
+                valid.set(false);
+                reply
+            },
+            never_send,
+        )
+        .unwrap();
+    assert_eq!(ready.state, SubmissionState::Ready);
+    assert_eq!(ready.step, upload_step("report"));
+    let timestamp = updated_at(&store, &task);
+    let scope = || {
+        Some(PendingScope {
+            origin: task.owner.origin.clone(),
+            workspace_id: task.owner.workspace_id.clone(),
+            runtime_id: task.owner.runtime_id.clone(),
+        })
+    };
+    let assert_listed = |db: &DeliveryStore, category| {
+        let page = db.pending_submissions(scope, category, None).unwrap();
+        assert!(page.next_cursor.is_none());
+        assert_eq!(page.items.len(), 1);
+        let item = &page.items[0];
+        assert_eq!(item.remote_task_id, task.remote_task_id);
+        assert_eq!(item.submission.as_ref().unwrap(), &ready);
+        assert_eq!(item.updated_at, timestamp);
+    };
+    let lock = blobs(&store)
+        .into_iter()
+        .find(|p| p.ends_with(files::EXECUTION_LOCK))
+        .unwrap();
+    let saved = tmp.path().join("saved-lock");
+    fs::rename(&lock, &saved).unwrap();
+    store
+        .connection()
+        .unwrap()
+        .execute_batch(RESTORE_V4)
+        .unwrap();
+    assert_listed(&store, Continue);
+    drop(store);
+
+    let reopened = DeliveryStore::open(&paths).unwrap();
+    let assert_preserved = || {
+        assert_eq!(record(&reopened, &task).submission.as_ref(), Some(&ready));
+        assert_eq!(receipts(&reopened), 1);
+        let facts: (u32, bool, String) = reopened
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT user_version, o.ready_proof IS NULL, u.attachment_id
+             FROM delivery_operations o JOIN delivery_uploads u
+               ON u.task_key=o.task_key AND u.field=o.step_field AND u.revision=o.revision
+             CROSS JOIN pragma_user_version
+             WHERE u.name='report.html' AND u.bytes=?1 AND u.digest=?2",
+                rusqlite::params![contents.len(), blake3::hash(contents).as_bytes()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(facts, (5, true, id.to_string()));
+        assert_listed(&reopened, Verify);
+        for category in [Continue, Revise] {
+            let page = reopened.pending_submissions(scope, category, None).unwrap();
+            assert!(page.items.is_empty() && page.next_cursor.is_none());
+        }
+    };
+    assert_preserved();
+    assert_eq!(observe(&reopened, &live, revision), ready);
+    let assert_denied = || {
+        let result = reopened.resume_ready(
+            ResumeReadyCommand {
+                task: &task,
+                expected_revision: revision,
+                operation_id: ready.operation_id,
+                expected_field: "report",
+            },
+            || Some(live.clone()),
+            never_verify,
+            never_upload,
+            never_send,
+        );
+        assert!(matches!(result, Err(StoreError::Corrupt)), "{result:?}");
+        assert_preserved();
+    };
+    assert_denied();
+    assert!(!lock.try_exists().unwrap());
+    // Even with a usable lock, a missing proof cannot be inferred from today's receipts.
+    fs::rename(saved, lock).unwrap();
+    assert_denied();
 }

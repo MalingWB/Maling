@@ -147,7 +147,7 @@ fn v2_upgrade_preserves_the_published_file_and_quota_without_creating_an_intent(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    assert_eq!((version, used), (4, contents.len()));
+    assert_eq!((version, used), (5, contents.len()));
     assert!(!has_operation(&reopened));
     let after = record(&reopened, &task);
     assert_eq!(after.task, task);
