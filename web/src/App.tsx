@@ -1,3 +1,4 @@
+import { deferInitialCommandQuotes } from '@/lib/acp-composer-draft';
 import type { ConversationComposerRemoteBinding } from '@/lib/conversation-composer-draft';
 import { listen } from '@tauri-apps/api/event';
 import { applyAgentDiagnosticUpdate, applyAgentModelConfigUpdate, AGENT_MODEL_CONFIG_UPDATED_EVENT, type AgentModelConfigUpdate } from '@/lib/agent-diagnostic-update';
@@ -1216,7 +1217,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
         return true;
       }
       const error = await submitConversationInput({ projectId: anchorProjectId, runMode: 'direct', directConfig: mode.directConfig,
-        content, forgeSourceItems: items, workLocation: 'main' }, null, [], true);
+        content, forgeSourceItems: items, workLocation: 'main' }, null, [], undefined, true);
       if (error !== null) { setError(error); return false; }
       return true;
     } catch (err) { if (stillAtSource()) setError(displayAppError(t, err)); return false; }
@@ -3373,7 +3374,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     </WorkflowGraphDirectionProvider>
   );
 
-  async function submitConversationInput(input: ConversationCreateInput, remote?: ConversationComposerRemoteBinding | null, sentAttachments?: readonly { id: string; name: string }[], assetEntry = false) {
+  async function submitConversationInput(input: ConversationCreateInput, remote?: ConversationComposerRemoteBinding | null, sentAttachments?: readonly { id: string; name: string }[], deferredQuotes?: import('@/types').UserPromptQuote[], assetEntry = false) {
     const nextMode: ConversationRunModeVm = input.runMode === 'direct'
       ? { mode: 'direct' }
       : input.runMode === 'auto'
@@ -3412,6 +3413,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
         const { task, run } = await createConversationRun(!assetEntry && homeConnection
           ? { ...input, connectionId: homeConnection.id }
           : input);
+        if (deferredQuotes) deferInitialCommandQuotes({ ...run, taskUuid: run.taskUuid ?? task.taskUuid }, deferredQuotes);
         applyConversationTask(task);
         updateConversationSessionFollow('auto', run.sessionTree.selectedSessionKey ?? null, run);
         applyConversationRunSnapshot(run, 'create');

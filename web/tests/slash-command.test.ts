@@ -20,12 +20,24 @@ import {
   restoreSlashCommandDismissal,
   slashCommandText,
   slashSendableText,
+  submitsNativeCommand,
   slashTagDisplayName,
   slashTokenFromName,
   unwrapSelectedSlashCommand,
 } from '../src/lib/slash-command';
 
 describe('slash command input contract', () => {
+  it('only defers quotes for a leading command token recognized by the catalog', () => {
+    const items = buildSlashCatalog('Agent', [], [{ name: 'review', description: '' }])[0].items;
+    expect(submitsNativeCommand('/review', items)).toBe(true);
+    expect(submitsNativeCommand('/review args', items)).toBe(true);
+    expect(submitsNativeCommand('/review\nargs', items)).toBe(true);
+    for (const text of ['/review/foo', '/review,', 'text /review', '/unknown']) {
+      expect(submitsNativeCommand(text, items), text).toBe(false);
+    }
+    expect(submitsNativeCommand('/review', [])).toBe(false);
+  });
+
   it('opens only for a standalone slash query and accepts namespaced skills', () => {
     expect(matchSlashCommandQuery('/')).toBe('');
     expect(matchSlashCommandQuery('/ckm:design')).toBe('ckm:design');

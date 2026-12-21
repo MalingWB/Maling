@@ -41,6 +41,7 @@ import {
   catalogRoleSnapshot,
   composerShortcutKey,
   leadingNativeCommand,
+  submitsNativeCommand,
   slashSendableText,
 } from '@/lib/slash-command';
 import { useLeadingAdornmentTextIndent } from '@/hooks/useLeadingAdornmentTextIndent';
@@ -92,7 +93,7 @@ interface ConversationComposerProps {
   workLocation: ConversationWorkLocation;
   onRunModeChange: (mode: ConversationRunModeVm, projectId: string) => void;
   onLoadProfiles: () => Promise<ProfileVm[]>;
-  onSubmit: (input: ConversationCreateInput, remote?: ConversationComposerRemoteBinding | null, sentAttachments?: readonly { id: string; name: string }[]) => Promise<string | null | undefined> | string | null | undefined;
+  onSubmit: (input: ConversationCreateInput, remote?: ConversationComposerRemoteBinding | null, sentAttachments?: readonly { id: string; name: string }[], deferredQuotes?: import('@/types').UserPromptQuote[]) => Promise<string | null | undefined> | string | null | undefined;
   onCreateScheduledTask?: (input: ConversationCreateInput & { schedule: ScheduledScheduleInput; overlapPolicy: 'skip_when_running' | 'retry_when_busy'; sessionPolicy?: 'new' | 'continuous' }) => Promise<void>;
   onScheduledTaskCreated?: () => void;
   onOpenAgentManagement: () => void;
@@ -981,6 +982,7 @@ export function ConversationComposer({
     const forgeBinding = composerDraft.draft.forge;
     const forgeProjectMismatch = forgeBinding !== null && forgeBinding.sourceProjectId !== projectId;
     const trimmed = slashSendableText(content, committedSlashCommand).trim();
+    const deferQuotes = isDirect && !remoteBinding && quotes.length > 0 && submitsNativeCommand(trimmed, slashCommands.catalogItems);
     const inputBase: ConversationCreateInput = {
       projectId,
       content: trimmed,
@@ -1005,7 +1007,7 @@ export function ConversationComposer({
         : undefined,
       ...(role ? { role } : {}),
       workspaceFiles: workspaceFiles.map(({ source }) => source),
-      quotes,
+      quotes: deferQuotes ? [] : quotes,
       // Forge binding: a forge session must live in the project that owns its source (the source
       // session and project-scoped material are only addressable there). A draft that still carries
       // the forge tag after switching workspace is blocked with a message, never sent as a plain
@@ -1074,6 +1076,7 @@ export function ConversationComposer({
         },
         remoteBinding,
         attachments.map(({ id, name }) => ({ id, name })),
+        ...(deferQuotes ? [quotes] as const : []),
       );
       if (submitError) {
         if (!remoteBinding || liveRemote.current === remoteBinding) setRunModeError(submitError);

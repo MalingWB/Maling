@@ -4404,17 +4404,35 @@ fn session_prompt_params(
         }
     }
 
-    let user_prompt = prompt_text_with_files(&prompt.user_prompt, &path_files, prompt.language);
-    let text = session_prompt_text(
-        provider_id,
-        prompt,
-        &user_prompt,
-        restored,
-        supports_system_prompt,
-    );
+    // Derive the command from the authoring text. Rendered quotes, role and
+    // implicit context are not arguments. Keep explicitly attached files.
+    let command = super::commands::prompt_slash_command(prompt)
+        .filter(|text| super::commands::is_native_command(text, available_commands));
+    let text = if let Some(input) = command {
+        let files = prompt_text_with_files("", &path_files, prompt.language);
+        if files.is_empty() {
+            input.to_owned()
+        } else {
+            format!("{input}\n\n{files}")
+        }
+    } else {
+        let user_prompt = prompt_text_with_files(&prompt.user_prompt, &path_files, prompt.language);
+        session_prompt_text(
+            provider_id,
+            prompt,
+            &user_prompt,
+            restored,
+            supports_system_prompt,
+        )
+    };
     let projected = super::turn_skill::project(provider_id, prompt, available_commands, text)?;
     if !projected.text.is_empty() {
-        prompt_blocks.push(ProtocolContentBlock::Text(TextContent::new(projected.text)));
+        let text = ProtocolContentBlock::Text(TextContent::new(projected.text));
+        if command.is_some() {
+            prompt_blocks.insert(0, text);
+        } else {
+            prompt_blocks.push(text);
+        }
     }
 
     let mut params = json!({
@@ -6627,15 +6645,13 @@ impl<'a> AcpRuntime<'a> {
             None
         };
         let command_text = super::commands::prompt_slash_command(prompt);
-        // Some adapters publish commands just after session/new. Only wait if
-        // the catalog can change role delivery or the selected Skill dialect.
-        let needs_role_decision =
-            command_text.is_some() && (prompt.role.is_some() || prior_role.is_some());
+        // A catalog can arrive just after new/load/resume. Plain messages
+        // without dialect-dependent skills must never wait for discovery.
         let needs_dialect =
             !prompt.turn_skills.is_empty() && super::turn_skill::needs_command_catalog(provider_id);
         if self.available_commands.is_none()
             && self.session_update_phase != SessionUpdatePhase::AwaitingPromptAdmission
-            && (needs_role_decision || needs_dialect)
+            && (command_text.is_some() || needs_dialect)
         {
             self.wait_for_available_commands(COMMAND_DISCOVERY_TIMEOUT)?;
         }
@@ -7224,6 +7240,18 @@ impl<'a> AcpRuntime<'a> {
         if self.handle_native_session_update(session_id.as_deref(), &update)? {
             return Ok(());
         }
+        // The restored session can announce its catalog before any turn
+        // content. Accept only the routed root's capability update without
+        // admitting replayed messages or opening the retained-route fence.
+        if self.session_update_phase == SessionUpdatePhase::AwaitingTurnStart
+            && !self.retain_session_route
+            && session_id.is_some()
+            && session_id == self.session_id
+            && let Some(commands) = parse_available_commands(&update)
+        {
+            self.available_commands = Some(commands.into());
+            return Ok(());
+        }
         if self.session_update_phase == SessionUpdatePhase::RestoringWithoutReplay {
             if let Some(commands) = parse_available_commands(&update) {
                 self.available_commands = Some(commands.into());
@@ -7257,9 +7285,7 @@ impl<'a> AcpRuntime<'a> {
             return Ok(());
         }
 
-        // Commands are a projection of the admitted live stream. A delayed
-        // notification from the previous prompt must not replace the command
-        // palette observed by the next prompt.
+        // The retained route is fenced until admission.
         if let Some(commands) = parse_available_commands(&update) {
             self.available_commands = Some(commands.into());
         }
@@ -13178,9 +13204,105 @@ mod tests {
                 assert!(!text.contains("REVIEWER_CONTRACT"));
                 assert_eq!(text.matches("REVIEW_DOCUMENT").count(), 1);
                 assert_eq!(text.contains("report.txt"), with_context);
-                assert_eq!(text.contains("QUOTED_CONTEXT"), with_context);
+                assert!(!text.contains("QUOTED_CONTEXT"));
             }
         }
+    }
+
+    #[test]
+    fn composer_context_restored_catalog_arrives_before_first_content() {
+        let (_root, mut runtime) = native_subagent_fixture();
+        let catalog = json!({"sessionUpdate":"available_commands_update","availableCommands":[{"name":"$review"}]});
+        runtime.session_update_phase = SessionUpdatePhase::AwaitingPromptAdmission;
+        native_update(&mut runtime, "parent", catalog.clone());
+        assert!(runtime.available_commands.is_none());
+        runtime.session_update_phase = SessionUpdatePhase::AwaitingTurnStart;
+        runtime.retain_session_route = true;
+        native_update(&mut runtime, "parent", catalog.clone());
+        assert!(runtime.available_commands.is_none());
+        runtime.retain_session_route = false;
+        native_update(&mut runtime, "other", catalog.clone());
+        assert!(runtime.available_commands.is_none());
+        native_update(&mut runtime, "parent", catalog);
+        let prompt = selected_review_prompt("resume", "please 〔✦review@./skills/a〕");
+        let params = session_prompt_params(
+            "codex-acp",
+            "parent",
+            &prompt,
+            true,
+            true,
+            &parse_agent_capabilities(&json!({})),
+            runtime.available_commands.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(
+            runtime.session_update_phase,
+            SessionUpdatePhase::AwaitingTurnStart
+        );
+        runtime.shutdown();
+        assert!(
+            params["prompt"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("$review"),
+            "{params}"
+        );
+    }
+
+    #[test]
+    fn composer_context_command_does_not_receive_quote_as_arguments() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = Utf8PathBuf::from_path_buf(root.path().to_path_buf()).unwrap();
+        crate::acp::branches::initialize_standalone_agent_timeline_storage(&cwd.join("attempt"))
+            .unwrap();
+        let mut prompt = non_runtime_control_test_prompt("command");
+        prompt.display_text = Some("/help x".into());
+        prompt.quotes.push(crate::provider::UserPromptQuote {
+            id: "q".into(),
+            text: "context".into(),
+            source: crate::provider::UserPromptQuoteSource::AgentMessage {
+                message_key: "m".into(),
+            },
+        });
+        prompt.user_prompt =
+            crate::provider::agent_prompt_text("/help x", &prompt.quotes, None, prompt.language);
+        run_terminal_fixture_prompt(&cwd, "role-command", &prompt)
+            .0
+            .unwrap();
+        let blocks: Value = crate::storage::read_json(&cwd.join("wire-prompt.json")).unwrap();
+        assert_eq!(blocks[0]["text"], "/help x");
+    }
+
+    #[test]
+    fn composer_context_command_text_precedes_inline_images() {
+        let mut prompt = non_runtime_control_test_prompt("image");
+        prompt.user_prompt = "/help x".into();
+        prompt.display_text = Some(prompt.user_prompt.clone());
+        prompt
+            .content_blocks
+            .push(crate::provider::AcpContentBlock::Image(
+                crate::provider::AcpImageBlock {
+                    file: crate::provider::AcpFileRef {
+                        path: "a.png".into(),
+                        size: 1,
+                    },
+                    data: "AA==".into(),
+                    mime_type: "image/png".into(),
+                },
+            ));
+        let catalog = crate::acp::commands::parse_available_commands(&json!({"sessionUpdate":"available_commands_update","availableCommands":[{"name":"help"}]})).unwrap();
+        let params = session_prompt_params(
+            "codex-acp",
+            "s",
+            &prompt,
+            false,
+            true,
+            &parse_agent_capabilities(&json!({"promptCapabilities":{"image":true}})),
+            Some(&catalog),
+        )
+        .unwrap();
+        assert_eq!(params["prompt"][0]["text"], "/help x");
+        assert_eq!(params["prompt"][1]["type"], "image");
     }
 
     #[test]

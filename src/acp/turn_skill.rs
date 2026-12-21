@@ -114,23 +114,14 @@ pub(crate) fn project(
         .unwrap_or(&prompt.user_prompt)
         .trim();
     let command = super::commands::prompt_slash_command(prompt);
-    let native_command =
-        command.is_some_and(|input| super::commands::is_native_command(input, commands));
-    // Quotes, path-only files and other context normally precede the user text.
-    // Put them after an explicit command so the adapter can still dispatch it.
-    let mut offset = None;
-    if native_command
-        && !text.starts_with(original)
-        && let Some(start) = text.rfind(original)
-    {
-        let (context, command) = text.split_at(start);
-        text = format!("{command}\n\n{}", context.trim_end());
-        offset = Some(0);
-    }
     if skills.is_empty() {
         return Ok(Projection { text, meta: None });
     }
-    let offset = offset.or_else(|| text.rfind(original));
+    let offset = if command.is_some() && text.starts_with(original) {
+        Some(0)
+    } else {
+        text.rfind(original)
+    };
     let mut visible = original.to_owned();
     for skill in skills {
         let name = &skill.name;

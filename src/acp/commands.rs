@@ -903,7 +903,7 @@ pub(super) fn prompt_slash_command(prompt: &crate::provider::PromptBundle) -> Op
     })
 }
 
-fn slash_token(text: &str) -> Option<&str> {
+pub(crate) fn slash_token(text: &str) -> Option<&str> {
     let rest = text.strip_prefix('/')?;
     let name = rest
         .split_once(char::is_whitespace)

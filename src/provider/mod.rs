@@ -2573,7 +2573,10 @@ pub fn render_prompt_bundle(req: &WorkerInvocation) -> Result<PromptBundle> {
     let composer_first = direct_first
         && (req.extra_hidden_sections.is_empty()
             || turn_context.role.is_some()
-            || !req.turn_skills.is_empty());
+            || !turn_context.quotes.is_empty()
+            || !req.turn_skills.is_empty()
+            || (req.turn_control_mode == TurnControlMode::NonRuntimeControlled
+                && crate::acp::commands::slash_token(&requirement_text).is_some()));
     let display_text = req
         .prompt_display
         .as_ref()

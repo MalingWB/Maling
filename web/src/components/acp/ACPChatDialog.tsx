@@ -208,7 +208,7 @@ import { ConversationPromptQueue } from "@/components/conversation/ConversationP
 import { UserMessageMeta } from "@/components/conversation/UserMessageMeta";
 import { UserMessageWorkspaceFiles } from "@/components/conversation/UserMessageWorkspaceFiles";
 import { UserMessageDisclosure } from "@/components/conversation/UserMessageDisclosure";
-import { buildSlashCatalog, leadingNativeCommand, CONNECTION_TOOLS_MISSING_MARKER, parseModelSlashInput } from "@/lib/slash-command";
+import { buildSlashCatalog, leadingNativeCommand, submitsNativeCommand, CONNECTION_TOOLS_MISSING_MARKER, parseModelSlashInput } from "@/lib/slash-command";
 import { useAgentCommands } from "@/hooks/useAgentCommands";
 import { useSlashCommandController } from "@/hooks/useSlashCommandController";
 import { useMentionMenuLabels } from "@/hooks/useMentionWorkspaceFiles";
@@ -433,6 +433,7 @@ interface PendingPromptDraft {
   content: string;
   timestamp: string;
   draft: AcpComposerDraft;
+  restore: () => void;
 }
 
 /** 程序化提交的结果：已接受；会话回复中（未排队，调用方稍后再试）；未能发出。 */
@@ -1635,7 +1636,8 @@ export function ACPChatDialog(
     eventIdPrefix,
   });
   const sessionIdentity = eventWindowKey;
-  const composerDraft = useAcpComposerDraft(eventWindowKey);
+  const composerDraft = useAcpComposerDraft(eventWindowKey,
+    branchId === 'root' && roleSelectionEnabled ? { projectId, taskId, taskUuid, runId } : undefined);
   // 对话栏的命令式入口在挂载时固定，经 ref 读到当前的输入框控制器。
   const composerDraftRef = useRef(composerDraft);
   composerDraftRef.current = composerDraft;
@@ -1903,7 +1905,6 @@ export function ACPChatDialog(
   const sessionRefreshSeqRef = useRef(0);
   const sessionIdentityRef = useRef(sessionIdentity);
   sessionIdentityRef.current = sessionIdentity;
-  const restoreComposerDraftIfEmpty = composerDraft.restoreIfEmpty;
   const pendingPromptDraftEvents = useCallback(
     () => mergeAcpEvents(
       latestSessionRef.current?.events ?? [],
@@ -1942,12 +1943,11 @@ export function ACPChatDialog(
         continue;
       }
       pendingPromptDraftsRef.current.delete(id);
-      restoreComposerDraftIfEmpty(record.draft);
+      record.restore();
     }
   }, [
     promptDraftHasAdmission,
     releaseAdmittedPromptDrafts,
-    restoreComposerDraftIfEmpty,
   ]);
   const settlePromptDraftAfterSettledTurn = useCallback((
     promptId: string,
@@ -1959,9 +1959,9 @@ export function ACPChatDialog(
     if (delivered || promptDraftHasAdmission(record)) {
       releaseSubmittedAttachments(record.draft.attachments);
     } else {
-      restoreComposerDraftIfEmpty(record.draft);
+      record.restore();
     }
-  }, [promptDraftHasAdmission, restoreComposerDraftIfEmpty]);
+  }, [promptDraftHasAdmission]);
   // Canonical admission releases the composer draft's own preview URL. An open
   // workspace tab keeps a separate object URL until the user closes that tab.
   useEffect(() => {
@@ -6149,7 +6149,19 @@ export function ACPChatDialog(
     requestedPromptId?: string,
   ) => {
     const { displayText: draftContent, quotes: submittedQuotes, role: submittedRole } = submission;
-    // Retry and programmatic submissions never own the visible draft.
+    // The residual quote draft is also our comparison token. A late rejection
+    // must not overwrite an edit, a removed quote or a different session.
+    const retained = draftSnapshot?.quotes.length && !submittedQuotes?.length
+      ? { ...draftSnapshot, content: '', roleCarried: true, attachments: [], workspaceFiles: [] }
+      : null;
+    const detach = () => draftSnapshot && (retained
+      ? composerDraft.replaceIfUnchanged(draftSnapshot, retained)
+      : composerDraft.clearIfUnchanged(draftSnapshot, true)) ? draftSnapshot : null;
+    const restore = () => {
+      if (!draftSnapshot) return;
+      if (retained) composerDraft.replaceIfUnchanged(retained, draftSnapshot);
+      else composerDraft.restoreIfEmpty(draftSnapshot);
+    };
     const submittedAttachments = draftSnapshot?.attachments ?? [];
     if (!composerState.canSubmitContent || composerState.stopInProgress) return false;
     const validationError = promptValidationError(draftContent, submittedRole ?? null);
@@ -6167,9 +6179,7 @@ export function ACPChatDialog(
       let submissionAccepted = false;
       try {
         const attachmentPaths = await resolveAttachmentPaths(submittedAttachments);
-        detachedDraft = draftSnapshot && composerDraft.clearIfUnchanged(draftSnapshot, true)
-          ? draftSnapshot
-          : null;
+        detachedDraft = detach();
         if (draftSnapshot && !detachedDraft) return;
         if (detachedDraft) setComposerContextError(null);
         const result = await submitConversationPrompt(
@@ -6203,7 +6213,7 @@ export function ACPChatDialog(
         setSendError(displayAppError(t, error));
       } finally {
         if (detachedDraft && !submissionAccepted) {
-          composerDraft.restoreIfEmpty(detachedDraft);
+          restore();
         }
         setQueueSubmitPending(false);
       }
@@ -6236,9 +6246,7 @@ export function ACPChatDialog(
       draftSnapshot?.workspaceFiles ?? [],
     );
     const promptId = promptIdFromEvent(optimisticEvent);
-    const detachedDraft = draftSnapshot && composerDraft.clearIfUnchanged(draftSnapshot, true)
-      ? draftSnapshot
-      : null;
+    const detachedDraft = detach();
     if (draftSnapshot && !detachedDraft) {
       setSending(false);
       setPromptCommandPending(false);
@@ -6250,6 +6258,7 @@ export function ACPChatDialog(
         content: draftContent,
         timestamp: optimisticEvent.timestamp,
         draft: detachedDraft,
+        restore,
       });
       setComposerContextError(null);
     }
@@ -6402,7 +6411,7 @@ export function ACPChatDialog(
           releaseSubmittedAttachments(detachedDraft.attachments);
         } else if (promptId && pendingDraft && !submissionAccepted) {
           pendingPromptDraftsRef.current.delete(promptId);
-          composerDraft.restoreIfEmpty(detachedDraft);
+          restore();
         }
         // Accepted but not yet admitted: keep the snapshot so a stop or a
         // failure before admission can still return the complete draft.
@@ -6733,6 +6742,7 @@ export function ACPChatDialog(
       return;
     }
     const submission = acpComposerDraftToPromptSubmission(draftSnapshot, inheritedRole);
+    if (submitsNativeCommand(draftSnapshot.content, slashCommands.catalogItems)) submission.quotes = [];
     if (composerState.submitTarget !== "none") {
       await submitPrompt(submission, draftSnapshot);
     }

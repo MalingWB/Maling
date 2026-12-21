@@ -518,6 +518,48 @@ describe('Direct composer submission boundaries', () => {
     }
   });
 
+  it.each(['acp-session-started', 'queued', 'rejected'])('defers quotes on command submission (%s)', async kind => {
+    const command = { name: 'review', description: 'Review' };
+    const quotes = [{ id: 'q', text: 'context', source: { kind: 'agentMessage' as const, messageKey: 'm' } }];
+    apiMocks.submitConversationPrompt.mockResolvedValue({ kind });
+    const { container, root } = await renderPausedDialog({
+      isOrchestrated: false, session: { cwd: '/project', availableCommands: [command] },
+      initialLifecycle: kind === 'queued' ? activeDirectLifecycle() : pausedLifecycle(),
+      initialDraft: { content: '/review args', quotes, workspaceFiles: [], attachments: [] },
+    });
+    try {
+      const textarea = container.querySelector('textarea')!;
+      await enter(textarea);
+      expect(apiMocks.submitConversationPrompt.mock.calls[0]?.[6]).toMatchObject({ displayText: '/review args', quotes: [] });
+      expect(container.querySelectorAll('[data-composer-quote-chip]')).toHaveLength(1);
+      expect(textarea.value).toBe(kind === 'rejected' ? ' args' : '');
+      if (kind === 'queued') {
+        await setTextareaValue(textarea, 'follow up');
+        await enter(textarea);
+        expect(apiMocks.submitConversationPrompt.mock.calls[1]?.[6]).toMatchObject({ displayText: 'follow up', quotes });
+      }
+    } finally { await unmount(root); }
+  });
+
+  it('keeps edits made while a command with a deferred quote is being rejected', async () => {
+    let rejectSubmit!: (error: Error) => void;
+    apiMocks.submitConversationPrompt.mockImplementation(() => new Promise((_, reject) => { rejectSubmit = reject; }));
+    const quotes = [{ id: 'q', text: 'context', source: { kind: 'agentMessage' as const, messageKey: 'm' } }];
+    const { container, root } = await renderPausedDialog({
+      isOrchestrated: false, session: { cwd: '/project', availableCommands: [{ name: 'review' }] },
+      initialDraft: { content: '/review args', quotes, workspaceFiles: [], attachments: [] },
+    });
+    try {
+      const textarea = container.querySelector('textarea')!;
+      await enter(textarea);
+      expect(apiMocks.submitConversationPrompt.mock.calls[0]?.[6]).toMatchObject({ displayText: '/review args', quotes: [] });
+      await setTextareaValue(textarea, 'keep my edit');
+      await act(async () => rejectSubmit(new Error('rejected')));
+      expect(textarea.value).toBe('keep my edit');
+      expect(container.querySelectorAll('[data-composer-quote-chip]')).toHaveLength(1);
+    } finally { await unmount(root); }
+  });
+
   it.each(['', 'another draft'])('retries the original snapshot without its audit block or current draft "%s"', async draft => {
     const text = '检查 🔎';
     const quotes = [{ id: 'q', text: 'context', source: { kind: 'agentMessage', messageKey: 'm' } }];

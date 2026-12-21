@@ -332,6 +332,13 @@ export function leadingNativeCommand(input: string, items: readonly SlashCatalog
   return match?.item.kind === 'command' ? match : null;
 }
 
+/** A bare typed command is sendable even before the editor commits its chip. */
+export function submitsNativeCommand(input: string, items: readonly SlashCatalogItem[]) {
+  // Editor chips accept punctuation. ACP command arguments require whitespace.
+  const match = leadingNativeCommand(input.trim() + ' ', items, null);
+  return match !== null && /^\s/u.test(match.suffix);
+}
+
 export function composerTokenText(item: Pick<SlashCatalogItem, 'kind' | 'name'>): string {
   return item.kind === 'role' ? `@${item.name} ` : slashCommandText(item.name);
 }
