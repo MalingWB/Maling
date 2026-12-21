@@ -42,6 +42,68 @@ function sidebarWithRecent(recentTasks: ReturnType<typeof recentRow>[]) {
 }
 
 describe('conversation sidebar recent tasks', () => {
+  it.each(['workspace', 'recent', 'pinned'] as const)('keeps the live pause when a delayed %s page has a later metadata timestamp', source => {
+    const run = { runId: 'r', status: 'running', startedAt: '80Z', updatedAt: '100Z', resumable: false };
+    const row = recentRow({ latestRun: run, activity: { phase: 'runtime-active', stopping: false } });
+    const baseline = { ...sidebarWithRecent([row]), tasksByWorkspace: { a: [row] }, pinnedTasks: [row],
+      pinRefs: [{ projectId: 'a', taskId: row.taskId }] };
+    const paused = applyConversationSidebarRunStateUpdate(baseline, {
+      projectId: 'a', taskId: row.taskId, taskUuid: row.taskUuid, runId: 'r', status: 'paused', eventKind: 'run-paused',
+      roundId: 'round', nodeId: 'node', attemptId: 'attempt',
+    });
+    const page = { projectId: 'a', tasks: [{ ...row, latestRun: { ...run, updatedAt: '110Z', currentNode: 'test' } }], errors: [] };
+    const next = source === 'workspace' ? applyConversationTaskPage(paused, page, false, baseline)
+      : source === 'pinned' ? applyConversationPinnedTaskPage(paused, page, false, baseline)
+        : applyConversationRecentTaskPage(paused, page, false, baseline);
+    for (const projection of [next.tasksByWorkspace.a[0], next.recentTasks[0], next.pinnedTasks[0]]) {
+      expect(projection.latestRun).toMatchObject({ status: 'paused', currentNode: 'test' });
+      expect(projection.activity).toBeNull();
+    }
+    const done = { ...row, latestRun: { ...run, status: 'completed' }, activity: null };
+    expect(applyConversationRecentTaskPage(next, { tasks: [done], errors: [] }, false, baseline).recentTasks[0].latestRun?.status)
+      .toBe('completed');
+  });
+  it('keeps a live activity timestamp across a delayed page', () => {
+    const row = recentRow({ lastActivityAt: '100Z' });
+    const other = recentRow({ taskId: 'task-2', taskUuid: 'uuid-2', lastActivityAt: '120Z' });
+    const baseline = { ...sidebarWithRecent([other, row]), pinnedTasks: [other, row], tasksByWorkspace: { a: [other, row] } };
+    const active = applyConversationSidebarTaskActivity(baseline, 'a', row.taskId, { phase: 'accepted', stopping: false }, '130Z');
+    expect(active.recentTasks[0].taskUuid).toBe(row.taskUuid);
+    const next = applyConversationRecentTaskPage(active, { tasks: [other, row], errors: [] }, false, baseline);
+    expect(next.recentTasks[0].taskUuid).toBe(row.taskUuid);
+    expect(next.recentTasks[0].lastActivityAt).toBe('130Z');
+    const pinned = applyConversationPinnedTaskPage(next, { tasks: [other, row], errors: [] }, false, baseline);
+    expect(pinned.pinnedTasks.map(task => task.taskUuid)).toEqual([other.taskUuid, row.taskUuid]);
+    expect(pinned.pinnedTasks[1].lastActivityAt).toBe('130Z');
+    expect(pinned.tasksByWorkspace.a[0].taskUuid).toBe(row.taskUuid);
+  });
+
+  it('keeps a live resume when a delayed pause advances only node metadata', () => {
+    const run = { runId: 'r', status: 'paused', startedAt: '80Z', updatedAt: '100Z', resumable: false };
+    const row = recentRow({ latestRun: run, runs: [run] });
+    const baseline = sidebarWithRecent([row]);
+    const resumed = applyConversationSidebarRunStateUpdate(baseline, {
+      projectId: 'a', taskId: row.taskId, taskUuid: row.taskUuid, runId: 'r', status: 'running', eventKind: 'node-started',
+      roundId: 'round', nodeId: 'node', attemptId: 'attempt',
+    });
+    const page = { tasks: [{ ...row, latestRun: { ...run, updatedAt: '110Z', currentNode: 'test' } }], errors: [] };
+    const next = applyConversationRecentTaskPage(resumed, page, false, baseline);
+    expect(next.recentTasks[0].latestRun).toMatchObject({ status: 'running', currentNode: 'test' });
+    expect(next.recentTasks[0].runs[0]).toMatchObject({ status: 'running', currentNode: 'test' });
+  });
+
+  it.each(['workspace', 'recent'] as const)('keeps a promoted row missing from the delayed first %s page', source => {
+    const old = recentRow({ lastActivityAt: '100Z' });
+    const first = recentRow({ taskId: 'task-2', taskUuid: 'uuid-2', lastActivityAt: '120Z' });
+    const baseline = { ...sidebarWithRecent([first, old]), tasksByWorkspace: { a: [first, old] } };
+    const active = applyConversationSidebarTaskActivity(baseline, 'a', old.taskId, { phase: 'accepted', stopping: false }, '130Z');
+    const page = { projectId: 'a', tasks: [first], errors: [] };
+    const next = source === 'workspace' ? applyConversationTaskPage(active, page, false, baseline)
+      : applyConversationRecentTaskPage(active, page, false, baseline);
+    expect(next.tasksByWorkspace.a.map(row => row.taskUuid)).toEqual([old.taskUuid, first.taskUuid]);
+    expect(next.recentTasks.map(row => row.taskUuid)).toEqual([old.taskUuid, first.taskUuid]);
+  });
+
   it.each([true, false])('reconciles parallel first pages by run progress (running first %s)', runningFirst => {
     const baseline = sidebarWithRecent([]);
     const run = { runId: 'r', status: 'running', startedAt: '2026-06-01T00:00:00Z', resumable: false, updatedAt: '2026-06-01T01:00:00Z' };
@@ -120,7 +182,7 @@ describe('conversation sidebar recent tasks', () => {
     expect([next.tasksByWorkspace.a[0], next.recentTasks[0], next.pinnedTasks[0]].map(row => row.activity)).toEqual([null, null, null]);
   });
   it.each(['workspace', 'recent', 'pinned'] as const)('preserves idle after a complete turn during a %s request', source => {
-    const idle = recentRow({ activity: null, latestRun: { runId: 'r', status: 'running', updatedAt: '100Z', resumable: false } });
+    const idle = recentRow({ activity: null, latestRun: { runId: 'r', status: 'running', startedAt: '80Z', updatedAt: '100Z', resumable: false } });
     const baseline = { ...sidebarWithRecent([idle]), tasksByWorkspace: { a: [idle] }, pinnedTasks: [idle],
       pinRefs: [{ projectId: 'a', taskId: idle.taskId }] };
     const activity = { phase: 'running', stopping: false };

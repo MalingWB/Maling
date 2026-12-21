@@ -2,6 +2,14 @@ import { parseTimestamp } from '@/lib/datetime';
 import { dequal } from 'dequal/lite';
 import type { ConversationSidebarVm, ConversationTaskRowVm } from '@/types';
 
+export function activityTime(row: ConversationTaskRowVm) {
+  return parseTimestamp(row.lastActivityAt)?.getTime() ?? 0;
+}
+
+export function orderTaskRows<T extends ConversationTaskRowVm>(tasks: T[]) {
+  return tasks.sort((left, right) => activityTime(right) - activityTime(left) || right.taskId.localeCompare(left.taskId));
+}
+
 export function findConversationTask(
   sidebar: ConversationSidebarVm, projectId: string, taskId: string, taskUuid?: string | null,
 ) {
@@ -53,7 +61,7 @@ function advancesRun(current: ConversationTaskRowVm, incoming: ConversationTaskR
   return Boolean(updated && nextUpdated && nextUpdated > updated);
 }
 
-/** Page membership, ordering and history belong to each list. Activity and latest run do not. */
+/** Membership, pin order and history belong to each list. Runtime facts are shared. */
 export function reconcileSidebarPageRuntime(
   current: ConversationSidebarVm, next: ConversationSidebarVm, incoming: ConversationTaskRowVm[], atRequest?: ConversationSidebarVm,
 ): ConversationSidebarVm {
@@ -70,11 +78,24 @@ export function reconcileSidebarPageRuntime(
         const runChanged = !before || !dequal(now.latestRun ?? null, before.latestRun ?? null);
         if ((runChanged || activityChanged) && !advancesRun(now, row)) {
           facts = now;
+        } else if (before?.latestRun && now.latestRun && row.latestRun
+          && before.latestRun.runId === now.latestRun.runId && row.latestRun.runId === now.latestRun.runId
+          && before.latestRun.status !== now.latestRun.status
+          && !isTerminalConversationRunStatus(row.latestRun.status)) {
+          // Live lifecycle events have no updatedAt. A page can advance node
+          // metadata without proving it observed a pause/resume after the request.
+          facts = { ...row, activity: now.activity, latestRun: {
+            ...row.latestRun, status: now.latestRun.status, outcome: now.latestRun.outcome,
+          } };
         } else if (activityChanged && now.latestRun?.runId === row.latestRun?.runId
           && now.latestRun?.status === row.latestRun?.status) {
           // A newer node or timestamp does not order independent live activity.
           facts = { ...row, activity: now.activity };
         }
+      }
+      if (now.lastActivityAt !== row.lastActivityAt) {
+        const newest = activityTime(now) > activityTime(row) ? now : row;
+        if (facts.lastActivityAt !== newest.lastActivityAt) facts = { ...facts, lastActivityAt: newest.lastActivityAt };
       }
       facts = withActivityRevision(now, facts);
     }
@@ -83,25 +104,33 @@ export function reconcileSidebarPageRuntime(
     project.set(row.taskUuid, facts);
   }
   if (!byProject.size) return next;
-  const projectRuntime = <T extends ConversationTaskRowVm>(row: T): T => {
-    const facts = row.taskUuid && byProject.get(row.projectId)?.get(row.taskUuid);
-    if (!facts || facts === row || facts.taskId !== row.taskId) return row;
-    const sameRun = dequal(row.latestRun ?? null, facts.latestRun ?? null);
-    if (sameRun && row.activityRevision === facts.activityRevision && dequal(row.activity ?? null, facts.activity ?? null)) return row;
-    const latest = facts.latestRun;
-    return { ...row, latestRun: latest, activity: facts.activity, activityRevision: facts.activityRevision,
-      runs: sameRun || !latest ? row.runs : mapChanged(row.runs, run => run.runId === latest.runId ? latest : run) };
-  };
+  function projectRows<T extends ConversationTaskRowVm>(rows: T[], pinned = false) {
+    let reordered = false;
+    const projected = mapChanged(rows, row => {
+      const facts = row.taskUuid && byProject.get(row.projectId)?.get(row.taskUuid);
+      if (!facts || facts === row || facts.taskId !== row.taskId) return row;
+      const sameRun = dequal(row.latestRun ?? null, facts.latestRun ?? null);
+      const advanceTime = facts.lastActivityAt !== row.lastActivityAt && activityTime(facts) > activityTime(row);
+      if (!advanceTime && sameRun && row.activityRevision === facts.activityRevision && dequal(row.activity ?? null, facts.activity ?? null)) return row;
+      reordered ||= advanceTime;
+      const latest = facts.latestRun;
+      return { ...row, latestRun: latest, activity: facts.activity, activityRevision: facts.activityRevision,
+        ...(advanceTime ? { lastActivityAt: facts.lastActivityAt } : {}),
+        runs: sameRun || !latest ? row.runs : mapChanged(row.runs, run => run.runId === latest.runId ? latest : run) };
+    });
+    // mapChanged copied this bounded window if a timestamp advanced.
+    return reordered && !pinned ? orderTaskRows(projected) : projected;
+  }
   let tasksByWorkspace = next.tasksByWorkspace;
   for (const projectId of byProject.keys()) {
     const rows = tasksByWorkspace[projectId];
     if (!rows) continue;
-    const updated = mapChanged(rows, projectRuntime);
+    const updated = projectRows(rows);
     if (updated !== rows) {
       if (tasksByWorkspace === next.tasksByWorkspace) tasksByWorkspace = { ...tasksByWorkspace };
       tasksByWorkspace[projectId] = updated;
     }
   }
-  return { ...next, tasksByWorkspace, recentTasks: mapChanged(next.recentTasks, projectRuntime),
-    pinnedTasks: mapChanged(next.pinnedTasks, projectRuntime) };
+  return { ...next, tasksByWorkspace, recentTasks: projectRows(next.recentTasks),
+    pinnedTasks: projectRows(next.pinnedTasks, true) };
 }
