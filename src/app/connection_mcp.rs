@@ -431,18 +431,25 @@ pub fn handle_tools_call(
 ) -> std::result::Result<Value, ConnectionToolError> {
     Ok(match name {
         "list_connections" => {
-            let specs = runtime
+            let mut specs = runtime
                 .list_connections()
                 .map_err(ConnectionToolError::from)?;
+            // The gateway endpoint is for local reuse checks. MCP only needs its ID.
+            for spec in &mut specs {
+                spec.jump_route = None;
+            }
             json_result(serde_json::to_string(&specs).unwrap_or_else(|_| "[]".to_string()))
         }
         "open_connection" => {
             let id = required_string(arguments, "connectionId")?;
             let cols = optional_u64(arguments, "cols")?.and_then(|v| u16::try_from(v).ok());
             let rows = optional_u64(arguments, "rows")?.and_then(|v| u16::try_from(v).ok());
-            let view = runtime
+            let mut view = runtime
                 .open_connection(id, cols, rows)
                 .map_err(ConnectionToolError::from)?;
+            if let Some(target) = &mut view.conversation {
+                target.connection.jump_route = None;
+            }
             // Status-conditional guidance so the agent knows what to do next
             // (the desktop already surfaced an OTP input box for the user, or
             // the agent should start driving the shell).
@@ -754,34 +761,35 @@ impl AppConnectionMcpRuntime {
             .map_err(|_| anyhow!("opened-sessions lock poisoned"))?
             .get(session_id)
             .cloned();
-        let still_bound = opening_connection.is_some_and(|connection_id| {
-            self.bound_specs.iter().any(|spec| spec.id == connection_id)
-        });
-        if !still_bound {
+        let Some(bound) = opening_connection.and_then(|connection_id| {
+            self.bound_specs
+                .iter()
+                .find(|spec| spec.id == connection_id)
+        }) else {
             // Same error as an unknown session: unbinding must be
             // indistinguishable from the session never having existed, so the
             // rejection does not leak which ids are (or were) real.
             return Err(anyhow!("terminal.session-not-owned: {session_id}"));
-        }
-        // R3-1: no outer manager lock — direct `&self` calls.
-        // C4-5（评审 round 4）：`live_owned` 故意**不**过滤 `status == Closed`：
-        // 这里判的是「所有权」而不是「存活」——死会话仍允许开启方读取最终输出
-        // 与失败码（T03 post-mortem 契约）；存活判定只用于 `session_is_open`
-        // 与容量 sweep。三处语义不同是刻意的。
-        let live_owned = self.manager.list().iter().any(|view| {
-            view.session_id == session_id
-                && view
-                    .origin
-                    .as_ref()
-                    .is_some_and(|origin| origin == &self.origin)
-        });
-        // A closed / failed session has left the live map, but its final output
-        // and failure code are exactly what the opening run still needs to
-        // read — ownership recorded at open time outlives the entry.
-        let owned = live_owned
-            || self
+        };
+        // Rebinding the same ID restores access only to a matching route. Use
+        // the terminal's own snapshot, with no config or credential lookup.
+        let owned = match self
+            .manager
+            .list()
+            .iter()
+            .find(|view| view.session_id == session_id)
+        {
+            Some(view) => {
+                view.origin.as_ref() == Some(&self.origin)
+                    && view.conversation.as_ref().is_none_or(|target| {
+                        target.project_id == self.origin.project_id && &target.connection == bound
+                    })
+            }
+            // Keep final output readable after the session leaves the live map.
+            None => self
                 .manager
-                .ended_session_origin_matches(session_id, &self.origin);
+                .ended_session_origin_matches(session_id, &self.origin),
+        };
         if owned {
             Ok(())
         } else {
@@ -897,9 +905,8 @@ impl ConnectionMcpRuntime for AppConnectionMcpRuntime {
         // connection (display must match the dialed target).
         let current = self
             .app
-            .get_server_connection(connection_id)
-            .context("connection lookup failed")?
-            .spec();
+            .server_connection_spec(connection_id)
+            .context("connection lookup failed")?;
         if current != bound {
             let jump =
                 |spec: &ConnectionSpec| spec.jump_ref.clone().unwrap_or_else(|| "-".to_string());
@@ -1298,6 +1305,7 @@ mod tests {
             auth_method: ConnectionAuthMethod::PublicKey,
             env: ConnectionEnvironment::Prod,
             jump_ref: None,
+            jump_route: None,
         }
     }
 
@@ -1528,9 +1536,10 @@ mod tests {
             temp.path().join("known_hosts"),
         ));
         let history = Arc::new(Mutex::new(HashMap::new()));
+        let spec = app.server_connection_spec(&connection.id).unwrap();
         let runtime = AppConnectionMcpRuntime::new(
             app,
-            vec![connection.spec()],
+            vec![spec],
             manager,
             history,
             ConnectionRunLocator {
@@ -1558,6 +1567,107 @@ mod tests {
             .lock()
             .unwrap()
             .insert(session_id.to_string(), connection_id.to_string());
+    }
+
+    #[test]
+    fn changed_gateway_invalidates_the_same_target_for_binding_and_mcp() {
+        use crate::app::ssh_sessions::tests::{spawn_echo_server, spawn_jump_gateway};
+        let port = spawn_echo_server();
+        let (mut runtime, id, _temp) = runtime_harness_at(port);
+        let input = |name: &str, port, jump_ref| ServerConnectionInput {
+            name: name.into(),
+            host: "127.0.0.1".into(),
+            port,
+            username: "ops".into(),
+            auth_method: ConnectionAuthMethod::Password,
+            key_path: None,
+            jump_ref,
+            env: ConnectionEnvironment::Test,
+            secret: Some("secret".into()),
+            clear_secret: false,
+        };
+        let gateway = || {
+            input(
+                "gw",
+                spawn_jump_gateway("127.0.0.1".into(), port).recv().unwrap(),
+                None,
+            )
+        };
+        let jump = runtime.app.create_server_connection(gateway()).unwrap();
+        runtime
+            .app
+            .update_server_connection(&id, input("wb", port, Some(jump.id.clone())))
+            .unwrap();
+        let (request, bound) = runtime.app.resolve_ssh_target(&id).unwrap();
+        runtime.bound_specs = vec![bound.clone()];
+        let manager = runtime.manager.clone();
+        let origin = runtime.origin.clone();
+        let old = manager
+            .open_conversation_remote(request, origin.project_id.clone(), bound.clone())
+            .unwrap();
+        let ready = settle_terminal_session(
+            &manager,
+            &old.session_id,
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(ready.status, TerminalSessionStatus::Connected);
+        // The run and a draft have separate shells via the original gateway.
+        let open = handle_tools_call(
+            &mut runtime,
+            "open_connection",
+            &json!({ "connectionId": id }),
+        )
+        .unwrap();
+        let text = open["content"][0]["text"].as_str().unwrap();
+        let opened: Value = serde_json::from_str(text).unwrap();
+        let previous_id = opened["sessionId"].as_str().unwrap();
+        runtime.ensure_session_owned(previous_id).unwrap();
+        let list = handle_tools_call(&mut runtime, "list_connections", &json!({})).unwrap();
+        assert!(!list.to_string().contains("jumpRoute"));
+        let replacement = gateway();
+        assert_ne!(replacement.port, jump.port);
+        runtime
+            .app
+            .update_server_connection(&jump.id, replacement)
+            .unwrap();
+        let (request, current) = runtime.app.resolve_ssh_target(&id).unwrap();
+        assert!(
+            manager
+                .require_conversation_connection(&origin, &current, true)
+                .is_err(),
+            "a changed gateway must not qualify an existing draft"
+        );
+        let fresh = manager
+            .open_conversation_remote(request, origin.project_id.clone(), current.clone())
+            .unwrap();
+        assert_ne!(fresh.session_id, old.session_id);
+        assert!(
+            runtime
+                .open_connection(&id, None, None)
+                .unwrap_err()
+                .to_string()
+                .contains("connection.config-changed")
+        );
+        settle_terminal_session(
+            &manager,
+            &fresh.session_id,
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        manager
+            .require_conversation_connection(&origin, &current, true)
+            .unwrap();
+        runtime.bound_specs = vec![current];
+        assert_eq!(
+            runtime.open_connection(&id, None, None).unwrap().session_id,
+            fresh.session_id
+        );
+        assert!(runtime.ensure_session_owned(previous_id).is_err());
+        assert!(!text.contains("jumpRoute"));
+        manager.close(previous_id).unwrap();
+        manager.close(&old.session_id).unwrap();
+        manager.close(&fresh.session_id).unwrap();
     }
 
     #[test]
@@ -1698,6 +1808,7 @@ mod tests {
                 auth_method: ConnectionAuthMethod::PublicKey,
                 env: ConnectionEnvironment::Prod,
                 jump_ref: None,
+                jump_route: None,
             }],
         };
         crate::storage::write_json(&app.paths.run_file("task-001", "run-001"), &run).unwrap();
@@ -2222,7 +2333,7 @@ mod tests {
         runtime.bound_specs.clear();
         assert!(runtime.send_input("sess-rebind", "ls").is_err());
 
-        let spec = runtime.app.get_server_connection(&id).unwrap().spec();
+        let spec = runtime.app.server_connection_spec(&id).unwrap();
         runtime.bound_specs.push(spec);
         // Ownership passes again; the fake entry has no channel behind it so
         // send fails downstream with session-not-found, NOT session-not-owned.
@@ -2249,6 +2360,7 @@ mod tests {
             auth_method: ConnectionAuthMethod::PublicKey,
             env: ConnectionEnvironment::Prod,
             jump_ref: None,
+            jump_route: None,
         };
         runtime.bound_specs.push(other_spec);
         runtime

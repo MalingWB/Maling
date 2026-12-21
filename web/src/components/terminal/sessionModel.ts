@@ -1,5 +1,5 @@
 import type { TFunction } from 'i18next';
-import type { ComposerTerminalScope, ConnectionRefVm, TerminalSessionVm } from '@/types';
+import type { ComposerTerminalScope, ConnectionRefVm, ServerConnectionVm, TerminalSessionVm } from '@/types';
 
 /** Session ceiling, mirrored from the backend `MAX_TERMINAL_SESSIONS`. The
  *  backend enforces the real limit; this drives the disabled state and hint. */
@@ -51,10 +51,24 @@ export function terminalFailedMessage(t: TFunction, code: string | null | undefi
   return key ? t(key) : t('terminal.error');
 }
 
+// The list and a newly saved row both carry a gateway ID. Resolve it from
+// this same list without copying credential information into a conversation.
+export function connectionRef(row: ServerConnectionVm, gateway?: ServerConnectionVm): ConnectionRefVm {
+  const { id, name, host, port, username, authMethod, env, jumpRef } = row;
+  const jumpRoute = gateway && gateway.id === jumpRef && !gateway.jumpRef
+    ? { host: gateway.host, port: gateway.port, username: gateway.username, authMethod: gateway.authMethod }
+    : undefined;
+  return { id, name, host, port, username, authMethod, env, jumpRef, jumpRoute };
+}
+
 export function sameConnectionSpec(a: ConnectionRefVm, b: ConnectionRefVm) {
+  const x = a.jumpRoute;
+  const y = b.jumpRoute;
   return a.id === b.id && a.name === b.name && a.host === b.host && a.port === b.port
     && a.username === b.username && a.env === b.env && a.authMethod === b.authMethod
-    && (a.jumpRef ?? null) === (b.jumpRef ?? null);
+    && (a.jumpRef ?? null) === (b.jumpRef ?? null)
+    && (!a.jumpRef || (!!x && !!y && x.host === y.host && x.port === y.port
+      && x.username === y.username && x.authMethod === y.authMethod));
 }
 
 /** A manual shell, a different run or an earlier server configuration cannot qualify. */

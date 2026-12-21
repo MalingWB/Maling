@@ -2,7 +2,7 @@ import { Check, Loader2, Plug, Plus } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { listServerConnections, listTerminalSessions, openRemoteTerminal, subscribeTerminalEvents } from '@/api';
-import { matchesConversationTerminal, sameConnectionSpec, terminalFailedMessage } from '@/components/terminal/sessionModel';
+import { connectionRef, matchesConversationTerminal, sameConnectionSpec, terminalFailedMessage } from '@/components/terminal/sessionModel';
 import { DropdownMenuItem, DropdownMenuSub, DropdownMenuSubTrigger } from '@/components/ui/dropdown-menu';
 import { ComposerSearchBody, ComposerSubContentFrame, matchesComposerQuery } from './ComposerMenuSearch';
 import type { ComposerTerminalScope, ConnectionRefVm, ConnectionRunLocatorVm, ServerConnectionVm, TerminalSessionVm } from '@/types';
@@ -94,11 +94,14 @@ function ScopedConnectionChoices({ binding, onCreate, saved, scope }: Connection
     return () => { current = false; };
   }, [attempt, saved]);
 
-  const configurations = new Map((Array.isArray(available) ? available : []).map(row => [row.id, row]));
+  const rows = Array.isArray(available) ? available : [];
+  const servers = new Map(rows.map(row => [row.id, row]));
+  const configurations = new Map(rows.map(row => [row.id, connectionRef(row, row.jumpRef ? servers.get(row.jumpRef) : undefined)]));
   const bound = binding.kind === 'run' ? binding.connections : [];
   const ids = new Set(bound.map(row => row.id));
-  const combined = [...bound, ...(Array.isArray(available) ? available.filter(row => !ids.has(row.id)) : [])];
-  const choices = saved ? [saved.newest, ...combined.filter(row => row.id !== saved.newest.id)] : combined;
+  const combined = [...bound, ...Array.from(configurations.values()).filter(row => !ids.has(row.id))];
+  const newest = saved && configurations.get(saved.newest.id);
+  const choices = newest ? [newest, ...combined.filter(row => row.id !== newest.id)] : combined;
   return <ComposerSearchBody footer={(binding.kind === 'draft' || binding.onAttach) &&
     <DropdownMenuItem disabled={available === null || pending !== null} onSelect={() => onCreate(Array.isArray(available) ? available : [])}>
       <Plus />{t('connections.management.create')}

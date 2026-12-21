@@ -231,16 +231,17 @@ Gold Band 是 EXE 桌面产品，主路径保持任务编排 / 会话心智，�
 
 仅在渠道允许附加连接时显示「+ → 附连接」。仅支持移除的已有会话保留已绑定连接标签和移除操作，不读取候选列表。首发同时引用角色或技能时，连接审计区段仍可查看，按 ↑ 调回的正文不包含该区段。
 
-从输入框「+ → 附连接」读取候选和终端摘要。点击离线项仅连接该目标，连接中或等待认证时不可选。认证通过且 shell 可写后显示绿点，再次点击才附加。已绑定的连接断开后保留勾选，点击可重连，移除标签可解除绑定。SSH 重连不发送对话消息。
+从输入框「+ → 附连接」读取候选和终端摘要。点击离线项仅连接该目标，连接中或等待认证时不可选。服务器依次确认 PTY 和 shell 请求、终端可写后显示绿点，再次点击才附加。提交动态口令后继续等待，提前收到欢迎信息也不亮灯。跳板与目标连续请求口令时，上一轮提交的迟到回执不能清除下一轮提示。无输出的 shell 在确认成功后即可使用。已绑定的连接断开后保留勾选，点击可重连，移除标签可解除绑定。SSH 重连不发送对话消息。
 
 「新建连接」只保存到连接列表；成功后回到候选，新项不自动选中。保存回执显示在输入框引用区，关闭菜单后仍可见；仅手动选中的连接显示为可移除的具名标签，移除标签不删除连接配置。管理页和对话内表单共享同一个保存动作，短窗口仅滚动字段区，保存与取消始终留在弹窗内。
 - **核心**：只给 agent 一个**非密钥连接 spec**（标识 + 目标），由**应用暴露的工具（MCP）**驱动 agent 连接操控；密钥永不出应用，agent 不重造 SSH。
 - **工具承载**：作为附加 MCP server 注入该 run（复用 `WorkerInvocation.mcp_servers` 槽）：`list_connections`/`open_connection`/`send_input`/`read_output`/`close_connection`。
 - **会话级默认上下文**：连接绑定持久化到 run，普通轮次经 `WorkerInvocation.extra_hidden_sections` 注入。输入框显示可移除的连接标签。解除绑定撤销 Agent 的访问权限，终端仍可由用户管理。
 - **归属与复核**：首发前终端属于工作空间草稿，启动 run 前按项目、完整非密钥配置和已连接状态原子移交一次。已有对话绑定前再次校验项目、任务、run、目标和连接状态。连接已断开或配置变化时拒绝绑定。
+- 跳板连接除核对 `jumpRef` 外，还要核对 `jumpRoute` 中的主机、端口、用户名和认证方式。菜单通过同一批连接数据解析跳板，不逐项读取详情。跳板配置变更或快照缺失后，原终端不能用于新绑定，用户可保留该终端。按新配置重新绑定后，Agent 不能通过旧会话 ID 操作仍在运行的终端。
 - **复用**：同一作用域和目标的并发连接共享一次握手和认证。MCP 仍须校验绑定并登记权限，可复用当前 run 的对话终端。手动终端、其他项目草稿及其他 run 的终端不参与复用。沿用终端总数上限，菜单只在打开时订阅状态变化，不轮询。
 - **OTP/动态口令**：agent 驱动需口令时，应用向主窗口弹 `AuthPrompt`，agent 的 open 挂起+超时；超时未响应 → 结构化 `terminal.auth-required`。
-- **已落地地基（2026-09-03 连接→对话 阶段 1–2）**：`ConnectionSpec`（非密钥子集 `{id,name,host,port,username,authMethod,env,jumpRef}`，绝不含 `key_path`/秘密）+ `describe()` 渲染；回归 `connection_spec_is_non_secret_and_describes_conn_target`。`ConversationPromptInput.context_connections` 与 `RunState.connection_specs`（`#[serde(default, skip_serializing_if=Vec::is_empty)]`）字段已就位，run 级持久绑定地基已加。
+- **已落地地基（2026-09-03 连接→对话 阶段 1–2）**：`ConnectionSpec`（非密钥子集 `{id,name,host,port,username,authMethod,env,jumpRef,jumpRoute?}`，绝不含 `key_path`/秘密）+ `describe()` 渲染；回归 `connection_spec_is_non_secret_and_describes_conn_target`。`ConversationPromptInput.context_connections` 与 `RunState.connection_specs`（`#[serde(default, skip_serializing_if=Vec::is_empty)]`）字段已就位，run 级持久绑定地基已加。
 - **已推进（2026-09-09 连接→对话 阶段 3）**：注入点已接通——`build_worker_invocation` 读 `RunState.connection_specs` 经 `provider::connection_hidden_sections` 写入 `WorkerInvocation.extra_hidden_sections`（空 spec → 空节，无行为回归）；`prepare_acp_prompt_for_attempt` 在 `.clear()` 后从 `run.connection_specs` 重注入，跟随连保持连接上下文。回归：`node_executor::tests`（`worker_invocation_injects_bound_connection_sections` / `worker_invocation_emits_no_connection_sections_when_none_bound`）、`orchestrator` 跟随连重注入断言。注：`context_connections → run.connection_specs` 的绑定写入随 composer / MCP 工具（阶段 6/7）落地，当前注入从 run 读取、暂无写方，属占位分支。
 
 #### 阶段4：连接 MCP 工具 server（设计定稿，2026-09-09）
@@ -248,7 +249,7 @@ Gold Band 是 EXE 桌面产品，主路径保持任务编排 / 会话心智，�
 - 应用内的 streamable-HTTP MCP server 复用 `WorkerInvocation.mcp_servers` 槽位向 ACP 注入 `gold-band-connections`。工具回调在桌面进程内访问 `ServerConnectionStore`、`TerminalSessionManager`、`SshSessionManager` 和 OTP 事件总线。
 - **协议**：MCP JSON-RPC 2.0（`initialize` → `notifications/initialized` → `tools/list` → `tools/call`），复用 `mcp/mod.rs` 既有请求/响应结构（`build_initialize_request`/`build_tools_list_request`/`parse_tools_list_response` 等）与 `McpTransportConfig::Http` 传输面。客户端为 ACP 适配器（claude-code），须对齐其 streamable-HTTP 握手（`MCP-Protocol-Version` 头、`mcp-session-id`）。
 - **工具 schema（5）**：
-  - `list_connections` → 返回非密钥 `ConnectionSpec[]`（复用 `describe()`）。
+  - `list_connections` 返回绑定的非密钥连接列表。`list_connections` 和 `open_connection` 只向 Agent 提供跳板 ID，省略本地校验用的 `jumpRoute`。
   - `open_connection`：入参 `{ connectionId, cols?, rows? }` → `ServerConnectionStore::resolve_ssh_request(id)` → `SshSessionManager::open_remote(request)` → 返回 `sessionId` + `view`。
   - `send_input`：入参 `{ sessionId, input }` → `write(sessionId, base64)`。
   - `read_output`：入参 `{ sessionId, fromOffset? }` → 返回自 `fromOffset` 起的有界输出块（复用 `TerminalHistoryStore` 视角，不无界）；未实现缓冲时返回最近 `Output` 分块。
@@ -309,7 +310,8 @@ Gold Band 是 EXE 桌面产品，主路径保持任务编排 / 会话心智，�
 
 #### 阶段 D：经跳板网关会话（2026-09-09 晚，已落地——标准 SSH 网关路径）
 
-- **实现**：`SshOpenRequest.jump` 从 `Option<String>`（跳板连接 id）改为 `Option<Box<SshOpenRequest>>`（**完全解析的嵌套网关请求**，含凭据材料）——连接身份解析留在命令层，SSH 层不再需要连接实体。`App::resolve_ssh_request` 递归解析存储的 `jumpRef`（visited 集合防并发编辑下的环；**多级链（跳板的跳板）显式拒绝** `connection.invalid-input`，避免静默跳过外层跳板）。`connect_and_serve` 标准嵌套：连网关认证 → `channel_open_direct_tcpip(目标, 22)` → `Channel::into_stream()` → `russh::client::connect_stream` 嵌套第二 SSH 会话 → 目标认证 → pty/shell。`SshSessionEntry.gateway_handle` 持有网关连接至会话生命周期（drop 即断转发通道）。移除阶段 C 的 `terminal.jump-not-supported` 拒绝路径（连带前端死映射/死文案删除，破坏式更新），新增 `terminal.jump-forward-failed`（网关认证成功但 direct-tcpip 转发/嵌套握手失败）与 `terminal.auth-required` 的前端文案（zh/en）。
+- `App::resolve_ssh_target` 从同一份配置中解析目标和跳板，生成非密钥快照与拨号请求。凭据仅用于拨号。禁止循环和多级跳板。跳板认证成功后，通过 `direct-tcpip` 转发至目标主机及其配置端口，使用 `russh::client::connect_stream` 建立内层 SSH。转发或内层握手失败时返回 `terminal.jump-forward-failed`。
+- 目标认证后，开启会话通道、申请 PTY 和申请 shell 共用 15 秒时限。每次请求均等待独立的成功应答。拒绝或提前关闭返回 `terminal.channel-open-failed`，超时返回 `terminal.connect-timeout`，均释放会话名额。握手输出与后续终端输出共用连续的字节位置。用户关闭终端时取消等待，shell 结束时释放目标和网关连接。
 - **跳板认证**：网关与目标分别走各自的 auth 材料（口令/密钥/键盘交互 OTP 均可用）；任一跳需要动态口令都会经同一 `AuthPrompt` 事件弹给用户。
 - **测试（进程内端到端，无需真实网关账号）**：`spawn_jump_gateway` 起一个进程内 SSH 网关（接受口令认证 + 把每个 direct-tcpip 请求桥接到指定 TCP 目标，双向 pump），目标机复用既有 EchoServer：`opens_remote_session_through_a_jump_gateway`（嵌套登录 → 目标 shell 输出穿透网关到达 sink → 输入回显 → 关闭清理）、`jump_forward_to_an_unreachable_target_fails_structured`（网关活着但目标不可达 → 结构化 `terminal.jump-forward-failed`）、`resolve_ssh_request_rejects_a_multi_level_jump_chain`（多级链拒绝）。
 - **真机待验（阶段 F）**：WindTerm 二次开发网关是否为标准 SSH 协议（spike 结论待补）；内部真实网关账号下 direct-tcpip 是否放行。若网关非标，按既定风险对冲改接公司 CLI 适配器（传输适配器抽象位置在 `connect_and_serve` 的嵌套分支）。

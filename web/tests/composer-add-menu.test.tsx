@@ -417,6 +417,26 @@ it('references the selected workspace file without invoking the attachment picke
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
   expect(document.activeElement).toBe(textareaRef.current);
 });
+it('requires a new shell after the gateway port changes under the same ID', async () => {
+  const onSelect = vi.fn();
+  const gateway = { ...server, id: 'gw', name: 'Gateway', host: 'bastion', port: 2222 };
+  const target = { ...server, jumpRef: gateway.id };
+  const old = { ...target, jumpRoute: { host: gateway.host, port: 22, username: gateway.username, authMethod: gateway.authMethod } };
+  vi.mocked(listServerConnections).mockResolvedValue([target, gateway]);
+  vi.mocked(listTerminalSessions).mockResolvedValue([{ ...live, conversation: { projectId: 'project', connection: old } }]);
+  vi.mocked(openRemoteTerminal).mockResolvedValue({ ...live, status: 'Connecting' });
+  await render({ kind: 'draft', projectId: 'project', selected: null, onSelect });
+  await open('connections.reference.attach');
+  expect(find('Remote').textContent).not.toContain('connections.reference.connected');
+  await act(async () => find('Remote').click());
+  expect(onSelect).not.toHaveBeenCalled();
+  expect(openRemoteTerminal).toHaveBeenCalledOnce();
+  const fresh = { ...old, jumpRoute: { ...old.jumpRoute, port: gateway.port } };
+  vi.mocked(listTerminalSessions).mockResolvedValue([{ ...live, conversation: { projectId: 'project', connection: fresh } }]);
+  await act(async () => vi.mocked(subscribeTerminalEvents).mock.lastCall![0]({ event: 'connected', sessionId: 'ssh' }));
+  expect(find('Remote').textContent).toContain('connections.reference.connected');
+});
+
 it('does not attach an offline connection until its own authenticated shell is ready', async () => {
   const onSelect = vi.fn();
   const sessions = vi.mocked(listTerminalSessions);

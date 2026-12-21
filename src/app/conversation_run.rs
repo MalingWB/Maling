@@ -498,8 +498,8 @@ impl App {
         if !command.connection_ids.is_empty() {
             let mut specs = Vec::new();
             for connection_id in &command.connection_ids {
-                match self.get_server_connection(connection_id) {
-                    Ok(connection) => specs.push(connection.spec()),
+                match self.server_connection_spec(connection_id) {
+                    Ok(spec) => specs.push(spec),
                     Err(error) => tracing::warn!(
                         task_id = %task_id,
                         connection_id = %connection_id,

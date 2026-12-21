@@ -3342,6 +3342,7 @@ export interface ConnectionRefVm {
   authMethod: ConnectionAuthMethod;
   env: ConnectionEnvironment;
   jumpRef?: string | null;
+  jumpRoute?: Pick<ServerConnectionVm, 'host' | 'port' | 'username' | 'authMethod'> | null;
 }
 
 export interface ConversationPromptInput {

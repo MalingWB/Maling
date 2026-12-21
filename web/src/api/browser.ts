@@ -1,4 +1,4 @@
-import { matchesConversationTerminal } from '@/components/terminal/sessionModel';
+import { connectionRef, matchesConversationTerminal } from '@/components/terminal/sessionModel';
 import type { AcpRawFramePageVm, AcpRawFrameQueryInput, AcpSessionQueryInput, AcpSessionVm, AgentInsightOperationVm, AgentRegistryVm, AppBootstrapVm, AppearancePreference, AutoTemplate, ConnectionRefVm, ContentVm, ConversationAttemptLifecycleVm, ConversationAutoConfigVm, ConversationComposerDraftBoxVm, ConversationCreateInput, ConversationQueuedPromptDraftVm, ConversationRunModeVm, ConversationRunVm, ConversationSearchResultVm, ConversationSidebarVm, ConversationTaskRowVm, ConversationTerminalResultVm, ConversationTurnIndexEntryVm, ConversationValidationResultVm, ConversationWorkspaceVm, CreateTaskInput, DesktopLanguage, FileRevisionVm, GitStateChangedEventVm, ImChannelKind, ImChannelSnapshotVm, ImNotificationPreferencesVm, ImSettingsVm, LocalClaudeStatusVm, LogPageVm, LogQueryInput, ManagedAgentInput, McpServerVm, PersonalAnalyticsSnapshotVm, PersonalizationPreference, PreferencesVm, ProfileInput, ProfileVm, PromptQueueSettingsVm, RecentConnectionVm, RoundDetailVm, RoundSelection, RunDetailVm, RunScheduledTaskResultVm, RunSummaryVm, ScheduledOccurrenceVm, ScheduledTaskDiagnosticsVm, ScheduledTaskEditVm, ScheduledTaskVm, ServerConnectionInput, ServerConnectionVm, TaskDetailVm, TaskListVm, TerminalEventVm, TerminalSessionVm, UpdateBadgeStateVm, UpdateScheduledTaskInput, UpdateStatusVm, UpdaterSettingsVm, WorkflowDsl, WorkflowModelBindings, WorkflowTemplateStore, WorkflowVm, WorkspaceFileChangedEventVm } from '../types';
 import { mockAgentRegistry, mockBootstrap, mockContent, mockErrorBlockedConversationRun, mockErrorBlockedConversationSession, mockLogPage, mockRoundDetail, mockRunDetail, mockTaskDetail, mockTaskList, mockWorkflow, mockWorkflowTemplates } from '../mockData';
 import type { AcpSessionUpdatedEventVm, ImageActionInput, RuntimeApi, ScheduledOccurrenceUpdatedEventVm, ScheduledTaskUpdatedEventVm } from './client';
@@ -1444,8 +1444,7 @@ function getBrowserConnections() {
 function browserConnectionRef(connectionId: string): ConnectionRefVm {
   const row = getBrowserConnections().find(connection => connection.id === connectionId);
   if (!row) throw new Error(`connection.not-found: ${connectionId}`);
-  const { id, name, host, port, username, authMethod, env, jumpRef } = row;
-  return { id, name, host, port, username, authMethod, env, jumpRef };
+  return connectionRef(row, row.jumpRef ? getBrowserConnections().find(item => item.id === row.jumpRef) : undefined);
 }
 function setBrowserConnections(next: ServerConnectionVm[]) {
   browserServerConnections = next;

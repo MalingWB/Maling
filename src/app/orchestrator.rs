@@ -19672,6 +19672,7 @@ mod tests {
             auth_method: crate::app::ConnectionAuthMethod::PublicKey,
             env: crate::app::ConnectionEnvironment::Prod,
             jump_ref: None,
+            jump_route: None,
         }];
         write_json(&app.paths.run_file(&task_id, &run.id), &run).unwrap();
 
@@ -25434,6 +25435,7 @@ mod tests {
             auth_method: crate::app::ConnectionAuthMethod::PublicKey,
             env: crate::app::ConnectionEnvironment::Prod,
             jump_ref: None,
+            jump_route: None,
         }];
         write_json(&app.paths.run_file("task-006", "run-001"), &run).unwrap();
         let dynamic = test_dynamic();
@@ -25494,6 +25496,7 @@ mod tests {
             auth_method: crate::app::ConnectionAuthMethod::PublicKey,
             env: crate::app::ConnectionEnvironment::Prod,
             jump_ref: None,
+            jump_route: None,
         }];
         write_json(&app.paths.run_file("task-006", "run-001"), &run).unwrap();
         let dynamic = test_dynamic();

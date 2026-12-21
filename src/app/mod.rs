@@ -203,7 +203,7 @@ pub use self::profiles::{
     ProfileList, ProfileScope, multica_exchange_to_profile_input, profile_to_multica_exchange,
 };
 pub use self::server_connections::{
-    ConnectionAuthMethod, ConnectionEnvironment, ConnectionSpec, RecentConnectionSummary,
+    ConnectionAuthMethod, ConnectionEnvironment, ConnectionSpec, JumpRoute, RecentConnectionSummary,
     ServerConnection, ServerConnectionCommandError, ServerConnectionInput, ServerConnectionStore,
     ServerConnectionSummary,
 };
