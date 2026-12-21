@@ -209,6 +209,25 @@ function LifecycleRail() {
 }
 
 describe('right workspace DOM lifecycle', () => {
+  it('keeps a newer terminal selection across collapse and rejects callbacks from a replaced panel', async () => {
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    let w!: ReturnType<typeof useRightWorkspace>;
+    function Probe() { w = useRightWorkspace(); return null; }
+    const terminal = { kind: 'terminal', key: 'terminal', scopeKey: 'draft:default', title: 'Terminal', attention: false,
+      selection: { scopeKey: 'local', sessionId: 'returned' } } as const;
+    try {
+      await act(async () => root.render(<RightWorkspaceProvider><Probe /></RightWorkspaceProvider>));
+      await act(async () => w.openResource(terminal));
+      const previous = w.tabs[0];
+      await act(async () => w.rememberTerminalSelection(previous, 'local', 'newer'));
+      await act(async () => w.rememberTerminalSelection(previous, 'local', 'late'));
+      await act(async () => w.closeWorkspace());
+      await act(async () => w.openWorkspace());
+      expect(w.tabs[0]).toMatchObject({ selection: { scopeKey: 'local', sessionId: 'newer' } });
+    } finally { await act(async () => root.unmount()); host.remove(); }
+  });
+
   it('shares the folder across conversation files and Git without merging their identities', async () => {
     const host = document.body.appendChild(document.createElement('div'));
     const root = createRoot(host);

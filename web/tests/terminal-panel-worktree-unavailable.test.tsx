@@ -170,6 +170,20 @@ it('distinguishes local and remote sessions and has no single-session window con
   } finally { await act(async () => root.unmount()); }
 });
 
+it('does not replay an old handoff after the user selects another session and reopens the panel', async () => {
+  const scopeKey = 'handoff-test';
+  h.setSessionList(['one', 'two'].map(sessionId => ({ sessionId, scopeKey, kind: 'local', status: 'Connected', cwd: `/repo/${sessionId}` })));
+  const selection = { scopeKey, sessionId: 'two' };
+  const props = { scopeKey, initialSessionId: selection.sessionId, onSelection: (id: string | null) => { if (id) selection.sessionId = id; } };
+  await render(props);
+  try {
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-pressed]')!.click());
+    await act(async () => root.render(null));
+    await render({ ...props, initialSessionId: selection.sessionId });
+    expect(host.querySelector('button[aria-pressed]')?.getAttribute('aria-pressed')).toBe('true');
+  } finally { await act(async () => root.unmount()); }
+});
+
 it('restores a panel selection without reopening the PTY or hiding its siblings', async () => {
   h.setSessionList(['one', 'two'].map(sessionId => ({ sessionId, kind: 'local', status: 'Connected', cwd: `/repo/${sessionId}` })));
   await render({ initialSessionId: 'two' });

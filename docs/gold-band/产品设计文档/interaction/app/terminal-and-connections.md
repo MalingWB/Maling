@@ -227,7 +227,7 @@ Gold Band 是 EXE 桌面产品，主路径保持任务编排 / 会话心智，�
 - 新增后端命令：`open_detached_window(kind, session_id?)` / `close_detached_window(label)` / `list_detached_windows()`（`src-tauri/src/detached_window/terminal.rs`）。窗口标签形态 `detached-<kind>[-<sessionId>]`，`WebviewWindowBuilder` 运行时创建，加载 `index.html?window=<kind>[&session=<id>]`。`DetachedWindowRegistry` 跟踪已开窗口；`spawn_cleanup` 关闭所有 detached 窗口；`emit_to("main", gold-band://detached-window-closed)` 通知主窗口重新吸附。
 - capability：新增 `src-tauri/capabilities/detached.json`，`"windows": ["detached-*"]`（glob 匹配），含 `core:default` + 窗口创建/关闭权限。主窗口的 `default.json` 仍限 `["main"]`，互不影响。
 - 前端隔离入口：`web/src/main.tsx` 依据 `window.location.search`（`parse_detached_route`）分流：detached 则渲染 `<DetachedApp>`（Terminal 或 Connections 的独立 UI，不含完整 Shell/`WindowCloseCoordinator`）。会话/事件均复用全局后端状态与 `app.emit` 广播，无需额外同步。
-- 当前交互：右侧「终端&远程连接」通过工作区面板窗口协议整体弹出，不再使用上述单会话入口。保留可见会话、新建及切换操作，传递工作位置和选中会话 ID，不迁移 PTY。创建中、连接编辑中或等待认证时暂停弹出。独立窗口只显示一行功能标题；收回或关闭窗口均不终止会话。本地用命令行图标，远程用插头图标，溢出菜单保持一致。连接管理页仍使用原独立窗口。
+- 当前交互：右侧「终端&远程连接」通过工作区面板窗口协议整体弹出，不再使用上述单会话入口。保留可见会话、新建及切换操作，传递工作位置和选中会话 ID，不迁移 PTY。会话列表尚未加载、创建中、连接编辑中或等待认证时暂停弹出。收回后继续记住用户最新选择，标题悬停或聚焦可查看工作路径。独立窗口只显示一行功能标题；收回或关闭窗口均不终止会话。本地用命令行图标，远程用插头图标，溢出菜单保持一致。连接管理页仍使用原独立窗口。
 
 ## 跨窗口会话历史持久化（2026-09-03）
 

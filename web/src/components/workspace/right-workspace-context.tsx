@@ -283,6 +283,7 @@ interface RightWorkspaceContextValue extends RightWorkspaceState {
   projectId: string | null;
   conversationDirectoryEntry: ConversationDirectoryWorkspaceEntry | null;
   setConversationDirectoryEntry: (entry: ConversationDirectoryWorkspaceEntry | null) => void;
+  rememberTerminalSelection: (resource: RightWorkspaceResource, scopeKey: string | null, sessionId: string | null) => void;
   registerResourceRenderer: (kind: RightWorkspaceResourceKind, renderer: RightWorkspaceResourceRenderer) => () => void;
   registerResourceCloseResolver: (kind: RightWorkspaceResourceKind, resolver: RightWorkspaceResourceCloseResolver) => () => void;
 }
@@ -818,6 +819,12 @@ export function RightWorkspaceProvider({
     if (!currentScope) return null;
     return peekProjectedState(currentScope).tabs.find((tab) => tab.key === key) ?? null;
   }, [peekProjectedState]);
+  const rememberTerminalSelection = useCallback((resource: RightWorkspaceResource, scopeKey: string | null, sessionId: string | null) => {
+    if (resource.kind !== 'terminal' || getResource(resource.key) !== resource) return;
+    if (resource.selection?.scopeKey === scopeKey && resource.selection.sessionId === sessionId) return;
+    if (!resource.selection && !sessionId) return;
+    if (commit({ type: 'synchronize', resource: { ...resource, selection: { scopeKey, sessionId } } })) render();
+  }, [commit, getResource]);
   const currentFileRoot = useCallback((): WorkspaceRootRef | null => {
     const currentScope = scopeRef.current;
     if (!currentScope) return null;
@@ -933,6 +940,7 @@ export function RightWorkspaceProvider({
     projectId: scope?.projectId ?? null,
     conversationDirectoryEntry: conversationDirectoryEntry?.scopeKey === scope?.key ? conversationDirectoryEntry : null,
     setConversationDirectoryEntry,
+    rememberTerminalSelection,
     openResource,
     openWorkspace,
     activateTab,
@@ -943,7 +951,7 @@ export function RightWorkspaceProvider({
     refreshResourceRenderers,
     registerResourceRenderer,
     registerResourceCloseResolver,
-  }), [activateTab, closeTab, closeWorkspace, conversationDirectoryEntry, openResource, openWorkspace, refreshResourceRenderers, registerResourceCloseResolver, registerResourceRenderer, renderResource, rendererRevision, scope?.key, scope?.projectId, sessionState, setConversationDirectoryEntry, setWidth, shellState]);
+  }), [activateTab, closeTab, closeWorkspace, conversationDirectoryEntry, openResource, openWorkspace, refreshResourceRenderers, registerResourceCloseResolver, registerResourceRenderer, renderResource, rendererRevision, scope?.key, scope?.projectId, sessionState, rememberTerminalSelection, setConversationDirectoryEntry, setWidth, shellState]);
   const commands = useMemo<RightWorkspaceCommands>(() => ({
     scopeKey: scope?.key ?? null,
     projectId: scope?.projectId ?? null,

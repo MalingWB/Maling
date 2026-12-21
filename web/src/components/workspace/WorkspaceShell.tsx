@@ -183,10 +183,14 @@ function DockTerminal({ resource, scopeKey, activeWorkspacePath, workspaces }: {
 }) {
   const { t } = useTranslation();
   const panel = useWorkspaceWindow(resource);
+  const { rememberTerminalSelection } = useRightWorkspace();
+  const onSelection = useCallback((id: string | null) => {
+    rememberTerminalSelection(resource, scopeKey, id);
+  }, [rememberTerminalSelection, resource, scopeKey]);
   const { remoteConnectionsEnabled } = useFeatureAvailability();
   return <>
     {panel.error ? <p role="alert">{t('workspace.windows.failed')}</p> : null}
-    <LazyTerminalPanel workspaces={workspaces} scopeKey={scopeKey} activeWorkspacePath={activeWorkspacePath}
+    <LazyTerminalPanel workspaces={workspaces} scopeKey={scopeKey} activeWorkspacePath={activeWorkspacePath} onSelection={onSelection}
       initialSessionId={resource.selection?.scopeKey === scopeKey ? resource.selection.sessionId : null}
       windowAction={(id, blocked) => isTauriRuntime() && <WindowAction action="open" busy={panel.busy} disabled={blocked}
         onAction={() => void panel.openTerminal({scopeKey, activeWorkspacePath, remoteConnectionsEnabled,
