@@ -1,4 +1,8 @@
-import { AlarmClock, Bot, Braces, FileCode2, FileDiff, FileText, FolderOpen, GitBranch, Globe, Hammer, PanelRightClose, PencilLine, Settings2, SquareTerminal, TriangleAlert, Workflow } from 'lucide-react';
+import {
+  AlarmClock, Bot, Braces, EyeOff, FileClock, FileCode2, FileDiff, FileText, FolderOpen, FolderTree,
+  GitBranch, Globe, Hammer, Image, ListCollapse, Network, PanelRightClose, Paperclip, PencilLine,
+  Settings2, SquareTerminal, TriangleAlert, Workflow, type LucideIcon,
+} from 'lucide-react';
 
 import { memo, type ReactNode, useLayoutEffect, useMemo, useRef } from 'react';
 import { PanelRightOpen, X } from 'lucide-react';
@@ -12,7 +16,7 @@ import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import { RightWorkspaceFileMenu } from './RightWorkspaceFileMenu';
 import { ContextMenuItem, ContextMenuSeparator } from '@/components/ui/context-menu';
-import { isFileSurface } from './right-workspace-context';
+import { isFileSurface, workspaceToolGroup } from './right-workspace-context';
 import { useFileContentEntry } from './files/file-content-store';
 import { useConversationBranchLiveSnapshot } from '@/lib/conversation-event-router';
 import { AgentConversationPanel } from './AgentConversationPanel';
@@ -43,7 +47,7 @@ export const RightWorkspaceDock = memo(function RightWorkspaceDock({
       data-right-workspace-dock="true"
       data-theme-role="panel"
     >
-      {active && isFileSurface(active) && <DocumentStrip active={active} />}
+      {active && (isFileSurface(active) || workspaceToolGroup(active)) && <ResourceStrip active={active} />}
       {detachEntry && (active.kind !== 'terminal' || panelWindow.detached) ? (
         <WindowHeader title={active.title} icon={workspaceTabIcon(active)}>
           <WindowAction action={panelWindow.detached ? 'focus' : 'open'} busy={panelWindow.busy}
@@ -95,7 +99,6 @@ type WorkspaceEntryOption = {
   id: 'file-browser' | 'source-control' | 'conversation-directory' | 'browser' | 'terminal';
   label: string;
   description: string;
-  icon: typeof FolderOpen;
   open: () => void;
 };
 
@@ -112,7 +115,6 @@ function useWorkspaceEntryOptions(): WorkspaceEntryOption[] {
       key: fileBrowserWorkspaceResourceKey(projectId),
       label: t('workspace.files'),
       description: t('workspace.browseWorkspaceFiles'),
-      icon: FolderOpen,
       open: () => {
         void openResource({
           kind: 'file-browser',
@@ -132,7 +134,6 @@ function useWorkspaceEntryOptions(): WorkspaceEntryOption[] {
       key: sourceControlWorkspaceResourceKey(projectId),
       label: t('sourceControl.title'),
       description: t('sourceControl.description'),
-      icon: GitBranch,
       open: () => {
         void openResource({
           kind: 'source-control',
@@ -151,7 +152,6 @@ function useWorkspaceEntryOptions(): WorkspaceEntryOption[] {
       key: browserWorkspaceResourceKey(),
       label: t('workspace.browser.title'),
       description: t('workspace.browser.description'),
-      icon: Globe,
       open: () => {
         void openResource({
           kind: 'browser',
@@ -167,7 +167,6 @@ function useWorkspaceEntryOptions(): WorkspaceEntryOption[] {
       key: 'terminal',
       label: t('terminal.panelTitle'),
       description: t('terminal.panelDescription'),
-      icon: SquareTerminal,
       open: () => {
         void openResource({
           kind: 'terminal',
@@ -185,7 +184,6 @@ function useWorkspaceEntryOptions(): WorkspaceEntryOption[] {
         key: conversationDirectoryWorkspaceResourceKey(conversationDirectoryEntry.locator),
         label: t('workspace.runDirectory'),
         description: t('workspace.browseRunDirectory'),
-        icon: FileText,
         open: () => {
           void openResource({
             ...conversationDirectoryEntry,
@@ -201,9 +199,8 @@ function useWorkspaceEntryOptions(): WorkspaceEntryOption[] {
 /**
  * Persistent vertical icon rail: every workspace feature stays visible as an
  * icon at all times, so switching features never requires re-opening a menu.
- * Fixed entries (files, source control, browser, terminal, run directory) are
- * always shown; transient resources without a fixed entry (agent transcripts,
- * workflow views, files, diffs...) appear as dynamic icons while open.
+ * The run directory is conditional. Dynamic tools share one icon per group;
+ * live Agent branches retain their individual attention subscriptions.
  * Clicking an icon opens or focuses its resource; clicking the icon of the
  * visible resource collapses the drawer without releasing any resources.
  * The rail has a fixed width and never resizes — dragging only affects the
@@ -217,7 +214,7 @@ export const RightWorkspaceIconRail = memo(function RightWorkspaceIconRail({
   onToggleExpanded?: () => void;
 }) {
   const { t } = useTranslation();
-  const { tabs, activeTabKey, previewKeys, activateTab, closeWorkspace } = useRightWorkspace();
+  const { tabs, activeTabKey, previewKeys, toolKeys, activateTab, closeWorkspace } = useRightWorkspace();
   const options = useWorkspaceEntryOptions();
   const ToggleIcon = expanded ? PanelRightClose : PanelRightOpen;
   const iconClass = 'workspace-rail-icon relative grid size-9 shrink-0 place-items-center rounded-xl text-muted-foreground hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring';
@@ -225,7 +222,16 @@ export const RightWorkspaceIconRail = memo(function RightWorkspaceIconRail({
   const previews = files.filter(tab => tab.kind !== 'file-browser');
   const selectedFile = files.find(tab => tab.key === activeTabKey)
     ?? files.find(tab => tab.key === previewKeys?.[0]) ?? files[0];
-  const dynamicTabs = tabs.filter(tab => !isFileSurface(tab) && !options.some(option => option.key === tab.key));
+  const groups = new Map<string, RightWorkspaceResource[]>();
+  const ranks = new Map(toolKeys?.map((key, index) => [key, index]));
+  for (const tab of tabs) {
+    if (isFileSurface(tab) || options.some(option => option.key === tab.key)) continue;
+    const id = workspaceToolGroup(tab) ?? `resource:${tab.key}`;
+    const members = groups.get(id);
+    if (members) members.push(tab);
+    else groups.set(id, [tab]);
+  }
+  const rank = (tab: RightWorkspaceResource) => tab.key === activeTabKey ? -1 : ranks.get(tab.key) ?? Infinity;
   const selectTab = (key: string) => {
     if (expanded && activeTabKey === key) void closeWorkspace();
     else void activateTab(key);
@@ -242,7 +248,7 @@ export const RightWorkspaceIconRail = memo(function RightWorkspaceIconRail({
     >
       <div className="flex min-h-0 w-full flex-1 flex-col items-center gap-1 overflow-y-auto py-1.5 [scrollbar-width:none]">
       {options.map((option) => {
-        const Icon = option.icon;
+        const Icon = resourceIcons[option.id];
         const folder = option.id === 'file-browser';
         const target = folder ? selectedFile : tabs.find(tab => tab.key === option.key);
         const count = folder ? previews.length : 0;
@@ -264,12 +270,14 @@ export const RightWorkspaceIconRail = memo(function RightWorkspaceIconRail({
           </Tooltip>
         );
       })}
-      {dynamicTabs.map((tab) => {
+      {Array.from(groups, ([id, members]) => {
+        const tab = members.reduce((best, item) => rank(item) < rank(best) ? item : best);
         const active = activeTabKey === tab.key;
         const label = tab.title;
+        const Icon = resourceIcons[tab.kind === 'workflow-edit' || tab.kind === 'auto-config' ? 'workflow-view' : tab.kind];
         return (
-          <Tooltip key={tab.key}>
-            <RightWorkspaceFileMenu tab={tab}>
+          <Tooltip key={id}>
+            <RightWorkspaceFileMenu key={JSON.stringify([tab.scopeKey, tab.key])} tab={tab} switchItems={members.length > 1 ? <PreviewChoices tabs={members} selected={tab.key} /> : null}>
               <TooltipTrigger asChild>
                 <button
                   type="button"
@@ -280,7 +288,10 @@ export const RightWorkspaceIconRail = memo(function RightWorkspaceIconRail({
                   aria-pressed={active && expanded}
                   data-right-workspace-rail-dynamic={tab.key}
                 >
-                  <ResourceIcon tab={tab} />
+                  {tab.kind === 'agent-transcript' ? <AgentIcon tab={tab} /> : (
+                    <RailAttentionDot shown={members.some(item => item.attention)}><Icon className="size-4" aria-hidden="true" /></RailAttentionDot>
+                  )}
+                  {members.length > 1 && <span aria-hidden="true" className="absolute bottom-0 right-0 rounded-full bg-card px-1 text-[10px] leading-3 text-card-foreground">{members.length > 99 ? '99+' : members.length}</span>}
                 </button>
               </TooltipTrigger>
             </RightWorkspaceFileMenu>
@@ -315,29 +326,30 @@ export const RightWorkspaceIconRail = memo(function RightWorkspaceIconRail({
   );
 });
 
-function DocumentStrip({ active }: { active: RightWorkspaceResource }) {
+function ResourceStrip({ active }: { active: RightWorkspaceResource }) {
   const { tabs, activateTab, closeTab } = useRightWorkspace();
   const tree = useWorkspaceEntryOptions().find(option => option.id === 'file-browser');
-  const documents = tabs.filter(tab => isFileSurface(tab) && tab.kind !== 'file-browser');
+  const group = workspaceToolGroup(active);
+  const documents = tabs.filter(tab => group ? workspaceToolGroup(tab) === group : isFileSurface(tab) && tab.kind !== 'file-browser');
   const selected = useRef<HTMLButtonElement>(null);
   const { t } = useTranslation();
   useLayoutEffect(() => { selected.current?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' }); }, [active.key]);
-  if (!tree || !documents.length) return null;
+  if (group ? documents.length < 2 : !tree || !documents.length) return null;
   const browsing = active.kind === 'file-browser';
-  return <nav className="flex min-w-0 shrink-0 items-center gap-1 border-b px-2 py-1" aria-label={tree.label}>
-    <Button size="sm" variant={browsing ? 'secondary' : 'ghost'} className="h-7 shrink-0 text-xs" data-document-tree aria-pressed={browsing}
+  return <nav className="flex min-w-0 shrink-0 items-center gap-1 border-b px-2 py-1" aria-label={group ? active.title : tree?.label}>
+    {!group && tree && <Button size="sm" variant={browsing ? 'secondary' : 'ghost'} className="h-7 shrink-0 text-xs" data-document-tree aria-pressed={browsing}
       onClick={() => tabs.some(item => item.key === tree.key) ? void activateTab(tree.key) : tree.open()}>
       <FolderOpen className="size-3.5" />{tree.label}
-    </Button>
+    </Button>}
     <div className="flex min-w-0 flex-1 gap-1 overflow-x-auto [scrollbar-width:thin]">
-      {documents.map(tab => {
+      {documents.map((tab, index) => {
         const current = active.key === tab.key;
         const detail = tab.kind === 'conversation-asset' ? tab.path ?? tab.description : tab.description;
-        const label = 'gitSource' in tab ? `Git · ${tab.title}` : tab.title;
+        const label = 'gitSource' in tab ? `Git · ${tab.title}` : group ? `${index + 1} · ${tab.title}` : tab.title;
         return <RightWorkspaceFileMenu key={tab.key} tab={tab}>
           <div className={cn('flex shrink-0 items-center rounded-md', current && 'bg-accent text-accent-foreground')}>
             <Tooltip><TooltipTrigger asChild>
-              <button type="button" ref={current ? selected : undefined} data-document-key={tab.key} aria-pressed={current}
+              <button type="button" ref={current ? selected : undefined} data-document-key={group ? undefined : tab.key} data-tool-key={group ? tab.key : undefined} aria-pressed={current}
                 className="flex h-7 max-w-44 items-center gap-1 rounded-md px-2 text-xs hover:bg-accent" onClick={() => void activateTab(tab.key)}>
                 <ResourceIcon tab={tab} /><span className="truncate">{label}</span>
               </button>
@@ -395,36 +407,17 @@ function RailAttentionDot({ shown, children }: { shown: boolean; children: React
   );
 }
 
+const resourceIcons = {
+  'file-browser': FolderOpen, 'source-control': GitBranch, browser: Globe, terminal: SquareTerminal,
+  'conversation-directory': FolderTree, 'agent-transcript': Bot,
+  'workflow-view': Workflow, 'workflow-edit': PencilLine, 'auto-config': Settings2,
+  'mermaid-diagram': Network, 'scheduled-task-config': AlarmClock, 'forge-preview': Hammer,
+  'system-prompt': FileCode2, 'hidden-prompt-section': EyeOff, 'compaction-summary': ListCollapse,
+  'raw-frames': Braces, 'draft-attachment': Paperclip, 'turn-attachment': Paperclip,
+  file: FileText, 'file-version': FileClock, 'file-diff': FileDiff, 'conversation-asset': FileText, 'acp-image': Image,
+} satisfies Record<RightWorkspaceResource['kind'], LucideIcon>;
+
 function workspaceTabIcon(tab: RightWorkspaceResource) {
-  return tab.kind === 'agent-transcript'
-    ? <Bot className="size-3.5 shrink-0" />
-    : tab.kind === 'workflow-view'
-    ? <GitBranch className="size-3.5 shrink-0" />
-    : tab.kind === 'workflow-edit'
-      ? <PencilLine className="size-3.5 shrink-0" />
-      : tab.kind === 'auto-config'
-        ? <Settings2 className="size-3.5 shrink-0" />
-      : tab.kind === 'hidden-prompt-section' || tab.kind === 'compaction-summary'
-        ? <FileText className="size-3.5 shrink-0" />
-      : tab.kind === 'system-prompt'
-        ? <FileCode2 className="size-3.5 shrink-0" />
-        : tab.kind === 'scheduled-task-config'
-          ? <AlarmClock className="size-3.5 shrink-0" />
-          : tab.kind === 'forge-preview'
-            ? <Hammer className="size-3.5 shrink-0" />
-          : tab.kind === 'raw-frames'
-          ? <Braces className="size-3.5 shrink-0" />
-          : tab.kind === 'source-control'
-            ? <GitBranch className="size-3.5 shrink-0" />
-          : tab.kind === 'file-browser'
-            ? <FolderOpen className="size-3.5 shrink-0" />
-            : tab.kind === 'browser'
-              ? <Globe className="size-3.5 shrink-0" />
-            : tab.kind === 'file-diff'
-              ? <FileDiff className="size-3.5 shrink-0" />
-            : tab.kind === 'mermaid-diagram'
-              ? <Workflow className="size-3.5 shrink-0" />
-            : tab.kind === 'terminal'
-              ? <SquareTerminal className="size-3.5 shrink-0" />
-              : <FileText className="size-3.5 shrink-0" />;
+  const Icon = resourceIcons[tab.kind];
+  return <Icon className="size-3.5 shrink-0" aria-hidden="true" />;
 }

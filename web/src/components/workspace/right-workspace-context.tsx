@@ -249,6 +249,8 @@ export type RightWorkspaceResource =
 export interface RightWorkspaceSessionState {
   /** Most recent first, local to this conversation. Never used as file identity. */
   previewKeys?: readonly string[];
+  /** MRU of open, grouped non-file views in this session only. */
+  toolKeys?: readonly string[];
   tabs: RightWorkspaceResource[];
   activeTabKey: string | null;
 }
@@ -463,15 +465,16 @@ export class ConversationWorkspaceStore {
     const draftWorkspace = this.entries.peek(draft.key);
     if (!draftWorkspace) return;
     const promotedTabs = draftWorkspace.state.tabs.map((resource) => promoteDraftWorkspaceResource(resource, conversation));
+    const promotedKeys = new Map(draftWorkspace.state.tabs.map((tab, index) => [tab.key, promotedTabs[index].key]));
     const promotedActiveTabKey = draftWorkspace.state.activeTabKey == null
-      ? null
-      : promotedTabs[draftWorkspace.state.tabs.findIndex((resource) => resource.key === draftWorkspace.state.activeTabKey)]?.key ?? null;
+      ? null : promotedKeys.get(draftWorkspace.state.activeTabKey) ?? null;
     this.put(conversation.key, {
       scope: conversation,
       state: {
         ...draftWorkspace.state,
         tabs: promotedTabs,
         activeTabKey: promotedActiveTabKey,
+        toolKeys: draftWorkspace.state.toolKeys?.flatMap(key => promotedKeys.get(key) ?? []),
       },
       presentation: { ...draftWorkspace.presentation },
     });
@@ -571,9 +574,25 @@ export function isFileSurface(tab: RightWorkspaceResource) {
     || tab.kind === 'turn-attachment' || tab.kind === 'conversation-asset' || tab.kind === 'acp-image';
 }
 
+// Tool identity is for navigation only. Do not replace resource keys or close guards.
+export function workspaceToolGroup(tab: RightWorkspaceResource): string | null {
+  switch (tab.kind) {
+    case 'workflow-view': case 'workflow-edit': case 'auto-config':
+      return JSON.stringify(['workflow', tab.locator.projectId, tab.locator.taskUuid ?? tab.locator.taskId, tab.locator.runId]);
+    case 'mermaid-diagram': case 'draft-attachment': case 'system-prompt':
+    case 'hidden-prompt-section': case 'compaction-summary': case 'raw-frames':
+      return tab.kind;
+    default: return null;
+  }
+}
+
 const READONLY_PREVIEW_LIMIT = 12;
 
 function selectResource(state: RightWorkspaceSessionState, resource: RightWorkspaceResource): RightWorkspaceSessionState {
+  if (workspaceToolGroup(resource)) {
+    const toolKeys = [resource.key, ...(state.toolKeys ?? []).filter(key => key !== resource.key)];
+    return { ...state, toolKeys, activeTabKey: resource.key };
+  }
   if (!isFileSurface(resource)) return { ...state, activeTabKey: resource.key };
   const previews = state.tabs.filter(isFileSurface);
   const byKey = new Map(previews.map(tab => [tab.key, tab]));
@@ -641,13 +660,26 @@ export function rightWorkspaceReducer(state: RightWorkspaceSessionState, action:
       const tabs = state.tabs.filter((tab) => tab.key !== action.key);
       const previewKeys = state.previewKeys?.filter(key => key !== action.key);
       const nextPreview = isFileSurface(state.tabs[index]) ? previewKeys?.[0] : null;
-      const activeTabKey = state.activeTabKey === action.key
-        ? (nextPreview ?? tabs[Math.min(index, tabs.length - 1)]?.key ?? null)
-        : state.activeTabKey;
-      const next = { ...state, tabs, previewKeys, activeTabKey };
-      const active = tabs.find(tab => tab.key === activeTabKey);
-      return active && isFileSurface(active) && active.key !== previewKeys?.[0]
-        ? selectResource(next, active) : next;
+      const group = workspaceToolGroup(state.tabs[index]);
+      const toolKeys = group ? state.toolKeys?.filter(key => key !== action.key) : state.toolKeys;
+      const next = { ...state, tabs, previewKeys, toolKeys };
+      if (state.activeTabKey !== action.key) return next;
+      // The adjacent tab identifies a tool, not necessarily its selected view.
+      const adjacent = tabs[Math.min(index, tabs.length - 1)];
+      if (!adjacent) return { ...next, activeTabKey: null };
+      const byKey = new Map(tabs.map(tab => [tab.key, tab]));
+      const recentIn = (id: string | null) => {
+        if (!id) return undefined;
+        for (const key of toolKeys ?? []) {
+          const tab = byKey.get(key);
+          if (tab && workspaceToolGroup(tab) === id) return tab;
+        }
+        return tabs.find(tab => workspaceToolGroup(tab) === id);
+      };
+      const sibling = nextPreview ? byKey.get(nextPreview) : recentIn(group);
+      const active = sibling ?? (isFileSurface(adjacent)
+        ? byKey.get(previewKeys?.[0] ?? '') : recentIn(workspaceToolGroup(adjacent))) ?? adjacent;
+      return selectResource(next, active);
     }
   }
 }
@@ -841,21 +873,25 @@ export function RightWorkspaceProvider({
     effectiveStore.openWorkspace(currentScope, { explicit: true });
     render();
   }, [effectiveStore]);
-  const activateTab = useCallback(async (key: string) => {
+  const activateResource = useCallback(async (key: string, explicit: boolean, alias?: string) => {
     if (!scope || scopeRef.current?.key !== scope.key) return;
     const request = ++intent.current;
     const current = peekProjectedState(scope);
     const target = current.tabs.find((tab) => tab.key === key);
-    if (target && workspaceWindowOwner(target) && await focusWorkspaceWindow(target)) return;
+    if (!target || (alias !== undefined && (target.kind !== 'draft-attachment' || target.previewAliasKey !== alias))) return;
+    if (workspaceWindowOwner(target) && await focusWorkspaceWindow(target)) return;
     if (request !== intent.current) return;
     if (current.activeTabKey && current.activeTabKey !== key) {
       const active = current.tabs.find((tab) => tab.key === current.activeTabKey);
       if (active && await closeResolverRegistryRef.current.get(active.kind)?.(active, 'deactivate') === false) return;
     }
-    if (request !== intent.current || !target || scopeRef.current?.key !== scope.key || !commit({ type: 'activate', key })) return;
-    effectiveStore.openWorkspace(scope, { explicit: true });
+    if (request !== intent.current || scopeRef.current?.key !== scope.key) return;
+    if (alias !== undefined && effectiveStore.draftAttachmentForPreviewAlias(scope.key, alias) !== target) return;
+    if (!commit({ type: 'activate', key })) return;
+    effectiveStore.openWorkspace(scope, { explicit });
     render();
   }, [commit, effectiveStore, peekProjectedState, scope]);
+  const activateTab = useCallback((key: string) => activateResource(key, true), [activateResource]);
   const closeTab = useCallback(async (key: string) => {
     if (!scope || scopeRef.current?.key !== scope.key) return;
     const current = peekProjectedState(scope);
@@ -886,12 +922,10 @@ export function RightWorkspaceProvider({
     if (!currentScope) return false;
     const tab = effectiveStore.draftAttachmentForPreviewAlias(currentScope.key, previewAliasKey);
     if (!tab) return false;
-    intent.current++;
-    if (!commit({ type: 'activate', key: tab.key })) return true;
-    effectiveStore.openWorkspace(currentScope, { explicit: false });
-    render();
+    // Matching the alias consumes the click even if the active editor vetoes navigation.
+    void activateResource(tab.key, false, previewAliasKey);
     return true;
-  }, [commit, effectiveStore]);
+  }, [activateResource, effectiveStore]);
   const closeWorkspace = useCallback(async () => {
     if (!scope || scopeRef.current?.key !== scope.key) return;
     const request = ++intent.current;

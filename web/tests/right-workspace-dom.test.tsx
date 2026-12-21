@@ -24,6 +24,8 @@ import { RightWorkspaceDock, RightWorkspaceIconRail } from '@/components/workspa
 import { TooltipProvider } from '@/components/ui/tooltip';
 import {
   agentTranscriptResourceKey,
+  useRightWorkspaceCommands,
+  createDraftAttachmentWorkspaceResource,
   conversationDirectoryWorkspaceResourceKey,
   ConversationWorkspaceStore,
   createConversationWorkspaceScope,
@@ -225,6 +227,90 @@ describe('right workspace DOM lifecycle', () => {
       await act(async () => w.closeWorkspace());
       await act(async () => w.openWorkspace());
       expect(w.tabs[0]).toMatchObject({ selection: { scopeKey: 'local', sessionId: 'newer' } });
+    } finally { await act(async () => root.unmount()); host.remove(); }
+  });
+
+  it('guards sent attachment aliases and rejects a changed alias after an async confirmation', async () => {
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    let w!: ReturnType<typeof useRightWorkspace>;
+    let commands!: ReturnType<typeof useRightWorkspaceCommands>;
+    function Probe() { w = useRightWorkspace(); commands = useRightWorkspaceCommands(); return <LifecycleRail />; }
+    const scopeKey = 'draft:default';
+    const draft = createDraftAttachmentWorkspaceResource({ scopeKey, projectId: 'default',
+      attachment: { id: 'one', name: 'preview.png', size: 128, mime: 'image/png', source: 'paste' } });
+    try {
+      await act(async () => root.render(<TooltipProvider><RightWorkspaceProvider><Probe /></RightWorkspaceProvider></TooltipProvider>));
+      await act(async () => w.openResource(draft));
+      expect(commands.aliasOpenDraftAttachment('one', 'sent')).toBe(true);
+      await act(async () => w.openResource({ scopeKey, kind: 'workflow-edit', key: 'edit', mode: 'edit', title: 'Edit',
+        attention: false, locator: { projectId: 'default', taskId: 't', runId: 'r' } }));
+      const release = w.registerResourceCloseResolver('workflow-edit', () => false);
+      await act(async () => { expect(commands.activatePreviewAlias('sent')).toBe(true); });
+      expect(w.activeTabKey).toBe('edit');
+      release();
+      let confirm!: (allow: boolean) => void;
+      const pending = new Promise<boolean>(resolve => { confirm = resolve; });
+      const unregister = w.registerResourceCloseResolver('workflow-edit', () => pending);
+      await act(async () => { commands.activatePreviewAlias('sent'); });
+      expect(commands.aliasOpenDraftAttachment('one', 'replacement')).toBe(true);
+      await act(async () => confirm(true));
+      expect(w.activeTabKey).toBe('edit');
+      unregister();
+      await act(async () => { commands.activatePreviewAlias('replacement'); });
+      expect(w.activeTabKey).toBe(draft.key);
+    } finally { await act(async () => root.unmount()); host.remove(); }
+  });
+
+  it('dismisses stale group menus on selection changes', async () => {
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    let w!: ReturnType<typeof useRightWorkspace>;
+    function Probe() { w = useRightWorkspace(); return <LifecycleRail />; }
+    try {
+      await act(async () => root.render(<TooltipProvider><RightWorkspaceProvider><Probe /></RightWorkspaceProvider></TooltipProvider>));
+      for (const key of ['a', 'b']) await act(async () => w.openResource({ scopeKey: 'draft:default', kind: 'mermaid-diagram', key, title: 'Diagram', source: key, attention: false }));
+      const icon = host.querySelector<HTMLElement>('[data-right-workspace-rail-dynamic="b"]')!;
+      await act(async () => { icon.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2 })); });
+      expect(document.querySelector('[data-resource-close="b"]')).not.toBeNull();
+      await act(async () => w.activateTab('a'));
+      expect(document.querySelector('[data-resource-close]')).toBeNull();
+    } finally { await act(async () => root.unmount()); host.remove(); }
+  });
+
+  it('separates Git from Auto workflow and restores guarded views within one tool', async () => {
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    let w!: ReturnType<typeof useRightWorkspace>;
+    function Probe() { w = useRightWorkspace(); return <LifecycleRail />; }
+    const base = { scopeKey: 'draft:default', attention: false, locator: { projectId: 'default', taskId: 't', runId: 'r' } };
+    const rail = () => [...host.querySelectorAll<HTMLButtonElement>('[data-right-workspace-rail-dynamic]')];
+    const switchTo = (key: string) => act(async () => host.querySelector<HTMLElement>(`[data-tool-key="${key}"]`)!.click());
+    try {
+      await act(async () => root.render(<TooltipProvider><RightWorkspaceProvider><Probe /></RightWorkspaceProvider></TooltipProvider>));
+      await act(async () => w.openResource({ ...base, kind: 'workflow-view', key: 'view', title: 'View' }));
+      expect.soft(host.querySelectorAll('.lucide-git-branch')).toHaveLength(1);
+      await act(async () => w.openResource({ ...base, kind: 'auto-config', key: 'config', title: 'Auto' }));
+      await act(async () => w.openResource({ ...base, kind: 'workflow-edit', mode: 'edit', key: 'edit', title: 'Edit' }));
+      expect(rail()).toHaveLength(1);
+      expect(rail()[0].querySelector('.lucide-workflow')).not.toBeNull();
+      const release = w.registerResourceCloseResolver('workflow-edit', () => false);
+      await switchTo('view');
+      await closeRailResource(host);
+      expect(w.activeTabKey).toBe('edit');
+      release();
+      await switchTo('view');
+      for (const key of ['a', 'b']) await act(async () => w.openResource({ ...base, kind: 'mermaid-diagram', key, title: 'Diagram', source: key }));
+      expect(rail()).toHaveLength(2);
+      expect(rail()[1].querySelector('.lucide-network')).not.toBeNull();
+      await act(async () => rail()[0].click());
+      expect(w.activeTabKey).toBe('view');
+      await closeRailResource(host);
+      expect(w.activeTabKey).toBe('edit');
+      await closeRailResource(host);
+      expect(w.activeTabKey).toBe('config');
+      await closeRailResource(host);
+      expect(rail()).toHaveLength(1);
     } finally { await act(async () => root.unmount()); host.remove(); }
   });
 
