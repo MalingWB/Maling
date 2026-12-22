@@ -337,13 +337,6 @@ export function leadingNativeCommand(input: string, items: readonly SlashCatalog
   return match?.item.kind === 'command' ? match : null;
 }
 
-/** A bare typed command is sendable even before the editor commits its chip. */
-export function submitsNativeCommand(input: string, items: readonly SlashCatalogItem[]) {
-  // Editor chips accept punctuation. ACP command arguments require whitespace.
-  const match = leadingNativeCommand(input.trim() + ' ', items, null);
-  return match !== null && /^\s/u.test(match.suffix);
-}
-
 export function composerTokenText(item: Pick<SlashCatalogItem, 'kind' | 'name'>): string {
   return item.kind === 'role' ? `@${item.name} ` : slashCommandText(item.name);
 }
@@ -464,7 +457,6 @@ function normalizeSlashCommand(candidate: unknown): AcpCommandItemVm | null {
   } else if (meta?.type === 'skill' || meta?.isSkill === true || meta?.commandType === 'Skill') {
     reportedSkill = meta.source === 'user' || meta.source === 'project' ? meta.source : 'slash';
   }
-  if (reportedSkill && (meta?.disabled === true || meta?.enabled === false)) reportedSkill = 'disabled';
   return {
     name,
     ...(reportedSkill ? { reportedSkill } : {}),
@@ -479,32 +471,50 @@ export function agentComposerCatalog(
   documents: readonly AcpCommandItemVm[],
 ) {
   const commands = new Map<string, AcpCommandItemVm>();
+  // Menu deduplication must not revoke an already selected ACP command.
+  const aliases: AcpCommandItemVm[] = [];
   const reported = new Map<string, Set<AcpCommandItemVm['reportedSkill']>>();
   const local = new Set(documents.map(item => item.name));
+  // Claude ACP lists Skill invocations as untyped slash entries. Match the
+  // scoped description too, as in turn_skill.rs, so real namesakes survive.
+  const claudeAliases = new Set<string>();
+  if (agent === 'claude-acp') {
+    for (const doc of documents) {
+      if (!doc.skillSource || !doc.description.trim()) continue;
+      const scope = doc.skillSource.startsWith('~/') ? 'user' : 'project';
+      claudeAliases.add(`${doc.name}\0${doc.description.trim()} (${scope})`);
+    }
+  }
   for (const row of mergeSlashCommandSources(rows, [])) {
     if (!row.reportedSkill) {
-      // Cursor's description suffix is a display hint only, never authority for delivery.
-      if (agent === 'cursor' && local.has(row.name) && /\((?:project |user |builtin )?skill\)$/u.test(row.description)) continue;
-      commands.set(row.name, row);
+      const alias = (agent === 'claude-acp' && claudeAliases.has(`${row.name}\0${row.description.trim()}`))
+        || (agent === 'cursor' && local.has(row.name) && /\((?:project |user |builtin )?skill\)$/u.test(row.description));
+      if (alias) aliases.push(row);
+      else commands.set(row.name, row);
       continue;
     }
     let kinds = reported.get(row.name);
     if (!kinds) reported.set(row.name, kinds = new Set());
     kinds.add(row.reportedSkill);
     // Keep standalone Agent slash actions usable even without an installed document.
-    if (!local.has(row.name) && row.reportedSkill !== 'disabled' && row.reportedSkill !== 'dollar') {
-      const name = row.reportedSkill === 'namespaced' ? 'skill:' + row.name : row.name;
-      if (!commands.has(name)) commands.set(name, { ...row, name });
-    }
+    if (row.reportedSkill === 'dollar') continue;
+    const action = row.reportedSkill === 'namespaced' ? { ...row, name: 'skill:' + row.name } : row;
+    if (local.has(row.name)) aliases.push(action);
+    else if (!commands.has(action.name)) commands.set(action.name, action);
   }
   const skills = documents.filter(item => {
     const kinds = reported.get(item.name);
-    if (kinds?.has('disabled')) return false;
     if (agent !== 'codebuddy-code' || !kinds || !item.skillSource) return true;
     if (!kinds.has('user') && !kinds.has('project')) return true;
     return kinds.has(item.skillSource.startsWith('~/') ? 'user' : 'project');
   });
-  return { commands: [...commands.values()], skills };
+  const visible = [...commands.values()];
+  // A real command owns its spelling when a Skill alias uses the same token.
+  for (const alias of aliases) {
+    if (!commands.has(alias.name)) commands.set(alias.name, alias);
+  }
+  const executableCommands = commands.size === visible.length ? visible : [...commands.values()];
+  return { commands: visible, skills, executableCommands };
 }
 
 export function slashCommandText(commandName: string): string {

@@ -3,13 +3,12 @@
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { ConversationRunIdentityLocator } from '@/lib/conversation-run-identity';
-import { deferInitialCommandQuotes, useAcpComposerDraft } from '@/lib/acp-composer-draft';
+import { useAcpComposerDraft } from '@/lib/acp-composer-draft';
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
-function DraftProbe({ draftKey, run }: { draftKey: string; run?: ConversationRunIdentityLocator }) {
-  const controller = useAcpComposerDraft(draftKey, run);
+function DraftProbe({ draftKey }: { draftKey: string }) {
+  const controller = useAcpComposerDraft(draftKey);
   const { draft, setContent, setAttachments, setQuotes } = controller;
   return (
     <div>
@@ -25,15 +24,16 @@ function DraftProbe({ draftKey, run }: { draftKey: string; run?: ConversationRun
         attach
       </button>
       <span data-testid="attachment-count">{draft.attachments.length}</span>
-      <button type="button" onClick={() => setQuotes([{ id: 'quote', sourceKey: 'message', text: '引用' }])}>quote</button>
+      <button type="button" onClick={() => setQuotes([{ id: 'quote', source: { kind: 'agentMessage', messageKey: 'message' }, text: '引用' }])}>quote</button>
       <span data-testid="quote-count">{draft.quotes.length}</span>
       <button type="button" onClick={() => controller.clearIfUnchanged(draft)}>detach</button>
       <button
         type="button"
         onClick={() => controller.restoreIfEmpty({
           content: '发送失败后恢复',
+          workspaceFiles: [],
           attachments: [{ id: 'restored', name: 'restored.png', size: 1, mime: 'image/png', source: 'dialog' }],
-          quotes: [{ id: 'restored-quote', sourceKey: 'message', text: '恢复引用' }],
+          quotes: [{ id: 'restored-quote', source: { kind: 'agentMessage', messageKey: 'message' }, text: '恢复引用' }],
         })}
       >
         restore
@@ -69,19 +69,6 @@ describe('useAcpComposerDraft session switching contract', () => {
   async function renderSession(draftKey: string) {
     await act(async () => root.render(<DraftProbe draftKey={draftKey} />));
   }
-
-  it('hands off first-command quotes only once and only to the matching run', async () => {
-    const run = { projectId: 'p', taskId: 't', taskUuid: crypto.randomUUID(), runId: 'run' };
-    deferInitialCommandQuotes(run, [{ id: 'q', source: { kind: 'agentMessage', messageKey: 'm' }, text: 'context' }]);
-    const show = async (key: string, locator = run) => {
-      await act(async () => root.render(<DraftProbe draftKey={key} run={locator} />));
-      return host.querySelector('[data-testid="quote-count"]')?.textContent;
-    };
-    expect(await show('other', { ...run, runId: 'different' })).toBe('0');
-    expect(await show('first')).toBe('1');
-    expect(await show('next')).toBe('0');
-    expect(await show('first')).toBe('1');
-  });
 
   it('restores the original text and attachment after switching to another keyed session', async () => {
     const firstKey = `first-${crypto.randomUUID()}`;

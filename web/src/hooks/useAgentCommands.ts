@@ -97,7 +97,7 @@ export function useAgentCommands(
   const catalog = snapshot?.key === requestKey ? snapshot?.catalog : null;
   const nativeCommands = sessionCommands ?? catalog?.acpCommands ?? catalog?.commands ?? EMPTY_AGENT_COMMANDS;
   const scannedSkillCommands = catalog?.skillCommands ?? EMPTY_AGENT_COMMANDS;
-  const { commands, skills } = useMemo(
+  const { commands, skills, executableCommands } = useMemo(
     () => agentComposerCatalog(agentType, nativeCommands, scannedSkillCommands),
     [agentType, nativeCommands, scannedSkillCommands],
   );
@@ -105,6 +105,7 @@ export function useAgentCommands(
   return {
     catalogKey: requestKey,
     commands,
+    executableCommands,
     skills,
     status: !requestKey ? 'idle' : snapshot?.key === requestKey ? snapshot.status : 'loading',
   };

@@ -208,7 +208,7 @@ import { ConversationPromptQueue } from "@/components/conversation/ConversationP
 import { UserMessageMeta } from "@/components/conversation/UserMessageMeta";
 import { UserMessageWorkspaceFiles } from "@/components/conversation/UserMessageWorkspaceFiles";
 import { UserMessageDisclosure } from "@/components/conversation/UserMessageDisclosure";
-import { buildSlashCatalog, leadingNativeCommand, submitsNativeCommand, CONNECTION_TOOLS_MISSING_MARKER, parseModelSlashInput } from "@/lib/slash-command";
+import { buildSlashCatalog, CONNECTION_TOOLS_MISSING_MARKER, parseModelSlashInput } from "@/lib/slash-command";
 import { useAgentCommands } from "@/hooks/useAgentCommands";
 import { useSlashCommandController } from "@/hooks/useSlashCommandController";
 import { useMentionMenuLabels } from "@/hooks/useMentionWorkspaceFiles";
@@ -1636,8 +1636,7 @@ export function ACPChatDialog(
     eventIdPrefix,
   });
   const sessionIdentity = eventWindowKey;
-  const composerDraft = useAcpComposerDraft(eventWindowKey,
-    branchId === 'root' && roleSelectionEnabled ? { projectId, taskId, taskUuid, runId } : undefined);
+  const composerDraft = useAcpComposerDraft(eventWindowKey);
   // 对话栏的命令式入口在挂载时固定，经 ref 读到当前的输入框控制器。
   const composerDraftRef = useRef(composerDraft);
   composerDraftRef.current = composerDraft;
@@ -2777,6 +2776,7 @@ export function ACPChatDialog(
   const slashCommands = useSlashCommandController({
     input: prompt,
     groups: slashCatalog,
+    commands: agentCommands.executableCommands,
     contextKey: JSON.stringify([eventWindowKey, agentCommands.catalogKey]),
     onInputChange: setPrompt,
     onRole: item => composerDraft.setRole(catalogRoleSnapshot(item)),
@@ -2789,14 +2789,7 @@ export function ACPChatDialog(
         : { kind: 'unavailable' },
     },
   });
-  const committedSlashCommand = useMemo(
-    () => leadingNativeCommand(
-      prompt,
-      slashCommands.catalogItems,
-      slashCommands.selectedIdentity,
-    ),
-    [prompt, slashCommands.catalogItems, slashCommands.selectedIdentity],
-  );
+  const { committedSlashCommand } = slashCommands;
   const inheritedRole = roleSelectionEnabled ? effective?.activeRole : null;
   const selectedRole = composerDraft.draft.role !== undefined ? composerDraft.draft.role
     : inheritedRole;
@@ -6141,18 +6134,9 @@ export function ACPChatDialog(
     requestedPromptId?: string,
   ) => {
     const { displayText: draftContent, quotes: submittedQuotes, role: submittedRole } = submission;
-    // The residual quote draft is also our comparison token. A late rejection
-    // must not overwrite an edit, a removed quote or a different session.
-    const retained = draftSnapshot?.quotes.length && !submittedQuotes?.length
-      ? { ...draftSnapshot, content: '', roleCarried: true, attachments: [], workspaceFiles: [] }
-      : null;
-    const detach = () => draftSnapshot && (retained
-      ? composerDraft.replaceIfUnchanged(draftSnapshot, retained)
-      : composerDraft.clearIfUnchanged(draftSnapshot, true)) ? draftSnapshot : null;
+    const detach = () => draftSnapshot && composerDraft.clearIfUnchanged(draftSnapshot, true) ? draftSnapshot : null;
     const restore = () => {
-      if (!draftSnapshot) return;
-      if (retained) composerDraft.replaceIfUnchanged(retained, draftSnapshot);
-      else composerDraft.restoreIfEmpty(draftSnapshot);
+      if (draftSnapshot) composerDraft.restoreIfEmpty(draftSnapshot);
     };
     const submittedAttachments = draftSnapshot?.attachments ?? [];
     if (!composerState.canSubmitContent || composerState.stopInProgress) return false;
@@ -6734,7 +6718,6 @@ export function ACPChatDialog(
       return;
     }
     const submission = acpComposerDraftToPromptSubmission(draftSnapshot, inheritedRole);
-    if (submitsNativeCommand(draftSnapshot.content, slashCommands.catalogItems)) submission.quotes = [];
     if (composerState.submitTarget !== "none") {
       await submitPrompt(submission, draftSnapshot);
     }
@@ -7716,6 +7699,7 @@ export function ACPChatDialog(
                 textareaRef={composerTextareaRef}
                 committedSlashCommand={committedSlashCommand ? {
                   prefix: committedSlashCommand.prefix,
+                  onRemove: slashCommands.removeCommand,
                   description: committedSlashCommand.item.description,
                   content: committedSlashCommand.item.content,
                   kind: committedSlashCommand.item.kind,

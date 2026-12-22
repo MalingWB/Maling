@@ -163,12 +163,12 @@ it.each([false, true])('hides unavailable categories even with management links 
   expect(find('acp.addSkill')).toBeUndefined();
   expect(find(skill.name)).toBeUndefined();
 });
-it('shows the wand on the skill entry but keeps search results text-only', async () => {
+it('shows the same wand on the Skill menu and its search results', async () => {
   await render();
   await open('acp.addSkill');
   expect(find('acp.addSkill').querySelector('.lucide-wand-sparkles')).not.toBeNull();
   await search('build');
-  expect(find(skill.name).querySelector('svg, img')).toBeNull();
+  expect(find(skill.name).querySelector('.lucide-wand-sparkles')).not.toBeNull();
   expect(find(skill.name).textContent).toContain(skill.description);
 });
 it('shows the entire role snapshot in the scrollable composer tooltip', async () => {

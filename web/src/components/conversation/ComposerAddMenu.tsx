@@ -108,6 +108,7 @@ export function ComposerAddMenu({ groups, root, disabled, docked, textareaRef, r
       const matches = items?.filter(item => matchesComposerQuery(needle, item.name, item.profileName, item.description,
         item.skillSource && skillSourcePath(item.skillSource)));
       return matches?.length ? matches.map(item => <DropdownMenuItem key={item.id} onSelect={() => pickItem(item)}>
+        {item.kind === 'skill' && <WandSparkles aria-hidden className="size-4 shrink-0" />}
         <span className="min-w-0">
           <span className="block truncate">{item.profileName ?? item.name}</span>
           {item.skillSource && <span className="block break-all text-xs text-muted-foreground">

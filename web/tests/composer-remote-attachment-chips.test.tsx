@@ -5,6 +5,7 @@ import { ConversationComposer } from '@/components/conversation/ConversationComp
 import { ConversationComposerDraftBoundary } from '@/components/conversation/ConversationComposerDraftBoundary';
 import { useConversationComposerDraft } from '@/lib/conversation-composer-draft';
 import { mockAgentRegistry } from '@/mockData';
+import { getRuntimeApi } from '@/api/client';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -83,6 +84,41 @@ describe('composer remote attachment chips', () => {
     expect(preview).not.toHaveBeenCalled();
   });
 
+  async function renderComposer(Prefill: () => null, onSubmit: React.ComponentProps<typeof ConversationComposer>['onSubmit']) {
+    container = document.body.appendChild(document.createElement('div'));
+    root = createRoot(container);
+    vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+    await act(async () => root.render(<TooltipProvider><ConversationComposerDraftBoundary>
+        <Prefill />
+        <ConversationComposer projectId="project" workspaceName="Project" workspaces={[{ projectId: 'project', workspacePath: 'C:/project', name: 'Project' }]}
+          runMode={{ mode: 'direct', directConfig: { agentType: mockAgentRegistry.agents[0].agentType } }}
+          agentRegistry={mockAgentRegistry} workflowTemplates={null} profiles={[]} busy={false} inlineContentMaxBytes={10000} workLocation="main"
+          onRunModeChange={vi.fn()} onLoadProfiles={async () => []} onSubmit={onSubmit} onOpenAgentManagement={vi.fn()}
+          onOpenScheduledTasks={vi.fn()} onOpenRunModeSettings={vi.fn()} onWorkspaceChange={vi.fn()} onWorkLocationChange={vi.fn()} />
+    </ConversationComposerDraftBoundary></TooltipProvider>));
+  }
+
+  it('includes the quote in the first Direct command without handing it to the next draft', async () => {
+    const onSubmit = vi.fn().mockResolvedValue(null);
+    const quotes = [{ id: 'q', text: 'context', source: { kind: 'agentMessage' as const, messageKey: 'm' } }];
+    const catalog = vi.spyOn(getRuntimeApi(), 'getAgentCommandCatalog').mockResolvedValue({
+      projectId: 'project', agentType: mockAgentRegistry.agents[0].agentType, updatedAt: '',
+      commands: [{ name: 'review', description: 'Review' }],
+    });
+    function Prefill() {
+      const { setContent, setQuotes } = useConversationComposerDraft();
+      useEffect(() => { setContent('/review args'); setQuotes(quotes); }, [setContent, setQuotes]);
+      return null;
+    }
+    try {
+      await renderComposer(Prefill, onSubmit);
+      expect(container.querySelector('[data-slash-tag-kind="command"]')).not.toBeNull();
+      await act(async () => container.querySelector('.lucide-send')!.closest('button')!.click());
+      expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ content: '/review args', quotes }), null, []);
+      expect(container.querySelector('[data-composer-quote-chip]')).toBeNull();
+    } finally { catalog.mockRestore(); vi.unstubAllGlobals(); }
+  });
+
   it('submits the same excluded IDs on retry, and clears them only after a successful send', async () => {
     const onSubmit = vi.fn<React.ComponentProps<typeof ConversationComposer>['onSubmit']>()
       .mockResolvedValueOnce('temporary failure').mockResolvedValueOnce(null);
@@ -94,18 +130,8 @@ describe('composer remote attachment chips', () => {
       useEffect(() => prefill('requirement', seed), [prefill]);
       return null;
     }
-    container = document.body.appendChild(document.createElement('div'));
-    root = createRoot(container);
-    vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
     try {
-      await act(async () => root.render(<TooltipProvider><ConversationComposerDraftBoundary>
-        <Prefill />
-        <ConversationComposer projectId="project" workspaceName="Project" workspaces={[{ projectId: 'project', workspacePath: 'C:/project', name: 'Project' }]}
-          runMode={{ mode: 'direct', directConfig: { agentType: mockAgentRegistry.agents[0].agentType } }}
-          agentRegistry={mockAgentRegistry} workflowTemplates={null} profiles={[]} busy={false} inlineContentMaxBytes={10000} workLocation="main"
-          onRunModeChange={vi.fn()} onLoadProfiles={async () => []} onSubmit={onSubmit} onOpenAgentManagement={vi.fn()}
-          onOpenScheduledTasks={vi.fn()} onOpenRunModeSettings={vi.fn()} onWorkspaceChange={vi.fn()} onWorkLocationChange={vi.fn()} />
-      </ConversationComposerDraftBoundary></TooltipProvider>));
+      await renderComposer(Prefill, onSubmit);
       expect(container.querySelector('textarea')?.placeholder).toMatch(/@.*\//);
       await act(async () => container.querySelector<HTMLButtonElement>('[data-composer-remote-attachment-chip] button')!.click());
       const send = container.querySelector('.lucide-send')!.closest('button')!;

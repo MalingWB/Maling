@@ -20,6 +20,7 @@ import {
   filterSlashCatalog,
   flattenSlashCatalog,
   groupsForComposerMenuTrigger,
+  leadingNativeCommand,
   matchComposerMenuQueryAt,
   matchInlineSkillQueryAt,
   replaceComposerMenuQuery,
@@ -32,6 +33,7 @@ import {
 interface UseSlashCommandControllerOptions {
   input: string;
   groups?: readonly SlashCatalogGroup[];
+  /** All executable slash tokens, including aliases hidden from the menu. */
   commands?: readonly AcpCommandItemVm[];
   contextKey?: string | null;
   onInputChange: (value: string) => void;
@@ -81,6 +83,10 @@ export function useSlashCommandController({
 }: UseSlashCommandControllerOptions) {
   const catalog = useMemo(() => catalogGroups(groups, commands), [commands, groups]);
   const catalogItems = useMemo(() => flattenSlashCatalog(catalog), [catalog]);
+  const commandItems = useMemo(
+    () => groups && commands ? commandSlashItems(commands) : catalogItems,
+    [groups, commands, catalogItems],
+  );
   const projection = useMemo(() => skillEditorValue(input), [input]);
   const readCaret = useCallback((): number | null => {
     const textarea = textareaRef?.current;
@@ -288,12 +294,24 @@ export function useSlashCommandController({
     setMentionView(MENTION_ROOT_VIEW);
   }, [dismissCurrent, menuContext, input, menuQuery, setMentionView]);
 
+  const committedSlashCommand = useMemo(
+    () => leadingNativeCommand(input, commandItems, selectedIdentity),
+    [input, commandItems, selectedIdentity],
+  );
+  const removeCommand = useCallback(() => {
+    if (!committedSlashCommand) return;
+    setSelectedIdentity(null);
+    // Remove just the separator inserted with the command. Preserve indentation,
+    // punctuation and the raw (source-bearing) Skill references in the suffix.
+    applyInput(committedSlashCommand.suffix.replace(/^ /, ''), 0);
+  }, [applyInput, committedSlashCommand]);
+
   const onKeyDown = useCallback((event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return false;
     if (event.key === 'Backspace' && !event.nativeEvent.isComposing) {
       const unwrappedInput = unwrapSelectedSlashItem(
         input,
-        catalogItems,
+        commandItems,
         event.currentTarget.selectionStart,
         event.currentTarget.selectionEnd,
         selectedIdentity,
@@ -347,7 +365,7 @@ export function useSlashCommandController({
     return false;
   }, [
     activeItemIndex,
-    catalogItems,
+    commandItems,
     dismiss,
     filteredItems.length,
     input,
@@ -371,6 +389,8 @@ export function useSlashCommandController({
     onKeyDown,
     selectByIndex,
     selectCatalogItem,
+    committedSlashCommand,
+    removeCommand,
     dismiss,
     setActiveIndex,
   };

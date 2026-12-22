@@ -20,24 +20,12 @@ import {
   restoreSlashCommandDismissal,
   slashCommandText,
   slashSendableText,
-  submitsNativeCommand,
   slashTagDisplayName,
   slashTokenFromName,
   unwrapSelectedSlashCommand,
 } from '../src/lib/slash-command';
 
 describe('slash command input contract', () => {
-  it('only defers quotes for a leading command token recognized by the catalog', () => {
-    const items = buildSlashCatalog('Agent', [], [{ name: 'review', description: '' }])[0].items;
-    expect(submitsNativeCommand('/review', items)).toBe(true);
-    expect(submitsNativeCommand('/review args', items)).toBe(true);
-    expect(submitsNativeCommand('/review\nargs', items)).toBe(true);
-    for (const text of ['/review/foo', '/review,', 'text /review', '/unknown']) {
-      expect(submitsNativeCommand(text, items), text).toBe(false);
-    }
-    expect(submitsNativeCommand('/review', [])).toBe(false);
-  });
-
   it('opens only for a standalone slash query and accepts namespaced skills', () => {
     expect(matchSlashCommandQuery('/')).toBe('');
     expect(matchSlashCommandQuery('/ckm:design')).toBe('ckm:design');
@@ -93,12 +81,15 @@ describe('slash command input contract', () => {
     for (const report of [{ _meta: { type: 'skill', source: 'project' } }, { reportedSkill: 'project' }]) {
       const rows = [{ name: 'review', ...report }, command];
       expect(agentComposerCatalog('codebuddy-code', rows, [project, home])).toEqual({
-        commands: [command], skills: [project],
+        commands: [command], skills: [project], executableCommands: [command],
       });
     }
     for (const row of [{ name: '$review' }, { name: 'skill:review' }, { name: 'review', _meta: { isSkill: true } },
       { name: 'review', _meta: { commandType: 'Skill' } }]) {
-      expect(agentComposerCatalog('test', [row], [project, home])).toEqual({ commands: [], skills: [project, home] });
+      const { commands, skills, executableCommands } = agentComposerCatalog('test', [row], [project, home]);
+      expect(commands).toEqual([]);
+      expect(skills).toEqual([project, home]);
+      expect(executableCommands.map(item => item.name)).toEqual(row.name === '$review' ? [] : [row.name]);
     }
   });
 
@@ -111,13 +102,41 @@ describe('slash command input contract', () => {
     }
   });
 
-  it('uses Cursor scope hints only for a matching document and respects disabled Skill rows', () => {
+  it('lists a Claude Skill once when its slash entry matches the document and scope', () => {
+    const name = 'agent-browser';
+    const description = 'Browser automation CLI for AI agents.';
+    const project = { name, description, skillSource: 'project:abc/.claude/skills/agent-browser' };
+    const user = { name, description, skillSource: '~/.claude/skills/agent-browser' };
+    const alias = { name, description: description + ' (project)' };
+    const command = { name: 'agents', description: 'Manage agents' };
+    const { commands, skills } = agentComposerCatalog('claude-acp', [alias, command], [project]);
+    const menu = buildSlashCatalog('Agent', [], commands, skills).flatMap(g => g.items);
+    expect(menu.map(item => [item.kind, item.name])).toEqual([['command', 'agents'], ['skill', name]]);
+    expect(menu[1].skillSource).toBe(project.skillSource);
+    expect(agentComposerCatalog('claude-acp', [alias], [project, user])).toEqual({
+      commands: [], skills: [project, user], executableCommands: [alias],
+    });
+    const homeAlias = { name, description: description + ' (user)' };
+    expect(agentComposerCatalog('claude-acp', [homeAlias], [user])).toEqual({
+      commands: [], skills: [user], executableCommands: [homeAlias],
+    });
+    for (const row of [homeAlias, { name, description: 'Real command (project)' }, { name, description: '' }]) {
+      expect(agentComposerCatalog('claude-acp', [row], [project])).toEqual({
+        commands: [row], skills: [project], executableCommands: [row],
+      });
+    }
+    expect(agentComposerCatalog('claude-acp', [alias], []).commands).toEqual([alias]);
+    expect(agentComposerCatalog('other', [alias], [project]).commands).toEqual([alias]);
+  });
+
+  it('uses Cursor scope hints only for a matching document', () => {
     const skill = { name: 'review', description: 'Review', skillSource: './.cursor/skills/review' };
     const row = { name: 'review', description: 'Review (project skill)' };
-    expect(agentComposerCatalog('cursor', [row], [skill])).toEqual({ commands: [], skills: [skill] });
+    expect(agentComposerCatalog('cursor', [row], [skill])).toEqual({
+      commands: [], skills: [skill], executableCommands: [row],
+    });
     expect(agentComposerCatalog('cursor', [row], []).commands).toEqual([row]);
     expect(agentComposerCatalog('other', [row], [skill]).commands).toEqual([row]);
-    expect(agentComposerCatalog('codex-acp', [{ name: '$review', _meta: { disabled: true } }], [skill]).skills).toEqual([]);
   });
 
   it('ignores malformed commands from the raw ACP session payload', () => {

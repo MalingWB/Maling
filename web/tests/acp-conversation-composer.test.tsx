@@ -300,8 +300,13 @@ describe('AcpConversationComposer', () => {
     }
   });
 
-  it('omits skill removal buttons while the composer is disabled', async () => {
-    await renderComposer({ prompt: '〔✦build〕', inputDisabled: true });
+  it('omits command and skill removal buttons while the composer is disabled', async () => {
+    await renderComposer({
+      prompt: '/review 〔✦build〕', inputDisabled: true,
+      committedSlashCommand: { kind: 'command', prefix: '/review', description: 'Review', onRemove: vi.fn() },
+    });
+    expect(host.querySelector('[data-slash-tag-kind="command"]')?.textContent).toContain('review');
+    expect(host.querySelector('[data-slash-tag-kind="command"] .lucide-x')).toBeNull();
     expect(host.querySelector('[data-inline-skill] .lucide-wand-sparkles')).not.toBeNull();
     expect(host.querySelector('[data-inline-skill] button')).toBeNull();
   });

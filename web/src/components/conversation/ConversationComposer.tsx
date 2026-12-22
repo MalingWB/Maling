@@ -40,8 +40,6 @@ import {
   buildSlashCatalog,
   catalogRoleSnapshot,
   composerShortcutKey,
-  leadingNativeCommand,
-  submitsNativeCommand,
   slashSendableText,
 } from '@/lib/slash-command';
 import { useLeadingAdornmentTextIndent } from '@/hooks/useLeadingAdornmentTextIndent';
@@ -93,7 +91,7 @@ interface ConversationComposerProps {
   workLocation: ConversationWorkLocation;
   onRunModeChange: (mode: ConversationRunModeVm, projectId: string) => void;
   onLoadProfiles: () => Promise<ProfileVm[]>;
-  onSubmit: (input: ConversationCreateInput, remote?: ConversationComposerRemoteBinding | null, sentAttachments?: readonly { id: string; name: string }[], deferredQuotes?: import('@/types').UserPromptQuote[]) => Promise<string | null | undefined> | string | null | undefined;
+  onSubmit: (input: ConversationCreateInput, remote?: ConversationComposerRemoteBinding | null, sentAttachments?: readonly { id: string; name: string }[]) => Promise<string | null | undefined> | string | null | undefined;
   onCreateScheduledTask?: (input: ConversationCreateInput & { schedule: ScheduledScheduleInput; overlapPolicy: 'skip_when_running' | 'retry_when_busy'; sessionPolicy?: 'new' | 'continuous' }) => Promise<void>;
   onScheduledTaskCreated?: () => void;
   onOpenAgentManagement: () => void;
@@ -831,6 +829,7 @@ export function ConversationComposer({
   const slashCommands = useSlashCommandController({
     input: content,
     groups: slashCatalog,
+    commands: agentCommands.executableCommands,
     contextKey: agentCommands.catalogKey,
     onInputChange: setContent,
     onRole: item => composerDraft.setRole(catalogRoleSnapshot(item)),
@@ -844,14 +843,7 @@ export function ConversationComposer({
         : { kind: 'unavailable' },
     },
   });
-  const committedSlashCommand = useMemo(
-    () => leadingNativeCommand(
-      content,
-      slashCommands.catalogItems,
-      slashCommands.selectedIdentity,
-    ),
-    [content, slashCommands.catalogItems, slashCommands.selectedIdentity],
-  );
+  const { committedSlashCommand } = slashCommands;
   const selectedRole = isDirect ? composerDraft.draft.role : null;
   const missingSkill = unavailableSkill(content, agentCommands.skills ?? []);
   const canSubmit = !missingSkill && canSubmitBase && !(isDirect && (!agentRegistry || !selectedDirectAgent || directIssue)) && hasUserPromptPayload(
@@ -982,7 +974,6 @@ export function ConversationComposer({
     const forgeBinding = composerDraft.draft.forge;
     const forgeProjectMismatch = forgeBinding !== null && forgeBinding.sourceProjectId !== projectId;
     const trimmed = slashSendableText(content, committedSlashCommand).trim();
-    const deferQuotes = isDirect && !remoteBinding && quotes.length > 0 && submitsNativeCommand(trimmed, slashCommands.catalogItems);
     const inputBase: ConversationCreateInput = {
       projectId,
       content: trimmed,
@@ -1007,7 +998,7 @@ export function ConversationComposer({
         : undefined,
       ...(role ? { role } : {}),
       workspaceFiles: workspaceFiles.map(({ source }) => source),
-      quotes: deferQuotes ? [] : quotes,
+      quotes,
       // Forge binding: a forge session must live in the project that owns its source (the source
       // session and project-scoped material are only addressable there). A draft that still carries
       // the forge tag after switching workspace is blocked with a message, never sent as a plain
@@ -1076,7 +1067,6 @@ export function ConversationComposer({
         },
         remoteBinding,
         attachments.map(({ id, name }) => ({ id, name })),
-        ...(deferQuotes ? [quotes] as const : []),
       );
       if (submitError) {
         if (!remoteBinding || liveRemote.current === remoteBinding) setRunModeError(submitError);
@@ -1186,6 +1176,7 @@ export function ConversationComposer({
     }
   };
 
+  const inputDisabled = readOnly || busy || submittingAttachments || branchMutationPending;
   return (
     <>
       <div
@@ -1232,7 +1223,7 @@ export function ConversationComposer({
           onValueChange={setContent}
           maxHeight={null}
           onSubmit={() => { void handleSubmit(); }}
-          disabled={readOnly || busy || submittingAttachments || branchMutationPending}
+          disabled={inputDisabled}
           className={cn(
             'group/composer',
             CONVERSATION_HOME_COMPOSER_LAYOUT.promptInputClassName,
@@ -1282,6 +1273,7 @@ export function ConversationComposer({
             >
               <ComposerLeadingAdornment
                 committedSlashCommand={committedSlashCommand}
+                onRemoveCommand={inputDisabled ? undefined : slashCommands.removeCommand}
                 remoteBinding={remoteBinding}
                 disableRemoteUnbind={readOnly || busy || submittingAttachments}
                 forgeBinding={composerDraft.draft.forge}

@@ -3665,40 +3665,45 @@ fn run_prompt_inner(
         &mcp_preparation.accepted,
         &mcp_preparation.skipped,
     );
-    let (restored, prepared) = match setup.and_then(|restored| {
-        runtime
-            .prepare_session_prompt(provider_id, prompt, restored)
-            .map(|prepared| (restored, prepared))
-    }) {
-        Ok(ready) => ready,
-        Err(error) if error.downcast_ref::<AcpCancelled>().is_some() => {
+    let session_failure = |runtime: AcpRuntime<'_>, error: anyhow::Error| {
+        let stop_reason = if error.is::<AcpCancelled>() {
+            Some("cancelled")
+        } else if is_transport_interruption(&error) {
+            Some("interrupted")
+        } else {
+            None
+        };
+        if let Some(reason) = stop_reason {
             return finalize_unaccepted_prompt_interruption(
                 runtime,
                 continued_session_id.as_deref(),
-                "cancelled",
-                capabilities,
+                reason,
+                capabilities.clone(),
                 session_update,
             );
         }
-        Err(error) if is_transport_interruption(&error) => {
-            return finalize_unaccepted_prompt_interruption(
-                runtime,
-                continued_session_id.as_deref(),
-                "interrupted",
-                capabilities,
-                session_update,
-            );
-        }
-        Err(error) => {
-            let _ = append_diagnostic(
-                &runtime.paths.diagnostics,
-                "error",
-                format!("ACP session or prompt preparation failed: {error}"),
-                None,
-            );
-            runtime.shutdown();
+        let _ = append_diagnostic(
+            &runtime.paths.diagnostics,
+            "error",
+            format!("ACP session or prompt preparation failed: {error}"),
+            None,
+        );
+        runtime.shutdown();
+        Err(error)
+    };
+    let restored = match setup {
+        Ok(restored) => restored,
+        Err(error) => return session_failure(runtime, error),
+    };
+    let prepared = match runtime.prepare_session_prompt(provider_id, prompt, restored) {
+        Ok(prepared) => prepared,
+        // A rejected turn has not reached session/prompt. Return an existing
+        // session to its owner without consuming the queue or changing roles.
+        Err(error) if restored && error.is::<super::commands::InlineSkillError>() => {
+            runtime.release_managed_session();
             return Err(error);
         }
+        Err(error) => return session_failure(runtime, error),
     };
     let session_id = prepared.session_id.clone();
     if runtime.direct.is_some()
@@ -4404,16 +4409,17 @@ fn session_prompt_params(
         }
     }
 
-    // Derive the command from the authoring text. Rendered quotes, role and
-    // implicit context are not arguments. Keep explicitly attached files.
+    // Keep the command at byte zero. Append explicit context once, without
+    // the role or implicit prefixes rendered for an ordinary message.
     let command = super::commands::prompt_slash_command(prompt)
         .filter(|text| super::commands::is_native_command(text, available_commands));
     let text = if let Some(input) = command {
-        let files = prompt_text_with_files("", &path_files, prompt.language);
-        if files.is_empty() {
+        let quotes = crate::provider::conversation_prompt_text("", &prompt.quotes, prompt.language);
+        let context = prompt_text_with_files(&quotes, &path_files, prompt.language);
+        if context.is_empty() {
             input.to_owned()
         } else {
-            format!("{input}\n\n{files}")
+            format!("{input}\n\n{context}")
         }
     } else {
         let user_prompt = prompt_text_with_files(&prompt.user_prompt, &path_files, prompt.language);
@@ -12136,13 +12142,13 @@ mod tests {
             }
             let command_fixture = matches!(
                 stall_method.as_str(),
-                "role-command" | "retained-commands" | "disabled-skill"
+                "role-command" | "retained-commands" | "user-skill"
             );
             let response = if command_fixture && frame["method"] == "session/new" {
                 let commands = if stall_method == "role-command" {
                     json!([{"name":"compact"},{"name":"help"},{"name":"skill:review"}])
-                } else if stall_method == "disabled-skill" {
-                    json!([{"name":"$review","_meta":{"disabled":true}}])
+                } else if stall_method == "user-skill" {
+                    json!([{"name":"review","_meta":{"type":"skill","source":"user"}}])
                 } else {
                     json!([{"name":"$review"}])
                 };
@@ -12691,6 +12697,78 @@ mod tests {
     }
 
     #[test]
+    fn skill_delivery_claude_scoped_slash_entry_matches_the_selected_document() {
+        use crate::acp::commands::{
+            parse_available_commands, resolve_turn_skills, scan_native_skill_commands,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(tmp.path()).unwrap();
+        let dir = root.join(".claude/skills/agent-browser");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            "---\nname: agent-browser\ndescription: Browser automation CLI\n---\nPRIVATE_BODY",
+        )
+        .unwrap();
+        let mut config = crate::config::catalog_agent_default_config("claude-acp").unwrap();
+        config.primary_agent_dir = None;
+        config.project_primary_agent_dir = Some(".claude".into());
+        config.compatible_agent_dirs.clear();
+        let policy = config.skill_directory_policy();
+        let agents = std::collections::BTreeMap::from([("claude-acp".parse().unwrap(), config)]);
+        let doc = &scan_native_skill_commands(&policy, root, &agents)[0];
+        let text = format!(
+            "〔✦agent-browser@{}〕 open site",
+            doc.skill_source.as_ref().unwrap()
+        );
+        let mut prompt = non_runtime_control_test_prompt("claude-skill");
+        prompt.display_text = Some(text.clone());
+        prompt.user_prompt = text.clone();
+        prompt.turn_skills = resolve_turn_skills(
+            crate::provider::UserPromptRenderMode::UserMessage,
+            &Default::default(),
+            Some(&text.into()),
+            Some("claude-acp"),
+            root,
+            "",
+            &agents,
+        )
+        .unwrap();
+        let send = |desc: &str, draft: &PromptBundle| {
+            let commands = parse_available_commands(&json!({
+                "sessionUpdate":"available_commands_update",
+                "availableCommands":[{"name":"agent-browser","description":desc}]
+            }))
+            .unwrap();
+            let params = session_prompt_params(
+                "claude-acp",
+                "s",
+                draft,
+                false,
+                true,
+                &parse_agent_capabilities(&json!({})),
+                Some(&commands),
+            )
+            .unwrap();
+            params["prompt"][0]["text"].as_str().unwrap().to_owned()
+        };
+        let report = "Browser automation CLI (project)";
+        let wire = send(report, &prompt);
+        assert_eq!(wire, "/agent-browser open site");
+        assert!(!wire.contains("PRIVATE_BODY") && !wire.contains(".claude"));
+        for other in [
+            "Unrelated command (project)",
+            "Browser automation CLI (user)",
+            "",
+        ] {
+            assert!(!send(other, &prompt).starts_with('/'));
+        }
+        prompt.turn_skills[0].ambiguous = true;
+        assert!(send(report, &prompt).contains("PRIVATE_BODY"));
+    }
+
+    #[test]
     fn skill_delivery_uses_the_current_agents_dialect_without_modifying_the_draft() {
         use crate::acp::commands::{TurnSkill, parse_available_commands};
         let mut prompt = non_runtime_control_test_prompt("skills");
@@ -12698,6 +12776,7 @@ mod tests {
             .into_iter()
             .map(|name| TurnSkill {
                 name: name.into(),
+                description: String::new(),
                 reference: format!("{name}@./skills/{name}"),
                 source: format!("./skills/{name}"),
                 ambiguous: false,
@@ -12747,14 +12826,6 @@ mod tests {
             result["prompt"][0]["text"],
             format!("QUOTE {original}\n先 $alpha 再 $bravo ")
         );
-        assert!(
-            send(
-                "codex-acp",
-                json!([{"name":"$alpha","_meta":{"enabled":false}}]),
-                &quoted
-            )
-            .is_err()
-        );
         let mut duplicate = prompt.clone();
         duplicate.turn_skills[0].ambiguous = true;
         let result = send("codex-acp", names, &duplicate).unwrap();
@@ -12784,14 +12855,6 @@ mod tests {
         assert_eq!(text.matches("BODY_alpha").count(), 1);
         assert_eq!(text.matches("BODY_bravo").count(), 1);
         assert_eq!(prompt.display_text.as_deref(), Some(original));
-        assert!(
-            send(
-                "goose",
-                json!([{"name":"alpha","_meta":{"commandType":"Skill","disabled":true}}]),
-                &prompt
-            )
-            .is_err()
-        );
     }
 
     #[test]
@@ -12804,6 +12867,7 @@ mod tests {
             let name = format!("skill{index}");
             prompt.turn_skills.push(TurnSkill {
                 reference: name.clone(),
+                description: String::new(),
                 name: name.clone(),
                 source: format!("./skills/{name}"),
                 ambiguous: false,
@@ -13146,6 +13210,7 @@ mod tests {
         prompt.user_prompt = text.into();
         prompt.turn_skills = vec![crate::acp::commands::TurnSkill {
             reference: "review@./skills/a".into(),
+            description: String::new(),
             source: "./skills/a".into(),
             name: "review".into(),
             ambiguous: false,
@@ -13250,7 +13315,7 @@ mod tests {
     }
 
     #[test]
-    fn composer_context_command_does_not_receive_quote_as_arguments() {
+    fn composer_context_command_keeps_arguments_before_quoted_text() {
         let root = tempfile::tempdir().unwrap();
         let cwd = Utf8PathBuf::from_path_buf(root.path().to_path_buf()).unwrap();
         crate::acp::branches::initialize_standalone_agent_timeline_storage(&cwd.join("attempt"))
@@ -13270,7 +13335,8 @@ mod tests {
             .0
             .unwrap();
         let blocks: Value = crate::storage::read_json(&cwd.join("wire-prompt.json")).unwrap();
-        assert_eq!(blocks[0]["text"], "/help x");
+        let quote = crate::provider::conversation_prompt_text("", &prompt.quotes, prompt.language);
+        assert_eq!(blocks[0]["text"], format!("/help x\n\n{quote}"));
     }
 
     #[test]
@@ -13324,12 +13390,29 @@ mod tests {
     }
 
     #[test]
-    fn composer_context_disabled_skill_keeps_queued_prompt_before_acceptance() {
+    fn composer_context_skill_source_rejection_preserves_direct_session_and_queue() {
         use crate::acp::prompt_queue as queue;
         let tmp = tempfile::tempdir().unwrap();
         let cwd = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
         let attempt = cwd.join("attempt");
         crate::acp::branches::initialize_standalone_agent_timeline_storage(&attempt).unwrap();
+        super::register_direct_session(
+            &attempt,
+            crate::acp::retention::DirectSessionRegistration {
+                project_id: "test".into(),
+                task_id: "direct".into(),
+                resident: false,
+                background_stop_grace: Duration::from_secs(10),
+                live_update: None,
+            },
+        );
+        let send = |prompt: &PromptBundle, reference| {
+            run_fixture_session_prompt(&cwd, "user-skill", prompt, "codebuddy-code", reference).0
+        };
+        let reference = || Some(json!({"acpSessionId":"doctor-fixture-session"}));
+        send(&non_runtime_control_test_prompt("first"), None).unwrap();
+        let wire = cwd.join("wire-prompt.json");
+        let first = std::fs::read(&wire).unwrap();
         let mut input: crate::provider::ConversationPromptInput =
             "please 〔✦review@./skills/a〕".to_owned().into();
         input.role = Some(crate::provider::UserPromptRole {
@@ -13341,24 +13424,29 @@ mod tests {
         let claimed = queue::claim_queued_prompt(&attempt, &item.id).unwrap();
         let mut prompt = selected_review_prompt(&claimed.prompt_id, &claimed.content);
         prompt.role = claimed.role.clone();
-        let result =
-            run_fixture_session_prompt(&cwd, "disabled-skill", &prompt, "codex-acp", None).0;
-        super::AdapterConnectionManager::shared()
-            .close_workspace_connections_bounded(&cwd, Duration::from_secs(2))
-            .unwrap();
+        let result = send(&prompt, reference());
         assert!(
             result
                 .unwrap_err()
                 .to_string()
                 .contains("conversation.skill-unavailable")
         );
-        assert!(!cwd.join("wire-prompt.json").exists());
+        assert_eq!(std::fs::read(&wire).unwrap(), first);
         queue::settle_dispatching_prompt(&attempt, &claimed.prompt_id).unwrap();
         assert_eq!(
             queue::load_prompt_queue(&attempt).unwrap().items,
             vec![item]
         );
         assert!(crate::acp::turn_role::read(&attempt).unwrap().is_none());
+        let mut next = non_runtime_control_test_prompt("third");
+        next.user_prompt = "follow up".into();
+        let follow_up = send(&next, reference());
+        super::AdapterConnectionManager::shared()
+            .close_workspace_connections_bounded(&cwd, Duration::from_secs(2))
+            .unwrap();
+        follow_up.unwrap();
+        let blocks: Value = crate::storage::read_json(&wire).unwrap();
+        assert_eq!(blocks[0]["text"], "follow up");
     }
 
     #[test]
@@ -13434,7 +13522,7 @@ mod tests {
             input: crate::provider::ConversationPromptInput {
                 context_connections: Vec::new(),
                 display_text: prompt.display_text.clone().unwrap_or_else(|| "test".into()),
-                quotes: vec![],
+                quotes: prompt.quotes.clone(),
                 role: prompt.role.clone(),
                 workspace_files: Vec::new(),
             },
@@ -13464,7 +13552,7 @@ mod tests {
         let accepted = std::cell::Cell::new(None);
         let on_accepted = |_: &str, seq| {
             accepted.set(Some(seq));
-            if fixture == "disabled-skill" {
+            if fixture == "user-skill" {
                 crate::acp::prompt_queue::complete_accepted_prompt(&attempt, turn_id)?;
             }
             if fixture == "journal-fault-admission" {

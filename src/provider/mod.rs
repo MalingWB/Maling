@@ -5528,6 +5528,7 @@ mod tests {
         req.requirement_text = Some("please use 〔✦review@./skills/a〕".into());
         req.turn_skills = vec![crate::acp::commands::TurnSkill {
             reference: "review@./skills/a".into(),
+            description: String::new(),
             source: "./skills/a".into(),
             name: "review".into(),
             ambiguous: false,

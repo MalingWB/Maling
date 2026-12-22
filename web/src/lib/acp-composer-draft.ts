@@ -1,4 +1,3 @@
-import { conversationRunIdentityKey, type ConversationRunIdentityLocator } from './conversation-run-identity';
 import { useCallback, useReducer, useRef, type Dispatch, type SetStateAction } from 'react';
 import {
   attachmentItemsFromPaths,
@@ -103,16 +102,7 @@ export class AcpComposerDraftStore {
     return this.entries.size;
   }
 
-  read(key: string, initialRunKey?: string | null): AcpComposerDraft {
-    // A freshly created Direct run may not have its first attempt yet. Move
-    // the draft once when its root composer acquires an attempt identity.
-    if (initialRunKey && !this.entries.has(key)) {
-      const initial = this.entries.get(initialRunKey);
-      if (initial) {
-        this.entries.delete(initialRunKey);
-        this.entries.set(key, initial);
-      }
-    }
+  read(key: string): AcpComposerDraft {
     const draft = this.entries.get(key);
     if (!draft) return emptyDraft();
     this.entries.delete(key);
@@ -165,11 +155,6 @@ export class AcpComposerDraftStore {
 
 const acpComposerDraftStore = new AcpComposerDraftStore();
 
-export function deferInitialCommandQuotes(run: ConversationRunIdentityLocator, quotes: ComposerQuote[]) {
-  const key = conversationRunIdentityKey(run);
-  if (key && quotes.length) acpComposerDraftStore.restoreIfEmpty(key, { ...emptyDraft(), quotes });
-}
-
 export function disposeAcpComposerDrafts() {
   acpComposerDraftStore.dispose();
 }
@@ -186,14 +171,14 @@ export interface AcpComposerDraftController {
   replaceIfUnchanged: (expected: AcpComposerDraft, next: AcpComposerDraft) => boolean;
 }
 
-export function useAcpComposerDraft(key: string, run?: ConversationRunIdentityLocator): AcpComposerDraftController {
+export function useAcpComposerDraft(key: string): AcpComposerDraftController {
   const keyRef = useRef(key);
   const draftRef = useRef<AcpComposerDraft | null>(null);
-  if (!draftRef.current) draftRef.current = acpComposerDraftStore.read(key, run && conversationRunIdentityKey(run));
+  if (!draftRef.current) draftRef.current = acpComposerDraftStore.read(key);
   const [, renderCurrentDraft] = useReducer((revision: number) => revision + 1, 0);
   if (keyRef.current !== key) {
     keyRef.current = key;
-    draftRef.current = acpComposerDraftStore.read(key, run && conversationRunIdentityKey(run));
+    draftRef.current = acpComposerDraftStore.read(key);
   }
 
   const setRole = useCallback((role: UserPromptRole | null) => {

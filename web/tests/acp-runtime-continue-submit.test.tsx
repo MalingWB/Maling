@@ -537,7 +537,46 @@ describe('Direct composer submission boundaries', () => {
     }
   });
 
-  it.each(['acp-session-started', 'queued', 'rejected'])('defers quotes on command submission (%s)', async kind => {
+  it.each([
+    ['pi-acp', 'skill:review', '/ski', 'Review'],
+    ['claude-acp', 'review', '/rev', 'Review (user)'],
+  ])('keeps the selected %s command when a matching Skill arrives later', async (provider, name, query, description) => {
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { value: vi.fn(), configurable: true });
+    const command = { name, description };
+    const skill = { name: 'review', description: 'Review', skillSource: '~/.agents/skills/review' };
+    const catalog = {
+      projectId: 'project', agentType: provider, updatedAt: '', commands: [command], acpCommands: [command], skillCommands: [skill],
+    };
+    let resolveCatalog!: (value: typeof catalog) => void;
+    const pending = new Promise<typeof catalog>(resolve => { resolveCatalog = resolve; });
+    vi.spyOn(getRuntimeApi(), 'getAgentCommandCatalog').mockReturnValue(pending);
+    const quotes = [{ id: 'q', text: 'context', source: { kind: 'agentMessage' as const, messageKey: 'm' } }];
+    apiMocks.submitConversationPrompt.mockResolvedValue({ kind: 'acp-session-started' });
+    const { container, root } = await renderPausedDialog({
+      isOrchestrated: false, session: { provider, cwd: '/project', availableCommands: [command] },
+      initialDraft: { content: '', quotes, workspaceFiles: [], attachments: [] },
+    });
+    try {
+      const textarea = container.querySelector('textarea')!;
+      const chip = () => container.querySelector('[data-slash-tag-kind="command"]');
+      await setTextareaValue(textarea, query);
+      expect(document.querySelector('[data-slash-item-kind="command"]')?.textContent).toContain(name);
+      await enter(textarea);
+      expect(chip()).not.toBeNull();
+      await setTextareaValue(textarea, ' args');
+      await act(async () => { resolveCatalog(catalog); await pending; });
+      expect(chip()).not.toBeNull();
+      expect(textarea.value).toBe(' args');
+      await enter(textarea);
+      expect(apiMocks.submitConversationPrompt.mock.calls[0]?.[6]).toMatchObject({ displayText: `/${name} args`, quotes });
+      expect(container.querySelector('[data-composer-quote-chip]')).toBeNull();
+    } finally {
+      Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
+      await unmount(root);
+    }
+  });
+
+  it.each(['acp-session-started', 'queued', 'rejected'])('submits command quotes once and restores them on rejection (%s)', async kind => {
     const command = { name: 'review', description: 'Review' };
     const quotes = [{ id: 'q', text: 'context', source: { kind: 'agentMessage' as const, messageKey: 'm' } }];
     apiMocks.submitConversationPrompt.mockResolvedValue({ kind });
@@ -549,18 +588,18 @@ describe('Direct composer submission boundaries', () => {
     try {
       const textarea = container.querySelector('textarea')!;
       await enter(textarea);
-      expect(apiMocks.submitConversationPrompt.mock.calls[0]?.[6]).toMatchObject({ displayText: '/review args', quotes: [] });
-      expect(container.querySelectorAll('[data-composer-quote-chip]')).toHaveLength(1);
+      expect(apiMocks.submitConversationPrompt.mock.calls[0]?.[6]).toMatchObject({ displayText: '/review args', quotes });
+      expect(container.querySelectorAll('[data-composer-quote-chip]')).toHaveLength(kind === 'rejected' ? 1 : 0);
       expect(textarea.value).toBe(kind === 'rejected' ? ' args' : '');
       if (kind === 'queued') {
         await setTextareaValue(textarea, 'follow up');
         await enter(textarea);
-        expect(apiMocks.submitConversationPrompt.mock.calls[1]?.[6]).toMatchObject({ displayText: 'follow up', quotes });
+        expect(apiMocks.submitConversationPrompt.mock.calls[1]?.[6]).toMatchObject({ displayText: 'follow up', quotes: [] });
       }
     } finally { await unmount(root); }
   });
 
-  it('keeps edits made while a command with a deferred quote is being rejected', async () => {
+  it('keeps edits made while a command with a quote is being rejected', async () => {
     let rejectSubmit!: (error: Error) => void;
     apiMocks.submitConversationPrompt.mockImplementation(() => new Promise((_, reject) => { rejectSubmit = reject; }));
     const quotes = [{ id: 'q', text: 'context', source: { kind: 'agentMessage' as const, messageKey: 'm' } }];
@@ -571,11 +610,11 @@ describe('Direct composer submission boundaries', () => {
     try {
       const textarea = container.querySelector('textarea')!;
       await enter(textarea);
-      expect(apiMocks.submitConversationPrompt.mock.calls[0]?.[6]).toMatchObject({ displayText: '/review args', quotes: [] });
+      expect(apiMocks.submitConversationPrompt.mock.calls[0]?.[6]).toMatchObject({ displayText: '/review args', quotes });
       await setTextareaValue(textarea, 'keep my edit');
       await act(async () => rejectSubmit(new Error('rejected')));
       expect(textarea.value).toBe('keep my edit');
-      expect(container.querySelectorAll('[data-composer-quote-chip]')).toHaveLength(1);
+      expect(container.querySelectorAll('[data-composer-quote-chip]')).toHaveLength(0);
     } finally { await unmount(root); }
   });
 
@@ -605,6 +644,33 @@ describe('Direct composer submission boundaries', () => {
     } finally {
       await unmount(root);
     }
+  });
+
+  it('removes the leading command from its icon and submits the remaining draft with its Skill source and quote', async () => {
+    const command = { name: 'review', description: 'Review' };
+    const skill = { name: 'test-plan', description: 'Plan', skillSource: '~/.codex/skills/test-plan' };
+    vi.spyOn(getRuntimeApi(), 'getAgentCommandCatalog').mockResolvedValue({
+      projectId: 'project', agentType: 'test', updatedAt: '', commands: [command], acpCommands: [command], skillCommands: [skill],
+    });
+    const quotes = [{ id: 'q', text: 'context', source: { kind: 'agentMessage' as const, messageKey: 'm' } }];
+    const body = 'args 〔✦test-plan@~/.codex/skills/test-plan〕';
+    const { container, root } = await renderPausedDialog({
+      isOrchestrated: false, session: { cwd: '/project', availableCommands: [command] },
+      initialDraft: { content: '/review ' + body, quotes, workspaceFiles: [], attachments: [] },
+    });
+    try {
+      const textarea = container.querySelector('textarea')!;
+      const remove = container.querySelector<HTMLButtonElement>('[data-slash-tag-kind="command"] button[aria-label]');
+      expect(remove).not.toBeNull();
+      expect(remove!.getAttribute('aria-label')).toContain('review');
+      await act(async () => remove!.click());
+      expect(container.querySelector('[data-slash-tag-kind="command"]')).toBeNull();
+      expect(textarea.value).toBe('args 〔✦test-plan〕');
+      expect(document.activeElement).toBe(textarea);
+      expect(apiMocks.submitConversationPrompt).not.toHaveBeenCalled();
+      await enter(textarea);
+      expect(apiMocks.submitConversationPrompt.mock.calls[0]?.[6]).toMatchObject({ displayText: body, quotes });
+    } finally { await unmount(root); }
   });
 
   it('inserts a body Skill after a committed native command and submits both', async () => {

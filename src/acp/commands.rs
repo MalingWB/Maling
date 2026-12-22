@@ -29,7 +29,6 @@ pub enum ReportedSkill {
     Slash,
     Project,
     User,
-    Disabled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -456,6 +455,7 @@ fn native_skill_candidates(
 pub struct TurnSkill {
     pub(crate) reference: String,
     pub(crate) name: String,
+    pub(crate) description: String,
     pub(crate) source: String,
     pub(crate) ambiguous: bool,
     pub(crate) content: String,
@@ -663,6 +663,7 @@ fn resolve_skill_documents(
         sections.push(TurnSkill {
             reference: reference.clone(),
             name: name.to_owned(),
+            description: selected.command.description.clone(),
             source: selected
                 .command
                 .skill_source
@@ -893,7 +894,7 @@ fn parse_command(value: &Value) -> Option<AcpCommandItem> {
         .trim_start_matches('/')
         .trim();
     let meta = &value["_meta"];
-    let (name, mut reported_skill) = if let Some(name) = name.strip_prefix('$') {
+    let (name, reported_skill) = if let Some(name) = name.strip_prefix('$') {
         (name, Some(ReportedSkill::Dollar))
     } else if let Some(name) = name.strip_prefix("skill:") {
         (name, Some(ReportedSkill::Namespaced))
@@ -907,9 +908,6 @@ fn parse_command(value: &Value) -> Option<AcpCommandItem> {
     } else {
         (name, None)
     };
-    if reported_skill.is_some() && (meta["disabled"] == true || meta["enabled"] == false) {
-        reported_skill = Some(ReportedSkill::Disabled);
-    }
     if name.is_empty() || !name.chars().all(is_command_char) {
         return None;
     }
@@ -967,7 +965,7 @@ pub(crate) fn is_native_command(text: &str, available: Option<&[AcpCommandItem]>
             return false;
         }
         match item.reported_skill {
-            Some(ReportedSkill::Dollar | ReportedSkill::Disabled) => false,
+            Some(ReportedSkill::Dollar) => false,
             Some(ReportedSkill::Namespaced) => {
                 token.split_once(':').is_some_and(|(prefix, name)| {
                     prefix.eq_ignore_ascii_case("skill") && name.eq_ignore_ascii_case(&item.name)
@@ -1487,14 +1485,14 @@ new",
             "availableCommands": [
                 {"name":"review","_meta":{"type":"skill","source":"project"}},
                 {"name":"$build"}, {"name":"compact"}, {"name":"review"},
-                {"name":"skill:inspect"}, {"name":"disabled", "_meta":{"isSkill":true,"disabled":true}}
+                {"name":"skill:inspect"}
             ]
         }))
         .unwrap();
-        assert_eq!(items.len(), 6);
+        assert_eq!(items.len(), 5);
         assert!(super::is_native_command("/review now", Some(&items[..1])));
         assert!(super::is_native_command("/SKILL:inspect now", Some(&items)));
-        for text in ["/build", "/inspect", "/skill:review", "/disabled"] {
+        for text in ["/build", "/inspect", "/skill:review"] {
             assert!(!super::is_native_command(text, Some(&items)));
         }
         assert!(super::is_native_command("/review now", Some(&items)));

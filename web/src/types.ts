@@ -724,7 +724,7 @@ export interface AcpCommandItemVm {
   description: string;
   inputHint?: string | null;
   skillSource?: string;
-  reportedSkill?: 'dollar' | 'namespaced' | 'slash' | 'project' | 'user' | 'disabled';
+  reportedSkill?: 'dollar' | 'namespaced' | 'slash' | 'project' | 'user';
 }
 
 export interface AcpCommandCatalogVm {

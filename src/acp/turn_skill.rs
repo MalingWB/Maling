@@ -38,6 +38,19 @@ enum Delivery {
     Document,
 }
 
+// Claude ACP exposes Skill invocations in the slash list without a type.
+// Match the same scoped description as agentComposerCatalog, never just the name.
+fn claude_skill_alias(row: &AcpCommandItem, skill: &TurnSkill) -> bool {
+    let suffix = if skill.source.starts_with("~/") {
+        " (user)"
+    } else {
+        " (project)"
+    };
+    row.name == skill.name
+        && !skill.description.trim().is_empty()
+        && row.description.trim().strip_suffix(suffix) == Some(skill.description.trim())
+}
+
 fn delivery(
     provider: &str,
     skill: &TurnSkill,
@@ -45,22 +58,30 @@ fn delivery(
     commands: &[AcpCommandItem],
 ) -> Result<Delivery> {
     use ReportedSkill::*;
-    let unavailable = || InlineSkillError::Unavailable(skill.name.clone());
-    let mut reports = commands
-        .iter()
-        .filter(|row| row.name == skill.name)
-        .filter_map(|row| row.reported_skill);
-    if reports.clone().any(|r| r == Disabled) {
-        return Err(unavailable().into());
+    let mut report = None;
+    let mut multiple = false;
+    let mut conflicts = false;
+    let mut alias = false;
+    for row in commands {
+        if let Some(kind) = row.reported_skill {
+            if row.name != skill.name {
+                continue;
+            }
+            multiple |= report.is_some();
+            report = Some(kind);
+        } else if provider == "claude-acp" && claude_skill_alias(row, skill) {
+            alias = true;
+        } else if row.name.eq_ignore_ascii_case(&skill.name) {
+            conflicts = true;
+        }
     }
-    let report = reports.next();
-    let multiple = reports.next().is_some();
+    let report = report.or(alias.then_some(Slash));
     let wrong_scope = matches!(report, Some(User | Project))
         && (report == Some(User)) != skill.source.starts_with("~/");
     if provider == "codebuddy-code" && matches!(report, Some(Project | User)) {
         // CodeBuddy silently ignores a masked user selection, even on a successful turn.
         if wrong_scope && !multiple {
-            return Err(unavailable().into());
+            return Err(InlineSkillError::Unavailable(skill.name.clone()).into());
         }
         if !skill.ambiguous && !multiple {
             return Ok(Delivery::CodeBuddy);
@@ -70,9 +91,6 @@ fn delivery(
     if skill.ambiguous || multiple || wrong_scope {
         return Ok(Delivery::Document);
     }
-    let conflicts = commands
-        .iter()
-        .any(|row| row.reported_skill.is_none() && row.name.eq_ignore_ascii_case(&skill.name));
     Ok(match provider {
         "codex-acp" if report == Some(Dollar) => Delivery::Dollar,
         "qwen-code"
@@ -145,6 +163,12 @@ pub(crate) fn project(
                     "/"
                 };
                 leading.push(format!("{prefix}{name}"));
+                if skills.len() == 1
+                    && let Some(rest) = visible.strip_prefix(&marker)
+                {
+                    visible = rest.strip_prefix(' ').unwrap_or(rest).to_owned();
+                    continue;
+                }
                 name.clone()
             }
             Delivery::RequestLoad => {
