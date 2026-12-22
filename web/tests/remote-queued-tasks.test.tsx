@@ -10,6 +10,7 @@ const projects = reads.getConversationWorkspaces;
 const locator = { ...scope, runtimeId: page.runtimeId, registrationId: page.registrationId, remoteTaskId: 'two' };
 const detail: RemoteQueuePreviewVm = {
   ...locator, goal: 'Check refunds', materials: ['API notes'], requirements: ['Cover retries'], feedback: 'Missing edge cases',
+  content: 'Task prompt body', canExecute: false,
 };
 const sheet = () => byId('remote-queue-sheet');
 const open = () => click(byId('remote-prepare-two'));
@@ -57,7 +58,9 @@ describe('inline preparation from a queued task', () => {
     expect(document.querySelector('[data-testid="remote-queue-sheet"]')).toBeNull();
     expect(byId('remote-task-two')).toBe(anchor);
     const called = Object.entries(reads).filter(([, fn]) => vi.isMockFunction(fn) && fn.mock.calls.length);
-    expect(called.map(([name]) => name).sort()).toEqual(['getConversationWorkspaces', 'previewRemoteQueuedTask']);
+    expect(called.map(([name]) => name).sort()).toEqual([
+      'getAgentRegistry', 'getConversationWorkspaces', 'getWorkflowTemplates', 'previewRemoteQueuedTask',
+    ]);
     expect(preview).toHaveBeenCalledTimes(1);
     await open();
     expect((byId('remote-queue-supplement') as HTMLTextAreaElement).value).toBe('');

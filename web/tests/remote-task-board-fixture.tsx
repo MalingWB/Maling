@@ -4,7 +4,10 @@ import { afterEach, beforeAll, beforeEach, vi } from 'vitest';
 import * as api from '@/api';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { RemoteTaskManagementPage } from '@/pages/RemoteTaskManagementPage';
-import type { MulticaSettingsVm, RemoteTaskBoardPageVm, RemoteTaskGroupVm, RemoteTaskVm } from '@/types';
+import type {
+  AgentRegistryVm, MulticaSettingsVm, RemoteTaskBoardPageVm, RemoteTaskGroupVm, RemoteTaskVm,
+  WorkflowTemplate, WorkflowTemplateStore,
+} from '@/types';
 
 vi.mock('@/api');
 export const reads = vi.mocked(api);
@@ -31,6 +34,24 @@ export const localTask: RemoteTaskVm = {
   projectId: 'local-project', localTaskId: 'local-task', runId: 'run-a', lastActivityAt: null, kind: null,
 };
 export const unavailable = { code: 'multica.node-delivery-unavailable', params: {} };
+export const agentRegistry: AgentRegistryVm = {
+  agents: [{
+    agentType: 'agent-a', displayName: 'Agent A', command: 'agent-a', args: [], env: [],
+    iconKey: 'agent-a', primaryAgentDir: '/agents/agent-a', projectPrimaryAgentDir: null,
+    compatibleAgentDirs: [], supportsSystemPrompt: true, externalSessionSyncSupported: false,
+    externalSessionSyncEnabled: false,
+  }],
+  catalog: [],
+};
+export const workflowTemplates: WorkflowTemplateStore = {
+  version: '1',
+  templates: [{
+    id: 'tpl-1', name: 'Tpl One', isBuiltIn: false,
+    workflow: {} as never, modelBindings: {} as never, createdAt: '', updatedAt: '',
+  } as unknown as WorkflowTemplate],
+  lastUsedTemplateId: null,
+  lastCreatedWorkflow: null,
+};
 export function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (reason: unknown) => void;
@@ -67,6 +88,8 @@ beforeEach(() => {
   }));
   reads.getRemoteExecutionSummary.mockImplementation(async workspaceId => ({ ...scope, workspaceId, syncComplete: true, tasks: [] }));
   reads.getRemoteExecutionHistory.mockImplementation(async workspaceId => ({ ...scope, workspaceId, syncComplete: true, tasks: [] }));
+  reads.getAgentRegistry.mockResolvedValue(agentRegistry);
+  reads.getWorkflowTemplates.mockResolvedValue(workflowTemplates);
   reads.openExternalUrl.mockResolvedValue(undefined);
 });
 

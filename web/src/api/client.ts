@@ -109,6 +109,8 @@ import type {
   LocalPendingPageVm,
   RemoteQueueLocator,
   RemoteQueuePreviewVm,
+  StartRemoteTaskRequest,
+  StartRemoteTaskVm,
   RemoteExecutionSummaryVm,
   WorkflowDsl,
   WorkflowModelBindings,
@@ -678,6 +680,7 @@ export interface RuntimeApi {
   getRemoteTaskBoard(query: RemoteTaskBoardQuery): Promise<RemoteTaskBoardPageVm>;
   getRemoteTaskOptions(query: RemoteTaskOptionsQuery): Promise<RemoteTaskOptionsPageVm>;
   previewRemoteQueuedTask(locator: RemoteQueueLocator): Promise<RemoteQueuePreviewVm>;
+  startRemoteQueuedTask(request: StartRemoteTaskRequest): Promise<StartRemoteTaskVm>;
   listLocalPendingSubmissions(query: LocalPendingQuery): Promise<LocalPendingPageVm>;
   getRemoteExecutionSummary(workspaceId: string): Promise<RemoteExecutionSummaryVm>;
   getRemoteExecutionHistory(workspaceId: string): Promise<RemoteExecutionSummaryVm>;

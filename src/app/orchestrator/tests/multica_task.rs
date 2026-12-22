@@ -1,6 +1,8 @@
 //! Only the remote boundary is scripted. The stdio adapter consumes the actual
 //! delivery prompt, and the production entry owns execution and submission.
-use super::delivery_support::{close_fixture, delivery_claim, fixture_app, git_repository};
+use super::delivery_support::{
+    SECTION, close_fixture, delivery_claim, fixture_app, git_repository,
+};
 use super::direct_delivery::direct_command;
 use super::workflow_auto_delivery::single_worker_command;
 use super::*;
@@ -94,7 +96,22 @@ impl Remote {
         app: &App,
         command: CreateConversationTaskCommand,
     ) -> anyhow::Result<Outcome> {
-        let result = run(app, self.claim.target.clone(), command, self.clone());
+        self.execute_with_supplement(app, command, None)
+    }
+
+    fn execute_with_supplement(
+        self: &Arc<Self>,
+        app: &App,
+        command: CreateConversationTaskCommand,
+        supplement: Option<&str>,
+    ) -> anyhow::Result<Outcome> {
+        let result = run(
+            app,
+            self.claim.target.clone(),
+            command,
+            supplement,
+            self.clone(),
+        );
         if let Some((task_id, ..)) = self.registered.get() {
             close_fixture(&self.paths, task_id).unwrap();
         }
@@ -305,6 +322,7 @@ fn concurrent_target_is_not_reclaimed_and_failed_start_never_executes() {
             &app,
             remote.claim.target.clone(),
             command.clone(),
+            None,
             remote.clone(),
         );
         release.send(()).unwrap();
@@ -389,4 +407,26 @@ fn successful_direct_without_a_draft_never_sends() {
         *remote.calls.lock().unwrap(),
         ["ready", "claim", "register", "start", "live"]
     );
+}
+
+#[test]
+fn direct_appends_user_supplement_after_claim_content_validation() {
+    let temp = tempdir().unwrap();
+    git_repository(&temp);
+    let app = fixture_app(&temp, "direct-delivery", false);
+    let command = direct_command();
+    let previewed = command.content.clone();
+    let remote = Arc::new(Remote::new(&app, &command));
+    let outcome = remote
+        .execute_with_supplement(&app, command, Some("supplement note"))
+        .unwrap();
+    assert_eq!(outcome.run.status, RunStatus::Completed);
+    assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
+    let blocks: serde_json::Value =
+        read_json(&app.paths.repo_root.join("wire-prompt.json")).unwrap();
+    let wire = blocks[0]["text"].as_str().unwrap();
+    let hidden = format!("\n\n<hidden data-gold-band-hidden=\"true\" title=\"{SECTION}\">");
+    let (public, hidden_section) = wire.split_once(&hidden).expect("hidden delivery block");
+    assert!(public.contains(&format!("{previewed}\n\nsupplement note")));
+    assert!(!hidden_section.contains("supplement note"));
 }

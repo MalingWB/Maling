@@ -201,6 +201,7 @@ impl TaskBoardSource for Source {
             self.target.clone(),
             Preview {
                 goal: "goal".into(),
+                content: "goal prompt".into(),
                 materials: vec!["ref".into()],
                 requirements: vec![],
                 feedback: None,
@@ -446,7 +447,8 @@ async fn task_board_one_page_per_call_with_independent_group_task_and_option_cur
         json!(detail),
         json!({
             "workspaceId":"ws", "bindingGeneration":0, "runtimeId":"runtime", "registrationId":id,
-            "remoteTaskId":REMOTE, "goal":"goal", "materials":["ref"], "requirements":[], "feedback":null
+            "remoteTaskId":REMOTE, "goal":"goal", "content":"goal prompt",
+            "materials":["ref"], "requirements":[], "feedback":null, "canExecute":false
         })
     );
     assert_eq!(source.reads.load(SeqCst), before + 1);

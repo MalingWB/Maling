@@ -23,7 +23,7 @@ type DemoIssue = Omit<RemoteTaskGroupVm, 'tasks' | 'nextCursor'> & { projectId: 
 type DemoTask = {
   issue: DemoIssue;
   item: RemoteBoardTaskVm;
-  preview?: () => Omit<RemoteQueuePreviewVm, keyof RemoteQueueLocator>;
+  preview?: () => Omit<RemoteQueuePreviewVm, keyof RemoteQueueLocator | 'canExecute'>;
 };
 
 function checkScope(scope: RemoteTaskBoardQuery | RemoteTaskOptionsQuery | RemoteQueueLocator) {
@@ -139,6 +139,9 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
           materials: en ? ['Refund API contract', 'Failed retry example'] : ['退款接口约定', '重试失败样例'],
           requirements: en ? ['Return the original refund ID on retry.', 'Add a concurrent retry test.'] : ['重试时返回原退款编号。', '补充并发重试测试。'],
           feedback: en ? 'Sent back: two simultaneous requests reduced the balance twice.' : '上轮回退：两个并发请求导致余额被扣减两次。',
+          content: en
+            ? 'Fix the refund retry flow.\n\nGoal: Prevent duplicate refunds when a request is retried.\n\nRequirements:\n- Return the original refund ID on retry.\n- Add a concurrent retry test.\n\nPrevious round feedback: Sent back: two simultaneous requests reduced the balance twice.\n\nMaterials: Refund API contract; Failed retry example.'
+            : '修复退款接口的重试流程。\n\n目标：避免重试请求导致重复退款。\n\n要求：\n- 重试时返回原退款编号。\n- 补充并发重试测试。\n\n上轮反馈：上轮回退：两个并发请求导致余额被扣减两次。\n\n参考材料：退款接口约定、重试失败样例。',
         }),
       },
       {
@@ -150,6 +153,9 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
           materials: en ? ['Order details mockup'] : ['订单详情原型'],
           requirements: en ? ['Show how to correct an amount above the limit.'] : ['金额超限时提示如何调整。'],
           feedback: null,
+          content: en
+            ? 'Update the refund form design.\n\nGoal: Show the remaining refundable amount before confirmation.\n\nRequirements:\n- Show how to correct an amount above the limit.\n\nMaterial: Order details mockup.'
+            : '更新退款表单的设计稿。\n\n目标：确认退款前展示剩余可退金额。\n\n要求：\n- 金额超限时提示如何调整。\n\n参考材料：订单详情原型。',
         }),
       },
       {
@@ -166,6 +172,9 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
           materials: en ? ['Month-end statement', 'Store time zones'] : ['月末账单', '门店时区表'],
           requirements: en ? ['Report discrepancies by store and order ID.'] : ['按门店和订单编号列出差额。'],
           feedback: en ? 'The last report omitted refunds posted after midnight.' : '上一版漏计了零点后入账的退款。',
+          content: en
+            ? 'Re-verify the month-end settlement totals.\n\nGoal: Check that each store closes its books at local midnight.\n\nRequirements:\n- Report discrepancies by store and order ID.\n\nPrevious round feedback: The last report omitted refunds posted after midnight.\n\nMaterials: Month-end statement; Store time zones.'
+            : '重新复核月末结算汇总。\n\n目标：确认各门店按当地零点划分账期。\n\n要求：\n- 按门店和订单编号列出差额。\n\n上轮反馈：上一版漏计了零点后入账的退款。\n\n参考材料：月末账单、门店时区表。',
         }),
       },
       {
@@ -327,7 +336,10 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
       checkScope(locator);
       const task = remoteTasks().find(({ item }) => item.remoteTaskId === locator.remoteTaskId && item.status === 'queued');
       if (!task?.preview) return missing();
-      return { ...boardScope, remoteTaskId: task.item.remoteTaskId, ...task.preview() };
+      return { ...boardScope, remoteTaskId: task.item.remoteTaskId, ...task.preview(), canExecute: false };
+    },
+    startRemoteQueuedTask() {
+      return Promise.reject({ code: 'multica.node-delivery-unavailable', params: {} });
     },
     async listLocalPendingSubmissions(query) {
       if (query.workspaceId !== workspace.id || query.bindingGeneration !== bindingGeneration) missing();

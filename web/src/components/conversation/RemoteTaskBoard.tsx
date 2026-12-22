@@ -9,7 +9,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { useEventDrivenRefresh } from '@/lib/use-event-driven-refresh';
 import { cn } from '@/lib/utils';
 import type {
-  RemoteBoardFilter, RemoteBoardTaskVm, RemoteTaskBoardQuery, RemoteTaskGroupVm, RemoteTaskVm,
+  RemoteBoardFilter, RemoteBoardTaskVm, RemoteQueueLocator, RemoteTaskBoardQuery, RemoteTaskGroupVm, RemoteTaskVm,
 } from '@/types';
 import { RemotePendingSubmissions } from './RemotePendingSubmissions';
 import { RemoteTaskOptions, TaskSearch } from './RemoteTaskFilters';
@@ -23,6 +23,7 @@ const TASK_STATES = ['queued', 'dispatched', 'running', 'waiting_local_directory
 
 type Filters = Pick<RemoteTaskBoardQuery, 'filter' | 'projectId' | 'planId' | 'search'>;
 type SelectRun = (projectId: string, taskId: string, runId: string) => void;
+interface PreparingTask { locator: RemoteQueueLocator; group: RemoteTaskGroupVm; task: RemoteBoardTaskVm; }
 interface BoardProps extends BoardScope {
   workspacePicker: ReactNode;
   probeOnly: boolean;
@@ -79,11 +80,14 @@ export function RemoteTaskBoard({ workspacePicker, workspaceId, bindingGeneratio
   const page = board?.value;
   const busy = !board || board.status === 'loading';
   const [continuation, setContinuation] = useState<RemoteTaskBoardQuery | null>(null);
+  const [startedEpoch, setStartedEpoch] = useState(0);
+  const [preparing, setPreparing] = useState<PreparingTask | null>(null);
   const local = useLocalRuns(scope, onAccessLost, !probeOnly);
   useLayoutEffect(() => {
     if (probeOnly && page) onProbeSuccess();
   }, [probeOnly, page, onProbeSuccess]);
   const scopedFailure = useCallback<AccessLost>(reason => {
+    setPreparing(null);
     if (reason === 'runtime') invalidate();
     else onAccessLost(reason);
   }, [invalidate, onAccessLost]);
@@ -160,6 +164,16 @@ export function RemoteTaskBoard({ workspacePicker, workspaceId, bindingGeneratio
   const failed = board?.status === 'error';
   const unavailable = board?.status === 'unavailable';
   const groupTarget = continuation?.issueId;
+  // The open preparation sheet is pinned to the instance that opened it: a
+  // refresh may move the task out of queued, so the sheet lives above task rows.
+  useEffect(() => {
+    if (!preparing) return;
+    if (unavailable || (page && page.registrationId !== preparing.locator.registrationId)) setPreparing(null);
+  }, [unavailable, page, preparing]);
+  const onStarted = () => {
+    setStartedEpoch(value => value + 1);
+    void firstPage(true);
+  };
   // Only B1 can recheck a refusal. Keep its first page mounted when the gate
   // opens; options, local reads and task actions are not part of the probe.
   if (probeOnly) return <>
@@ -203,7 +217,7 @@ export function RemoteTaskBoard({ workspacePicker, workspaceId, bindingGeneratio
       <TabsContent value={filters.filter} className="flex min-h-0 min-w-0 flex-col overflow-x-hidden overflow-y-auto px-5 pb-5 text-sm [overflow-wrap:anywhere] xl:px-6">
         <RemotePendingSubmissions workspaceId={workspaceId}
           bindingGeneration={bindingGeneration} registrationId={page?.registrationId}
-          groups={page?.groups ?? []} onAccessLost={scopedFailure} />
+          refreshToken={startedEpoch} groups={page?.groups ?? []} onAccessLost={scopedFailure} />
         <LocalRuns local={local} matched={matched} onSelectRun={onSelectRun} />
         {(filters.filter === 'finished' || filters.filter === 'all') && !unavailable && <p className="pt-3 text-xs text-muted-foreground">{t('remote.board.recent')}</p>}
         {busy && !page && <p role="status" className="flex items-center justify-center gap-2 py-10 text-muted-foreground">
@@ -214,7 +228,8 @@ export function RemoteTaskBoard({ workspacePicker, workspaceId, bindingGeneratio
           {page.groups.map(group => <section key={group.issueId} data-testid={`remote-group-${group.issueId}`} className="min-w-0 py-4">
             <GroupHeader group={group} />
             {group.tasks.map(task => <TaskRow key={task.remoteTaskId} group={group} task={task} page={page}
-              local={local.runs.get(task.remoteTaskId)} onSelectRun={onSelectRun} onAccessLost={scopedFailure} />)}
+              local={local.runs.get(task.remoteTaskId)} onSelectRun={onSelectRun} onAccessLost={scopedFailure}
+              onPrepare={setPreparing} />)}
             {group.nextCursor && (failed && groupTarget === group.issueId
               ? <BoardError issueId={group.issueId} retry={() => more(group.issueId, group.nextCursor!)} />
               : <Button variant="ghost" size="sm" disabled={busy} data-testid={`remote-more-tasks-${group.issueId}`}
@@ -232,6 +247,8 @@ export function RemoteTaskBoard({ workspacePicker, workspaceId, bindingGeneratio
             </Button>)}
       </TabsContent>
     </Tabs>
+    {preparing && <RemoteTaskPreparationSheet locator={preparing.locator} group={preparing.group} task={preparing.task}
+      onClose={() => setPreparing(null)} onAccessLost={scopedFailure} onStarted={onStarted} />}
   </>;
 }
 
@@ -259,12 +276,11 @@ function GroupHeader({ group }: { group: RemoteTaskGroupVm }) {
   </header>;
 }
 
-function TaskRow({ group, task, page, local, onSelectRun, onAccessLost }: {
+function TaskRow({ group, task, page, local, onSelectRun, onAccessLost, onPrepare }: {
   group: RemoteTaskGroupVm; task: RemoteBoardTaskVm; page: BoardWindow; local?: RemoteTaskVm;
-  onSelectRun: SelectRun; onAccessLost: AccessLost;
+  onSelectRun: SelectRun; onAccessLost: AccessLost; onPrepare: (entry: PreparingTask) => void;
 }) {
   const { t } = useTranslation();
-  const [open, setOpen] = useState(false);
   const { workspaceId, bindingGeneration, registrationId, runtimeId } = page;
   const { remoteTaskId } = task;
   const status = TASK_STATES.find(item => item === task.status) ?? 'unknown';
@@ -278,12 +294,10 @@ function TaskRow({ group, task, page, local, onSelectRun, onAccessLost }: {
     <Badge variant={status === 'failed' ? 'destructive' : 'secondary'} className="max-w-full whitespace-normal text-xs font-normal">
       {t(`remote.board.status.${status}`)}
     </Badge>
-    {queued ? <>
-      <Button type="button" variant="outline" size="sm" data-testid={`remote-prepare-${remoteTaskId}`} aria-haspopup="dialog" aria-expanded={open}
-        onClick={() => setOpen(true)}>{t('remote.board.prepare')}</Button>
-      {open && <RemoteTaskPreparationSheet locator={{ workspaceId, bindingGeneration, runtimeId, registrationId, remoteTaskId }}
-        group={group} task={task} onClose={() => setOpen(false)} onAccessLost={onAccessLost} />}
-    </> : status !== 'unknown' && local && <Button type="button" size="sm" variant="ghost" data-testid={`remote-open-${remoteTaskId}`}
+    {queued ? <Button type="button" variant="outline" size="sm" data-testid={`remote-prepare-${remoteTaskId}`} aria-haspopup="dialog"
+        onClick={() => onPrepare({ locator: { workspaceId, bindingGeneration, runtimeId, registrationId, remoteTaskId }, group, task })}>
+        {t('remote.board.prepare')}</Button>
+      : status !== 'unknown' && local && <Button type="button" size="sm" variant="ghost" data-testid={`remote-open-${remoteTaskId}`}
       onClick={() => onSelectRun(local.projectId!, local.localTaskId!, local.runId!)}><MessageSquare />{t('remote.board.openRun')}</Button>}
   </div>;
 }

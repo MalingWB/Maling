@@ -35,6 +35,7 @@ export interface RemotePendingSubmissionsProps {
   workspaceId: string;
   bindingGeneration: number;
   registrationId?: string;
+  refreshToken?: number;
   groups: RemoteTaskGroupVm[];
   onAccessLost: AccessLost;
 }
@@ -104,9 +105,11 @@ function pendingQuery(workspaceId: string, bindingGeneration: number, category: 
   };
 }
 
-export function RemotePendingSubmissions({ workspaceId, bindingGeneration, registrationId, groups, onAccessLost }: RemotePendingSubmissionsProps) {
+export function RemotePendingSubmissions({ workspaceId, bindingGeneration, registrationId, refreshToken, groups, onAccessLost }: RemotePendingSubmissionsProps) {
   const { t } = useTranslation();
   const [active, setActive] = useState<LocalPendingCategory>(DEFAULT_CATEGORY);
+  const activeRef = useRef(active);
+  activeRef.current = active;
   const [pages, setPages] = useState(initialPages);
   const pagesRef = useRef(pages);
   pagesRef.current = pages;
@@ -262,6 +265,14 @@ export function RemotePendingSubmissions({ workspaceId, bindingGeneration, regis
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [registrationId]);
+
+  const lastRefreshToken = useRef(refreshToken);
+  useEffect(() => {
+    if (lastRefreshToken.current === refreshToken) return;
+    lastRefreshToken.current = refreshToken;
+    void loadFirst(activeRef.current);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshToken]);
 
   const selectCategory = (value: string) => {
     const category = CATEGORIES.find(item => item === value);

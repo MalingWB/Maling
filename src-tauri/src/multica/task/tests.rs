@@ -31,6 +31,7 @@ use std::time::Duration;
 use tauri::{Manager, test::MockRuntime};
 
 mod board;
+mod execute;
 mod pending;
 mod success;
 
@@ -308,9 +309,16 @@ async fn exercise(case: Case) {
         let mut stale = target.clone();
         stale.generation += 1;
         assert!(
-            run(app.handle(), &project, stale, command(), remote.clone())
-                .await
-                .is_err()
+            run(
+                app.handle(),
+                &project,
+                stale,
+                command(),
+                None,
+                remote.clone()
+            )
+            .await
+            .is_err()
         );
         assert_eq!(remote.claims.load(Ordering::SeqCst), 0);
     }
@@ -319,6 +327,7 @@ async fn exercise(case: Case) {
         &project,
         target.clone(),
         command(),
+        None,
         remote.clone(),
     );
     tokio::pin!(worker);
@@ -459,6 +468,7 @@ async fn check_transport(probe: Transport) {
         &project,
         target.clone(),
         command(),
+        None,
         remote.clone(),
     );
     tokio::pin!(worker);

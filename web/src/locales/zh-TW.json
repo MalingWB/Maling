@@ -1208,6 +1208,11 @@
       "workspace-already-bound": "該工作區已綁定。",
       "workspace-not-found": "找不到該工作區綁定。"
     },
+    "delivery": {
+      "conflict": "操作與目前交付狀態衝突，請重新整理後再試。",
+      "invalid_claim": "目前任務或授權已失效，請重新整理後再試。",
+      "invalid_request": "執行參數無效，請檢查所選項目後再試。"
+    },
     "remote": {
       "source-not-configured": "尚未設定任務來源，請先完成連接。",
       "history-busy": "任務歷史記錄忙碌中，請稍後再移除。"
@@ -3584,7 +3589,29 @@
       "supplement": "補充說明",
       "supplementPlaceholder": "輸入本次執行的補充說明",
       "executionUnavailable": "目前僅可預覽，暫時無法認領並執行任務",
-      "start": "認領並執行"
+      "start": "認領並執行",
+      "content": "任務內容",
+      "agent": "Provider",
+      "chooseAgent": "選擇 Provider",
+      "noAgents": "尚未設定可用的 Provider",
+      "agentsFailed": "無法載入 Provider 清單",
+      "template": "工作流範本",
+      "chooseTemplate": "選擇工作流範本",
+      "noTemplates": "目前沒有工作流範本",
+      "templatesFailed": "無法載入工作流範本",
+      "starting": "正在執行任務…",
+      "startFailed": "任務執行未完成",
+      "resultTitle": "執行結果",
+      "resultSuccess": "執行成功",
+      "resultFailure": "執行失敗",
+      "resultPaused": "執行已暫停",
+      "resultAccepted": "交付已受理",
+      "resultUnknown": "提交結果待核實",
+      "resultRejected": "提交被拒絕",
+      "resultPending": "提交尚未完成",
+      "resultMissing": "確認缺稿",
+      "resultDraft": "已產生交付稿，尚未提交",
+      "resultNoDraft": "未產生交付稿"
     },
     "connect": {
       "body": "即將連線到以下網址：",

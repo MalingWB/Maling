@@ -1208,6 +1208,11 @@
       "workspace-already-bound": "このワークスペースはすでにバインドされています。",
       "workspace-not-found": "このワークスペース バインディングが見つかりませんでした。"
     },
+    "delivery": {
+      "conflict": "この操作は現在の納品状態と競合しています。更新してもう一度お試しください。",
+      "invalid_claim": "現在のタスクまたは認可が無効になりました。更新してもう一度お試しください。",
+      "invalid_request": "実行パラメータが無効です。選択内容を確認して、もう一度お試しください。"
+    },
     "remote": {
       "source-not-configured": "タスクソースが構成されていません。先に接続してください。",
       "history-busy": "タスク履歴は使用中です。少し待ってから削除してください。"
@@ -3584,7 +3589,29 @@
       "supplement": "補足説明",
       "supplementPlaceholder": "今回の実行に関する補足説明を入力",
       "executionUnavailable": "現在はプレビューのみ可能です。タスクの引き受けと実行はまだできません。",
-      "start": "引き受けて実行"
+      "start": "引き受けて実行",
+      "content": "タスクの内容",
+      "agent": "Provider",
+      "chooseAgent": "Provider を選択",
+      "noAgents": "利用可能な Provider が構成されていません。",
+      "agentsFailed": "Provider の一覧を読み込めませんでした。",
+      "template": "ワークフローテンプレート",
+      "chooseTemplate": "ワークフローテンプレートを選択",
+      "noTemplates": "ワークフローテンプレートがありません。",
+      "templatesFailed": "ワークフローテンプレートを読み込めませんでした。",
+      "starting": "タスクを実行中…",
+      "startFailed": "タスクの実行が完了しませんでした。",
+      "resultTitle": "実行結果",
+      "resultSuccess": "実行に成功しました",
+      "resultFailure": "実行に失敗しました",
+      "resultPaused": "実行は一時停止されました",
+      "resultAccepted": "納品が受理されました",
+      "resultUnknown": "送信結果は確認待ちです",
+      "resultRejected": "送信は却下されました",
+      "resultPending": "送信はまだ完了していません",
+      "resultMissing": "納品用の下書きがないことを確認しました",
+      "resultDraft": "納品用の下書きを生成しましたが、まだ送信していません",
+      "resultNoDraft": "納品用の下書きは生成されていません"
     },
     "connect": {
       "body": "接続しようとしています:",

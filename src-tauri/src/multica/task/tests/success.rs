@@ -172,7 +172,15 @@ async fn submitted(fixture: &str, command: CreateConversationTaskCommand) {
                 send.try_send(event).unwrap();
             }
         }));
-    let result = run(app.handle(), &project, target, command, remote.clone()).await;
+    let result = run(
+        app.handle(),
+        &project,
+        target,
+        command,
+        None,
+        remote.clone(),
+    )
+    .await;
     let direct = remote
         .registered
         .get()

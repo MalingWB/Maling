@@ -1212,6 +1212,11 @@
       "workspace-already-bound": "This workspace is already bound.",
       "workspace-not-found": "This workspace binding could not be found."
     },
+    "delivery": {
+      "conflict": "This action conflicts with the current delivery state. Refresh and try again.",
+      "invalid_claim": "The current task or authorization is no longer valid. Refresh and try again.",
+      "invalid_request": "The execution parameters are invalid. Check your selections and try again."
+    },
     "dynamic": {
       "completion": {
         "repair-exhausted": "Node output still breaks the protocol after {{repairAttempts}} repair attempts. The workflow is paused."
@@ -3584,7 +3589,29 @@
       "supplement": "Additional instructions",
       "supplementPlaceholder": "Enter additional instructions for this run",
       "executionUnavailable": "Preview only. You can’t claim or run this task yet.",
-      "start": "Claim and run"
+      "start": "Claim and run",
+      "content": "Task content",
+      "agent": "Provider",
+      "chooseAgent": "Select a Provider",
+      "noAgents": "No Provider is configured or available.",
+      "agentsFailed": "Could not load the Provider list.",
+      "template": "Workflow template",
+      "chooseTemplate": "Select a workflow template",
+      "noTemplates": "No workflow templates available.",
+      "templatesFailed": "Could not load workflow templates.",
+      "starting": "Running task…",
+      "startFailed": "Task execution did not complete.",
+      "resultTitle": "Execution result",
+      "resultSuccess": "Execution succeeded",
+      "resultFailure": "Execution failed",
+      "resultPaused": "Execution paused",
+      "resultAccepted": "Delivery accepted",
+      "resultUnknown": "Submission result pending verification",
+      "resultRejected": "Submission rejected",
+      "resultPending": "Submission not yet completed",
+      "resultMissing": "Missing delivery draft confirmed",
+      "resultDraft": "Delivery draft generated, not yet submitted",
+      "resultNoDraft": "No delivery draft generated"
     },
     "taskManagement": {
       "title": "Requirements",

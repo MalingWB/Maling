@@ -1208,6 +1208,11 @@
       "workspace-already-bound": "이 워크스페이스는 이미 바인딩되어 있습니다.",
       "workspace-not-found": "이 워크스페이스 바인딩을 찾을 수 없습니다."
     },
+    "delivery": {
+      "conflict": "이 작업은 현재 전달 상태와 충돌합니다. 새로 고친 후 다시 시도하세요.",
+      "invalid_claim": "현재 작업 또는 권한이 더 이상 유효하지 않습니다. 새로 고친 후 다시 시도하세요.",
+      "invalid_request": "실행 매개변수가 유효하지 않습니다. 선택 항목을 확인한 후 다시 시도하세요."
+    },
     "dynamic": {
       "completion": {
         "repair-exhausted": "노드 출력이 {{repairAttempts}}회 수정 후에도 프로토콜에 맞지 않아 워크플로를 일시 정지했습니다."
@@ -3584,7 +3589,29 @@
       "supplement": "추가 설명",
       "supplementPlaceholder": "이번 실행에 대한 추가 설명을 입력하세요",
       "executionUnavailable": "현재는 미리 보기만 가능합니다. 아직 작업을 맡거나 실행할 수 없습니다.",
-      "start": "작업 맡고 실행"
+      "start": "작업 맡고 실행",
+      "content": "작업 내용",
+      "agent": "Provider",
+      "chooseAgent": "Provider 선택",
+      "noAgents": "사용 가능한 Provider가 구성되어 있지 않습니다.",
+      "agentsFailed": "Provider 목록을 불러오지 못했습니다.",
+      "template": "워크플로 템플릿",
+      "chooseTemplate": "워크플로 템플릿 선택",
+      "noTemplates": "워크플로 템플릿이 없습니다.",
+      "templatesFailed": "워크플로 템플릿을 불러오지 못했습니다.",
+      "starting": "작업 실행 중…",
+      "startFailed": "작업 실행이 완료되지 않았습니다.",
+      "resultTitle": "실행 결과",
+      "resultSuccess": "실행 성공",
+      "resultFailure": "실행 실패",
+      "resultPaused": "실행 일시 정지됨",
+      "resultAccepted": "결과물이 수락되었습니다",
+      "resultUnknown": "제출 결과 확인 대기 중",
+      "resultRejected": "제출이 거부되었습니다",
+      "resultPending": "제출이 아직 완료되지 않았습니다",
+      "resultMissing": "결과물 초안이 없음을 확인했습니다",
+      "resultDraft": "결과물 초안이 생성되었지만 아직 제출되지 않았습니다",
+      "resultNoDraft": "결과물 초안이 생성되지 않았습니다"
     },
     "connect": {
       "body": "다음 주소로 연결합니다:",

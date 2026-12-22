@@ -37,11 +37,16 @@ describe('demo management read contracts', () => {
     expect(refund.tasks.map(task => task.status)).toEqual(['queued', 'queued']);
     for (const field of ['goal', 'materials', 'requirements', 'feedback']) expect(refund.tasks[0]).not.toHaveProperty(field);
     const locator = { ...scope, registrationId, runtimeId, remoteTaskId: refund.tasks[0].remoteTaskId };
-    await expect(api.previewRemoteQueuedTask(locator)).resolves.toMatchObject({
+    const preview = await api.previewRemoteQueuedTask(locator);
+    expect(preview).toMatchObject({
       ...locator, goal: expect.any(String), materials: expect.arrayContaining([expect.any(String)]),
       requirements: expect.arrayContaining([expect.any(String)]), feedback: expect.any(String),
+      content: expect.any(String), canExecute: false,
     });
     await expect(api.previewRemoteQueuedTask({ ...locator, registrationId: 'retired' })).rejects.toMatchObject({ code: 'demo.resource-not-found' });
+    await expect(api.startRemoteQueuedTask({
+      locator, projectId: 'default', mode: 'direct', content: preview.content, supplement: '', agentType: 'agent-a',
+    })).rejects.toEqual({ code: 'multica.node-delivery-unavailable', params: {} });
     const moreTasks = await api.getRemoteTaskBoard({ ...query, registrationId, cursor: refund.nextCursor, issueId: refund.issueId });
     expect(moreTasks.groups.map(g => [g.issueId, g.tasks.map(t => t.status)])).toEqual([[refund.issueId, ['failed']]]);
     const moreGroups = await api.getRemoteTaskBoard({ ...query, registrationId, cursor: nextCursor });
@@ -107,6 +112,10 @@ describe('demo management read contracts', () => {
   it('keeps browser local pending reads explicitly unavailable', async () => {
     await expect(browserApi.listLocalPendingSubmissions({
       workspaceId: 'ws', bindingGeneration: 0, category: 'verify', cursor: null,
+    })).rejects.toEqual({ code: 'multica.node-delivery-unavailable', params: {} });
+    await expect(browserApi.startRemoteQueuedTask({
+      locator: { workspaceId: 'ws', bindingGeneration: 0, runtimeId: 'rt', registrationId: 'reg', remoteTaskId: 'task' },
+      projectId: 'project', mode: 'direct', content: 'prompt', supplement: '', agentType: 'agent-a',
     })).rejects.toEqual({ code: 'multica.node-delivery-unavailable', params: {} });
   });
   it('reads fake source control and run files while rejecting arbitrary paths and writes', async () => {

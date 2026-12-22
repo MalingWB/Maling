@@ -295,6 +295,48 @@ export interface RemoteQueuePreviewVm extends RemoteQueueLocator {
   materials: string[];
   requirements: string[];
   feedback: string | null;
+  /// 可信预览返回的任务正文；只读展示，执行时作为会话初始提示词并与领取内容核对。
+  content: string;
+  /// 本机是否已安装受信执行 Gateway（只读提示，不是授权）。
+  canExecute: boolean;
+}
+
+export type RemoteExecutionMode = 'direct' | 'workflow';
+
+export interface StartRemoteTaskRequest {
+  locator: RemoteQueueLocator;
+  projectId: string;
+  mode: RemoteExecutionMode;
+  content: string;
+  supplement: string;
+  agentType?: string;
+  workflowTemplateId?: string;
+}
+
+export interface RemoteSubmissionOutcomeVm {
+  revision: number;
+  mode: 'automatic' | 'explicit';
+  state: 'intent' | 'ready' | 'not_sent' | 'accepted' | 'rejected' | 'unknown';
+  step: 'upload' | 'create_defect' | 'conclusion';
+  field?: string;
+  ordinal?: number;
+}
+
+export interface RemoteDeliveryOutcomeVm {
+  revision: number;
+  conclusion: 'pass' | 'fail' | 'blocked' | null;
+  missingResult: boolean;
+  manualOnly: boolean;
+  editGeneration: number;
+  submission: RemoteSubmissionOutcomeVm | null;
+}
+
+export interface StartRemoteTaskVm {
+  remoteTaskId: string;
+  runId: string;
+  runStatus: 'running' | 'paused' | 'completed';
+  runOutcome: 'success' | 'failure' | 'killed' | null;
+  delivery: RemoteDeliveryOutcomeVm | null;
 }
 
 export interface RemoteTaskVm {

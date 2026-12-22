@@ -1208,6 +1208,11 @@
       "workspace-already-bound": "Este espaço de trabalho já está vinculado.",
       "workspace-not-found": "Esta vinculação de espaço de trabalho não foi encontrada."
     },
+    "delivery": {
+      "conflict": "Esta ação entra em conflito com o estado atual da entrega. Atualize e tente novamente.",
+      "invalid_claim": "A tarefa atual ou a autorização não é mais válida. Atualize e tente novamente.",
+      "invalid_request": "Parâmetros de execução inválidos. Verifique as opções selecionadas e tente novamente."
+    },
     "dynamic": {
       "completion": {
         "repair-exhausted": "A saída do nó ainda não segue o protocolo após {{repairAttempts}} tentativas de correção. O fluxo de trabalho foi pausado."
@@ -3584,7 +3589,29 @@
       "supplement": "Instruções adicionais",
       "supplementPlaceholder": "Insira instruções adicionais para esta execução",
       "executionUnavailable": "No momento, só é possível visualizar a tarefa. Ainda não é possível assumi-la ou executá-la.",
-      "start": "Assumir e executar"
+      "start": "Assumir e executar",
+      "content": "Conteúdo da tarefa",
+      "agent": "Provider",
+      "chooseAgent": "Selecione um Provider",
+      "noAgents": "Nenhum Provider disponível foi configurado.",
+      "agentsFailed": "Não foi possível carregar a lista de Providers.",
+      "template": "Template de fluxo de trabalho",
+      "chooseTemplate": "Selecione um template de fluxo de trabalho",
+      "noTemplates": "Nenhum template de fluxo de trabalho disponível.",
+      "templatesFailed": "Não foi possível carregar os templates de fluxo de trabalho.",
+      "starting": "Executando a tarefa…",
+      "startFailed": "A execução da tarefa não foi concluída.",
+      "resultTitle": "Resultado da execução",
+      "resultSuccess": "Execução bem-sucedida",
+      "resultFailure": "Falha na execução",
+      "resultPaused": "Execução pausada",
+      "resultAccepted": "Entrega aceita",
+      "resultUnknown": "Resultado do envio pendente de verificação",
+      "resultRejected": "Envio rejeitado",
+      "resultPending": "Envio ainda não concluído",
+      "resultMissing": "Ausência de rascunho de entrega confirmada",
+      "resultDraft": "Rascunho de entrega gerado, ainda não enviado",
+      "resultNoDraft": "Nenhum rascunho de entrega gerado"
     },
     "connect": {
       "body": "Prestes a conectar a:",

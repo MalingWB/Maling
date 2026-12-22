@@ -73,7 +73,8 @@ pub trait Gateway: Send + Sync + 'static {
 pub fn run(
     app: &App,
     target: Target,
-    command: CreateConversationTaskCommand,
+    mut command: CreateConversationTaskCommand,
+    supplement: Option<&str>,
     gateway: Arc<dyn Gateway>,
 ) -> Result<Outcome> {
     ensure!(
@@ -96,6 +97,12 @@ pub fn run(
         claim.target == target && claim.content == command.content,
         StoreError::InvalidClaim
     );
+    // Claim content is compared with the previewed content first; only then is
+    // the user's supplement appended to the public prompt body.
+    if let Some(supplement) = supplement.filter(|text| !text.trim().is_empty()) {
+        command.content.push_str("\n\n");
+        command.content.push_str(supplement);
+    }
     let schema = checked_schema(claim.output_schema.as_deref())?;
     let worker = app.clone_for_background().with_remote_execution();
     let (local, prepared) = worker.prepare_conversation_run(&command)?;

@@ -26,6 +26,7 @@ use super::{
 use crate::state::DesktopState;
 
 pub(crate) mod board;
+pub(crate) mod execute;
 pub(crate) mod pending;
 #[cfg(test)]
 mod tests;
@@ -37,6 +38,7 @@ pub(crate) async fn run<R: Runtime>(
     project_id: &str,
     target: Target,
     command: CreateConversationTaskCommand,
+    supplement: Option<&str>,
     gateway: Arc<dyn Gateway>,
 ) -> Result<Outcome> {
     let shared = bridge::shared_multica_state(app).ok_or(MulticaError::RuntimeOffline)?;
@@ -52,6 +54,7 @@ pub(crate) async fn run<R: Runtime>(
         run: OnceLock::new(),
     });
     let project_id = project_id.to_owned();
+    let supplement = supplement.map(str::to_owned);
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let desktop = app
@@ -86,7 +89,13 @@ pub(crate) async fn run<R: Runtime>(
             gateway: &gateway,
             completed: false,
         };
-        let outcome = multica_task::run(&worker, target, command, gateway.clone())?;
+        let outcome = multica_task::run(
+            &worker,
+            target,
+            command,
+            supplement.as_deref(),
+            gateway.clone(),
+        )?;
         guard.completed = outcome.run.status == RunStatus::Completed;
         Ok(outcome)
     })

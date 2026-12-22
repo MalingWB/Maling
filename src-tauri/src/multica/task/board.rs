@@ -2,7 +2,10 @@
 
 use std::{collections::HashSet, sync::Arc};
 
-use gold_band::{app::multica_task::Target, multica_delivery::local::PendingScope};
+use gold_band::{
+    app::multica_task::{Gateway, Target},
+    multica_delivery::local::PendingScope,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use tauri::{AppHandle, Manager, Runtime};
 
@@ -169,17 +172,20 @@ pub(crate) struct RemoteTaskOptionsPageVm {
 #[derive(Serialize)]
 pub(crate) struct Preview {
     pub goal: String,
+    pub content: String,
     pub materials: Vec<String>,
     pub requirements: Vec<String>,
     pub feedback: Option<String>,
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct RemoteQueuePreviewVm {
     #[serde(flatten)]
     locator: RemoteQueueLocator,
     #[serde(flatten)]
     preview: Preview,
+    can_execute: bool,
 }
 
 fn ipc_error(error: MulticaError) -> CommandErrorVm {
@@ -452,6 +458,7 @@ pub(crate) async fn preview_remote_queued_task<R: Runtime>(
     app: AppHandle<R>,
     locator: RemoteQueueLocator,
 ) -> CommandResult<RemoteQueuePreviewVm> {
+    let can_execute = app.try_state::<Arc<dyn Gateway>>().is_some();
     read(
         app,
         locator.workspace_id.clone(),
@@ -471,7 +478,11 @@ pub(crate) async fn preview_remote_queued_task<R: Runtime>(
             {
                 return Err(MulticaError::RuntimeOffline);
             }
-            Ok(RemoteQueuePreviewVm { locator, preview })
+            Ok(RemoteQueuePreviewVm {
+                locator,
+                preview,
+                can_execute,
+            })
         },
     )
     .await

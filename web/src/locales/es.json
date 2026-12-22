@@ -1208,6 +1208,11 @@
       "workspace-already-bound": "Este espacio de trabajo ya está vinculado.",
       "workspace-not-found": "No se pudo encontrar este vínculo de espacio de trabajo."
     },
+    "delivery": {
+      "conflict": "Esta acción entra en conflicto con el estado actual de la entrega. Actualiza la vista y vuelve a intentarlo.",
+      "invalid_claim": "La tarea actual o la autorización ya no son válidas. Actualiza la vista y vuelve a intentarlo.",
+      "invalid_request": "Los parámetros de ejecución no son válidos. Revisa las opciones seleccionadas y vuelve a intentarlo."
+    },
     "remote": {
       "source-not-configured": "El origen de tareas no está configurado. Conéctese primero.",
       "history-busy": "El historial de tareas está en uso. Intenta eliminar la tarea de nuevo."
@@ -3584,7 +3589,29 @@
       "supplement": "Instrucciones adicionales",
       "supplementPlaceholder": "Introduce instrucciones adicionales para esta ejecución",
       "executionUnavailable": "Solo puedes ver la vista previa. Aún no puedes asumir ni ejecutar la tarea.",
-      "start": "Asumir y ejecutar"
+      "start": "Asumir y ejecutar",
+      "content": "Contenido de la tarea",
+      "agent": "Provider",
+      "chooseAgent": "Selecciona un Provider",
+      "noAgents": "No se ha configurado ningún Provider disponible.",
+      "agentsFailed": "No se pudo cargar la lista de Providers.",
+      "template": "Plantilla de flujo de trabajo",
+      "chooseTemplate": "Selecciona una plantilla de flujo de trabajo",
+      "noTemplates": "No hay plantillas de flujo de trabajo disponibles.",
+      "templatesFailed": "No se pudieron cargar las plantillas de flujo de trabajo.",
+      "starting": "Ejecutando la tarea…",
+      "startFailed": "La ejecución de la tarea no se completó.",
+      "resultTitle": "Resultado de la ejecución",
+      "resultSuccess": "Ejecución exitosa",
+      "resultFailure": "Ejecución fallida",
+      "resultPaused": "Ejecución en pausa",
+      "resultAccepted": "Entrega aceptada",
+      "resultUnknown": "Resultado del envío pendiente de verificar",
+      "resultRejected": "Envío rechazado",
+      "resultPending": "Envío aún no completado",
+      "resultMissing": "Ausencia de borrador de entrega confirmada",
+      "resultDraft": "Borrador de entrega generado, aún no enviado",
+      "resultNoDraft": "No se generó ningún borrador de entrega"
     },
     "connect": {
       "body": "A punto de conectar con:",

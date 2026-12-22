@@ -1212,6 +1212,11 @@
       "workspace-already-bound": "该工作空间已绑定。",
       "workspace-not-found": "找不到该工作空间绑定。"
     },
+    "delivery": {
+      "conflict": "操作与当前交付状态冲突，请刷新后重试。",
+      "invalid_claim": "当前任务或授权已失效，请刷新后重试。",
+      "invalid_request": "执行参数无效，请检查选择后重试。"
+    },
     "dynamic": {
       "completion": {
         "repair-exhausted": "节点输出经 {{repairAttempts}} 次修复仍不符合协议，工作流已暂停。"
@@ -3584,7 +3589,29 @@
       "supplement": "补充说明",
       "supplementPlaceholder": "输入本次执行的补充说明",
       "executionUnavailable": "当前仅可预览，暂不能领取执行",
-      "start": "领取并执行"
+      "start": "领取并执行",
+      "content": "任务内容",
+      "agent": "Provider",
+      "chooseAgent": "选择 Provider",
+      "noAgents": "未配置可用的 Provider",
+      "agentsFailed": "Provider 列表加载失败",
+      "template": "工作流模板",
+      "chooseTemplate": "选择工作流模板",
+      "noTemplates": "暂无工作流模板",
+      "templatesFailed": "工作流模板加载失败",
+      "starting": "正在执行任务…",
+      "startFailed": "任务执行未完成",
+      "resultTitle": "执行结果",
+      "resultSuccess": "执行成功",
+      "resultFailure": "执行失败",
+      "resultPaused": "执行已暂停",
+      "resultAccepted": "交付已受理",
+      "resultUnknown": "提交结果待核实",
+      "resultRejected": "提交被拒绝",
+      "resultPending": "提交尚未完成",
+      "resultMissing": "确认缺稿",
+      "resultDraft": "已生成交付稿，尚未提交",
+      "resultNoDraft": "未生成交付稿"
     },
     "taskManagement": {
       "title": "需求管理",
