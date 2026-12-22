@@ -424,6 +424,11 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
       const projects = Object.values(remoteProjects());
       const project = projectId === null ? null : projects.find(row => row.id === projectId) ?? missing();
       const options = project === null ? projects.map(({ id, name }) => ({ id, name })) : project.plan ? [project.plan] : [];
+      // The daemon contract returns the full workspace project list unpaginated.
+      if (project === null) {
+        if (cursor !== null) throw { code: 'demo.invalid-cursor', params: {} };
+        return { ...optionsScope, projectId, items: options, nextCursor: null };
+      }
       return { ...optionsScope, projectId, ...demoPage(options, cursor, ['options', projectId], row => row.id) };
     },
     async getRemoteTaskBoard(query) {

@@ -3523,6 +3523,7 @@
         "dispatched": "배정됨",
         "running": "실행 중",
         "waiting_local_directory": "로컬 디렉터리 대기 중",
+        "deferred": "재시도 대기 중",
         "completed": "종료됨",
         "failed": "실패",
         "cancelled": "취소됨",

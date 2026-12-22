@@ -23,7 +23,8 @@ use crate::channel::current_channel_config;
 use crate::metrics::get_system_username;
 use crate::multica::bridge::emit_remote_source_settings_updated;
 use crate::multica::client::{
-    HeartbeatAck, MulticaClient, PendingRuntimeAssetsRef, RegisterRequest, RuntimeSpec,
+    HeartbeatAck, MulticaClient, PendingRuntimeAssetsRef, RUNTIME_TASK_DELIVERY_V1,
+    RegisterRequest, RuntimeSpec, RuntimeSpecMetadata,
 };
 use crate::multica::config::{get_daemon_id, get_pat, multica_base_url, multica_settings};
 use crate::multica::error::MulticaError;
@@ -174,6 +175,9 @@ async fn register_workspace(
             runtime_type: workspace.provider.clone(),
             version: cli_version,
             status: "ready".to_string(),
+            metadata: RuntimeSpecMetadata {
+                capabilities: vec![RUNTIME_TASK_DELIVERY_V1.to_string()],
+            },
         }],
     };
     let response = if retried {
@@ -188,7 +192,11 @@ async fn register_workspace(
     let runtime_id = row.id.clone();
     let _binding = sync.current_binding(session)?;
     if let Ok(mut guard) = shared.lock() {
-        guard.set_runtime_id(&workspace.id, &runtime_id);
+        guard.set_runtime_id_with_capabilities(
+            &workspace.id,
+            &runtime_id,
+            row.enabled_capabilities.clone(),
+        );
     }
     Ok(runtime_id)
 }

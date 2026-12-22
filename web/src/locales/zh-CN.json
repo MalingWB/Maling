@@ -3523,6 +3523,7 @@
         "dispatched": "已派发",
         "running": "执行中",
         "waiting_local_directory": "等待本地目录",
+        "deferred": "等待重试",
         "completed": "已结束",
         "failed": "失败",
         "cancelled": "已取消",

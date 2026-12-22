@@ -19,7 +19,7 @@ import { checkBoardScope, useTaskRead, type AccessLost, type BoardScope } from '
 
 const FILTERS: RemoteBoardFilter[] = ['all', 'queued', 'running', 'finished'];
 const ISSUE_STATES = ['backlog', 'todo', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled'] as const;
-const TASK_STATES = ['queued', 'dispatched', 'running', 'waiting_local_directory', 'completed', 'failed', 'cancelled'] as const;
+const TASK_STATES = ['queued', 'dispatched', 'running', 'waiting_local_directory', 'deferred', 'completed', 'failed', 'cancelled'] as const;
 
 type Filters = Pick<RemoteTaskBoardQuery, 'filter' | 'projectId' | 'planId' | 'search'>;
 type SelectRun = (projectId: string, taskId: string, runId: string) => void;
@@ -290,7 +290,7 @@ function TaskRow({ group, task, page, local, onSelectRun, onAccessLost, onPrepar
   return <div data-testid={`remote-task-${remoteTaskId}`} className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1.5 rounded-md px-2 py-2 hover:bg-muted/40">
     <div className="flex min-w-0 flex-[1_1_16rem] flex-wrap items-baseline gap-x-3 gap-y-1">
       <span className="min-w-0 flex-[1_1_9rem]">{task.nodeName}</span>
-      <span className="text-xs tabular-nums text-muted-foreground">{t('remote.queue.round', { round: task.round })}</span>
+      {task.round > 0 && <span className="text-xs tabular-nums text-muted-foreground">{t('remote.queue.round', { round: task.round })}</span>}
       <span className="min-w-0 flex-[1_1_6rem] text-xs text-muted-foreground">{task.agentName}</span>
     </div>
     <Badge variant={status === 'failed' ? 'destructive' : 'secondary'} className="max-w-full whitespace-normal text-xs font-normal">

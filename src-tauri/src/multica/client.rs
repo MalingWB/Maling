@@ -105,6 +105,18 @@ pub struct RegisterRequest {
     pub runtimes: Vec<RuntimeSpec>,
 }
 
+/// A1 能力协商标识：注册时在 `metadata.capabilities` 声明；服务端认识并启用后会在注册
+/// 响应 `enabled_capabilities` 中回显（2026-12-22 契约答复 一.2.2）。生效面：claim/pending/
+/// 单条预览以净化版 `handoff_note_clean` 替换 `handoff_note`，claim 的 skill 列表剔除
+/// `multica-flow-nodes`。
+pub(crate) const RUNTIME_TASK_DELIVERY_V1: &str = "runtime-task-delivery-v1";
+
+/// runtime 注册元数据：能力声明（服务端只启用其认识的键，未知键仅存档）。
+#[derive(Debug, Serialize)]
+pub struct RuntimeSpecMetadata {
+    pub capabilities: Vec<String>,
+}
+
 /// 单个执行 runtime。`type` = provider 路由键（如 `claude-acp`，**服务端 runtime 行唯一键
 /// `(workspace_id, daemon_id, provider)` 的一部分，一经绑定不可变**——换值 = 服务端新建
 /// runtime 行，旧行上的 queued 任务/agent 绑定滞留旧行）；其余为展示/版本字段。
@@ -117,6 +129,8 @@ pub struct RuntimeSpec {
     pub version: String,
     /// runtime 就绪状态（`"ready"`）。
     pub status: String,
+    /// 能力协商声明（`metadata.capabilities`）。
+    pub metadata: RuntimeSpecMetadata,
 }
 
 /// 注册响应：返回本 daemon 的 runtime 列表（含 server 分配的 runtime_id）。
@@ -129,6 +143,16 @@ pub struct RegisterResponse {
 #[derive(Debug, Deserialize)]
 pub struct RuntimeRow {
     pub id: String,
+    /// 服务端已启用的能力 = 已知键 ∩ 注册声明键；缺省/null（旧服务端或未声明）读作空。
+    #[serde(default, deserialize_with = "deserialize_vec_or_null")]
+    pub enabled_capabilities: Vec<String>,
+}
+
+fn deserialize_vec_or_null<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// fail 请求（接入方案 C7：body error + failure_reason）。
@@ -146,6 +170,214 @@ pub struct PinTaskSessionRequest {
     pub session_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub work_dir: Option<String>,
+}
+
+// ===== 云端工作流正式契约：B1 看板 / 单条预览 / B2 选项（2026-12-22 契约答复 二）=====
+
+/// `GET /api/daemon/runtimes/{runtime_id}/task-board` 查询参数（None 不编码）。
+#[derive(Debug, Clone, Default)]
+pub struct DaemonTaskBoardQuery {
+    /// `"queued"` / `"active"` / `"done"` 或逗号组合。
+    pub status_group: Option<String>,
+    pub project_id: Option<String>,
+    /// 带符号十进制字符串（大整数保真）。
+    pub release_plan_id: Option<String>,
+    pub q: Option<String>,
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+    pub task_cursor: Option<String>,
+}
+
+/// B1 看板响应（组页；组内任务可借 `task_cursor` 深取）。
+#[derive(Debug, Default, Deserialize)]
+pub struct DaemonTaskBoardResponse {
+    #[serde(default)]
+    pub runtime_id: Option<String>,
+    #[serde(default)]
+    pub done_window_floor: Option<String>,
+    #[serde(default)]
+    pub issues: Vec<DaemonTaskBoardIssue>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+}
+
+/// B1 看板组（按 issue 聚合；plan/project 字段三态：null=未排期、无 name=不可解析）。
+#[derive(Debug, Default, Deserialize)]
+pub struct DaemonTaskBoardIssue {
+    #[serde(default)]
+    pub issue_id: String,
+    #[serde(default)]
+    pub issue_key: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub status_category: Option<String>,
+    #[serde(default)]
+    pub status_name: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub project_name: Option<String>,
+    #[serde(default)]
+    pub release_plan_id: Option<String>,
+    #[serde(default)]
+    pub release_plan_name: Option<String>,
+    #[serde(default)]
+    pub tasks: Vec<DaemonTaskBoardRow>,
+    #[serde(default)]
+    pub tasks_total: Option<u64>,
+    #[serde(default)]
+    pub tasks_has_more: Option<bool>,
+    #[serde(default)]
+    pub tasks_remaining: Option<u64>,
+    #[serde(default)]
+    pub next_tasks_cursor: Option<String>,
+}
+
+/// B1 看板组内任务行。
+#[derive(Debug, Default, Deserialize)]
+pub struct DaemonTaskBoardRow {
+    #[serde(default)]
+    pub task_id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub status_group: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub agent_name: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub node_key: Option<String>,
+    #[serde(default)]
+    pub node_name: Option<String>,
+    #[serde(default)]
+    pub round: Option<u32>,
+    #[serde(default)]
+    pub parent_task_id: Option<String>,
+    #[serde(default)]
+    pub retry_of_task_id: Option<String>,
+    #[serde(default)]
+    pub rerun_of_task_id: Option<String>,
+    #[serde(default)]
+    pub result: Option<serde_json::Value>,
+}
+
+/// 预览/claim 共用的 `AgentTaskResponse` 的 flow 子块：run。
+#[derive(Debug, Default, Deserialize)]
+pub struct DaemonTaskFlowRun {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub seq: Option<u64>,
+}
+
+/// flow 子块：node（wire 上 `type` 与 `node_kind` 并存）。
+#[derive(Debug, Default, Deserialize)]
+pub struct DaemonTaskFlowNode {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(rename = "type", default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub node_kind: Option<String>,
+}
+
+/// flow 子块：`workflow` 之外的执行上下文（装配失败时整体缺省）。
+#[derive(Debug, Default, Deserialize)]
+pub struct DaemonTaskFlow {
+    #[serde(default)]
+    pub run: Option<DaemonTaskFlowRun>,
+    #[serde(default)]
+    pub node: Option<DaemonTaskFlowNode>,
+    #[serde(default)]
+    pub round: Option<u32>,
+    #[serde(default)]
+    pub rounds_max: Option<u32>,
+    #[serde(default)]
+    pub output_schema: Option<serde_json::Value>,
+}
+
+/// 单条只读预览响应（`AgentTaskResponse` 的消费字段子集）。
+#[derive(Debug, Default, Deserialize)]
+pub struct DaemonTask {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub runtime_id: Option<String>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub issue_id: Option<String>,
+    #[serde(default)]
+    pub issue_title: Option<String>,
+    #[serde(default)]
+    pub issue_description: Option<String>,
+    #[serde(default)]
+    pub thread_name: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub handoff_note: Option<String>,
+    #[serde(default)]
+    pub handoff_note_clean: Option<String>,
+    #[serde(default)]
+    pub flow: Option<DaemonTaskFlow>,
+    #[serde(default)]
+    pub flow_node_key: Option<String>,
+    #[serde(default)]
+    pub flow_node_name: Option<String>,
+    #[serde(default)]
+    pub flow_round: Option<u32>,
+    #[serde(default)]
+    pub flow_node_run_id: Option<String>,
+    #[serde(default)]
+    pub issue_attachments: Vec<serde_json::Value>,
+}
+
+/// B2 项目选项（`GET .../projects`，不分页）。
+#[derive(Debug, Default, Deserialize)]
+pub struct DaemonProject {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// B2 发布计划选项行（`id` 为带符号十进制字符串，防 bigint 取整）。
+#[derive(Debug, Default, Deserialize)]
+pub struct DaemonReleasePlan {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+/// B2 发布计划分页结果。
+#[derive(Debug, Default)]
+pub struct DaemonReleasePlans {
+    pub items: Vec<DaemonReleasePlan>,
+    pub next_cursor: Option<String>,
 }
 
 // ===== skill 同步 wire 类型（设计 `.claude/design/multica_skill/` §3-§5）=====
@@ -744,6 +976,152 @@ impl MulticaClient {
         })
     }
 
+    // ===== 云端工作流正式契约：B1 看板 / 单条预览 / B2 选项（2026-12-22 契约答复 二）=====
+
+    /// `GET /api/daemon/runtimes/{runtime_id}/task-board` —— B1 只读看板（PAT Bearer，无
+    /// `X-Workspace-ID`，单次请求不重试；只编码 Some 参数）。
+    ///
+    /// 状态码：2xx 解析响应；401→TokenInvalid；403/404→AuthFailed（契约 B1：404 表示无权限/
+    /// 不可见）；其余（含 400 游标/过滤器不符）→NetworkFailed。
+    pub async fn daemon_task_board(
+        &self,
+        runtime_id: &str,
+        query: &DaemonTaskBoardQuery,
+    ) -> Result<DaemonTaskBoardResponse, MulticaError> {
+        let path = format!("/api/daemon/runtimes/{runtime_id}/task-board");
+        let mut params: Vec<(&str, String)> = Vec::new();
+        if let Some(value) = query.status_group.as_deref() {
+            params.push(("status_group", value.to_owned()));
+        }
+        if let Some(value) = query.project_id.as_deref() {
+            params.push(("project_id", value.to_owned()));
+        }
+        if let Some(value) = query.release_plan_id.as_deref() {
+            params.push(("release_plan_id", value.to_owned()));
+        }
+        if let Some(value) = query.q.as_deref() {
+            params.push(("q", value.to_owned()));
+        }
+        if let Some(value) = query.limit {
+            params.push(("limit", value.to_string()));
+        }
+        if let Some(value) = query.cursor.as_deref() {
+            params.push(("cursor", value.to_owned()));
+        }
+        if let Some(value) = query.task_cursor.as_deref() {
+            params.push(("task_cursor", value.to_owned()));
+        }
+        let resp = self.daemon_get(&path, &params).await?;
+        map_daemon_task_board_status(&path, resp.status())?;
+        resp.json::<DaemonTaskBoardResponse>()
+            .await
+            .map_err(|e| MulticaError::NetworkFailed(format!("decode {path} failed: {e}")))
+    }
+
+    /// `GET /api/daemon/runtimes/{runtime_id}/tasks/{task_id}` —— 单条只读预览（不领取不启动）。
+    ///
+    /// 状态码：401→TokenInvalid；403→AuthFailed；404→TaskNotFound（任务不可见/状态离场/
+    /// 不属该 runtime）；409 及其它非 2xx→NetworkFailed。
+    pub async fn daemon_task_preview(
+        &self,
+        runtime_id: &str,
+        task_id: &str,
+    ) -> Result<DaemonTask, MulticaError> {
+        let path = format!("/api/daemon/runtimes/{runtime_id}/tasks/{task_id}");
+        let resp = self.daemon_get(&path, &[]).await?;
+        map_daemon_preview_status(&path, resp.status())?;
+        resp.json::<DaemonTask>()
+            .await
+            .map_err(|e| MulticaError::NetworkFailed(format!("decode {path} failed: {e}")))
+    }
+
+    /// `GET /api/daemon/workspaces/{workspace_id}/projects` —— B2 项目选项（不分页）。
+    ///
+    /// 响应容错：裸数组，或对象含 `projects` / `items` 数组。状态码：401→TokenInvalid；
+    /// 403→AuthFailed；404→TaskNotFound（不把不存在的 workspace 误判为撤权，B1 负责权限判定）；
+    /// 其它→NetworkFailed。
+    pub async fn daemon_projects(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<DaemonProject>, MulticaError> {
+        let path = format!("/api/daemon/workspaces/{workspace_id}/projects");
+        let resp = self.daemon_get(&path, &[]).await?;
+        map_daemon_options_status(&path, resp.status())?;
+        let value: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| MulticaError::NetworkFailed(format!("decode {path} failed: {e}")))?;
+        let items = extract_daemon_array(&value, &["projects", "items"]).ok_or_else(|| {
+            MulticaError::NetworkFailed(format!("decode {path} failed: expected array"))
+        })?;
+        items
+            .iter()
+            .map(|item| {
+                serde_json::from_value::<DaemonProject>(item.clone()).map_err(|e| {
+                    MulticaError::NetworkFailed(format!("decode {path} item failed: {e}"))
+                })
+            })
+            .collect()
+    }
+
+    /// `GET /api/daemon/workspaces/{workspace_id}/projects/{project_id}/release-plans` ——
+    /// B2 发布计划 keyset 分页。
+    ///
+    /// 响应容错：对象含 `release_plans` / `plans` / `items` 数组或裸数组为 items；
+    /// `next_cursor`（或 `nextCursor`）为游标；行内 `id` 接受字符串或整数并转字符串保真，
+    /// 缺失/空/非整数数字 id 视为解析失败（不静默丢行）。状态码映射同 [`daemon_projects`]。
+    pub async fn daemon_release_plans(
+        &self,
+        workspace_id: &str,
+        project_id: &str,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> Result<DaemonReleasePlans, MulticaError> {
+        let path =
+            format!("/api/daemon/workspaces/{workspace_id}/projects/{project_id}/release-plans");
+        let mut params: Vec<(&str, String)> = vec![("limit", limit.to_string())];
+        if let Some(value) = cursor {
+            params.push(("cursor", value.to_owned()));
+        }
+        let resp = self.daemon_get(&path, &params).await?;
+        map_daemon_options_status(&path, resp.status())?;
+        let value: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| MulticaError::NetworkFailed(format!("decode {path} failed: {e}")))?;
+        let items = extract_daemon_array(&value, &["release_plans", "plans", "items"]).ok_or_else(
+            || MulticaError::NetworkFailed(format!("decode {path} failed: expected array")),
+        )?;
+        let next_cursor = value
+            .get("next_cursor")
+            .or_else(|| value.get("nextCursor"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let items = items
+            .iter()
+            .map(|item| parse_daemon_release_plan(item, &path))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(DaemonReleasePlans { items, next_cursor })
+    }
+
+    /// 单次 GET（PAT Bearer；不带 `X-Workspace-ID`；不重试、不做状态映射）。
+    async fn daemon_get(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<Response, MulticaError> {
+        let mut req = self.http.request(Method::GET, self.url(path));
+        if let Some(t) = self.token.as_deref().filter(|t| !t.is_empty()) {
+            req = req.bearer_auth(t);
+        }
+        if !query.is_empty() {
+            req = req.query(query);
+        }
+        req.send()
+            .await
+            .map_err(|e| MulticaError::NetworkFailed(format!("GET {path} failed: {e}")))
+    }
+
     // ===== skill 同步：发现/导入上报 + 拉取 REST（设计 §3-§5）=====
 
     /// `POST /api/daemon/runtimes/{rid}/local-skills/{requestId}/result` —— 上报发现结果。
@@ -1168,6 +1546,83 @@ fn http_status_error(path: &str, status: StatusCode) -> MulticaError {
     }
 }
 
+/// B1 看板状态码映射：404 按契约表示无权限/不可见（非任务不存在）。
+fn map_daemon_task_board_status(path: &str, status: StatusCode) -> Result<(), MulticaError> {
+    if status.is_success() {
+        return Ok(());
+    }
+    Err(match status.as_u16() {
+        401 => MulticaError::TokenInvalid(format!("{path}: HTTP {status}")),
+        403 | 404 => MulticaError::AuthFailed(format!("{path}: HTTP {status}")),
+        _ => MulticaError::NetworkFailed(format!("{path}: HTTP {status}")),
+    })
+}
+
+/// 单条预览状态码映射：403 权限不足、404 任务不可见/状态离场、409 等其它非 2xx 走网络失败。
+fn map_daemon_preview_status(path: &str, status: StatusCode) -> Result<(), MulticaError> {
+    if status.is_success() {
+        return Ok(());
+    }
+    Err(match status.as_u16() {
+        401 => MulticaError::TokenInvalid(format!("{path}: HTTP {status}")),
+        403 => MulticaError::AuthFailed(format!("{path}: HTTP {status}")),
+        404 => MulticaError::TaskNotFound,
+        _ => MulticaError::NetworkFailed(format!("{path}: HTTP {status}")),
+    })
+}
+
+/// B2 选项状态码映射：401 令牌失效、403 权限不足、404 资源/workspace 不存在走 TaskNotFound。
+fn map_daemon_options_status(path: &str, status: StatusCode) -> Result<(), MulticaError> {
+    if status.is_success() {
+        return Ok(());
+    }
+    Err(match status.as_u16() {
+        401 => MulticaError::TokenInvalid(format!("{path}: HTTP {status}")),
+        403 => MulticaError::AuthFailed(format!("{path}: HTTP {status}")),
+        404 => MulticaError::TaskNotFound,
+        _ => MulticaError::NetworkFailed(format!("{path}: HTTP {status}")),
+    })
+}
+
+/// 从裸数组或对象包装键中提取数组（`keys` 按优先级尝试）。
+fn extract_daemon_array<'a>(
+    value: &'a serde_json::Value,
+    keys: &[&str],
+) -> Option<&'a Vec<serde_json::Value>> {
+    if let Some(items) = value.as_array() {
+        return Some(items);
+    }
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(serde_json::Value::as_array))
+}
+
+/// 解析 B2 发布计划行：id 接受非空字符串或整数并保真转字符串；非法 id 明确失败。
+fn parse_daemon_release_plan(
+    value: &serde_json::Value,
+    path: &str,
+) -> Result<DaemonReleasePlan, MulticaError> {
+    let id = match value.get("id") {
+        Some(serde_json::Value::String(id)) if !id.trim().is_empty() => id.clone(),
+        Some(serde_json::Value::Number(n)) if n.is_i64() || n.is_u64() => n.to_string(),
+        _ => {
+            return Err(MulticaError::NetworkFailed(format!(
+                "decode {path} item failed: invalid release plan id"
+            )));
+        }
+    };
+    Ok(DaemonReleasePlan {
+        id,
+        name: value
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        title: value
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+    })
+}
+
 /// 生成 CSRF state（16 字节随机 → 32 hex，等价 cmd_auth.go:256-260）。
 fn generate_state() -> String {
     uuid::Uuid::new_v4().simple().to_string()
@@ -1388,6 +1843,9 @@ pub(crate) mod tests {
                 runtime_type: "claude-acp".into(),
                 version: "0.1.0".into(),
                 status: "ready".into(),
+                metadata: RuntimeSpecMetadata {
+                    capabilities: vec![RUNTIME_TASK_DELIVERY_V1.to_string()],
+                },
             }],
         };
         let json = serde_json::to_value(&req).unwrap();
@@ -1399,6 +1857,11 @@ pub(crate) mod tests {
         assert_eq!(json["runtimes"][0]["name"], "Gold Band");
         assert_eq!(json["runtimes"][0]["type"], "claude-acp");
         assert_eq!(json["runtimes"][0]["status"], "ready");
+        // A1 能力协商：每 runtime 携带 metadata.capabilities 声明（契约答复 一.2.1）。
+        assert_eq!(
+            json["runtimes"][0]["metadata"],
+            json!({ "capabilities": [RUNTIME_TASK_DELIVERY_V1] })
+        );
     }
 
     #[test]
@@ -1408,6 +1871,31 @@ pub(crate) mod tests {
             serde_json::from_str(r#"{"runtimes":[{"id":"rt-xyz"}]}"#).unwrap();
         assert_eq!(resp.runtimes.len(), 1);
         assert_eq!(resp.runtimes[0].id, "rt-xyz");
+        assert!(resp.runtimes[0].enabled_capabilities.is_empty());
+    }
+
+    #[test]
+    fn register_response_parses_enabled_capabilities_with_missing_or_null_as_empty() {
+        // A1：注册响应 enabled_capabilities 回显服务端已启用的能力交集；字段缺省或 null
+        // （旧服务端/未声明）读作空 —— 未生效。
+        let resp: RegisterResponse = serde_json::from_str(
+            r#"{"runtimes":[
+                {"id":"rt-1","enabled_capabilities":["runtime-task-delivery-v1","other-cap"]},
+                {"id":"rt-2","enabled_capabilities":null},
+                {"id":"rt-3"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(resp.runtimes.len(), 3);
+        assert_eq!(
+            resp.runtimes[0].enabled_capabilities,
+            vec![
+                "runtime-task-delivery-v1".to_string(),
+                "other-cap".to_string()
+            ]
+        );
+        assert!(resp.runtimes[1].enabled_capabilities.is_empty());
+        assert!(resp.runtimes[2].enabled_capabilities.is_empty());
     }
 
     #[test]
@@ -2328,5 +2816,467 @@ pub(crate) mod tests {
 
         let bare: SkillFilesResponse = serde_json::from_str(r#"[]"#).unwrap();
         assert!(matches!(bare, SkillFilesResponse::Bare(ref v) if v.is_empty()));
+    }
+
+    // ===== 云端工作流正式契约：B1 看板 / 单条预览 / B2 选项 =====
+
+    fn request_target(request: &str) -> &str {
+        request
+            .lines()
+            .next()
+            .expect("request line")
+            .split_whitespace()
+            .nth(1)
+            .expect("request target")
+    }
+
+    #[tokio::test]
+    async fn daemon_task_board_encodes_query_and_parses_full_response() {
+        let body = r#"{
+            "runtime_id":"rt-1",
+            "done_window_floor":"2026-11-22T00:00:00Z",
+            "issues":[
+                {
+                    "issue_id":"issue-1","issue_key":"GB-1","title":"Build feature",
+                    "status":"in_progress","status_category":"started","status_name":"In Progress",
+                    "project_id":"proj-1","project_name":"Project One",
+                    "release_plan_id":"-123456789012345678","release_plan_name":"v1",
+                    "tasks":[{
+                        "task_id":"task-1","status":"running","status_group":"active",
+                        "agent_id":"agent-1","agent_name":"Dev",
+                        "created_at":"2026-12-01T00:00:00Z","updated_at":"2026-12-01T00:01:00Z",
+                        "run_id":"run-1","node_id":"node-1","node_key":"dev","node_name":"Develop",
+                        "round":2,"parent_task_id":null,"retry_of_task_id":"task-0",
+                        "rerun_of_task_id":null,"result":{"ok":true}
+                    }],
+                    "tasks_total":3,"tasks_has_more":true,"tasks_remaining":2,
+                    "next_tasks_cursor":"task-next"
+                },
+                {"issue_id":"issue-2","tasks":[]},
+                {"issue_id":"issue-3","release_plan_id":"42","release_plan_name":null,"tasks":[]}
+            ],
+            "next_cursor":"group-next"
+        }"#;
+        let (base, handle) = mock_http_responses(vec![(200, body)]);
+        let client = test_client(base);
+        let query = DaemonTaskBoardQuery {
+            status_group: Some("queued,active".into()),
+            project_id: Some("proj-1".into()),
+            release_plan_id: Some("-123456789012345678".into()),
+            q: Some("needle".into()),
+            limit: Some(50),
+            cursor: Some("abc+/=".into()),
+            task_cursor: Some("task-cur/+=1".into()),
+        };
+        let resp = client
+            .daemon_task_board("rt-1", &query)
+            .await
+            .expect("board must parse");
+
+        assert_eq!(resp.runtime_id.as_deref(), Some("rt-1"));
+        assert_eq!(
+            resp.done_window_floor.as_deref(),
+            Some("2026-11-22T00:00:00Z")
+        );
+        assert_eq!(resp.next_cursor.as_deref(), Some("group-next"));
+        assert_eq!(resp.issues.len(), 3);
+
+        let first = &resp.issues[0];
+        assert_eq!(first.issue_id, "issue-1");
+        assert_eq!(first.issue_key.as_deref(), Some("GB-1"));
+        assert_eq!(first.title.as_deref(), Some("Build feature"));
+        assert_eq!(first.status.as_deref(), Some("in_progress"));
+        assert_eq!(first.status_category.as_deref(), Some("started"));
+        assert_eq!(first.status_name.as_deref(), Some("In Progress"));
+        assert_eq!(first.project_id.as_deref(), Some("proj-1"));
+        assert_eq!(first.project_name.as_deref(), Some("Project One"));
+        assert_eq!(
+            first.release_plan_id.as_deref(),
+            Some("-123456789012345678")
+        );
+        assert_eq!(first.release_plan_name.as_deref(), Some("v1"));
+        assert_eq!(first.tasks_total, Some(3));
+        assert_eq!(first.tasks_has_more, Some(true));
+        assert_eq!(first.tasks_remaining, Some(2));
+        assert_eq!(first.next_tasks_cursor.as_deref(), Some("task-next"));
+        assert_eq!(first.tasks.len(), 1);
+        let row = &first.tasks[0];
+        assert_eq!(row.task_id, "task-1");
+        assert_eq!(row.status, "running");
+        assert_eq!(row.status_group.as_deref(), Some("active"));
+        assert_eq!(row.agent_id.as_deref(), Some("agent-1"));
+        assert_eq!(row.agent_name.as_deref(), Some("Dev"));
+        assert_eq!(row.created_at.as_deref(), Some("2026-12-01T00:00:00Z"));
+        assert_eq!(row.updated_at.as_deref(), Some("2026-12-01T00:01:00Z"));
+        assert_eq!(row.run_id.as_deref(), Some("run-1"));
+        assert_eq!(row.node_id.as_deref(), Some("node-1"));
+        assert_eq!(row.node_key.as_deref(), Some("dev"));
+        assert_eq!(row.node_name.as_deref(), Some("Develop"));
+        assert_eq!(row.round, Some(2));
+        assert_eq!(row.parent_task_id, None);
+        assert_eq!(row.retry_of_task_id.as_deref(), Some("task-0"));
+        assert_eq!(row.rerun_of_task_id, None);
+        assert_eq!(row.result, Some(json!({"ok": true})));
+
+        // plan 三态：null=未排期；id 有 name 无=不可解析；id+name=已解析。
+        let unscheduled = &resp.issues[1];
+        assert_eq!(unscheduled.issue_id, "issue-2");
+        assert_eq!(unscheduled.release_plan_id, None);
+        assert_eq!(unscheduled.release_plan_name, None);
+        assert_eq!(unscheduled.project_id, None);
+        let unresolved = &resp.issues[2];
+        assert_eq!(unresolved.issue_id, "issue-3");
+        assert_eq!(unresolved.release_plan_id.as_deref(), Some("42"));
+        assert_eq!(unresolved.release_plan_name, None);
+
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert!(
+            request.starts_with("GET /api/daemon/runtimes/rt-1/task-board?"),
+            "{request}"
+        );
+        let target = request_target(request);
+        for expected in [
+            "status_group=queued%2Cactive",
+            "project_id=proj-1",
+            "release_plan_id=-123456789012345678",
+            "q=needle",
+            "limit=50",
+            "cursor=abc%2B%2F%3D",
+            "task_cursor=task-cur%2F%2B%3D1",
+        ] {
+            assert!(target.contains(expected), "missing {expected} in {target}");
+        }
+        let lower = request.to_lowercase();
+        assert!(
+            lower.contains("authorization: bearer pat-test"),
+            "{request}"
+        );
+        assert!(!lower.contains("x-workspace-id"), "{request}");
+    }
+
+    #[tokio::test]
+    async fn daemon_task_board_omits_none_query_params() {
+        let (base, handle) = mock_http_responses(vec![(200, r#"{"issues":[]}"#)]);
+        let resp = test_client(base)
+            .daemon_task_board("rt-1", &DaemonTaskBoardQuery::default())
+            .await
+            .expect("board must parse");
+        assert!(resp.issues.is_empty());
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].starts_with("GET /api/daemon/runtimes/rt-1/task-board HTTP/1.1\r\n"),
+            "{}",
+            requests[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn daemon_task_board_maps_contract_statuses() {
+        macro_rules! assert_status {
+            ($status:expr, $pattern:pat) => {{
+                let (base, handle) =
+                    mock_http_responses(vec![($status, r#"{"error":"sensitive detail"}"#)]);
+                let error = test_client(base)
+                    .daemon_task_board("rt-1", &DaemonTaskBoardQuery::default())
+                    .await
+                    .expect_err("must fail");
+                let message = format!("{error:?}");
+                assert!(matches!(error, $pattern), "{message}");
+                assert!(!message.contains("sensitive detail"), "{message}");
+                assert_eq!(handle.join().unwrap().len(), 1, "single attempt, no retry");
+            }};
+        }
+        assert_status!(401, MulticaError::TokenInvalid(_));
+        assert_status!(403, MulticaError::AuthFailed(_));
+        assert_status!(404, MulticaError::AuthFailed(_));
+        assert_status!(400, MulticaError::NetworkFailed(_));
+    }
+
+    #[tokio::test]
+    async fn daemon_task_preview_parses_flow_and_clean_handoff() {
+        let body = r#"{
+            "id":"task-1","runtime_id":"rt-1","workspace_id":"ws-1","issue_id":"issue-1",
+            "issue_title":"Title","issue_description":"issue body","thread_name":"thread",
+            "status":"queued","agent_id":"agent-1",
+            "handoff_note":"raw note","handoff_note_clean":"clean note",
+            "flow":{
+                "run":{"id":"run-1","seq":7},
+                "node":{"id":"node-1","key":"dev","name":"Develop","type":"agent-node","node_kind":"agent"},
+                "round":2,"rounds_max":5,"output_schema":[]
+            },
+            "flow_node_key":"dev","flow_node_name":"Develop","flow_round":2,
+            "flow_node_run_id":"fnr-1",
+            "issue_attachments":[{"id":"att-1","filename":"a.txt"}]
+        }"#;
+        let (base, handle) = mock_http_responses(vec![(200, body)]);
+        let task = test_client(base)
+            .daemon_task_preview("rt-1", "task-1")
+            .await
+            .expect("preview must parse");
+
+        assert_eq!(task.id.as_deref(), Some("task-1"));
+        assert_eq!(task.runtime_id.as_deref(), Some("rt-1"));
+        assert_eq!(task.workspace_id.as_deref(), Some("ws-1"));
+        assert_eq!(task.issue_id.as_deref(), Some("issue-1"));
+        assert_eq!(task.issue_title.as_deref(), Some("Title"));
+        assert_eq!(task.issue_description.as_deref(), Some("issue body"));
+        assert_eq!(task.thread_name.as_deref(), Some("thread"));
+        assert_eq!(task.status.as_deref(), Some("queued"));
+        assert_eq!(task.agent_id.as_deref(), Some("agent-1"));
+        assert_eq!(task.handoff_note.as_deref(), Some("raw note"));
+        assert_eq!(task.handoff_note_clean.as_deref(), Some("clean note"));
+        assert_eq!(task.flow_node_key.as_deref(), Some("dev"));
+        assert_eq!(task.flow_node_name.as_deref(), Some("Develop"));
+        assert_eq!(task.flow_round, Some(2));
+        assert_eq!(task.flow_node_run_id.as_deref(), Some("fnr-1"));
+        assert_eq!(
+            task.issue_attachments,
+            vec![json!({"id":"att-1","filename":"a.txt"})]
+        );
+
+        let flow = task.flow.as_ref().expect("flow present");
+        let run = flow.run.as_ref().expect("flow.run present");
+        assert_eq!(run.id.as_deref(), Some("run-1"));
+        assert_eq!(run.seq, Some(7));
+        let node = flow.node.as_ref().expect("flow.node present");
+        assert_eq!(node.id.as_deref(), Some("node-1"));
+        assert_eq!(node.key.as_deref(), Some("dev"));
+        assert_eq!(node.name.as_deref(), Some("Develop"));
+        assert_eq!(node.kind.as_deref(), Some("agent-node"));
+        assert_eq!(node.node_kind.as_deref(), Some("agent"));
+        assert_eq!(flow.round, Some(2));
+        assert_eq!(flow.rounds_max, Some(5));
+        assert_eq!(flow.output_schema, Some(json!([])));
+
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].starts_with("GET /api/daemon/runtimes/rt-1/tasks/task-1 HTTP/1.1\r\n"),
+            "{}",
+            requests[0]
+        );
+        let lower = requests[0].to_lowercase();
+        assert!(lower.contains("authorization: bearer pat-test"));
+        assert!(!lower.contains("x-workspace-id"));
+    }
+
+    #[tokio::test]
+    async fn daemon_task_preview_maps_contract_statuses() {
+        macro_rules! assert_status {
+            ($status:expr, $pattern:pat) => {{
+                let (base, handle) =
+                    mock_http_responses(vec![($status, r#"{"error":"sensitive detail"}"#)]);
+                let error = test_client(base)
+                    .daemon_task_preview("rt-1", "task-1")
+                    .await
+                    .expect_err("must fail");
+                let message = format!("{error:?}");
+                assert!(matches!(error, $pattern), "{message}");
+                assert!(!message.contains("sensitive detail"), "{message}");
+                assert_eq!(handle.join().unwrap().len(), 1, "single attempt, no retry");
+            }};
+        }
+        assert_status!(404, MulticaError::TaskNotFound);
+        assert_status!(401, MulticaError::TokenInvalid(_));
+        assert_status!(403, MulticaError::AuthFailed(_));
+        assert_status!(409, MulticaError::NetworkFailed(_));
+    }
+
+    #[tokio::test]
+    async fn daemon_projects_accepts_bare_and_wrapped_shapes() {
+        let (base, handle) = mock_http_responses(vec![(
+            200,
+            r#"[{"id":"p1","title":"Project One"},{"id":"p2","name":"Project Two"}]"#,
+        )]);
+        let projects = test_client(base)
+            .daemon_projects("ws-1")
+            .await
+            .expect("bare array must parse");
+        assert_eq!(projects.len(), 2);
+        assert_eq!(projects[0].id, "p1");
+        assert_eq!(projects[0].title.as_deref(), Some("Project One"));
+        assert_eq!(projects[0].name, None);
+        assert_eq!(projects[1].id, "p2");
+        assert_eq!(projects[1].title, None);
+        assert_eq!(projects[1].name.as_deref(), Some("Project Two"));
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].starts_with("GET /api/daemon/workspaces/ws-1/projects HTTP/1.1\r\n"),
+            "{}",
+            requests[0]
+        );
+        let lower = requests[0].to_lowercase();
+        assert!(lower.contains("authorization: bearer pat-test"));
+        assert!(!lower.contains("x-workspace-id"));
+
+        let (base, handle) = mock_http_responses(vec![(
+            200,
+            r#"{"projects":[{"id":"p3","title":"Wrapped"}]}"#,
+        )]);
+        let projects = test_client(base)
+            .daemon_projects("ws-1")
+            .await
+            .expect("{projects:[...]} must parse");
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].id, "p3");
+        assert_eq!(projects[0].title.as_deref(), Some("Wrapped"));
+        let _ = handle.join();
+
+        let (base, handle) =
+            mock_http_responses(vec![(200, r#"{"items":[{"id":"p4","name":"Items"}]}"#)]);
+        let projects = test_client(base)
+            .daemon_projects("ws-1")
+            .await
+            .expect("{items:[...]} must parse");
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].id, "p4");
+        let _ = handle.join();
+    }
+
+    #[tokio::test]
+    async fn daemon_projects_maps_contract_statuses() {
+        macro_rules! assert_status {
+            ($status:expr, $pattern:pat) => {{
+                let (base, handle) =
+                    mock_http_responses(vec![($status, r#"{"error":"sensitive detail"}"#)]);
+                let error = test_client(base)
+                    .daemon_projects("ws-1")
+                    .await
+                    .expect_err("must fail");
+                let message = format!("{error:?}");
+                assert!(matches!(error, $pattern), "{message}");
+                assert!(!message.contains("sensitive detail"), "{message}");
+                assert_eq!(handle.join().unwrap().len(), 1, "single attempt, no retry");
+            }};
+        }
+        assert_status!(401, MulticaError::TokenInvalid(_));
+        assert_status!(403, MulticaError::AuthFailed(_));
+        assert_status!(404, MulticaError::TaskNotFound);
+    }
+
+    #[tokio::test]
+    async fn daemon_release_plans_parses_wrapped_bare_and_encodes_query() {
+        let (base, handle) = mock_http_responses(vec![(
+            200,
+            r#"{
+                "release_plans":[
+                    {"id":"-123456789012345678","name":"v1","title":null},
+                    {"id":9007199254740993,"name":null,"title":"T2"}
+                ],
+                "next_cursor":"42:row-uuid"
+            }"#,
+        )]);
+        let plans = test_client(base)
+            .daemon_release_plans("ws-1", "proj-1", 100, Some("7:cur+/="))
+            .await
+            .expect("release plans must parse");
+        assert_eq!(plans.items.len(), 2);
+        assert_eq!(plans.items[0].id, "-123456789012345678");
+        assert_eq!(plans.items[0].name.as_deref(), Some("v1"));
+        assert_eq!(plans.items[0].title, None);
+        // 大整数 id 经字符串保真（不经 f64 取整）。
+        assert_eq!(plans.items[1].id, "9007199254740993");
+        assert_eq!(plans.items[1].name, None);
+        assert_eq!(plans.items[1].title.as_deref(), Some("T2"));
+        assert_eq!(plans.next_cursor.as_deref(), Some("42:row-uuid"));
+
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert!(
+            request.starts_with("GET /api/daemon/workspaces/ws-1/projects/proj-1/release-plans?"),
+            "{request}"
+        );
+        let target = request_target(request);
+        assert!(target.contains("limit=100"), "{target}");
+        assert!(target.contains("cursor=7%3Acur%2B%2F%3D"), "{target}");
+        let lower = request.to_lowercase();
+        assert!(
+            lower.contains("authorization: bearer pat-test"),
+            "{request}"
+        );
+        assert!(!lower.contains("x-workspace-id"), "{request}");
+
+        // `{items, nextCursor}` 别名。
+        let (base, handle) = mock_http_responses(vec![(
+            200,
+            r#"{"items":[{"id":"9","title":"Plan"}],"nextCursor":"next-2"}"#,
+        )]);
+        let plans = test_client(base)
+            .daemon_release_plans("ws-1", "proj-1", 50, None)
+            .await
+            .expect("items wrapper must parse");
+        assert_eq!(plans.items.len(), 1);
+        assert_eq!(plans.items[0].id, "9");
+        assert_eq!(plans.items[0].title.as_deref(), Some("Plan"));
+        assert_eq!(plans.next_cursor.as_deref(), Some("next-2"));
+        let requests = handle.join().unwrap();
+        let target = request_target(&requests[0]);
+        assert!(target.ends_with("?limit=50"), "{target}");
+        assert!(!target.contains("cursor="), "{target}");
+
+        // `{plans:[...]}` 与裸数组。
+        let (base, handle) =
+            mock_http_responses(vec![(200, r#"{"plans":[{"id":"2","name":"Plans"}]}"#)]);
+        let plans = test_client(base)
+            .daemon_release_plans("ws-1", "proj-1", 20, None)
+            .await
+            .expect("{plans:[...]} must parse");
+        assert_eq!(plans.items.len(), 1);
+        assert_eq!(plans.items[0].id, "2");
+        let _ = handle.join();
+
+        let (base, handle) = mock_http_responses(vec![(200, r#"[{"id":"3","title":"Bare"}]"#)]);
+        let plans = test_client(base)
+            .daemon_release_plans("ws-1", "proj-1", 20, None)
+            .await
+            .expect("bare array must parse");
+        assert_eq!(plans.items.len(), 1);
+        assert_eq!(plans.items[0].id, "3");
+        assert_eq!(plans.next_cursor, None);
+        let _ = handle.join();
+    }
+
+    #[tokio::test]
+    async fn daemon_release_plans_maps_contract_statuses() {
+        macro_rules! assert_status {
+            ($status:expr, $pattern:pat) => {{
+                let (base, handle) =
+                    mock_http_responses(vec![($status, r#"{"error":"sensitive detail"}"#)]);
+                let error = test_client(base)
+                    .daemon_release_plans("ws-1", "proj-1", 100, None)
+                    .await
+                    .expect_err("must fail");
+                let message = format!("{error:?}");
+                assert!(matches!(error, $pattern), "{message}");
+                assert!(!message.contains("sensitive detail"), "{message}");
+                assert_eq!(handle.join().unwrap().len(), 1, "single attempt, no retry");
+            }};
+        }
+        assert_status!(401, MulticaError::TokenInvalid(_));
+        assert_status!(403, MulticaError::AuthFailed(_));
+        assert_status!(404, MulticaError::TaskNotFound);
+    }
+
+    #[tokio::test]
+    async fn daemon_release_plans_rejects_missing_or_non_integer_id_rows() {
+        for body in [
+            r#"{"release_plans":[{"name":"no id"}]}"#,
+            r#"{"release_plans":[{"id":"","name":"empty"}]}"#,
+            r#"{"release_plans":[{"id":null,"name":"null"}]}"#,
+            r#"{"release_plans":[{"id":1.5,"name":"float"}]}"#,
+        ] {
+            let (base, handle) = mock_http_responses(vec![(200, body)]);
+            let error = test_client(base)
+                .daemon_release_plans("ws-1", "proj-1", 10, None)
+                .await
+                .expect_err("invalid release plan id must fail");
+            assert!(matches!(error, MulticaError::NetworkFailed(_)), "{error:?}");
+            assert_eq!(handle.join().unwrap().len(), 1);
+        }
     }
 }

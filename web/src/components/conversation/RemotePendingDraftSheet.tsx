@@ -178,7 +178,7 @@ function DraftTaskIdentity({ identity, remoteTaskId }: { identity?: TaskIdentity
     </h3>
     <p className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
       <span className="min-w-0 break-words">{task.nodeName}</span>
-      <span className="shrink-0 tabular-nums">{t('remote.queue.round', { round: task.round })}</span>
+      {task.round > 0 && <span className="shrink-0 tabular-nums">{t('remote.queue.round', { round: task.round })}</span>}
       {task.agentName && <span className="min-w-0 break-words">{task.agentName}</span>}
       {group.issueTitle && <span className="min-w-0 break-all">{remoteTaskId}</span>}
     </p>

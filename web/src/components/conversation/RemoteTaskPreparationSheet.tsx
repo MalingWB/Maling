@@ -137,7 +137,8 @@ function PreparationSession({ locator, group, task, onClose, onAccessLost, onSta
             <h3 className="font-medium"><span className="mr-2 break-all text-xs text-muted-foreground">{group.issueKey ?? group.issueId}</span>{group.issueTitle}</h3>
             <p>{task.nodeName}</p>
             <p className="flex flex-wrap gap-x-3 text-xs text-muted-foreground">
-              <span>{t('remote.queue.round', { round: task.round })}</span><span>{task.agentName}</span>
+              {task.round > 0 && <span>{t('remote.queue.round', { round: task.round })}</span>}
+              <span>{task.agentName}</span>
             </p>
           </div>
           {preview?.value ? <>

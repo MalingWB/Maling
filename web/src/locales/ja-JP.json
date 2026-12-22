@@ -3523,6 +3523,7 @@
         "dispatched": "割り当て済み",
         "running": "実行中",
         "waiting_local_directory": "ローカルディレクトリ待ち",
+        "deferred": "リトライ待ち",
         "completed": "終了済み",
         "failed": "失敗",
         "cancelled": "取り消し",

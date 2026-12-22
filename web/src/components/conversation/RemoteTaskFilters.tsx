@@ -8,6 +8,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import type { RemoteTaskOptionsPageVm } from '@/types';
 import { checkBoardScope, useTaskRead, type AccessLost, type BoardScope } from './remoteTaskReads';
 
+// The server returns projects in full without pagination; 500 is a client-side defensive cap.
+const PROJECT_OPTION_LIMIT = 500;
 const OPTION_PAGE_SIZE = 50;
 const SEARCH_DELAY_MS = 300;
 
@@ -33,22 +35,30 @@ export function RemoteTaskOptions({ scope, registrationId, projectId, value, onC
   const matches = !registrationId || !options || registrationId === options.registrationId;
   const page = matches ? options : undefined;
   const read = useCallback((previous?: OptionPage) => load('options', async () => {
-    const cursor = previous?.nextCursor ?? null;
+    const cursor = plan ? previous?.nextCursor ?? null : null;
     const result = await getRemoteTaskOptions({ ...scope, projectId: projectId ?? null, cursor,
-      ...(previous && { registrationId: previous.registrationId }) });
+      ...(plan && previous ? { registrationId: previous.registrationId } : {}) });
     checkBoardScope(scope, result);
-    if (!result.registrationId || (previous && result.registrationId !== previous.registrationId)) {
+    if (!result.registrationId || (plan && previous && result.registrationId !== previous.registrationId)) {
       throw { code: 'multica.runtime-offline' };
     }
-    if (result.projectId !== (projectId ?? null) || result.items.length > OPTION_PAGE_SIZE
-      || (cursor !== null && result.nextCursor === cursor)) throw new Error('Invalid option page');
+    if (result.projectId !== (projectId ?? null)) throw new Error('Invalid option page');
+    if (!plan) {
+      if (result.nextCursor !== null || result.items.length > PROJECT_OPTION_LIMIT) {
+        throw new Error('Invalid option page');
+      }
+      return { ...result, items: result.items, clipped: false };
+    }
+    if (result.items.length > OPTION_PAGE_SIZE || (cursor !== null && result.nextCursor === cursor)) {
+      throw new Error('Invalid option page');
+    }
     const items = new Map(previous?.items.map(item => [item.id, item]));
     for (const item of result.items) items.set(item.id, item);
     const retained = [...items.values()].slice(-OPTION_PAGE_SIZE * 2);
     const selected = value && items.get(value);
     if (selected && !retained.includes(selected)) retained.unshift(selected);
     return { ...result, items: retained, clipped: !!previous?.clipped || retained.length < items.size };
-  }), [projectId, scope, load, value]);
+  }), [plan, projectId, scope, load, value]);
   useEffect(() => {
     if (projectId !== null && !state) void read();
   }, [read, projectId, state]);

@@ -3523,6 +3523,7 @@
         "dispatched": "Despachada",
         "running": "Em execução",
         "waiting_local_directory": "Aguardando diretório local",
+        "deferred": "Aguardando nova tentativa",
         "completed": "Encerradas",
         "failed": "Falhou",
         "cancelled": "Cancelada",

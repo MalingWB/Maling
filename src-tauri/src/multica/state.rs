@@ -69,6 +69,19 @@ impl Drop for NodePins {
 pub(super) struct RuntimeRegistration {
     pub runtime_id: String,
     pub registration_id: String,
+    /// A1 能力协商结果：注册响应 `enabled_capabilities`（服务端已知键 ∩ 本机声明键）；
+    /// 字段缺失/为空表示服务端未启用对应能力。
+    pub(crate) enabled_capabilities: Vec<String>,
+}
+
+impl RuntimeRegistration {
+    /// 本 runtime 是否已被服务端启用指定能力（如
+    /// [`crate::multica::client::RUNTIME_TASK_DELIVERY_V1`]）。
+    pub(crate) fn has_capability(&self, capability: &str) -> bool {
+        self.enabled_capabilities
+            .iter()
+            .any(|enabled| enabled == capability)
+    }
 }
 
 /// 运行期内存状态容器。
@@ -248,13 +261,24 @@ impl MulticaRuntimeState {
         self.pat_renew_not_before = None;
     }
 
-    /// 写入 workspace → runtime_id 映射（register 成功后调用）。
+    /// 写入 workspace → runtime_id 映射（register 成功后调用）。未协商能力（空向量）。
     pub fn set_runtime_id(&mut self, workspace_id: &str, runtime_id: &str) {
+        self.set_runtime_id_with_capabilities(workspace_id, runtime_id, Vec::new());
+    }
+
+    /// 写入 workspace → runtime_id 映射并保存服务端启用的能力集（A1 能力协商结果）。
+    pub fn set_runtime_id_with_capabilities(
+        &mut self,
+        workspace_id: &str,
+        runtime_id: &str,
+        enabled_capabilities: Vec<String>,
+    ) {
         self.runtime_ids.insert(
             workspace_id.to_string(),
             Arc::new(RuntimeRegistration {
                 runtime_id: runtime_id.to_owned(),
                 registration_id: uuid::Uuid::new_v4().to_string(),
+                enabled_capabilities,
             }),
         );
     }
@@ -523,6 +547,34 @@ mod tests {
         // 幂等重注册覆盖为同值（server 稳定分配）。
         state.set_runtime_id("ws-1", "rt-a");
         assert_eq!(state.runtime_id_pairs(), [("ws-1".into(), "rt-a".into())]);
+    }
+
+    #[test]
+    fn set_runtime_id_with_capabilities_saves_enabled_capabilities() {
+        use crate::multica::client::RUNTIME_TASK_DELIVERY_V1;
+
+        let mut state = MulticaRuntimeState::default();
+        state.set_runtime_id_with_capabilities(
+            "ws-1",
+            "rt-a",
+            vec![RUNTIME_TASK_DELIVERY_V1.to_string()],
+        );
+        let registration = state.runtime_ids.get("ws-1").expect("registration saved");
+        assert_eq!(
+            registration.enabled_capabilities,
+            vec![RUNTIME_TASK_DELIVERY_V1.to_string()]
+        );
+        assert!(registration.has_capability(RUNTIME_TASK_DELIVERY_V1));
+        assert!(!registration.has_capability("unknown-capability"));
+
+        // 旧入口保持签名不变：未协商能力（空向量，能力不生效）。
+        state.set_runtime_id("ws-2", "rt-b");
+        let legacy = state
+            .runtime_ids
+            .get("ws-2")
+            .expect("legacy registration saved");
+        assert!(legacy.enabled_capabilities.is_empty());
+        assert!(!legacy.has_capability(RUNTIME_TASK_DELIVERY_V1));
     }
 
     #[test]

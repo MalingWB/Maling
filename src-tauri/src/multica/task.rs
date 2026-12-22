@@ -28,6 +28,7 @@ use crate::state::DesktopState;
 pub(crate) mod board;
 pub(crate) mod execute;
 pub(crate) mod pending;
+pub(crate) mod source;
 #[cfg(test)]
 mod tests;
 

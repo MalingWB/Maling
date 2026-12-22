@@ -3523,6 +3523,7 @@
         "dispatched": "Dispatched",
         "running": "Running",
         "waiting_local_directory": "Waiting for a local directory",
+        "deferred": "Awaiting retry",
         "completed": "Finished",
         "failed": "Failed",
         "cancelled": "Cancelled",

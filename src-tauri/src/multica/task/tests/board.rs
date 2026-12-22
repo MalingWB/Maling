@@ -160,6 +160,8 @@ impl TaskBoardSource for Source {
             None => 50,
             Some("end") => 0,
             Some("oversized") => 51,
+            Some("projects-200") => 200,
+            Some("projects-501") => 501,
             Some("wrong-project") => {
                 project_id = Some("other".into());
                 1
@@ -182,12 +184,14 @@ impl TaskBoardSource for Source {
                 name: "name".into(),
             })
             .collect();
+        let next_cursor = (project_id.is_some() && query.cursor.is_none()).then(|| "end".into());
         Ok((
             observed,
             OptionsPage {
                 project_id,
                 items,
-                next_cursor: query.cursor.is_none().then(|| "end".into()),
+                // Project lists are unpaginated; only release plans carry a cursor.
+                next_cursor,
             },
         ))
     }
@@ -459,6 +463,31 @@ async fn task_board_one_page_per_call_with_independent_group_task_and_option_cur
             .active_runs
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn task_board_project_options_are_unpaginated_and_bounded_at_500() {
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let (app, _, target) = desktop(home);
+    let handle = app.handle();
+    app.manage::<Arc<dyn TaskBoardSource>>(Source::new(target));
+    let page = json!(options(handle.clone(), options_query(None)).await.unwrap());
+    let id = page["registrationId"].as_str().unwrap();
+    let paged = |cursor: &str| RemoteTaskOptionsQuery {
+        registration_id: Some(id.into()),
+        cursor: Some(cursor.into()),
+        ..options_query(None)
+    };
+    let many = json!(
+        options(handle.clone(), paged("projects-200"))
+            .await
+            .unwrap()
+    );
+    assert_eq!(many["items"].as_array().unwrap().len(), 200);
+    assert_eq!(many.get("nextCursor"), Some(&serde_json::Value::Null));
+    error(options(handle.clone(), paged("projects-501")).await, RETRY);
 }
 
 #[tokio::test]

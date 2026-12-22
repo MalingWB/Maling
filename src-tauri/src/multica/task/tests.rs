@@ -33,6 +33,7 @@ use tauri::{Manager, test::MockRuntime};
 mod board;
 mod execute;
 mod pending;
+mod source;
 mod success;
 
 const WAIT: Duration = Duration::from_secs(15);

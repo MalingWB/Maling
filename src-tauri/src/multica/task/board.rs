@@ -15,6 +15,9 @@ use crate::commands::{CommandErrorVm, CommandResult};
 pub(crate) const GROUP_LIMIT: usize = 20;
 pub(crate) const TASK_LIMIT: usize = 20;
 pub(crate) const OPTION_LIMIT: usize = 50;
+/// Server project lists are unpaginated and bounded. Defensive client upper
+/// bound until the internal deployment confirms the actual maximum.
+pub(crate) const PROJECT_OPTION_LIMIT: usize = 500;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ReadBinding {
@@ -427,17 +430,24 @@ pub(crate) async fn get_remote_task_options<R: Runtime>(
             if &observed != binding || page.project_id != query.project_id {
                 return Err(MulticaError::RuntimeOffline);
             }
+            let plan_options = query.project_id.is_some();
+            let page_shape_valid = if plan_options {
+                page.items.len() <= OPTION_LIMIT
+                    && advances(
+                        page.next_cursor.as_deref(),
+                        query.cursor.as_deref(),
+                        page.items.is_empty(),
+                    )
+            } else {
+                // Projects are returned as one bounded, unpaginated list.
+                page.items.len() <= PROJECT_OPTION_LIMIT && page.next_cursor.is_none()
+            };
             let mut ids = HashSet::new();
-            if page.items.len() > OPTION_LIMIT
-                || !advances(
-                    page.next_cursor.as_deref(),
-                    query.cursor.as_deref(),
-                    page.items.is_empty(),
-                )
+            if !page_shape_valid
                 || page.items.iter().any(|item| {
                     item.id.trim().is_empty()
                         || !ids.insert(&item.id)
-                        || (page.project_id.is_some() && !decimal(&item.id))
+                        || (plan_options && !decimal(&item.id))
                 })
             {
                 return Err(MulticaError::NetworkFailed(String::new()));
