@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import i18n from '@/i18n';
 import type { LocalPendingItemVm, LocalPendingPageVm, LocalPendingQuery } from '@/types';
 import {
-  byId, click, deferred, group, other, page, press, reads, renderPage, scope, select, space, typeInto, unavailable,
+  byId, click, deferred, group, localTask, other, page, press, reads, renderPage, scope, select, space, typeInto, unavailable,
 } from './remote-task-board-fixture';
 
 const pending = reads.listLocalPendingSubmissions;
@@ -65,6 +65,27 @@ describe('local pending submissions', () => {
     expect(broken.textContent).not.toContain(i18n.t('remote.pending.state.intent'));
     expect(broken.textContent).not.toContain(i18n.t('remote.pending.step.upload'));
     expect(host.querySelectorAll('[data-testid^="local-pending-item-"]')).toHaveLength(3);
+  });
+
+  it('opens the matching local run from a pending row when the local identity is complete', async () => {
+    reads.getRemoteExecutionSummary.mockImplementation(async workspaceId => ({
+      ...scope, workspaceId, syncComplete: true,
+      tasks: [
+        { ...localTask, id: 'one' },
+        { ...localTask, id: 'two', projectId: '', runId: '' },
+      ],
+    }));
+    pending.mockImplementation(async query => respond(query, {
+      items: [submission('one'), submission('two'), submission('ghost'), corrupt('broken')],
+    }));
+    const { onSelectRun } = await renderPage();
+    const open = byId('local-pending-open-one');
+    expect(open.textContent).toContain(i18n.t('remote.board.openRun'));
+    await click(open);
+    expect(onSelectRun).toHaveBeenCalledWith('local-project', 'local-task', 'run-a');
+    expect(document.querySelector('[data-testid="local-pending-open-two"]')).toBeNull();
+    expect(document.querySelector('[data-testid="local-pending-open-ghost"]')).toBeNull();
+    expect(document.querySelector('[data-testid="local-pending-open-broken"]')).toBeNull();
   });
 
   it('stays visible and does not refetch when remote filters or search change', async () => {

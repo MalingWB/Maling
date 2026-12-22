@@ -2,14 +2,33 @@
 import { act } from 'react';
 import { beforeEach, describe, expect, it } from 'vitest';
 import i18n from '@/i18n';
-import type { ConversationWorkspaceVm, RemoteQueuePreviewVm, StartRemoteTaskVm } from '@/types';
+import type {
+  ConversationWorkspaceVm, LocalPendingPageVm, LocalPendingQuery, RemoteQueuePreviewVm, StartRemoteTaskVm,
+} from '@/types';
 import {
-  byId, click, deferred, group, page, reads, renderPage, scope, select, typeInto,
+  byId, click, deferred, group, page, press, reads, renderPage, scope, select, typeInto,
 } from './remote-task-board-fixture';
 
 const preview = reads.previewRemoteQueuedTask;
 const start = reads.startRemoteQueuedTask;
 const projects = reads.getConversationWorkspaces;
+const pending = reads.listLocalPendingSubmissions;
+
+type SubmissionItem = Extract<LocalPendingPageVm['items'][number], { kind: 'submission' }>;
+
+function pendingPage(query: LocalPendingQuery, items: SubmissionItem[], nextCursor: string | null = null): LocalPendingPageVm {
+  return {
+    workspaceId: query.workspaceId, bindingGeneration: query.bindingGeneration, runtimeId: page.runtimeId,
+    registrationId: query.registrationId ?? page.registrationId, category: query.category,
+    items, nextCursor,
+  };
+}
+
+function pendingItem(remoteTaskId: string): SubmissionItem {
+  return {
+    kind: 'submission', remoteTaskId, updatedAt: 1, revision: 2, mode: 'automatic', state: 'accepted', step: 'conclusion',
+  };
+}
 const locator = { ...scope, runtimeId: page.runtimeId, registrationId: page.registrationId, remoteTaskId: 'two' };
 const project: ConversationWorkspaceVm = { projectId: 'local-project', name: 'Repo', workspacePath: '' };
 const readyPreview: RemoteQueuePreviewVm = {
@@ -184,5 +203,77 @@ describe('queued task execution preparation', () => {
     expect(byId('remote-queue-start').textContent).toContain(i18n.t('remote.queue.starting'));
     await act(async () => pending.resolve(accepted));
     expect(byId('remote-queue-result').textContent).toContain(i18n.t('remote.queue.resultAccepted'));
+  });
+
+  it('keeps pending rows visible during the post-start refresh and recovers after a failed refresh', async () => {
+    start.mockResolvedValue(accepted);
+    const refresh = deferred<LocalPendingPageVm>();
+    let verifyCalls = 0;
+    pending.mockImplementation(async query => {
+      if (query.category !== 'verify') return pendingPage(query, []);
+      verifyCalls += 1;
+      if (verifyCalls === 1) return pendingPage(query, [pendingItem('before')], 'p1');
+      if (verifyCalls === 2) return refresh.promise;
+      return pendingPage(query, [pendingItem('after')]);
+    });
+    await renderPage();
+    expect(byId('local-pending-item-before')).toBeTruthy();
+    await fillDirect();
+    await click(byId('remote-queue-start'));
+    expect(verifyCalls).toBe(2);
+    expect(byId('local-pending-item-before')).toBeTruthy();
+    expect(byId('local-pending').textContent).not.toContain(i18n.t('remote.pending.loading'));
+    expect(byId('local-pending-more').matches(':disabled')).toBe(true);
+    await click(byId('local-pending-more'));
+    expect(verifyCalls).toBe(2);
+    expect(reads.getRemoteExecutionSummary.mock.calls.length).toBeGreaterThan(1);
+    await act(async () => {
+      refresh.reject({ code: 'multica.network-failed', params: {} });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(byId('local-pending-item-before')).toBeTruthy();
+    expect(byId('local-pending').textContent).toContain(i18n.t('remote.pending.loadFailed'));
+    await click(byId('local-pending-refresh-retry'));
+    expect(verifyCalls).toBe(3);
+    expect(byId('local-pending-item-after')).toBeTruthy();
+    expect(document.querySelector('[data-testid="local-pending-item-before"]')).toBeNull();
+    expect(document.querySelector('[data-testid="local-pending-refresh-retry"]')).toBeNull();
+  });
+
+  it('reissues an in-flight loading tab after start and drops stale caches from other tabs', async () => {
+    start.mockResolvedValue(accepted);
+    const stale = deferred<LocalPendingPageVm>();
+    let verifyCalls = 0;
+    let reviseCalls = 0;
+    pending.mockImplementation(async query => {
+      if (query.category === 'revise') {
+        reviseCalls += 1;
+        return pendingPage(query, [pendingItem(`revise-${reviseCalls}`)]);
+      }
+      verifyCalls += 1;
+      if (verifyCalls === 1) return stale.promise;
+      return pendingPage(query, [pendingItem('fresh')]);
+    });
+    await renderPage();
+    expect(verifyCalls).toBe(1);
+    await press(byId('local-pending-tab-revise'), 'Enter');
+    expect(reviseCalls).toBe(1);
+    expect(byId('local-pending-item-revise-1')).toBeTruthy();
+    await press(byId('local-pending-tab-verify'), 'Enter');
+    await fillDirect();
+    await click(byId('remote-queue-start'));
+    expect(verifyCalls).toBe(2);
+    expect(byId('local-pending-item-fresh')).toBeTruthy();
+    await act(async () => {
+      stale.resolve(pendingPage({ ...scope, category: 'verify', cursor: null, workspaceId: scope.workspaceId,
+        bindingGeneration: scope.bindingGeneration }, [pendingItem('stale')]));
+      await Promise.resolve();
+    });
+    expect(document.querySelector('[data-testid="local-pending-item-stale"]')).toBeNull();
+    expect(byId('local-pending-item-fresh')).toBeTruthy();
+    await press(byId('local-pending-tab-revise'), 'Enter');
+    expect(reviseCalls).toBe(2);
+    expect(byId('local-pending-item-revise-2')).toBeTruthy();
   });
 });

@@ -173,6 +173,7 @@ export function RemoteTaskBoard({ workspacePicker, workspaceId, bindingGeneratio
   const onStarted = () => {
     setStartedEpoch(value => value + 1);
     void firstPage(true);
+    void local.refreshLive();
   };
   // Only B1 can recheck a refusal. Keep its first page mounted when the gate
   // opens; options, local reads and task actions are not part of the probe.
@@ -217,7 +218,8 @@ export function RemoteTaskBoard({ workspacePicker, workspaceId, bindingGeneratio
       <TabsContent value={filters.filter} className="flex min-h-0 min-w-0 flex-col overflow-x-hidden overflow-y-auto px-5 pb-5 text-sm [overflow-wrap:anywhere] xl:px-6">
         <RemotePendingSubmissions workspaceId={workspaceId}
           bindingGeneration={bindingGeneration} registrationId={page?.registrationId}
-          refreshToken={startedEpoch} groups={page?.groups ?? []} onAccessLost={scopedFailure} />
+          refreshToken={startedEpoch} groups={page?.groups ?? []} runs={local.runs} onSelectRun={onSelectRun}
+          onAccessLost={scopedFailure} />
         <LocalRuns local={local} matched={matched} onSelectRun={onSelectRun} />
         {(filters.filter === 'finished' || filters.filter === 'all') && !unavailable && <p className="pt-3 text-xs text-muted-foreground">{t('remote.board.recent')}</p>}
         {busy && !page && <p role="status" className="flex items-center justify-center gap-2 py-10 text-muted-foreground">
