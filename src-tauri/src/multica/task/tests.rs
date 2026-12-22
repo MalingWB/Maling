@@ -33,6 +33,7 @@ use tauri::{Manager, test::MockRuntime};
 mod board;
 mod execute;
 mod gateway;
+mod gateway_http;
 mod pending;
 mod source;
 mod success;
