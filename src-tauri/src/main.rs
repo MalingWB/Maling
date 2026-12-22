@@ -38,6 +38,7 @@ mod scheduled_runtime;
 mod scheduled_service;
 mod state;
 mod terminal_clipboard;
+mod terminal_control;
 mod updater;
 mod view_models;
 mod view_models_conversation;
@@ -359,6 +360,19 @@ fn run() -> anyhow::Result<()> {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(DesktopState::new(context))
+        .manage(terminal_control::Controllers::default())
+        .on_page_load(|webview, payload| {
+            if payload.event() == tauri::webview::PageLoadEvent::Started
+                && webview.label() == webview.window().label()
+            {
+                terminal_control::release_window(&webview.window());
+            }
+        })
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                terminal_control::release_window(window);
+            }
+        })
         .manage(commands_conversation::ConversationTaskTrash::default())
         .manage(desktop_lifecycle::DesktopLifecycleCoordinator::default())
         .manage(notifications::PendingInterventionNavigations::default())
@@ -674,6 +688,9 @@ fn run() -> anyhow::Result<()> {
             open_remote_terminal,
             provide_terminal_auth,
             write_terminal_input,
+            terminal_control::claim_terminal_control,
+            terminal_control::release_terminal_control,
+            terminal_control::focus_terminal_control,
             terminal_clipboard::read_terminal_clipboard,
             terminal_clipboard::write_terminal_clipboard,
             resize_terminal,

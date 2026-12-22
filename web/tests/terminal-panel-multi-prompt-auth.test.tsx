@@ -177,6 +177,17 @@ describe('TerminalPanel scoped multi-prompt auth (fix 02 + 11FE)', () => {
       expect(host.querySelector('[data-testid="terminal-tab-overflow"]')?.textContent).toContain('4');
     } finally { width.mockRestore(); await act(async () => root.unmount()); }
   });
+  it('keeps a newer prompt when the previous answer resolves late', async () => {
+    h.setSessionList([{ sessionId: 'multi', kind: 'remote', status: 'Connecting' }]);
+    await render();
+    const prompt = (text: string) => h.emit({ event: 'authPrompt', sessionId: 'multi', prompts: [{ text, echo: false }] });
+    await act(async () => prompt('First'));
+    h.setProvideTerminalAuthImpl(async () => { prompt('Second'); });
+    typeInto(inputsInPromptRow()[0], 'answer');
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-terminal-auth-prompt] button')!.click());
+    expect(host.querySelector('[data-terminal-auth-prompt]')?.textContent).toContain('Second');
+  });
+
   it('renders each prompt of a multi-prompt auth event and submits answers in order', async () => {
     await render();
     await flush();
@@ -559,10 +570,7 @@ describe('TerminalPanel scoped multi-prompt auth (fix 02 + 11FE)', () => {
     expect(submitAfter.disabled).toBe(false);
   });
 
-  // R3F-4（评审 round 3）：submitAuth 成功后乐观置 Connected（避免兜底行顶上来），
-  // 但服务器可能在 InfoRequest 轮次再发 authPrompt。第二轮提示到达时状态机必须
-  // 把会话翻回 AwaitingAuth 并重建提示行——否则 tab 状态与实际等待状态脱节。
-  it('flips an optimistically Connected session back to AwaitingAuth on the next authPrompt (R3F-4)', async () => {
+  it('stays Connecting until the server responds and handles the next authPrompt (R3F-4)', async () => {
     await render();
     await flush();
     h.setSessionList([
@@ -581,10 +589,9 @@ describe('TerminalPanel scoped multi-prompt auth (fix 02 + 11FE)', () => {
     const submit = host.querySelector('[data-testid="terminal-auth-submit"]') as HTMLButtonElement;
     await act(async () => { submit.click(); });
     await flush();
-    // 乐观 Connected：提示行消失、兜底行不出现（C-1 幽灵输入框回归点）、
-    // tab 不再显示等待状态。
+    // Delivery alone must not unlock panel transfer or show a fallback input.
     expect(host.querySelector('[data-terminal-auth-prompt]')).toBeNull();
-    expect(host.querySelector('[data-testid="terminal-tab-status"]')).toBeNull();
+    expect(host.querySelector('[data-testid="terminal-tab-status"]')?.getAttribute('data-status')).toBe('Connecting');
 
     // 第二轮提示（服务器 RFC 4256 InfoRequest）：状态翻回 AwaitingAuth，
     // 提示行按新负载重建，且不叠加兜底行（避免双输入入口）。

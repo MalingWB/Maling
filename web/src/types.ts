@@ -2841,6 +2841,7 @@ export interface TerminalSessionVm {
   /** Free-form tab title override (remote sessions: `连接名 (host:port)`). */
   label?: string | null;
   status: TerminalSessionStatus;
+  pendingAuth?: { message: string; prompts: TerminalAuthPromptVm[] };
   /** 发起该会话的对话 run；口令输入据此路由回会话内输入框。 */
   origin?: ConnectionRunLocatorVm | null;
 }

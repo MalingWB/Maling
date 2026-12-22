@@ -17,8 +17,10 @@ module.exports = {
   back: async (page) => {
     // Release both resources explicitly; selecting the active icon only hides the dock.
     for (const remaining of [1, 0]) {
-      await page.click('[data-right-workspace-rail-close]');
-      await page.waitForFunction(count => document.querySelectorAll('[data-right-workspace-rail-dynamic]').length === count, {}, remaining);
+      await page.click('[data-right-workspace-rail-preview][aria-pressed="true"]', { button: 'right' });
+      await page.waitForSelector('[data-resource-close]');
+      await page.click('[data-resource-close]');
+      await page.waitForFunction(count => Number(document.querySelector('[data-right-workspace-rail-preview]')?.dataset.rightWorkspaceRailPreview ?? 0) === count, {}, remaining);
     }
     await page.waitForSelector('[data-right-workspace-empty="true"]');
     await page.click('[aria-label="收起右侧工作区"]');

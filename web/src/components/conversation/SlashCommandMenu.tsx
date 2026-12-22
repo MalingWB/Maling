@@ -176,9 +176,10 @@ export function SlashCommandMenu({
                     key={slashCatalogItemValue(item)}
                     id={`${menuId}-item-${index}`}
                     value={slashCatalogItemValue(item)}
+                    disabled={item.disabled}
                     data-slash-item-kind={item.kind}
                     data-slash-index={index}
-                    data-slash-active={index === activeIndex ? 'true' : undefined}
+                    data-slash-active={!item.disabled && index === activeIndex ? 'true' : undefined}
                     className={cn(
                       'grid h-9 grid-cols-[minmax(7rem,12rem)_minmax(0,1fr)_auto] items-center gap-2 rounded-lg px-3 py-0 text-ui-compact transition-[background-color,box-shadow] before:absolute before:inset-y-2 before:left-1 before:w-0.5 before:rounded-full before:bg-primary/60 before:opacity-0 data-[selected=true]:bg-transparent data-[selected=true]:text-foreground data-[slash-active=true]:bg-primary/[0.07] data-[slash-active=true]:text-foreground data-[slash-active=true]:ring-1 data-[slash-active=true]:ring-inset data-[slash-active=true]:ring-primary/15 data-[slash-active=true]:before:opacity-100 dark:before:bg-foreground/65 dark:data-[slash-active=true]:bg-foreground/[0.10] dark:data-[slash-active=true]:ring-foreground/15',
                     )}

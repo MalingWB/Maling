@@ -174,7 +174,8 @@ mod tests {
 
     async fn check_rename() {
         let temp = tempfile::tempdir().unwrap();
-        let repo = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        // Match the canonical locator emitted by the file service, including macOS /var aliases.
+        let repo = Utf8PathBuf::from_path_buf(temp.path().canonicalize().unwrap()).unwrap();
         let source = repo.join("docs");
         let file = source.join("draft.md");
         std::fs::create_dir(&source).unwrap();
