@@ -11,6 +11,7 @@ import { cn } from '@/lib/utils';
 import type {
   RemoteBoardFilter, RemoteBoardTaskVm, RemoteTaskBoardQuery, RemoteTaskGroupVm, RemoteTaskVm,
 } from '@/types';
+import { RemotePendingSubmissions } from './RemotePendingSubmissions';
 import { RemoteTaskOptions, TaskSearch } from './RemoteTaskFilters';
 import { RemoteTaskPreparationSheet } from './RemoteTaskPreparationSheet';
 import { mergeBoardPage, readBoardPage, type BoardWindow } from './remoteTaskBoardWindow';
@@ -200,6 +201,9 @@ export function RemoteTaskBoard({ workspacePicker, workspaceId, bindingGeneratio
         </Button>
       </div>
       <TabsContent value={filters.filter} className="flex min-h-0 min-w-0 flex-col overflow-x-hidden overflow-y-auto px-5 pb-5 text-sm [overflow-wrap:anywhere] xl:px-6">
+        <RemotePendingSubmissions workspaceId={workspaceId}
+          bindingGeneration={bindingGeneration} registrationId={page?.registrationId}
+          groups={page?.groups ?? []} onAccessLost={scopedFailure} />
         <LocalRuns local={local} matched={matched} onSelectRun={onSelectRun} />
         {(filters.filter === 'finished' || filters.filter === 'all') && !unavailable && <p className="pt-3 text-xs text-muted-foreground">{t('remote.board.recent')}</p>}
         {busy && !page && <p role="status" className="flex items-center justify-center gap-2 py-10 text-muted-foreground">

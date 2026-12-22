@@ -1,6 +1,7 @@
 use std::fmt;
 
 use rusqlite::{Row, Rows, Statement, params};
+use serde::{Deserialize, Serialize};
 
 use super::super::{DeliveryStore, StoreError, store, valid_key, validate_scope};
 use super::{Submission, read_submission};
@@ -10,9 +11,11 @@ use crate::config::RemoteTranscriptOrigin;
 mod tests;
 
 const PAGE_SIZE: usize = 50;
+const MAX_CURSOR_TASK_KEY_BYTES: usize = 8192;
 
 /// Current backend authorization for listing, not permission to submit a task.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PendingScope {
     pub origin: RemoteTranscriptOrigin,
     pub workspace_id: String,
@@ -28,7 +31,8 @@ pub(super) fn scope_key(
     store::encode(&(&origin.server, &origin.account, workspace_id, runtime_id))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum PendingCategory {
     Verify,
     Revise,
@@ -36,12 +40,58 @@ pub enum PendingCategory {
     Continue,
 }
 
+impl PendingCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Verify => "verify",
+            Self::Revise => "revise",
+            Self::Continue => "continue",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "verify" => Some(Self::Verify),
+            "revise" => Some(Self::Revise),
+            "continue" => Some(Self::Continue),
+            _ => None,
+        }
+    }
+}
+
 /// Opaque continuation of one listing. Never a source of authorization.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PendingCursor {
     scope: PendingScope,
     category: PendingCategory,
     updated_at: i64,
     task_key: Vec<u8>,
+}
+
+impl PendingCursor {
+    pub fn encode(&self) -> Result<Vec<u8>, StoreError> {
+        store::encode(self)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, StoreError> {
+        let cursor: Self = store::decode(bytes).map_err(|_| StoreError::Conflict)?;
+        if cursor.updated_at < 0
+            || cursor.task_key.is_empty()
+            || cursor.task_key.len() > MAX_CURSOR_TASK_KEY_BYTES
+            || [
+                cursor.scope.origin.server.as_str(),
+                cursor.scope.origin.account.as_str(),
+                cursor.scope.workspace_id.as_str(),
+                cursor.scope.runtime_id.as_str(),
+            ]
+            .into_iter()
+            .any(str::is_empty)
+        {
+            return Err(StoreError::Conflict);
+        }
+        Ok(cursor)
+    }
 }
 
 impl fmt::Debug for PendingCursor {
@@ -179,11 +229,7 @@ fn page_rows<'stmt>(
     category: PendingCategory,
     after: Option<&PendingCursor>,
 ) -> rusqlite::Result<Rows<'stmt>> {
-    let category = match category {
-        PendingCategory::Verify => "verify",
-        PendingCategory::Revise => "revise",
-        PendingCategory::Continue => "continue",
-    };
+    let category = category.as_str();
     match after {
         Some(cursor) => stmt.query(params![scope, category, cursor.updated_at, cursor.task_key]),
         None => stmt.query(params![scope, category]),

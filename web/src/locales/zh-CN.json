@@ -3536,6 +3536,34 @@
       "history": "本机执行历史",
       "recent": "已结束任务仅显示近 30 天"
     },
+    "pending": {
+      "title": "本机待处理",
+      "tab": {
+        "verify": "待核实",
+        "revise": "待修订",
+        "continue": "待继续"
+      },
+      "loading": "正在加载本机待处理记录…",
+      "empty": "暂无本机待处理记录",
+      "loadFailed": "本机待处理记录加载失败",
+      "unavailable": "本机待处理暂不可用",
+      "corrupt": "该记录无法读取",
+      "more": "加载更多",
+      "state": {
+        "intent": "已记录意图",
+        "ready": "等待继续",
+        "not_sent": "未发送",
+        "accepted": "已受理",
+        "rejected": "已拒绝",
+        "unknown": "结果未知"
+      },
+      "step": {
+        "upload": "上传附件",
+        "create_defect": "创建缺陷",
+        "conclusion": "提交结论"
+      },
+      "revision": "第 {{revision}} 版"
+    },
     "queue": {
       "unavailable": "任务预览暂不可用",
       "preview": "任务预览",

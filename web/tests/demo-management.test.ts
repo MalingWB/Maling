@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { createDemoApi } from '../../marketing/demo/api';
 import { demoPageFromHash } from '../../marketing/demo/routes';
 import { demoSidebar } from '../../marketing/demo/fixtures';
+import { browserApi } from '../src/api/browser';
+import type { LocalPendingCategory, LocalPendingQuery } from '../src/types';
 
 describe('demo management read contracts', () => {
   it('routes management pages and schedule creation without a server rewrite', () => {
@@ -70,6 +72,42 @@ describe('demo management read contracts', () => {
     expect(unscheduled.groups.map(g => [g.issueKey, g.planName, g.tasks.map(t => t.status)])).toEqual([['GB-202', null, ['queued']]]);
     const active = await api.getRemoteTaskBoard({ ...query, filter: 'running' });
     expect(active.groups.flatMap(g => g.tasks.map(t => t.status))).toEqual(['running', 'waiting_local_directory']);
+  });
+  it('serves isolated local pending categories and rejects out-of-scope requests or mismatched cursors', async () => {
+    const api = createDemoApi();
+    const query: LocalPendingQuery = { workspaceId: 'demo-team', bindingGeneration: 0, category: 'verify', cursor: null };
+    const verify = await api.listLocalPendingSubmissions(query);
+    expect(verify).toMatchObject({
+      workspaceId: 'demo-team', bindingGeneration: 0, runtimeId: 'demo-runtime', registrationId: 'demo-registration', category: 'verify',
+    });
+    expect(verify.nextCursor).toEqual(expect.any(String));
+    expect(verify.items).toEqual([
+      expect.objectContaining({ kind: 'submission', remoteTaskId: 'demo-statement', revision: 2, state: 'unknown', step: 'conclusion' }),
+    ]);
+    const more = await api.listLocalPendingSubmissions({
+      ...query, cursor: verify.nextCursor, registrationId: verify.registrationId,
+    });
+    expect(more.items.map(item => item.remoteTaskId)).toEqual(['demo-reconciliation']);
+    expect(more.nextCursor).toBeNull();
+    const revise = await api.listLocalPendingSubmissions({ ...query, category: 'revise' });
+    expect(revise.items.map(item => item.remoteTaskId)).toEqual(['demo-classify']);
+    expect(revise.nextCursor).toBeNull();
+    const cont = await api.listLocalPendingSubmissions({ ...query, category: 'continue' });
+    expect(cont.items.map(item => item.remoteTaskId)).toEqual(['demo-refund-api']);
+    expect(cont.nextCursor).toBeNull();
+    await expect(api.listLocalPendingSubmissions({ ...query, workspaceId: 'other' })).rejects.toMatchObject({ code: 'demo.resource-not-found' });
+    await expect(api.listLocalPendingSubmissions({ ...query, bindingGeneration: 1 })).rejects.toMatchObject({ code: 'demo.resource-not-found' });
+    await expect(api.listLocalPendingSubmissions({ ...query, category: 'bogus' as LocalPendingCategory })).rejects.toMatchObject({ code: 'demo.invalid-query' });
+    await expect(api.listLocalPendingSubmissions({ ...query, cursor: 'bad' })).rejects.toMatchObject({ code: 'demo.invalid-cursor' });
+    await expect(api.listLocalPendingSubmissions({ ...query, cursor: 'demo-pending-v1:revise:1' })).rejects.toMatchObject({ code: 'demo.invalid-cursor' });
+    await expect(api.listLocalPendingSubmissions({ ...query, cursor: 'demo-pending-v1:verify:2' })).rejects.toMatchObject({ code: 'demo.invalid-cursor' });
+    await expect(api.listLocalPendingSubmissions({ ...query, cursor: verify.nextCursor, registrationId: 'stale' }))
+      .rejects.toMatchObject({ code: 'demo.resource-not-found' });
+  });
+  it('keeps browser local pending reads explicitly unavailable', async () => {
+    await expect(browserApi.listLocalPendingSubmissions({
+      workspaceId: 'ws', bindingGeneration: 0, category: 'verify', cursor: null,
+    })).rejects.toEqual({ code: 'multica.node-delivery-unavailable', params: {} });
   });
   it('reads fake source control and run files while rejecting arbitrary paths and writes', async () => {
     const api = createDemoApi();

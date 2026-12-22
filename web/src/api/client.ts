@@ -105,6 +105,8 @@ import type {
   RemoteTaskBoardPageVm,
   RemoteTaskOptionsQuery,
   RemoteTaskOptionsPageVm,
+  LocalPendingQuery,
+  LocalPendingPageVm,
   RemoteQueueLocator,
   RemoteQueuePreviewVm,
   RemoteExecutionSummaryVm,
@@ -676,6 +678,7 @@ export interface RuntimeApi {
   getRemoteTaskBoard(query: RemoteTaskBoardQuery): Promise<RemoteTaskBoardPageVm>;
   getRemoteTaskOptions(query: RemoteTaskOptionsQuery): Promise<RemoteTaskOptionsPageVm>;
   previewRemoteQueuedTask(locator: RemoteQueueLocator): Promise<RemoteQueuePreviewVm>;
+  listLocalPendingSubmissions(query: LocalPendingQuery): Promise<LocalPendingPageVm>;
   getRemoteExecutionSummary(workspaceId: string): Promise<RemoteExecutionSummaryVm>;
   getRemoteExecutionHistory(workspaceId: string): Promise<RemoteExecutionSummaryVm>;
   /// 移出终态行的「最近完成」本地历史条目（真删除，刷新不复活）；不存在时幂等成功。

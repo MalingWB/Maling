@@ -3536,6 +3536,34 @@
       "history": "Historial de ejecuciones de este equipo",
       "recent": "De las tareas finalizadas, solo se muestran las de los últimos 30 días."
     },
+    "pending": {
+      "title": "Pendientes locales",
+      "tab": {
+        "verify": "Por verificar",
+        "revise": "Por revisar",
+        "continue": "Por continuar"
+      },
+      "loading": "Cargando pendientes locales…",
+      "empty": "No hay pendientes locales.",
+      "loadFailed": "No se pudieron cargar los pendientes locales.",
+      "unavailable": "Los pendientes locales no están disponibles temporalmente.",
+      "corrupt": "No se pudo leer este registro.",
+      "more": "Cargar más",
+      "state": {
+        "intent": "Intención registrada",
+        "ready": "Esperando para continuar",
+        "not_sent": "No enviado",
+        "accepted": "Aceptado",
+        "rejected": "Rechazado",
+        "unknown": "Resultado desconocido"
+      },
+      "step": {
+        "upload": "Subir adjuntos",
+        "create_defect": "Crear defecto",
+        "conclusion": "Enviar conclusión"
+      },
+      "revision": "Versión {{revision}}"
+    },
     "queue": {
       "unavailable": "La vista previa de la tarea no está disponible temporalmente.",
       "preview": "Vista previa de la tarea",

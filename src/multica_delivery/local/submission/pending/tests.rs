@@ -530,3 +530,152 @@ fn corrupt_projection_entire_hidden_page_advances_to_the_first_authorized_row() 
     assert!(last.items[0].submission.is_ok());
     assert!(last.next_cursor.is_none());
 }
+
+#[test]
+fn pending_category_round_trips_lowercase_names() {
+    for (category, name) in [
+        (Verify, "verify"),
+        (Revise, "revise"),
+        (Continue, "continue"),
+    ] {
+        assert_eq!(category.as_str(), name);
+        assert_eq!(PendingCategory::parse(name), Some(category));
+        assert_eq!(
+            serde_json::to_value(category).unwrap(),
+            serde_json::json!(name)
+        );
+        assert_eq!(
+            serde_json::from_value::<PendingCategory>(serde_json::json!(name)).unwrap(),
+            category
+        );
+    }
+    assert_eq!(PendingCategory::parse("Verify"), None);
+    assert_eq!(PendingCategory::parse(""), None);
+}
+
+#[test]
+fn encoded_cursor_continues_verify_pages_without_overlap() {
+    let (_tmp, paths, task) = setup();
+    let db = DeliveryStore::open(&paths).unwrap();
+    let owner = task.owner;
+    seed(&db, &owner, 130);
+    let current = || Some(scope(&owner));
+    let expected = (0..130).filter(|n| n % 5 < 2).count();
+    assert!(expected > PAGE_SIZE);
+
+    let first = db.pending_submissions(current, Verify, None).unwrap();
+    assert_eq!(first.items.len(), PAGE_SIZE);
+    let encoded = first.next_cursor.as_ref().unwrap().encode().unwrap();
+    let cursor = PendingCursor::decode(&encoded).unwrap();
+
+    let second = db
+        .pending_submissions(current, Verify, Some(&cursor))
+        .unwrap();
+    assert_eq!(second.items.len(), expected - PAGE_SIZE);
+    assert!(second.next_cursor.is_none());
+
+    let mut first_ids: Vec<_> = first
+        .items
+        .iter()
+        .map(|item| item.remote_task_id.clone())
+        .collect();
+    let mut second_ids: Vec<_> = second
+        .items
+        .iter()
+        .map(|item| item.remote_task_id.clone())
+        .collect();
+    second_ids.sort_unstable();
+    assert!(second_ids.iter().all(|id| !first_ids.contains(id)));
+    first_ids.extend(second_ids);
+    first_ids.sort_unstable();
+    first_ids.dedup();
+    assert_eq!(first_ids.len(), expected);
+}
+
+#[test]
+fn decoded_cursor_is_bound_to_scope_and_category() {
+    let (_tmp, paths, task) = setup();
+    let db = DeliveryStore::open(&paths).unwrap();
+    let owner = task.owner;
+    seed(&db, &owner, 130);
+    let current = || Some(scope(&owner));
+    let first = db.pending_submissions(current, Verify, None).unwrap();
+    let cursor = PendingCursor::decode(&first.next_cursor.unwrap().encode().unwrap()).unwrap();
+
+    assert!(matches!(
+        db.pending_submissions(current, Revise, Some(&cursor)),
+        Err(StoreError::Conflict)
+    ));
+
+    let mut other_workspace = owner.clone();
+    other_workspace.workspace_id = "workspace-2".into();
+    assert!(matches!(
+        db.pending_submissions(|| Some(scope(&other_workspace)), Verify, Some(&cursor)),
+        Err(StoreError::Conflict)
+    ));
+
+    let mut other_runtime = owner.clone();
+    other_runtime.runtime_id = "runtime-2".into();
+    assert!(matches!(
+        db.pending_submissions(|| Some(scope(&other_runtime)), Verify, Some(&cursor)),
+        Err(StoreError::Conflict)
+    ));
+
+    let second = db
+        .pending_submissions(current, Verify, Some(&cursor))
+        .unwrap();
+    assert_eq!(second.items.len(), 2);
+    assert!(second.next_cursor.is_none());
+}
+
+#[test]
+fn invalid_encoded_cursor_is_rejected_as_conflict() {
+    let (_tmp, _paths, task) = setup();
+    let cursor = PendingCursor {
+        scope: scope(&task.owner),
+        category: Verify,
+        updated_at: 1,
+        task_key: b"task-key".to_vec(),
+    };
+    let valid: serde_json::Value = serde_json::from_slice(&cursor.encode().unwrap()).unwrap();
+    let decode_json =
+        |value: &serde_json::Value| PendingCursor::decode(&serde_json::to_vec(value).unwrap());
+
+    assert!(matches!(
+        PendingCursor::decode(b"not json"),
+        Err(StoreError::Conflict)
+    ));
+
+    let mut unknown = valid.clone();
+    unknown["unknown"] = serde_json::json!(true);
+    assert!(matches!(decode_json(&unknown), Err(StoreError::Conflict)));
+
+    let mut negative = valid.clone();
+    negative["updatedAt"] = serde_json::json!(-1);
+    assert!(matches!(decode_json(&negative), Err(StoreError::Conflict)));
+
+    let mut empty_key = valid.clone();
+    empty_key["taskKey"] = serde_json::json!([]);
+    assert!(matches!(decode_json(&empty_key), Err(StoreError::Conflict)));
+
+    let mut long_key = valid.clone();
+    long_key["taskKey"] = serde_json::Value::Array(vec![serde_json::json!(0); 8193]);
+    assert!(matches!(decode_json(&long_key), Err(StoreError::Conflict)));
+
+    for key in ["workspaceId", "runtimeId"] {
+        let mut empty_scope = valid.clone();
+        empty_scope["scope"][key] = serde_json::json!("");
+        assert!(matches!(
+            decode_json(&empty_scope),
+            Err(StoreError::Conflict)
+        ));
+    }
+    for key in ["server", "account"] {
+        let mut empty_origin = valid.clone();
+        empty_origin["scope"]["origin"][key] = serde_json::json!("");
+        assert!(matches!(
+            decode_json(&empty_origin),
+            Err(StoreError::Conflict)
+        ));
+    }
+}

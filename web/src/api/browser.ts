@@ -3518,6 +3518,7 @@ export const browserApi: RuntimeApi = {
   getRemoteTaskBoard: remoteTaskUnavailable,
   getRemoteTaskOptions: remoteTaskUnavailable,
   previewRemoteQueuedTask: remoteTaskUnavailable,
+  listLocalPendingSubmissions: remoteTaskUnavailable,
   getRemoteExecutionSummary(workspaceId) {
     return Promise.resolve({ bindingGeneration: 0, workspaceId, tasks: [], syncComplete: false });
   },

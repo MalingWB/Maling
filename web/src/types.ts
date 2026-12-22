@@ -238,6 +238,50 @@ export interface RemoteTaskOptionsPageVm {
   nextCursor: string | null;
 }
 
+/// 本机待处理（未决交付）分类：待核验、待修改、待继续。
+export type LocalPendingCategory = 'verify' | 'revise' | 'continue';
+
+export interface LocalPendingQuery {
+  workspaceId: string;
+  bindingGeneration: number;
+  category: LocalPendingCategory;
+  cursor: string | null;
+  /// 首屏可省略；续页（cursor 非 null）由调用方带回上一页的 registrationId
+  registrationId?: string;
+}
+
+export type LocalPendingMode = 'automatic' | 'explicit';
+export type LocalPendingState = 'intent' | 'ready' | 'not_sent' | 'accepted' | 'rejected' | 'unknown';
+export type LocalPendingStep = 'upload' | 'create_defect' | 'conclusion';
+
+export type LocalPendingItemVm =
+  | {
+      kind: 'submission';
+      remoteTaskId: string;
+      updatedAt: number;
+      revision: number;
+      mode: LocalPendingMode;
+      state: LocalPendingState;
+      step: LocalPendingStep;
+      field?: string;
+      ordinal?: number;
+    }
+  | {
+      kind: 'corrupt';
+      remoteTaskId: string;
+      updatedAt: number;
+    };
+
+export interface LocalPendingPageVm {
+  workspaceId: string;
+  bindingGeneration: number;
+  runtimeId: string;
+  registrationId: string;
+  category: LocalPendingCategory;
+  items: LocalPendingItemVm[];
+  nextCursor: string | null;
+}
+
 export interface RemoteQueueLocator {
   workspaceId: string;
   bindingGeneration: number;

@@ -3536,6 +3536,34 @@
       "history": "本機執行記錄",
       "recent": "僅顯示近 30 天內結束的任務"
     },
+    "pending": {
+      "title": "本機待處理",
+      "tab": {
+        "verify": "待核實",
+        "revise": "待修訂",
+        "continue": "待繼續"
+      },
+      "loading": "正在載入本機待處理記錄…",
+      "empty": "目前沒有本機待處理記錄",
+      "loadFailed": "無法載入本機待處理記錄",
+      "unavailable": "本機待處理暫時無法使用",
+      "corrupt": "無法讀取該記錄",
+      "more": "載入更多",
+      "state": {
+        "intent": "已記錄意圖",
+        "ready": "等待繼續",
+        "not_sent": "未傳送",
+        "accepted": "已受理",
+        "rejected": "已拒絕",
+        "unknown": "結果不明"
+      },
+      "step": {
+        "upload": "上傳附件",
+        "create_defect": "建立缺陷",
+        "conclusion": "提交結論"
+      },
+      "revision": "第 {{revision}} 版"
+    },
     "queue": {
       "unavailable": "暫時無法預覽任務",
       "preview": "任務預覽",

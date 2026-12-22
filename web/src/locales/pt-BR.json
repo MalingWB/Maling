@@ -3536,6 +3536,34 @@
       "history": "Histórico de execuções deste dispositivo",
       "recent": "Tarefas encerradas: apenas as dos últimos 30 dias."
     },
+    "pending": {
+      "title": "Pendências locais",
+      "tab": {
+        "verify": "A verificar",
+        "revise": "A revisar",
+        "continue": "A continuar"
+      },
+      "loading": "Carregando pendências locais…",
+      "empty": "Não há pendências locais.",
+      "loadFailed": "Não foi possível carregar as pendências locais.",
+      "unavailable": "As pendências locais estão temporariamente indisponíveis.",
+      "corrupt": "Não foi possível ler este registro.",
+      "more": "Carregar mais",
+      "state": {
+        "intent": "Intenção registrada",
+        "ready": "Aguardando continuação",
+        "not_sent": "Não enviado",
+        "accepted": "Aceito",
+        "rejected": "Rejeitado",
+        "unknown": "Resultado desconhecido"
+      },
+      "step": {
+        "upload": "Enviar anexos",
+        "create_defect": "Criar defeito",
+        "conclusion": "Enviar conclusão"
+      },
+      "revision": "Versão {{revision}}"
+    },
     "queue": {
       "unavailable": "A prévia da tarefa está temporariamente indisponível.",
       "preview": "Prévia da tarefa",

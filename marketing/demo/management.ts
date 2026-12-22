@@ -1,6 +1,6 @@
 import type { RuntimeApi } from '@/api/client';
 import type {
-  DesktopLanguage, RemoteBoardTaskVm, RemoteQueueLocator, RemoteQueuePreviewVm,
+  DesktopLanguage, LocalPendingCategory, LocalPendingItemVm, RemoteBoardTaskVm, RemoteQueueLocator, RemoteQueuePreviewVm,
   RemoteSkillListItemVm, RemoteSkillPullItemResultVm, RemoteTaskBoardQuery, RemoteTaskGroupVm,
   RemoteTaskOptionsQuery, RemoteTaskVm,
   ScheduledOccurrenceVm, ScheduledTaskVm,
@@ -50,6 +50,37 @@ function demoPage<T>(rows: T[], cursor: string | null, scope: unknown[], id: (ro
   }
   const items = rows.slice(start, start + demoPageSize);
   return { items, nextCursor: start + items.length < rows.length ? after(items[items.length - 1]) : null };
+}
+
+const pendingCategories: readonly LocalPendingCategory[] = ['verify', 'revise', 'continue'];
+const pendingPageSize = 1;
+const pendingCursorPattern = /^demo-pending-v1:(verify|revise|continue):([1-9]\d*)$/;
+
+// 只返回摘要；不读取正文或文件，演示不产生任何写操作。
+function pendingItems(category: LocalPendingCategory): LocalPendingItemVm[] {
+  if (category === 'verify') {
+    return [
+      { kind: 'submission', remoteTaskId: statementId, updatedAt: 1757379600, revision: 2, mode: 'explicit', state: 'unknown', step: 'conclusion' },
+      { kind: 'submission', remoteTaskId: 'demo-reconciliation', updatedAt: 1757379500, revision: 2, mode: 'explicit', state: 'intent', step: 'upload', field: 'report' },
+    ];
+  }
+  if (category === 'revise') {
+    return [
+      { kind: 'submission', remoteTaskId: 'demo-classify', updatedAt: 1757379400, revision: 2, mode: 'explicit', state: 'not_sent', step: 'upload', field: 'report' },
+    ];
+  }
+  return [
+    { kind: 'submission', remoteTaskId: 'demo-refund-api', updatedAt: 1757379300, revision: 3, mode: 'explicit', state: 'ready', step: 'create_defect', ordinal: 0 },
+  ];
+}
+
+function pendingStart(category: LocalPendingCategory, cursor: string | null, rowCount: number) {
+  if (cursor === null) return 0;
+  const match = pendingCursorPattern.exec(cursor);
+  if (!match || match[1] !== category) throw { code: 'demo.invalid-cursor', params: {} };
+  const start = Number(match[2]);
+  if (start >= rowCount) throw { code: 'demo.invalid-cursor', params: {} };
+  return start;
 }
 
 export function demoManagementApi(language: () => DesktopLanguage): Partial<RuntimeApi> {
@@ -297,6 +328,24 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
       const task = remoteTasks().find(({ item }) => item.remoteTaskId === locator.remoteTaskId && item.status === 'queued');
       if (!task?.preview) return missing();
       return { ...boardScope, remoteTaskId: task.item.remoteTaskId, ...task.preview() };
+    },
+    async listLocalPendingSubmissions(query) {
+      if (query.workspaceId !== workspace.id || query.bindingGeneration !== bindingGeneration) missing();
+      if (!pendingCategories.includes(query.category)) throw { code: 'demo.invalid-query', params: {} };
+      if (query.registrationId !== undefined && query.registrationId !== boardScope.registrationId) missing();
+      const rows = pendingItems(query.category);
+      const start = pendingStart(query.category, query.cursor, rows.length);
+      const items = rows.slice(start, start + pendingPageSize);
+      const next = start + items.length;
+      return {
+        workspaceId: query.workspaceId,
+        bindingGeneration: query.bindingGeneration,
+        runtimeId: boardScope.runtimeId,
+        registrationId: boardScope.registrationId,
+        category: query.category,
+        items,
+        nextCursor: next < rows.length ? `demo-pending-v1:${query.category}:${next}` : null,
+      };
     },
     async getRemoteExecutionSummary(workspaceId) {
       return { bindingGeneration, workspaceId, syncComplete: workspaceId === workspace.id,

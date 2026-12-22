@@ -34,6 +34,9 @@ it('pushes the canonical conversation route when opening local history from the 
     }],
   });
   vi.spyOn(browserApi, 'getRemoteTaskOptions').mockResolvedValue({ ...scope, registrationId: 'reg', projectId: null, items: [], nextCursor: null });
+  vi.spyOn(browserApi, 'listLocalPendingSubmissions').mockImplementation(async query => ({
+    ...scope, runtimeId: 'runtime', registrationId: 'reg', category: query.category, items: [], nextCursor: null,
+  }));
   vi.spyOn(browserApi, 'getRemoteExecutionSummary').mockResolvedValue({ ...scope, syncComplete: true, tasks: [] });
   vi.spyOn(browserApi, 'getRemoteExecutionHistory').mockResolvedValue({ ...scope, syncComplete: true, tasks: [{
     id: 'saved', workspaceId: workspace.id, title: 'Saved remote session', issueRef: 'issue', status: 'completed',

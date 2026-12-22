@@ -3536,6 +3536,34 @@
       "history": "この端末の実行履歴",
       "recent": "終了済みのタスクは過去30日分のみ表示されます。"
     },
+    "pending": {
+      "title": "この端末で保留中",
+      "tab": {
+        "verify": "確認待ち",
+        "revise": "修正待ち",
+        "continue": "継続待ち"
+      },
+      "loading": "この端末で保留中のレコードを読み込み中…",
+      "empty": "この端末で保留中のレコードはありません。",
+      "loadFailed": "この端末で保留中のレコードを読み込めませんでした。",
+      "unavailable": "この端末の保留中データは現在利用できません。",
+      "corrupt": "このレコードを読み取れません。",
+      "more": "さらに読み込む",
+      "state": {
+        "intent": "意図を記録済み",
+        "ready": "継続待ち",
+        "not_sent": "未送信",
+        "accepted": "受理済み",
+        "rejected": "却下済み",
+        "unknown": "結果不明"
+      },
+      "step": {
+        "upload": "添付ファイルをアップロード",
+        "create_defect": "不具合を作成",
+        "conclusion": "結論を送信"
+      },
+      "revision": "第{{revision}}版"
+    },
     "queue": {
       "unavailable": "現在、タスクをプレビューできません。",
       "preview": "タスクのプレビュー",

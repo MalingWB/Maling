@@ -3536,6 +3536,34 @@
       "history": "Local execution history",
       "recent": "Finished tasks: last 30 days only."
     },
+    "pending": {
+      "title": "Local pending",
+      "tab": {
+        "verify": "To verify",
+        "revise": "To revise",
+        "continue": "To continue"
+      },
+      "loading": "Loading local pending records…",
+      "empty": "No local pending records.",
+      "loadFailed": "Could not load local pending records.",
+      "unavailable": "Local pending is temporarily unavailable.",
+      "corrupt": "This record could not be read.",
+      "more": "Load more",
+      "state": {
+        "intent": "Intent recorded",
+        "ready": "Ready to continue",
+        "not_sent": "Not sent",
+        "accepted": "Accepted",
+        "rejected": "Rejected",
+        "unknown": "Outcome unknown"
+      },
+      "step": {
+        "upload": "Upload attachments",
+        "create_defect": "Create defect",
+        "conclusion": "Submit conclusion"
+      },
+      "revision": "Revision {{revision}}"
+    },
     "queue": {
       "unavailable": "Task preview is temporarily unavailable.",
       "preview": "Task preview",

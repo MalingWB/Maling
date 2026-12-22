@@ -61,6 +61,10 @@ beforeEach(() => {
   reads.subscribeRemoteSourceSettingsUpdates.mockResolvedValue(() => {});
   reads.getRemoteTaskBoard.mockResolvedValue(page);
   reads.getRemoteTaskOptions.mockImplementation(async query => ({ ...query, registrationId: page.registrationId, items: [], nextCursor: null }));
+  reads.listLocalPendingSubmissions.mockImplementation(async query => ({
+    workspaceId: query.workspaceId, bindingGeneration: query.bindingGeneration, runtimeId: page.runtimeId,
+    registrationId: query.registrationId ?? page.registrationId, category: query.category, items: [], nextCursor: null,
+  }));
   reads.getRemoteExecutionSummary.mockImplementation(async workspaceId => ({ ...scope, workspaceId, syncComplete: true, tasks: [] }));
   reads.getRemoteExecutionHistory.mockImplementation(async workspaceId => ({ ...scope, workspaceId, syncComplete: true, tasks: [] }));
   reads.openExternalUrl.mockResolvedValue(undefined);

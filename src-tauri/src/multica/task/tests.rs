@@ -31,6 +31,7 @@ use std::time::Duration;
 use tauri::{Manager, test::MockRuntime};
 
 mod board;
+mod pending;
 mod success;
 
 const WAIT: Duration = Duration::from_secs(15);
