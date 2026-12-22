@@ -397,6 +397,7 @@ fn run_direct_turn(
         system_prompt: String::new(),
         user_prompt: submission.input.display_text,
         display_text: None,
+        display_audit: String::new(),
         quotes: vec![],
         role: None,
         prompt_id: Some(turn.into()),

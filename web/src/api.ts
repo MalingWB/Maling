@@ -1026,8 +1026,8 @@ export function listRecentConnections(): Promise<RecentConnectionVm[]> {
   return getRuntimeApi().listRecentConnections();
 }
 
-export function openLocalTerminal(cwd?: string | null): Promise<TerminalSessionVm> {
-  return getRuntimeApi().openLocalTerminal(cwd);
+export function openLocalTerminal(cwd?: string | null, scopeKey?: string | null): Promise<TerminalSessionVm> {
+  return getRuntimeApi().openLocalTerminal(cwd, scopeKey);
 }
 
 export function openRemoteTerminal(connectionId: string): Promise<TerminalSessionVm> {
@@ -1436,6 +1436,10 @@ export function getAcpActivityImages(input: import('./types').AcpActivityImagesI
 export function getSourceControlOverview(projectId: string, workspacePath?: string | null, loadId?: string) {
   return getRuntimeApi().getSourceControlOverview(projectId, workspacePath, loadId);
 }
+export function getGitDiscardRevision(projectId: string, workspacePath: string | null | undefined, path: string, oldPath?: string | null) {
+  return getRuntimeApi().getGitDiscardRevision(projectId, workspacePath, path, oldPath);
+}
+
 export function getSourceControlStatistics(projectId: string, workspacePath?: string | null, loadId?: string) {
   return getRuntimeApi().getSourceControlStatistics(projectId, workspacePath, loadId);
 }

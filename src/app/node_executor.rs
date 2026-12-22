@@ -979,6 +979,14 @@ pub(crate) fn build_worker_invocation(
         Vec::new()
     };
 
+    extra_hidden_sections.extend(crate::acp::commands::turn_skill_sections(
+        user_prompt_render_mode,
+        &task_prompt_input,
+        prompt_display.as_ref(),
+        configured_provider.as_deref(),
+        &workspace_dir,
+        &app.config.agents,
+    )?);
     Ok(WorkerInvocation {
         invocation_kind,
         turn_control_mode: if prompt_envelope == crate::dsl::PromptEnvelopeMode::RawAgent {
@@ -1166,7 +1174,7 @@ pub(crate) fn execute_ai_node(
     let live_update = app.acp_live_update_for(live_update_context.clone());
     let session_update = app.acp_session_update_for(live_update_context.clone());
     let prompt_accepted = app.acp_prompt_accepted_for(live_update_context);
-    let runtime_prompt_accepted = |prompt_id: &str| {
+    let runtime_prompt_accepted = |prompt_id: &str, native_operation_seq| {
         app.transition_runtime_execution_phase(
             task_id,
             run_id,
@@ -1176,7 +1184,7 @@ pub(crate) fn execute_ai_node(
             crate::runtime::RuntimeExecutionPhase::RunningNode,
         )?;
         if let Some(callback) = prompt_accepted.as_ref() {
-            callback(prompt_id)?;
+            callback(prompt_id, native_operation_seq)?;
         }
         Ok(())
     };
@@ -2143,6 +2151,7 @@ mod tests {
 
     fn write_task_prompt_input(app: &App, task_id: &str) -> crate::provider::TaskPromptInput {
         let input = crate::provider::TaskPromptInput {
+            inline_skills: Vec::new(),
             quotes: vec![crate::provider::UserPromptQuote {
                 id: "quote-1".to_string(),
                 text: "引用内容".to_string(),
@@ -2973,7 +2982,7 @@ mod tests {
             "round-001",
             "dev",
             "attempt-001",
-            "go".into(),
+            "go".to_string(),
             None,
             None,
         );

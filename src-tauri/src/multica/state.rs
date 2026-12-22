@@ -89,6 +89,8 @@ pub struct UpstreamPullPendingRow {
 /// 同形，bridge 据此反向归属：本地 lifecycle 事件 → remote task）。
 #[derive(Debug, Clone)]
 pub struct ActiveRemoteRun {
+    /// Launch admission for out-of-band cancellation/settlement, never persisted.
+    pub transcript_delivery: gold_band::app::observability::TranscriptDelivery,
     /// 该任务所属 multica workspace（complete/fail 路径不需，但失败回显/重跑需）。
     pub workspace_id: String,
     /// 该任务执行时选定的本地工作区 project_id（绑定模型下沉到任务级：工作区不再绑本地
@@ -548,6 +550,7 @@ mod tests {
 
     fn sample_run(local: &str) -> ActiveRemoteRun {
         ActiveRemoteRun {
+            transcript_delivery: Default::default(),
             workspace_id: "ws-1".into(),
             local_project_id: format!("proj-{local}"),
             local_task_id: format!("task-{local}"),

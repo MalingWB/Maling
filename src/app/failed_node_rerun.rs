@@ -1678,6 +1678,7 @@ impl App {
                     run.current_execution_locator(),
                     now,
                 );
+                run.execution.remote_managed = Some(self.remote_execution.is_some());
                 operation = RerunOperation {
                     initial_run: run,
                     workflow,

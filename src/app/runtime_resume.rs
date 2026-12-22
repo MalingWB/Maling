@@ -176,6 +176,55 @@ impl App {
         .map(|(graph, _)| graph)
     }
 
+    /// Read-only admission, before even a legacy run/plan migration, recovery
+    /// pause or worker reservation. Inspection and event publication stay local.
+    pub(super) fn run_for_continue(&self, task_id: &str, run_id: &str) -> anyhow::Result<RunState> {
+        let mut run: RunState = read_json(&self.paths.run_file(task_id, run_id))?;
+        if run.task_id != task_id || run.id != run_id {
+            return Err(unavailable("owner-mismatch").into());
+        }
+        if let Some(still_owned) = &self.remote_execution {
+            if !still_owned(&run) {
+                return Err(unavailable("remote-execution-required").into());
+            }
+            // A legacy claim acquires durable provenance only when the caller
+            // commits the normal resume transition, never on inspection.
+            run.execution.remote_managed.get_or_insert(true);
+        } else {
+            let managed = match run.execution.remote_managed {
+                Some(value) => value,
+                None => self.has_legacy_remote_checkpoint(&run)?,
+            };
+            if managed {
+                return Err(unavailable("remote-execution-required").into());
+            }
+        }
+        run.reconcile_legacy_execution();
+        crate::runtime::validate_run_state(&run)?;
+        Ok(run)
+    }
+
+    fn has_legacy_remote_checkpoint(&self, run: &RunState) -> Result<bool, InterventionError> {
+        let state = self
+            .load_state()
+            .map_err(|error| read_failure("remote-checkpoint-unavailable", error))?;
+        Ok(state.remote_task_conversations.is_some_and(|checkpoints| {
+            checkpoints.values().any(|checkpoint| {
+                if checkpoint.local_task_id != run.task_id || checkpoint.local_run_id != run.id {
+                    return false;
+                }
+                if let Some(owner) = &checkpoint.owner {
+                    return owner.project_id == self.paths.project_id;
+                }
+                checkpoint.work_dir.as_deref().is_some_and(|dir| {
+                    !dir.trim().is_empty()
+                        && crate::storage::normalize_workspace_path(camino::Utf8Path::new(dir))
+                            == self.paths.normalized_repo_root
+                })
+            })
+        }))
+    }
+
     pub fn inspect_runtime_resume(
         &self,
         locator: InterventionLocator,

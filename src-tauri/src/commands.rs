@@ -36,7 +36,7 @@ use gold_band::app::{
     DirectTurnLifecycleEvent, DirectTurnLifecycleTransition, ImportProfileFilesInput,
     ImportProfilesInput, ImportProfilesResult, MAX_TERMINAL_HISTORY_BYTES,
     MetricsInterventionSourceEvent, ProfileCommandError, ProfileEntry, ProfileInput, ProfileList,
-    RecentConnectionSummary, RuntimeInterventionKind, RuntimeLifecycleEvent, ServerConnection,
+    RecentConnectionSummary, RuntimeInterventionKind, RuntimeLifecycleEvent,
     ServerConnectionCommandError, ServerConnectionInput, ServerConnectionSummary,
     SshSessionCommandError, TerminalEvent, TerminalEventSink, TerminalSessionCommandError,
     TerminalSessionManager, TerminalSessionView, WorkflowTemplateStore,
@@ -77,9 +77,9 @@ use gold_band::observability::set_runtime_log_level;
 use gold_band::provider::{
     AcpLiveTimelinePosition, ConversationPromptInput, MAX_USER_PROMPT_ROLE_CONTENT_CHARS,
     MAX_USER_PROMPT_ROLE_ID_BYTES, MAX_USER_PROMPT_ROLE_NAME_BYTES, MAX_USER_PROMPT_TEXT_CHARS,
-    UserPromptQuote, UserPromptRole, conversation_agent_prompt_text,
-    conversation_prompt_has_payload, select_config_options_from_capabilities,
-    supported_models_from_capabilities, supported_modes_from_capabilities,
+    UserPromptQuote, UserPromptRole, conversation_prompt_has_payload,
+    select_config_options_from_capabilities, supported_models_from_capabilities,
+    supported_modes_from_capabilities,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -349,10 +349,14 @@ impl AttemptLocator {
     }
 
     fn attempt_dir(&self, app: &gold_band::app::App) -> Utf8PathBuf {
+        self.attempt_dir_at(&app.paths)
+    }
+
+    fn attempt_dir_at(&self, paths: &gold_band::storage::GoldBandPaths) -> Utf8PathBuf {
         if let (Some(outer_node_id), Some(outer_attempt_id)) =
             (self.outer_node_id(), self.outer_attempt_id())
         {
-            app.paths.dynamic_node_attempt_dir(
+            paths.dynamic_node_attempt_dir(
                 &self.task_id,
                 &self.run_id,
                 &self.round_id,
@@ -362,7 +366,7 @@ impl AttemptLocator {
                 &self.attempt_id,
             )
         } else {
-            app.paths.attempt_dir(
+            paths.attempt_dir(
                 &self.task_id,
                 &self.run_id,
                 &self.round_id,
@@ -1055,8 +1059,12 @@ pub(crate) fn register_lifecycle_subscribers(app: &App, app_handle: &AppHandle) 
         "desktop.conversation-run-state",
         create_conversation_run_state_subscriber(app_handle.clone()),
     );
-    app.lifecycle_bus.subscribe_named(
+    app_handle
+        .state::<crate::multica::transcript::TranscriptRegistry>()
+        .subscribe_boundaries(&app.lifecycle_bus);
+    app.lifecycle_bus.subscribe_named_scoped(
         "desktop.multica",
+        gold_band::app::observability::SubscriberMode::Async,
         crate::multica::bridge::create_multica_subscriber(app_handle.clone()),
     );
     app.lifecycle_bus.subscribe_named(
@@ -1361,14 +1369,22 @@ impl ConfiguredConversationApp {
 }
 
 pub(crate) async fn execute_manual_check_intervention(
+    handle: &AppHandle,
     state: &DesktopState,
     app: ConfiguredConversationApp,
     command: InterventionCommand,
 ) -> CommandResult<(InterventionCommandResult, RunState)> {
     let locator = command.locator.clone();
+    let handle = handle.clone();
     // Preparation owns the attempt lease and may replay repaired journals.
     // Pass the lease across the scheduler await, without rebuilding the app.
     let (app, prepared) = spawn_blocking_command(move || {
+        let app = crate::multica::commands::resume::with_live_execution(
+            &handle,
+            app.into_inner(),
+            &command.locator.task_id,
+            &command.locator.run_id,
+        )?;
         let prepared = InterventionCommandService::new(&app)
             .prepare_manual_check(command)
             .map_err(intervention_command_error)?;
@@ -1376,9 +1392,7 @@ pub(crate) async fn execute_manual_check_intervention(
     })
     .await?;
     let resumed_occurrence_id = resume_scheduled_interaction(state, &app, &locator).await?;
-    let app = app
-        .into_inner()
-        .with_scheduled_occurrence_id(resumed_occurrence_id);
+    let app = app.with_scheduled_occurrence_id(resumed_occurrence_id);
     spawn_blocking_command(move || {
         InterventionCommandService::new(&app)
             .commit_manual_check_background(prepared)
@@ -1634,12 +1648,28 @@ async fn execute_elicitation_intervention_boundary(
     result
 }
 
-async fn execute_desktop_runtime_resume(
-    state: &DesktopState,
+pub(crate) fn runtime_resume_error(error: InterventionError) -> CommandErrorVm {
+    let code =
+        if error.code == gold_band::app::intervention::InterventionErrorCode::InterventionBusy {
+            "runtime.continue-already-active"
+        } else if error.retryable {
+            "runtime.continue-launch-failed"
+        } else {
+            "runtime.continue-not-available"
+        };
+    CommandErrorVm::new(
+        code,
+        serde_json::json!({"reason":error.code.as_str(), "details":error.details}),
+    )
+}
+
+async fn execute_desktop_runtime_resume<R: tauri::Runtime>(
+    handle: &AppHandle<R>,
     app: App,
     offer: RuntimeResumeOffer,
     input: RuntimeResumeInput,
 ) -> CommandResult<RunState> {
+    let state = handle.state::<DesktopState>();
     let event_id = offer.canonical_event_id();
     let locator = offer.locator.clone();
     let runtime = state.im_runtime();
@@ -1647,25 +1677,9 @@ async fn execute_desktop_runtime_resume(
         Some(runtime) => Some(runtime.guard_intervention_source(&event_id).await),
         None => None,
     };
-    let result = spawn_blocking_command(move || {
-        app.execute_runtime_resume(offer, input).map_err(|error| {
-            CommandErrorVm::new(
-                if error.code
-                    == gold_band::app::intervention::InterventionErrorCode::InterventionBusy
-                {
-                    "runtime.continue-already-active"
-                } else if error.retryable {
-                    "runtime.continue-launch-failed"
-                } else {
-                    "runtime.continue-not-available"
-                },
-                serde_json::json!({"reason":error.code.as_str(), "details":error.details}),
-            )
-        })
-    })
-    .await?;
+    let result = crate::multica::commands::resume::execute(handle, app, offer, input).await?;
     project_desktop_intervention_resolution(
-        state,
+        state.inner(),
         Some(DesktopInterventionProjection {
             source_event_id: event_id,
             notification_kind: gold_band::im::ImNotificationKind::WorkflowResume,
@@ -1718,7 +1732,7 @@ pub(crate) async fn execute_intervention_command(
                 .map_err(|error| InterventionError::from_command_error(error.code, error.params))
         }
         InterventionAction::ManualCheck { .. } => {
-            execute_manual_check_intervention(state, app, command)
+            execute_manual_check_intervention(&app_handle, state, app, command)
                 .await
                 .map(|(result, _)| result)
                 .map_err(|error| InterventionError::from_command_error(error.code, error.params))
@@ -1748,6 +1762,60 @@ pub(crate) fn configure_conversation_runtime_callbacks(
     )
 }
 
+pub(crate) fn remote_usage_lifecycle_callback<R: tauri::Runtime>(
+    handle: AppHandle<R>,
+    paths: gold_band::storage::GoldBandPaths,
+    delivery: gold_band::app::observability::TranscriptDelivery,
+) -> Arc<
+    dyn Fn(gold_band::app::AcpLiveEventContext, AcpPromptLifecycleEvent) -> anyhow::Result<()>
+        + Send
+        + Sync,
+> {
+    Arc::new(move |context, event| {
+        if delivery == gold_band::app::observability::TranscriptDelivery::LocalOnly {
+            return Ok(());
+        }
+        observe_native_acceptance(&handle, &paths, &AttemptLocator::from(context), &event);
+        Ok(())
+    })
+}
+
+fn observe_native_acceptance<R: tauri::Runtime>(
+    handle: &AppHandle<R>,
+    paths: &gold_band::storage::GoldBandPaths,
+    locator: &AttemptLocator,
+    event: &AcpPromptLifecycleEvent,
+) {
+    if let AcpPromptLifecycleEvent::Accepted {
+        native_operation_seq: Some(seq),
+        ..
+    } = event
+    {
+        crate::multica::transcript::native_prompt_started(
+            handle,
+            &paths.project_id,
+            &locator.task_id,
+            &locator.run_id,
+            || locator.attempt_dir_at(paths),
+            *seq,
+        );
+    }
+}
+
+impl From<gold_band::app::AcpLiveEventContext> for AttemptLocator {
+    fn from(context: gold_band::app::AcpLiveEventContext) -> Self {
+        Self::new(
+            context.task_id,
+            context.run_id,
+            context.round_id,
+            context.node_id,
+            context.attempt_id,
+            context.outer_node_id,
+            context.outer_attempt_id,
+        )
+    }
+}
+
 fn prompt_turn_lifecycle_callback(
     app_handle: AppHandle,
     app: App,
@@ -1773,6 +1841,7 @@ fn prompt_turn_lifecycle_callback(
             context.outer_node_id.clone(),
             context.outer_attempt_id.clone(),
         );
+        observe_native_acceptance(&app_handle, &app.paths, &locator, &event);
         // 排队消息的续发不在生命周期处理内部直接调度，而是先记下来：铸造会话要先提取
         // 本轮的 Spec 增量，排队的下一条消息才能带上更新后的基线。
         let mut deferred_drain = None;
@@ -1981,7 +2050,7 @@ fn process_prompt_turn_lifecycle(
     mut schedule_finished: impl FnMut(AttemptLocator, AcpTurnOutcome, Option<DeferredTurnCompletion>),
 ) -> anyhow::Result<()> {
     match event {
-        AcpPromptLifecycleEvent::Accepted { prompt_id } => {
+        AcpPromptLifecycleEvent::Accepted { prompt_id, .. } => {
             complete_accepted_prompt(&locator.attempt_dir(app), &prompt_id)?;
             if conversation_run_mode(app, &locator.task_id)
                 == Some(gold_band::config::ConversationRunMode::Direct)
@@ -3928,17 +3997,17 @@ pub fn list_server_connections(
 pub fn get_server_connection(
     state: State<'_, DesktopState>,
     id: String,
-) -> CommandResult<ServerConnection> {
+) -> CommandResult<ServerConnectionSummary> {
     ensure_remote_connections_enabled()?;
     let app = state.app().map_err(command_error)?;
-    app.get_server_connection(&id).map_err(command_error)
+    app.server_connection_summary(&id).map_err(command_error)
 }
 
 #[tauri::command]
 pub fn create_server_connection(
     state: State<'_, DesktopState>,
     input: ServerConnectionInput,
-) -> CommandResult<ServerConnection> {
+) -> CommandResult<ServerConnectionSummary> {
     ensure_remote_connections_enabled()?;
     let app = state.app().map_err(command_error)?;
     app.create_server_connection(input).map_err(command_error)
@@ -3949,7 +4018,7 @@ pub fn update_server_connection(
     state: State<'_, DesktopState>,
     id: String,
     input: ServerConnectionInput,
-) -> CommandResult<ServerConnection> {
+) -> CommandResult<ServerConnectionSummary> {
     ensure_remote_connections_enabled()?;
     let app = state.app().map_err(command_error)?;
     app.update_server_connection(&id, input)
@@ -4305,12 +4374,15 @@ pub async fn list_terminal_sessions(
 pub async fn open_local_terminal(
     state: State<'_, TerminalSessionState>,
     cwd: Option<String>,
+    scope_key: Option<String>,
 ) -> CommandResult<TerminalSessionView> {
     let manager = Arc::clone(&state.0);
     spawn_blocking_command(move || {
         // R3-1: no outer manager lock — the manager is interior-mutable
         // (`&self` methods), so opens run concurrently with other commands.
-        manager.open_local(cwd).map_err(command_error)
+        manager
+            .open_local_scoped(cwd, scope_key)
+            .map_err(command_error)
     })
     .await
 }
@@ -4815,66 +4887,64 @@ pub async fn bootstrap_source_control(
         let project_root = app.paths.repo_root;
         let debounce_ms = app.config.workspace_files.watch_debounce_ms;
         let worker_trace = trace.clone();
-        let preparation = spawn_blocking_command(move || {
-            worker_trace.stage("prepare", || {
+        let file_runtime = file_runtime.inner().clone();
+        let watch_runtime = watch_runtime.inner().clone();
+        let monitor_runtime = monitor_runtime.inner().clone();
+        spawn_blocking_command(move || {
+            let preparation = worker_trace.stage("prepare", || {
                 gold_band::git::GitSourceControlService::default()
                     .prepare_bootstrap(
                         &project_root,
                         workspace_path.as_deref().map(camino::Utf8Path::new),
                     )
                     .map_err(command_error)
-            })
-        })
-        .await?;
-        let Some(identity) = preparation.identity.clone() else {
-            return gold_band::git::GitSourceControlService::default()
-                .complete_bootstrap(&project_id, preparation)
-                .map_err(command_error);
-        };
-        let workspace_scope_path = preparation
-            .workspace_scope_path
-            .clone()
-            .map(camino::Utf8PathBuf::into_string);
-        trace.stage("workspace-watch", || {
-            watch_runtime.start_workspace(
-                app_handle.clone(),
-                file_runtime.inner().clone(),
-                project_id.clone(),
-                identity.workspace_path.as_std_path().to_path_buf(),
-                workspace_scope_path,
-                debounce_ms,
-            )
-        })?;
-        if let Err(error) = trace.stage("metadata-watch", || {
-            monitor_runtime.start(
-                app_handle,
-                project_id.clone(),
-                &identity.common_dir,
-                &identity.workspace_path,
-                preparation.watch_targets.clone(),
-                debounce_ms,
-            )
-        }) {
-            let _ =
-                watch_runtime.stop_workspace(&project_id, identity.workspace_path.as_std_path());
-            return Err(error);
-        }
-        let worker_trace = trace.clone();
-        let status_project_id = project_id.clone();
-        let result = spawn_blocking_command(move || {
-            worker_trace.stage("status", || {
+            })?;
+            let Some(identity) = preparation.identity.clone() else {
+                return gold_band::git::GitSourceControlService::default()
+                    .complete_bootstrap(&project_id, preparation)
+                    .map_err(command_error);
+            };
+            let workspace_scope_path = preparation
+                .workspace_scope_path
+                .clone()
+                .map(camino::Utf8PathBuf::into_string);
+            trace.stage("workspace-watch", || {
+                watch_runtime.start_workspace(
+                    app_handle.clone(),
+                    file_runtime,
+                    project_id.clone(),
+                    identity.workspace_path.as_std_path().to_path_buf(),
+                    workspace_scope_path,
+                    debounce_ms,
+                )
+            })?;
+            if let Err(error) = trace.stage("metadata-watch", || {
+                monitor_runtime.start(
+                    app_handle,
+                    project_id.clone(),
+                    &identity.common_dir,
+                    &identity.workspace_path,
+                    preparation.watch_targets.clone(),
+                    debounce_ms,
+                )
+            }) {
+                let _ = watch_runtime
+                    .stop_workspace(&project_id, identity.workspace_path.as_std_path());
+                return Err(error);
+            }
+            let result = worker_trace.stage("status", || {
                 gold_band::git::GitSourceControlService::default()
-                    .complete_bootstrap(&status_project_id, preparation)
+                    .complete_bootstrap(&project_id, preparation)
                     .map_err(command_error)
-            })
+            });
+            if result.is_err() {
+                let _ = monitor_runtime.stop(&project_id, identity.workspace_path.as_std_path());
+                let _ = watch_runtime
+                    .stop_workspace(&project_id, identity.workspace_path.as_std_path());
+            }
+            result
         })
-        .await;
-        if result.is_err() {
-            let _ = monitor_runtime.stop(&project_id, identity.workspace_path.as_std_path());
-            let _ =
-                watch_runtime.stop_workspace(&project_id, identity.workspace_path.as_std_path());
-        }
-        result
+        .await
     }
     .await;
     diagnostic.finish(&result);
@@ -4953,6 +5023,32 @@ pub async fn get_source_control_overview(
     .await;
     diagnostic.finish(&result);
     result
+}
+
+#[tauri::command]
+pub async fn get_git_discard_revision(
+    state: State<'_, DesktopState>,
+    project_id: String,
+    workspace_path: Option<String>,
+    path: String,
+    old_path: Option<String>,
+) -> CommandResult<String> {
+    let project_root = resolve_command_app(state.inner(), Some(&project_id))?
+        .paths
+        .repo_root;
+    spawn_blocking_command(move || {
+        let service = gold_band::git::GitSourceControlService::default();
+        let workspace = service
+            .resolve_scoped_workspace(
+                &project_root,
+                workspace_path.as_deref().map(camino::Utf8Path::new),
+            )
+            .map_err(command_error)?;
+        service
+            .discard_revision(&workspace.workspace_path, &path, old_path.as_deref())
+            .map_err(command_error)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -5421,51 +5517,55 @@ pub async fn start_git_state_monitor(
         })?;
         let project_root = app.paths.repo_root;
         let debounce_ms = app.config.workspace_files.watch_debounce_ms;
-        let (identity, workspace_scope_path, targets) = spawn_blocking_command(move || {
-            worker_trace.stage("blocking-work", || {
-                let service = gold_band::git::GitSourceControlService::default();
-                let scoped = service
-                    .resolve_scoped_workspace_identity(
-                        &project_root,
-                        workspace_path.as_deref().map(camino::Utf8Path::new),
-                    )
-                    .map_err(command_error)?;
-                let targets = service
-                    .metadata_watch_targets(&scoped.repository.workspace_path)
-                    .map_err(command_error)?;
-                Ok((
-                    scoped.repository,
-                    scoped.scope_path.map(camino::Utf8PathBuf::into_string),
+        let file_runtime = file_runtime.inner().clone();
+        let watch_runtime = watch_runtime.inner().clone();
+        let monitor_runtime = monitor_runtime.inner().clone();
+        spawn_blocking_command(move || {
+            let (identity, workspace_scope_path, targets) =
+                worker_trace.stage("blocking-work", || {
+                    let service = gold_band::git::GitSourceControlService::default();
+                    let scoped = service
+                        .resolve_scoped_workspace_identity(
+                            &project_root,
+                            workspace_path.as_deref().map(camino::Utf8Path::new),
+                        )
+                        .map_err(command_error)?;
+                    let targets = service
+                        .metadata_watch_targets(&scoped.repository.workspace_path)
+                        .map_err(command_error)?;
+                    Ok::<_, CommandErrorVm>((
+                        scoped.repository,
+                        scoped.scope_path.map(camino::Utf8PathBuf::into_string),
+                        targets,
+                    ))
+                })?;
+            trace.stage("workspace-watch", || {
+                watch_runtime.start_workspace(
+                    app_handle.clone(),
+                    file_runtime,
+                    project_id.clone(),
+                    identity.workspace_path.as_std_path().to_path_buf(),
+                    workspace_scope_path,
+                    debounce_ms,
+                )
+            })?;
+            if let Err(error) = trace.stage("metadata-watch", || {
+                monitor_runtime.start(
+                    app_handle,
+                    project_id.clone(),
+                    &identity.common_dir,
+                    &identity.workspace_path,
                     targets,
-                ))
-            })
+                    debounce_ms,
+                )
+            }) {
+                let _ = watch_runtime
+                    .stop_workspace(&project_id, identity.workspace_path.as_std_path());
+                return Err(error);
+            }
+            Ok(())
         })
-        .await?;
-        trace.stage("workspace-watch", || {
-            watch_runtime.start_workspace(
-                app_handle.clone(),
-                file_runtime.inner().clone(),
-                project_id.clone(),
-                identity.workspace_path.as_std_path().to_path_buf(),
-                workspace_scope_path,
-                debounce_ms,
-            )
-        })?;
-        if let Err(error) = trace.stage("metadata-watch", || {
-            monitor_runtime.start(
-                app_handle,
-                project_id.clone(),
-                &identity.common_dir,
-                &identity.workspace_path,
-                targets,
-                debounce_ms,
-            )
-        }) {
-            let _ =
-                watch_runtime.stop_workspace(&project_id, identity.workspace_path.as_std_path());
-            return Err(error);
-        }
-        Ok(())
+        .await
     }
     .await;
     diagnostic.finish(&result);
@@ -5500,8 +5600,13 @@ pub async fn stop_git_state_monitor(
             .into_std_path_buf()
         }
     };
-    monitor_runtime.stop(&project_id, &workspace)?;
-    watch_runtime.stop_workspace(&project_id, &workspace)
+    let monitor = monitor_runtime.inner().clone();
+    let watches = watch_runtime.inner().clone();
+    spawn_blocking_command(move || {
+        monitor.stop(&project_id, &workspace)?;
+        watches.stop_workspace(&project_id, &workspace)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -5788,7 +5893,7 @@ pub async fn continue_run(
         ));
     }
     execute_desktop_runtime_resume(
-        state.inner(),
+        &app_handle,
         app.clone_for_background(),
         resume_offer,
         RuntimeResumeInput::default(),
@@ -5934,7 +6039,7 @@ async fn continue_conversation_runtime_inner(
         permission_mode_override: current_acp_session_permission_mode_override(&attempt_dir),
     };
     let run = execute_desktop_runtime_resume(
-        state.inner(),
+        &app_handle,
         app.clone_for_background(),
         resume_offer,
         input,
@@ -5992,7 +6097,7 @@ pub async fn recover_conversation_runtime(
         ));
     }
     let run = execute_desktop_runtime_resume(
-        state.inner(),
+        &app_handle,
         app.clone_for_background(),
         resume_offer,
         RuntimeResumeInput::default(),
@@ -6255,7 +6360,8 @@ pub async fn submit_manual_check(
     })
     .await?;
     let im_projection = desktop_intervention_projection(state.inner(), &app, &command).await;
-    let (result, run) = execute_manual_check_intervention(state.inner(), app, command).await?;
+    let (result, run) =
+        execute_manual_check_intervention(&app_handle, state.inner(), app, command).await?;
     project_desktop_intervention_resolution(
         state.inner(),
         im_projection.and_then(|p| p.for_result(&result)),
@@ -6274,11 +6380,20 @@ pub async fn retry_current_node(
     expected_node_id: String,
     expected_attempt_id: String,
 ) -> CommandResult<RetryCurrentNodeAcceptedVm> {
+    let (task, run) = (task_id.clone(), run_id.clone());
     retry_current_node_command(
         move || {
             let state = app_handle.state::<DesktopState>();
             let _ = state.record_heartbeat_activity();
-            resolve_command_app_with_emitters(&app_handle, state.inner(), Some(&project_id))
+            let app =
+                resolve_command_app_with_emitters(&app_handle, state.inner(), Some(&project_id))?;
+            crate::multica::commands::resume::with_live_execution(
+                &app_handle,
+                app.into_inner(),
+                &task,
+                &run,
+            )
+            .map(ConfiguredConversationApp)
         },
         task_id,
         run_id,
@@ -6830,6 +6945,45 @@ pub async fn connect_multica(
     };
     connect_cancel.clear_if_same(cancel_id);
     let (pat, user, mut schedule) = login_result.map_err(|e| command_error(e.into()))?;
+    let registry = app_handle.state::<crate::multica::transcript::TranscriptRegistry>();
+    let next_session = login_session + 1;
+    let (mut context, completed, fence) = {
+        let _binding = sync
+            .current_binding(login_session)
+            .map_err(|e| command_error(e.into()))?;
+        // Reserve transcript admission before releasing the old credentials. Producers can
+        // still see only login_session; the registry will only admit next_session.
+        let context = state.context().map_err(command_error)?;
+        let (fence, completed) = registry.begin_login(next_session);
+        (context, completed, fence)
+    };
+    let app = context.app();
+    let same_identity = context.config.desktop_multica_pat.is_some()
+        && matches!((context.config.desktop_multica_account.as_ref().and_then(|a| a.email.as_deref()), user.email.as_deref()),
+            (Some(old), Some(new)) if !old.trim().is_empty() && old == new);
+    context.config.desktop_multica_pat = Some(pat.clone());
+    context.config.desktop_multica_account = Some(MulticaAccountRef {
+        name: user.name.clone(),
+        email: user.email.clone(),
+    });
+    let stage =
+        crate::multica::transcript::StartupTranscripts::stager(&app_handle, next_session, &context);
+    app.with_state(|cfg| {
+        if fence.is_cancelled() {
+            return (false, ());
+        }
+        let (dirty, image) = crate::multica::transcript::StartupTranscripts::reauthenticate(
+            &context.config,
+            cfg,
+            same_identity,
+            &completed,
+        );
+        // Stage inside the same transaction as history retirement; no row can be resurrected
+        // between this snapshot and publication. The staged link cannot emit before commit.
+        stage(image, Some(&fence));
+        (dirty, ())
+    })
+    .map_err(command_error)?;
     let session = {
         let mut binding = sync
             .current_binding(login_session)
@@ -6842,18 +6996,21 @@ pub async fn connect_multica(
         // 换号即统一作废账号作用域状态（Settings 绑定 + State 两索引）+ register 缓存；
         // daemon_id 保留（本机持久），PAT/账号身份紧接着由新登录覆写。任一 email 缺失视为未切换
         // （同账号重连主流派保留绑定；脏绑定由 register 404 自愈）。
-        if multica_account_changed(
+        let account_changed = multica_account_changed(
             existing.desktop_multica_account.as_ref(),
             user.email.as_deref(),
-        ) {
-            clear_multica_workspace_bindings(&mut existing);
-            // 账号切换清索引经 with_state 原子 RMW（StateConfig 唯一读改写入口，防并发 lost-update）。
-            if let Err(error) = app.with_state(|state_cfg| {
-                clear_multica_state_indices(state_cfg);
+        );
+        if fence.is_cancelled() {
+            return Err(command_error(MulticaError::ConnectCancelled.into()));
+        }
+        if account_changed {
+            // Existing account transition: clear the shared claim/history indices with settings.
+            app.with_state(|cfg| {
+                clear_multica_state_indices(cfg);
                 (true, ())
-            }) {
-                warn!(%error, "multica connect: state rmw after account-switch clear failed");
-            }
+            })
+            .map_err(command_error)?;
+            clear_multica_workspace_bindings(&mut existing);
             if let Ok(mut guard) = shared.lock() {
                 guard.clear_runtime_ids();
             }
@@ -6867,10 +7024,15 @@ pub async fn connect_multica(
             email: user.email,
         });
         app.save_settings(&existing).map_err(command_error)?;
-        *binding += 1;
         state
             .update_settings_config(&existing)
             .map_err(command_error)?;
+        if account_changed {
+            registry.reset(next_session);
+        } else {
+            registry.publish_login(next_session);
+        }
+        *binding = next_session;
         // 重连清除失效态（M5-dg）：上轮 PAT 401 观察挂起的 `auth_invalidated` 随新 PAT 落盘解除；
         // 续期调度重置为首 tick 立即探测一次（no-op 即 200，兼作新凭据的活性确认）。
         if let Ok(mut guard) = shared.lock() {
@@ -6907,6 +7069,10 @@ pub fn disconnect_multica(
     let context = state.context().map_err(command_error)?;
     let app = context.app();
     let mut existing = app.load_settings().map_err(command_error)?;
+    *binding += 1;
+    app_handle
+        .state::<crate::multica::transcript::TranscriptRegistry>()
+        .reset(*binding);
     clear_multica_session(&mut existing);
     // State 侧三索引同属账号作用域：随登录态一并作废。best-effort 落盘经 with_state 原子 RMW
     // （StateConfig 唯一读改写入口）；state 读不出时不阻断断开（该次未清的索引下次启动自愈）。
@@ -6917,7 +7083,6 @@ pub fn disconnect_multica(
         warn!(%error, "multica disconnect: state rmw failed");
     }
     app.save_settings(&existing).map_err(command_error)?;
-    *binding += 1;
     state
         .update_settings_config(&existing)
         .map_err(command_error)?;
@@ -6977,6 +7142,12 @@ pub fn save_multica_connection_address(
     apply_multica_connection_address(&mut existing, base_url.as_deref(), app_url.as_deref())
         .map_err(|e| command_error(e.into()))?;
     let after = multica_base_url_for_settings(&context.config, &existing);
+    if before != after {
+        *binding += 1;
+        app_handle
+            .state::<crate::multica::transcript::TranscriptRegistry>()
+            .reset(*binding);
+    }
     if before != after && get_pat(&context.config).is_some() {
         // server 作用域作废：旧 server 签发的 PAT / 发现的绑定与索引 / 注册的 runtime_id
         // 对新 server 全部无效（与 connect 换号作废、disconnect 断开作废同一套原语）。
@@ -6993,9 +7164,6 @@ pub fn save_multica_connection_address(
         }
     }
     app.save_settings(&existing).map_err(command_error)?;
-    if before != after {
-        *binding += 1;
-    }
     state
         .update_settings_config(&existing)
         .map_err(command_error)?;
@@ -7004,6 +7172,27 @@ pub fn save_multica_connection_address(
     crate::multica::bridge::emit_remote_source_settings_updated(&app_handle);
     let updated_context = state.context().map_err(command_error)?;
     Ok(multica_settings(&updated_context.config))
+}
+
+pub(crate) fn transcript_live_observer<R: tauri::Runtime>(
+    handle: &AppHandle<R>,
+    producer: Option<&App>,
+    project: Option<&str>,
+    bus: Option<&gold_band::app::observability::RuntimeLifecycleBus>,
+) -> impl Fn(&gold_band::app::AcpLiveEventContext, &AcpUiEvent) + Send + Sync + 'static + use<R> {
+    let owner = producer
+        .map(|app| app.paths.project_id.as_str())
+        .or(project)
+        .map(str::to_owned);
+    let delivery = bus
+        .map(|b| b.transcript_delivery())
+        .unwrap_or(gold_band::app::observability::TranscriptDelivery::LocalOnly);
+    let handle = handle.clone();
+    move |context, event| {
+        if let Some(owner) = owner.as_deref() {
+            crate::multica::transcript::observe(delivery, &handle, owner, context, event);
+        }
+    }
 }
 
 pub(crate) fn acp_live_update_emitter(
@@ -7020,6 +7209,12 @@ pub(crate) fn acp_live_update_emitter(
         + Send
         + Sync,
 > {
+    let observe = transcript_live_observer(
+        &app_handle,
+        notification_app.as_ref(),
+        project_id.as_deref(),
+        lifecycle_bus.as_ref(),
+    );
     let last_background_message = std::sync::Mutex::new(None::<(Option<String>, String)>);
     Arc::new(move |context, mut event, timeline_position| {
         if event.kind == "textDelta"
@@ -7097,6 +7292,9 @@ pub(crate) fn acp_live_update_emitter(
                 tracing::warn!("project id unavailable; ACP intervention notification dropped");
             }
         }
+        // multica 执行记录上报：必须在 IPC 压缩前观测（压缩会剥掉 rawInput/rawOutput）。
+        // 非 multica 在飞任务 / 非上报事件类型在这里一次注册表查找即返回。
+        observe(&context, &event);
         compact_live_conversation_event(&mut event);
         emit_acp_event_update(
             &app_handle,
@@ -10113,16 +10311,14 @@ async fn execute_admitted_acp_prompt_with_configured_app(
             workspace_files,
             ..
         } = input;
-        let prompt = conversation_agent_prompt_text(
-            &ConversationPromptInput {
-                display_text: display_text.clone(),
-                quotes: quotes.clone(),
-                role: role.clone(),
-                workspace_files: workspace_files.clone(),
-                context_connections: Vec::new(),
-            },
-            app.config.desktop_language,
-        );
+        let prompt = ConversationPromptInput {
+            display_text: display_text.clone(),
+            quotes: quotes.clone(),
+            role: role.clone(),
+            // Files are resolved below against the admitted session workspace.
+            workspace_files: Vec::new(),
+            context_connections: Vec::new(),
+        };
         if let (Some(outer_node_id), Some(outer_attempt_id)) =
             (outer_node_id.as_deref(), outer_attempt_id.as_deref())
         {
@@ -11987,6 +12183,9 @@ pub fn command_error(error: anyhow::Error) -> CommandErrorVm {
         error.downcast_ref::<gold_band::acp::timeline::maintenance::MaintenanceError>()
     {
         return CommandErrorVm::new(cause.code(), serde_json::json!({}));
+    }
+    if let Some(error) = error.downcast_ref::<gold_band::acp::commands::InlineSkillError>() {
+        return CommandErrorVm::new(error.code(), error.params());
     }
     if error.is::<gold_band::app::ConversationTaskNotFound>() {
         return CommandErrorVm::new("conversation.task-not-found", serde_json::json!({}));
@@ -14377,6 +14576,8 @@ fn parse_skill_source(source: &str) -> Result<gold_band::config::SkillSource, Co
 
 #[cfg(test)]
 mod tests {
+    mod remote_resume;
+
     use super::*;
     use crate::view_models_conversation::conversation_task_activity_from_prompt;
     use camino::Utf8PathBuf;
@@ -14616,11 +14817,34 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn desktop_runtime_resume_returns_committed_launch_failure() {
-        let temp = tempfile::tempdir().unwrap();
-        let repo_root = Utf8PathBuf::from_path_buf(temp.path().join("repo")).unwrap();
-        let app = App::new(repo_root.clone());
+    fn interrupted_desktop_resume_fixture() -> Option<(App, InterventionLocator)> {
+        // A temporary repo alone doesn't isolate desktop state.json. Set HOME only
+        // in a child running this exact test, never in the parallel test runner.
+        const CHILD_HOME: &str = "GB_TEST_DESKTOP_RESUME_HOME";
+        let Some(home) = std::env::var_os(CHILD_HOME) else {
+            let root = tempfile::tempdir().unwrap();
+            let output = gold_band::process::background_command(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD_HOME, root.path())
+                .env("GOLD_BAND_HOME", root.path())
+                .env("MALING_HOME", root.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return None;
+        };
+        let home = Utf8PathBuf::from_path_buf(home.into()).unwrap();
+        let repo_root = home.join("repo");
+        std::fs::create_dir_all(&repo_root).unwrap();
+        let paths = gold_band::storage::GoldBandPaths::new(&repo_root);
+        assert!(paths.user_gold_band_root.starts_with(&home));
+        assert!(paths.user_state_file().starts_with(&home));
+        let app = App::new(repo_root);
         let locator = InterventionLocator {
             project_id: app.paths.project_id.clone(),
             task_id: "task-001".into(),
@@ -14732,8 +14956,16 @@ mod tests {
                 "edges":[{"from":"worker","to":"$end","on":"success"}]}),
         )
         .unwrap();
+        Some((app, locator))
+    }
+
+    #[tokio::test]
+    async fn desktop_runtime_resume_returns_committed_launch_failure() {
+        let Some((app, locator)) = interrupted_desktop_resume_fixture() else {
+            return;
+        };
         let state = DesktopState::new(crate::state::DesktopContext {
-            repo_root,
+            repo_root: app.paths.repo_root.clone(),
             config: RuntimeConfig::default(),
             recent_workspaces: Vec::new(),
             needs_workspace: false,
@@ -14741,8 +14973,10 @@ mod tests {
         });
         let offer = app.inspect_runtime_resume(locator.clone()).unwrap().offer;
         // Missing worker_ref fails restore after admission, without launching a provider.
+        let desktop = tauri::test::mock_app();
+        desktop.manage(state);
         let error = execute_desktop_runtime_resume(
-            &state,
+            desktop.handle(),
             app.clone_for_background(),
             offer.clone(),
             RuntimeResumeInput::default(),
@@ -14917,6 +15151,7 @@ mod tests {
             system_prompt: String::new(),
             user_prompt: "test".into(),
             display_text: None,
+            display_audit: String::new(),
             quotes: vec![],
             role: None,
             prompt_id: Some(owner.turn_id.clone()),
@@ -18115,6 +18350,7 @@ mod tests {
             &app,
             locator.clone(),
             AcpPromptLifecycleEvent::Accepted {
+                native_operation_seq: None,
                 prompt_id: "turn-001".to_string(),
             },
             |_, _, _| panic!("accepted must not schedule completion"),
@@ -18343,6 +18579,7 @@ mod tests {
                 &app,
                 locator.clone(),
                 AcpPromptLifecycleEvent::Accepted {
+                    native_operation_seq: None,
                     prompt_id: item.prompt_id.clone(),
                 },
                 |_, _, _| panic!("accepted must not schedule the next prompt"),
@@ -18928,6 +19165,7 @@ mod tests {
             &app,
             locator,
             AcpPromptLifecycleEvent::Accepted {
+                native_operation_seq: None,
                 prompt_id: queued.prompt_id.clone(),
             },
             |_, _, _| panic!("failed acceptance must not schedule the next prompt"),

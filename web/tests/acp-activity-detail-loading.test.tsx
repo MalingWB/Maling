@@ -306,13 +306,14 @@ describe('ACP activity detail loading', () => {
     const container = document.createElement('div');
     document.body.append(container);
     const root = createRoot(container);
+    const frameHeight = 400;
     let toolBottom = bottom;
     let measuredFooterHeight = 0;
     const rect = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
       if (this.hasAttribute('data-conversation-viewport-footer')) {
-        return { top: 400 - measuredFooterHeight, bottom: 400, height: measuredFooterHeight } as DOMRect;
+        return { top: frameHeight - measuredFooterHeight, bottom: frameHeight, height: measuredFooterHeight } as DOMRect;
       }
-      return { top: 0, bottom: this.classList.contains('acp-activity-collapse-button') ? toolBottom : 400, height: 400 } as DOMRect;
+      return { top: 0, bottom: this.classList.contains('acp-activity-collapse-button') ? toolBottom : frameHeight, height: frameHeight } as DOMRect;
     });
     try {
       await act(async () => root.render(
@@ -322,8 +323,15 @@ describe('ACP activity detail loading', () => {
         </ConversationViewport>,
       ));
       const viewport = contextRef.current!.scrollRef.current!;
+      const frame = container.querySelector<HTMLElement>('[data-conversation-viewport-frame]')!;
       Object.defineProperties(viewport, {
-        clientHeight: { configurable: true, value: 400 },
+        // jsdom does not shrink the scroll viewport when its parent reserves footer space.
+        clientHeight: {
+          configurable: true,
+          get: () => frameHeight - Number.parseFloat(
+            frame.style.getPropertyValue('--conversation-viewport-footer-height') || '0',
+          ),
+        },
         scrollHeight: { configurable: true, value: 2000 },
         scrollTop: { configurable: true, value: 100, writable: true },
       });
@@ -342,6 +350,7 @@ describe('ACP activity detail loading', () => {
       await act(async () => resolveDetail(activityDetailPage(70, 109, 'before-70')));
       expect(container.querySelectorAll('[data-acp-activity-detail-item-key]')).toHaveLength(40);
       expect(findButtonByText(container, '显示更早')).not.toBeNull();
+      expect(viewport.clientHeight).toBe(frameHeight - footerHeight);
       expect(viewport.scrollTop).toBe(expected);
       expect(contextRef.current!.isAtBottom).toBe(false);
       measuredFooterHeight += 100;

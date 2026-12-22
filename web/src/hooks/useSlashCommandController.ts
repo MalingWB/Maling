@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent, RefObject } from 'react';
 import type { AcpCommandItemVm, WorkspaceDirectoryEntryVm, WorkspaceRootRef } from '@/types';
-import { useMentionWorkspaceFiles } from '@/hooks/useMentionWorkspaceFiles';
 import { useCommandMenuProbe, type useAgentCommands } from '@/hooks/useAgentCommands';
+import type { AddWorkspaceFileRefResult } from '@/components/workspace/workspace-file-reference-bridge';
+import { mentionScopeKey, useMentionWorkspaceFiles } from '@/hooks/useMentionWorkspaceFiles';
+import { insertSkill, skillEditorValue } from '@/lib/inline-skill';
 import {
   type MentionMenuLabels,
   type MentionView,
@@ -34,6 +36,7 @@ interface UseSlashCommandControllerOptions {
   agentCommands?: ReturnType<typeof useAgentCommands>;
   contextKey?: string | null;
   onInputChange: (value: string) => void;
+  onRole?: (item: SlashCatalogItem) => void;
   /**
    * The composer textarea. The menu query ends at its caret, and choosing an
    * item restores focus and the caret after the inserted text.
@@ -43,8 +46,12 @@ interface UseSlashCommandControllerOptions {
   mention?: {
     root: WorkspaceRootRef | null;
     labels: MentionMenuLabels;
-    onSelectWorkspaceFile: (entry: WorkspaceDirectoryEntryVm) => void;
+    onSelectWorkspaceFile: (entry: WorkspaceDirectoryEntryVm) => AddWorkspaceFileRefResult;
   };
+}
+
+function menuScopeAt(context: string, start: number | undefined) {
+  return start === undefined ? context : `${context}\0${start}`;
 }
 
 function catalogGroups(
@@ -63,30 +70,39 @@ export function useSlashCommandController({
   agentCommands,
   contextKey,
   onInputChange,
+  onRole,
   textareaRef,
   mention,
 }: UseSlashCommandControllerOptions) {
   const catalog = useMemo(() => catalogGroups(groups, commands), [commands, groups]);
   const catalogItems = useMemo(() => flattenSlashCatalog(catalog), [catalog]);
+  const projection = useMemo(() => skillEditorValue(input), [input]);
   const readCaret = useCallback((): number | null => {
     const textarea = textareaRef?.current;
     if (!textarea) return input.length;
-    // A committed tag hides its prefix, so the textarea shows only part of the input.
-    if (textarea.value !== input) return null;
-    return textarea.selectionStart === textarea.selectionEnd ? textarea.selectionStart : null;
-  }, [input, textareaRef]);
+    if (textarea.selectionStart !== textarea.selectionEnd || !projection.text.endsWith(textarea.value)) return null;
+    // A committed command is hidden before the visible, compact Skill text.
+    const offset = projection.text.length - textarea.value.length;
+    if (offset && !textarea.selectionStart) return null;
+    return projection.rawOffset(offset + textarea.selectionStart);
+  }, [input, projection, textareaRef]);
+  const placeCaret = useCallback((textarea: HTMLTextAreaElement, raw: number) => {
+    const offset = projection.text.length - textarea.value.length;
+    const position = Math.max(0, projection.displayOffset(raw) - offset);
+    textarea.setSelectionRange(position, position);
+  }, [projection]);
   const [caret, setCaret] = useState<number | null>(input.length);
   const [menuIntent, setMenuIntent] = useState<string | null>(null);
   const pendingCaretRef = useRef<number | null>(null);
   useLayoutEffect(() => {
     const textarea = textareaRef?.current;
     const pending = pendingCaretRef.current;
-    if (textarea && pending !== null && textarea.value === input) {
+    if (textarea && pending !== null && projection.text.endsWith(textarea.value)) {
       pendingCaretRef.current = null;
-      textarea.setSelectionRange(pending, pending);
+      placeCaret(textarea, pending);
     }
     setCaret(readCaret());
-  }, [input, readCaret, textareaRef]);
+  }, [placeCaret, projection, readCaret, textareaRef]);
   useEffect(() => {
     const textarea = textareaRef?.current;
     if (!textarea) return undefined;
@@ -118,51 +134,64 @@ export function useSlashCommandController({
   }, [contextKey, onInputChange]);
 
   /** Commits the next input and puts the caret (and focus) at `nextCaret`. */
-  const applyInput = useCallback((next: string, nextCaret: number) => {
+  const applyInput = useCallback((next: string, nextCaret: number, editor = { value: input, onChange: onInputChange }) => {
     const textarea = textareaRef?.current;
-    if (next !== input) {
+    if (next !== editor.value || editor.value !== input) {
       pendingCaretRef.current = nextCaret;
-      onInputChange(next);
+      setCaret(nextCaret);
+      editor.onChange(next);
     } else if (textarea) {
-      textarea.setSelectionRange(nextCaret, nextCaret);
+      placeCaret(textarea, nextCaret);
       setCaret(nextCaret);
     }
     textarea?.focus();
-  }, [input, onInputChange, textareaRef]);
+  }, [input, onInputChange, placeCaret, textareaRef]);
 
-  /** Replaces the typed menu query, keeping the text after the caret. */
+  const workspace = mention?.root;
+  const menuContext = useMemo(() => mentionScopeKey(workspace, contextKey), [workspace, contextKey]);
+  const scope = menuScopeAt(menuContext, menuQuery?.start);
+  const [dismissal, setDismissal] = useState<{ scope: string; input: string } | null>(() =>
+    restoreSlashCommandDismissal(menuContext, input, menuQuery?.start) ? { scope, input } : null,
+  );
+  const dismissed = dismissal?.scope === scope && dismissal.input === input;
+  const dismissCurrent = useCallback(() => setDismissal({ scope, input }), [scope, input]);
+
+  /** Keep the text on both sides of the active query. */
   const replaceQuery = useCallback((replacement: string) => {
-    const result = replaceComposerMenuQuery(input, caret ?? input.length, replacement);
+    if (!menuQuery) return;
+    const result = replaceComposerMenuQuery(input, menuQuery, replacement);
+    if (!replacement) {
+      // Restoring the caret beside another token is not a new invocation.
+      const adjacent = matchComposerMenuQueryAt(result.input, result.caret);
+      if (adjacent) setDismissal({ scope: menuScopeAt(menuContext, adjacent.start), input: result.input });
+    }
     applyInput(result.input, result.caret);
-  }, [applyInput, caret, input]);
+  }, [applyInput, input, menuContext, menuQuery]);
   const [activeIndex, setActiveIndex] = useState(0);
   const [selectedIdentity, setSelectedIdentity] = useState<SlashItemIdentity | null>(null);
-  const [dismissed, setDismissed] = useState(() => (
-    restoreSlashCommandDismissal(contextKey, input, menuQuery !== null)
-  ));
-  const previousContextKey = useRef(contextKey);
-  const [mentionView, setMentionView] = useState<MentionView>(MENTION_ROOT_VIEW);
+  const [navigation, setNavigation] = useState<{ scope: string; view: MentionView } | null>(null);
+  const mentionView = navigation?.scope === scope ? navigation.view : MENTION_ROOT_VIEW;
+  const setMentionView = useCallback((view: MentionView) => {
+    setNavigation(view.kind === 'root' ? null : { scope, view });
+  }, [scope]);
   const wantsCommands = Boolean(menuIntent && menuIntent === contextKey && menuQuery?.trigger === '/' && !dismissed);
   useCommandMenuProbe(agentCommands, wantsCommands);
   const mentionQuery = mention && menuQuery?.trigger === '@' && !dismissed ? menuQuery.query : null;
   const mentionFiles = useMentionWorkspaceFiles(
-    mention?.root,
+    workspace,
     mentionQuery === null ? null : mentionFilesRequest(mentionView, mentionQuery),
+    scope,
   );
 
   useEffect(() => {
     setActiveIndex(0);
-    if (menuQuery?.trigger !== '@') setMentionView(MENTION_ROOT_VIEW);
-    if (previousContextKey.current !== contextKey) {
-      previousContextKey.current = contextKey;
-      setMenuIntent(null);
-      clearSlashCommandDismissal(contextKey);
-      setDismissed(false);
-      setSelectedIdentity(null);
-      return;
+    setNavigation(current => current?.scope === scope && menuQuery?.trigger === '@' ? current : null);
+    if (!dismissed) {
+      setDismissal(null);
+      clearSlashCommandDismissal(menuContext);
     }
-    setDismissed(restoreSlashCommandDismissal(contextKey, input, menuQuery !== null));
-  }, [contextKey, input, menuQuery]);
+  }, [dismissed, menuContext, menuQuery, scope]);
+  useEffect(() => { setMenuIntent(null); setSelectedIdentity(null); }, [menuContext]);
 
   const mentionLabels = mention?.labels;
   const filesAvailable = Boolean(mention?.root);
@@ -173,7 +202,7 @@ export function useSlashCommandController({
   const retry = agentCommands?.retry;
   const filteredGroups = useMemo(() => {
     if (!menuQuery) return [];
-    const triggerGroups = groupsForComposerMenuTrigger(catalog, menuQuery.trigger);
+    const triggerGroups = menuQuery.start === 0 ? groupsForComposerMenuTrigger(catalog, menuQuery.trigger) : [];
     if (menuQuery.trigger === '@' && mentionLabels) {
       return buildMentionGroups({
         view: mentionView,
@@ -203,11 +232,41 @@ export function useSlashCommandController({
     setActiveIndex(0);
     // A typed query searched across categories; opening a level starts browsing it.
     replaceQuery('@');
-  }, [replaceQuery]);
+  }, [replaceQuery, setMentionView]);
+
+  const selectCatalogItem = (item: SlashCatalogItem, body: string, editor = { value: input, onChange: onInputChange }) => {
+    dismissCurrent();
+    if (item.kind === 'role' && onRole) {
+      onRole(item);
+      textareaRef?.current?.focus();
+      return;
+    }
+    if (item.skill) {
+      const textarea = textareaRef?.current;
+      const { value } = editor;
+      const view = value === input ? projection : skillEditorValue(value);
+      const offset = textarea && view.text.endsWith(textarea.value) ? view.text.length - textarea.value.length : 0;
+      const from = textarea ? view.rawOffset(textarea.selectionStart + offset) : value.length;
+      const to = textarea ? view.rawOffset(textarea.selectionEnd + offset) : value.length;
+      const next = insertSkill(value, from, to, item.name, item.skillSource);
+      if (next.input === value) {
+        textarea?.focus();
+        const at = view.displayOffset(next.caret) - offset;
+        textarea?.setSelectionRange(at, at);
+        return;
+      }
+      applyInput(next.input, next.caret, editor);
+      return;
+    }
+    setSelectedIdentity({ kind: item.kind, id: item.id });
+    const token = composerTokenText(item);
+    const next = replaceComposerMenuQuery(body, { start: 0, end: 0 }, token);
+    applyInput(next.input, next.input.length);
+  };
 
   const selectByIndex = useCallback((index: number) => {
     const item = filteredItems[index];
-    if (!item) return false;
+    if (!isOpen || !item || item.disabled) return false;
     if (item.kind === 'mention-category') {
       navigateMention(item.id === 'roles' ? { kind: 'roles' } : { kind: 'files', path: '' });
       return true;
@@ -217,24 +276,36 @@ export function useSlashCommandController({
       return true;
     }
     if (item.kind === 'workspace-file') {
-      if (item.workspaceEntry) mention?.onSelectWorkspaceFile(item.workspaceEntry);
+      if (!item.workspaceEntry || !mention?.root) return false;
+      const result = mention.onSelectWorkspaceFile(item.workspaceEntry);
+      if (result.kind !== 'added' && result.kind !== 'duplicate') return true;
       setMentionView(MENTION_ROOT_VIEW);
       replaceQuery('');
       return true;
     }
     setSelectedIdentity({ kind: item.kind, id: item.id });
-    replaceQuery(composerTokenText(item));
-    setDismissed(true);
+    if (item.kind === 'role' && onRole) {
+      onRole(item);
+      replaceQuery('');
+    } else if (item.skill) {
+      const body = input.slice(caret ?? input.length);
+      const next = insertSkill(body, 0, 0, item.name, item.skillSource);
+      applyInput(next.input, next.caret);
+    } else {
+      replaceQuery(composerTokenText(item));
+    }
+    dismissCurrent();
     return true;
-  }, [filteredItems, mention, navigateMention, replaceQuery]);
+  }, [applyInput, caret, dismissCurrent, filteredItems, input, isOpen, mention, navigateMention, onRole, replaceQuery, setMentionView]);
 
   const dismiss = useCallback(() => {
-    rememberSlashCommandDismissal(contextKey, input);
-    setDismissed(true);
+    if (menuQuery) rememberSlashCommandDismissal(menuContext, input, menuQuery.start);
+    dismissCurrent();
     setMentionView(MENTION_ROOT_VIEW);
-  }, [contextKey, input]);
+  }, [dismissCurrent, menuContext, input, menuQuery, setMentionView]);
 
   const onKeyDown = useCallback((event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return false;
     if (event.key === 'Backspace' && !event.nativeEvent.isComposing) {
       const unwrappedInput = unwrapSelectedSlashItem(
         input,
@@ -246,7 +317,7 @@ export function useSlashCommandController({
       if (unwrappedInput !== null) {
         event.preventDefault();
         applyInput(unwrappedInput, unwrappedInput.length);
-        setDismissed(false);
+        setDismissal(null);
         return true;
       }
     }
@@ -285,7 +356,9 @@ export function useSlashCommandController({
     }
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
-      return selectByIndex(activeItemIndex);
+      // A disabled preview still owns Enter. The home composer submits on false.
+      selectByIndex(activeItemIndex);
+      return true;
     }
     return false;
   }, [
@@ -296,6 +369,7 @@ export function useSlashCommandController({
     input,
     isOpen,
     mentionView,
+    setMentionView,
     menuQuery,
     applyInput,
     selectByIndex,
@@ -313,6 +387,7 @@ export function useSlashCommandController({
     isOpen,
     onKeyDown,
     selectByIndex,
+    selectCatalogItem,
     dismiss,
     setActiveIndex,
   };

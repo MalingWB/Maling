@@ -39,6 +39,7 @@ mod remote_image_trust;
 mod scheduled_runtime;
 mod scheduled_service;
 mod state;
+mod terminal_clipboard;
 mod updater;
 mod view_models;
 mod view_models_conversation;
@@ -305,8 +306,10 @@ fn run() -> anyhow::Result<()> {
     if gold_band::memory::mcp::requested() {
         return tokio::runtime::Runtime::new()?.block_on(gold_band::memory::mcp::run());
     }
-    let context = DesktopContext::from_current_dir()?;
+    let (context, startup_state) = DesktopContext::from_current_dir()?;
     gold_band::config::register_desktop_launches(context.config.agents.keys())?;
+    let transcripts = multica::transcript::StartupTranscripts::new(&context.config, &startup_state);
+    drop(startup_state);
     let wallpaper_runtime = wallpaper::WallpaperProtocolRuntime::new(
         GoldBandPaths::new(context.repo_root.clone()).user_gold_band_dir(),
     );
@@ -374,6 +377,7 @@ fn run() -> anyhow::Result<()> {
         .manage(multica::shared_state())
         .manage(multica::loop_::WorkspaceSync::default())
         .manage(multica::MulticaConnectCancel::default())
+        .manage(multica::transcript::TranscriptRegistry::default())
         .manage(multica::MulticaSkillPullCancel::default())
         .manage(wallpaper_runtime)
         .manage(detached_window::terminal::DetachedWindowRegistry::default());
@@ -428,7 +432,9 @@ fn run() -> anyhow::Result<()> {
                 });
             },
         )
-        .setup(|app| {
+        .setup(move |app| {
+            // Install proven owners before any ACP emitter or lifecycle subscriber is registered.
+            transcripts.install(app.handle(), 0);
             app.manage(onboarding::SetupController::default());
             #[cfg(target_os = "windows")]
             if let Some(window) = app.get_webview_window("main") {
@@ -641,6 +647,8 @@ fn run() -> anyhow::Result<()> {
             open_remote_terminal,
             provide_terminal_auth,
             write_terminal_input,
+            terminal_clipboard::read_terminal_clipboard,
+            terminal_clipboard::write_terminal_clipboard,
             resize_terminal,
             close_terminal_session,
             get_run_detail,
@@ -691,6 +699,7 @@ fn run() -> anyhow::Result<()> {
             initialize_git_repository,
             get_source_control_snapshot,
             commands::get_source_control_overview,
+            commands::get_git_discard_revision,
             commands::get_source_control_statistics,
             commands::get_source_control_remotes,
             get_git_branch_picker_snapshot,

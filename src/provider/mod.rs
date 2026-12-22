@@ -117,6 +117,9 @@ impl From<String> for ConversationPromptInput {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskPromptInput {
+    /// Each selection is a catalog reference (name and source), never the Skill body.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inline_skills: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quotes: Vec<UserPromptQuote>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -127,7 +130,10 @@ pub struct TaskPromptInput {
 
 impl TaskPromptInput {
     pub fn is_empty(&self) -> bool {
-        self.quotes.is_empty() && self.role.is_none() && self.workspace_files.is_empty()
+        self.quotes.is_empty()
+            && self.role.is_none()
+            && self.workspace_files.is_empty()
+            && self.inline_skills.is_empty()
     }
 }
 
@@ -148,7 +154,7 @@ pub fn conversation_agent_prompt_text(
     )
 }
 
-fn agent_prompt_text(
+pub(crate) fn agent_prompt_text(
     display_text: &str,
     quotes: &[UserPromptQuote],
     role: Option<&UserPromptRole>,
@@ -544,6 +550,13 @@ pub struct PromptHiddenSection {
     pub content: String,
 }
 
+impl PromptHiddenSection {
+    fn is_inline_skill(&self) -> bool {
+        self.title
+            .starts_with(crate::acp::commands::INLINE_SKILL_TITLE)
+    }
+}
+
 /// Builds the hidden-context section carrying the non-secret connection specs
 /// attached to a conversation. Empty when there are none, so the agent's
 /// per-turn context only mentions connections that were actually bound. The
@@ -862,6 +875,8 @@ pub struct PromptBundle {
     pub system_prompt: String,
     pub user_prompt: String,
     pub display_text: Option<String>,
+    /// Auditable runtime blocks appended to the visible event, outside the original text.
+    pub display_audit: String,
     pub quotes: Vec<UserPromptQuote>,
     pub role: Option<UserPromptRole>,
     pub prompt_id: Option<String>,
@@ -1412,7 +1427,8 @@ impl AcpLiveTimelinePosition {
 
 pub type AcpLiveUpdate<'a> = &'a dyn Fn(&AcpUiEvent, AcpLiveTimelinePosition) -> Result<()>;
 pub type AcpSessionUpdate<'a> = &'a dyn Fn() -> Result<()>;
-pub type AcpPromptAccepted<'a> = &'a dyn Fn(&str) -> Result<()>;
+/// Native ACP supplies its journal operation sequence, distinct from the logical prompt ID.
+pub type AcpPromptAccepted<'a> = &'a dyn Fn(&str, Option<u64>) -> Result<()>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderRuntimePhase {
@@ -2516,11 +2532,19 @@ pub fn render_prompt_bundle(req: &WorkerInvocation) -> Result<PromptBundle> {
             },
         ),
     };
-    if req.turn_control_mode == TurnControlMode::NonRuntimeControlled
-        && req.user_prompt_render_mode == UserPromptRenderMode::UserMessage
-        && !req.extra_hidden_sections.is_empty()
+    if matches!(
+        req.user_prompt_render_mode,
+        UserPromptRenderMode::UserMessage | UserPromptRenderMode::RuntimeResume
+    ) && !req.extra_hidden_sections.is_empty()
     {
-        user_prompt = append_extra_hidden_sections(&user_prompt, &req.extra_hidden_sections);
+        let manual = req.turn_control_mode == TurnControlMode::NonRuntimeControlled
+            && req.user_prompt_render_mode == UserPromptRenderMode::UserMessage;
+        user_prompt = append_extra_hidden_sections(
+            &user_prompt,
+            req.extra_hidden_sections
+                .iter()
+                .filter(|s| manual || s.is_inline_skill()),
+        );
     }
     // RawAgent 信封（直接对话等）的首条 prompt：隐式隐藏区段（远程任务上下文等）以独立标题
     // `<hidden>` 块追加在可见正文之后（改动四十八）。RequirementTask 即首条 prompt（追问为
@@ -2582,24 +2606,37 @@ pub fn render_prompt_bundle(req: &WorkerInvocation) -> Result<PromptBundle> {
         ));
     }
 
+    let direct_first = req.prompt_envelope == crate::dsl::PromptEnvelopeMode::RawAgent
+        && req.session_mode == SessionMode::New
+        && req.user_prompt_render_mode == UserPromptRenderMode::RequirementTask;
+    // Keep the existing full projection for runtime-only prompts (e.g. remote tasks).
+    // A composer turn must never project the rendered role or inline skill documents.
+    let composer_first = direct_first
+        && (req.extra_hidden_sections.is_empty()
+            || turn_context.role.is_some()
+            || req
+                .extra_hidden_sections
+                .iter()
+                .any(PromptHiddenSection::is_inline_skill));
     let display_text = req
         .prompt_display
         .as_ref()
         .map(|input| input.display_text.clone())
-        .or_else(|| {
-            // A new RawAgent turn receives the requirement verbatim, before any runtime assembly.
-            // 仅当 prompt 未被 runtime 追加隐式隐藏区段时才回退为需求原文：含区段的 prompt
-            // 必须以完整 user_prompt 作为气泡投影，否则前端解析不到 <hidden> 块、审计入口丢失。
-            (req.prompt_envelope == crate::dsl::PromptEnvelopeMode::RawAgent
-                && req.session_mode == SessionMode::New
-                && req.user_prompt_render_mode == UserPromptRenderMode::RequirementTask
-                && req.extra_hidden_sections.is_empty())
-            .then(|| requirement_text.clone())
-        });
+        .or_else(|| composer_first.then(|| requirement_text.clone()));
+    let display_audit = if composer_first {
+        titled_hidden_blocks(
+            req.extra_hidden_sections
+                .iter()
+                .filter(|s| !s.is_inline_skill()),
+        )
+    } else {
+        String::new()
+    };
     Ok(PromptBundle {
         system_prompt,
         user_prompt,
         display_text,
+        display_audit,
         quotes: turn_context.quotes.to_vec(),
         role: turn_context.role.cloned(),
         // Prompt identity is an orchestration concern, independent of ACP
@@ -2738,9 +2775,12 @@ fn render_user_prompt(req: &WorkerInvocation, requirement_text: &str) -> String 
     }
 }
 
-fn append_extra_hidden_sections(prompt: &str, sections: &[PromptHiddenSection]) -> String {
+fn append_extra_hidden_sections<'a>(
+    prompt: &str,
+    sections: impl IntoIterator<Item = &'a PromptHiddenSection>,
+) -> String {
     let content = sections
-        .iter()
+        .into_iter()
         .map(|section| section.content.trim())
         .filter(|content| !content.is_empty())
         .collect::<Vec<_>>()
@@ -2759,15 +2799,19 @@ fn append_extra_hidden_sections(prompt: &str, sections: &[PromptHiddenSection]) 
 /// "Gold Band runtime context" 块不同，这里每个区段保留自身标题渲染为独立 `<hidden>` 块
 /// （前端按标题折叠展示，区段边界可审计）。
 fn append_titled_hidden_sections(prompt: &str, sections: &[PromptHiddenSection]) -> String {
-    let blocks = sections
-        .iter()
-        .filter(|section| !section.content.trim().is_empty())
-        .map(|section| gold_band_hidden_block(&section.title, &section.content))
-        .collect::<Vec<_>>();
+    let blocks = titled_hidden_blocks(sections.iter());
     if blocks.is_empty() {
         return prompt.to_string();
     }
-    format!("{}\n\n{}", prompt.trim(), blocks.join("\n\n"))
+    format!("{}\n\n{blocks}", prompt.trim())
+}
+
+fn titled_hidden_blocks<'a>(sections: impl Iterator<Item = &'a PromptHiddenSection>) -> String {
+    sections
+        .filter(|section| !section.content.trim().is_empty())
+        .map(|section| gold_band_hidden_block(&section.title, &section.content))
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 fn project_scheduled_execution(
@@ -3620,6 +3664,108 @@ mod tests {
             .write_to(&mut output, image::ImageFormat::Png)
             .unwrap();
         output.into_inner()
+    }
+
+    #[test]
+    fn composer_context_two_real_skill_documents_reach_a_single_turn_with_the_role() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+        let id: crate::config::ManagedAgentId = "claude-acp".parse().unwrap();
+        let config = crate::config::catalog_agent_default_config(id.as_str()).unwrap();
+        let agents = BTreeMap::from([(id, config)]);
+        for (name, body) in [
+            ("trial-review", "FIRST_SKILL_MARKER"),
+            ("trial-plan", "SECOND_SKILL_MARKER"),
+        ] {
+            let dir = root.join(".claude/skills").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: Test fixture\n---\n{body}\n"),
+            )
+            .unwrap();
+        }
+        let text =
+            "Inspect 〔✦trial-review〕 then plan 〔✦trial-plan〕 and check 〔✦trial-review〕.";
+        let mut req = test_worker_invocation(root.clone());
+        req.requirement_text = Some(text.into());
+        req.prompt_envelope = crate::dsl::PromptEnvelopeMode::RawAgent;
+        req.user_prompt_render_mode = UserPromptRenderMode::RequirementTask;
+        req.session_mode = SessionMode::New;
+        req.task_prompt_input.role = Some(UserPromptRole {
+            profile_id: "review".into(),
+            name: "review".into(),
+            content: "ROLE_MARKER".into(),
+        });
+        let names = crate::acp::commands::inline_skill_references(text);
+        assert_eq!(names, ["trial-review", "trial-plan"]);
+        req.task_prompt_input.inline_skills = names;
+        req.extra_hidden_sections = crate::acp::commands::turn_skill_sections(
+            req.user_prompt_render_mode,
+            &req.task_prompt_input,
+            None,
+            Some("claude-acp"),
+            &root,
+            &agents,
+        )
+        .unwrap();
+        let bundle = render_prompt_bundle(&req).unwrap();
+        assert!(bundle.user_prompt.contains("ROLE_MARKER"));
+        assert!(bundle.user_prompt.contains(text));
+        assert_eq!(bundle.user_prompt.matches("FIRST_SKILL_MARKER").count(), 1);
+        assert_eq!(bundle.user_prompt.matches("SECOND_SKILL_MARKER").count(), 1);
+        assert_eq!(bundle.display_text.as_deref(), Some(text));
+        req.extra_hidden_sections.push(PromptHiddenSection {
+            title: "Connections".into(),
+            content: "AUDIT_MARKER".into(),
+        });
+        let mixed = render_prompt_bundle(&req).unwrap();
+        assert_eq!(mixed.display_text.as_deref(), Some(text));
+        assert!(mixed.user_prompt.contains("AUDIT_MARKER"));
+        assert!(mixed.display_audit.contains("AUDIT_MARKER"));
+        assert!(!mixed.display_audit.contains("SKILL_MARKER"));
+        assert!(!mixed.display_audit.contains("ROLE_MARKER"));
+        let follow_up: ConversationPromptInput = text.to_owned().into();
+        req.session_mode = SessionMode::Continue;
+        req.user_prompt_render_mode = UserPromptRenderMode::UserMessage;
+        req.resume_prompt = Some(text.into());
+        req.extra_hidden_sections = crate::acp::commands::turn_skill_sections(
+            req.user_prompt_render_mode,
+            &req.task_prompt_input,
+            Some(&follow_up),
+            Some("claude-acp"),
+            &root,
+            &agents,
+        )
+        .unwrap();
+        let next = render_prompt_bundle(&req).unwrap();
+        assert_eq!(next.user_prompt.matches("SECOND_SKILL_MARKER").count(), 1);
+        assert!(
+            next.user_prompt.find("FIRST_SKILL_MARKER").unwrap()
+                < next.user_prompt.find("SECOND_SKILL_MARKER").unwrap()
+        );
+        assert!(
+            crate::acp::commands::turn_skill_sections(
+                req.user_prompt_render_mode,
+                &req.task_prompt_input,
+                Some(&"plain follow up".to_owned().into()),
+                None,
+                &root,
+                &agents
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            crate::acp::commands::inline_skill_sections(
+                &["nonexistent-trial-skill".into()],
+                Some("claude-acp"),
+                &root,
+                &agents
+            )
+            .is_err()
+        );
+        assert!(crate::acp::commands::inline_skill_references("A/B /trial-review").is_empty());
     }
 
     fn test_worker_invocation(attempt_dir: Utf8PathBuf) -> WorkerInvocation {

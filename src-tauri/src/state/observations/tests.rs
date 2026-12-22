@@ -281,6 +281,7 @@ fn commands(name: &str) -> Vec<AcpCommandItem> {
         name: name.into(),
         description: "Synthetic".into(),
         input_hint: None,
+        skill_source: None,
     }]
 }
 

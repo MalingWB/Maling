@@ -450,7 +450,9 @@ You have access to the following Skills — modular capabilities...
 
 SKILL 写入、删除或同步链接 reconcile 成功后，Tauri 通过 `gold-band://agent-commands-updated` 发送 `skillsOnly: true`，只通知已配置相应读取来源的 Agent。全局来源跨 workspace 生效，项目来源还须匹配物理 `workspacePath`。策略变化仅通知该 Agent，包括删除最后一个来源。每个 `ManagedAgentConfig` 直接保存主 Agent 目录与兼容 Agent 目录，并由此生成 `AgentSkillDirectoryPolicy`：写列表只包含主 Agent 目录，是 SKILL 管理同步目标；读列表包含主目录和去重后的兼容目录，是 Agent 实际发现来源。所有路径解析统一在 Agent 目录后追加 `skills`，不允许调用方分散硬编码。Claude preset 默认主目录 `.claude`、无兼容目录；Codex/Cursor/Gemini/OpenCode 分别使用自己的主目录，并配置 `.agents` 为只读兼容目录。
 
-已挂载的命令菜单按作用域合并读取，先取得已确认的 ACP 原生命令，再从用户级和当前工作目录的 `skills/*/SKILL.md` 有界读取 `name / description`，以 ACP 优先、命令名不区分大小写去重。单独的 SKILL 变化不会触发 Doctor，不改 ACP 目录文件及时间。未挂载的菜单等到实际使用时读取。读取失败保留同作用域最近成功结果。菜单只发送普通 `/${name} `，不读取或注入正文。
+用户打开命令菜单时，按作用域合并读取已确认的 ACP 原生命令和本地 SKILL。只从用户级与当前工作目录的 `skills/*/SKILL.md` 有界读取 `name / description` 和来源。ACP 原生命令按名称忽略大小写去重，以普通 `/` 命令文本发送。原生命令与本地 SKILL 同名时，`/` 菜单优先原生命令，`+` 菜单保留全部可选的本地 SKILL。单独的 SKILL 变化不会启动 Doctor 或改写 ACP 目录。已挂载的菜单合并刷新，未挂载的菜单等到使用时再读。读取失败保留同一作用域内最近一次成功的结果。
+
+同一文件与指向它的授权链接共用一个候选。不同文件即使同名也分别展示来源，供用户选择。同一条消息每份文件只引入一次。标签只显示名称和图标，悬停查看路径。草稿与队列保留名称和来源，发送时按接收 Agent 的实际目录和链接授权重新核验，读取该文件的最新正文。文件缺失或同名来源不明时提示用户重新选择。
 
 ### 3.8 UI 特性
 

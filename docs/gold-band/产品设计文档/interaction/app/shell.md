@@ -69,8 +69,11 @@ Agent 管理
 - 一级菜单只控制中间主工作区的根模块。
 - 点击“任务编排”应回到任务列表根页面，而不是保留任务工作流或 Round 详情等深层页面。
 - 当前实现任务编排、Agent 管理、上下文管理和设置。
-- 会话侧栏的 Agent、上下文、运行模式保持一级可见。其后的「更多」使用 shadcn/ui Collapsible，展开后可进入定时任务、浏览器，以及渠道支持的需求管理。各入口与其他一级导航共享图标和文字对齐方式。
-- 「更多」默认折叠，展开意图属于当前侧栏运行期。通过路由进入浏览器、渠道可用的需求管理或定时任务列表及详情时，展开分组并选中对应子项。创建定时任务仍归属快速对话。
+- 会话侧栏一级展示 Agent、「角色 · 技能 · 连接器」和运行模式。「更多」通过悬浮二级菜单打开连接、工作流生成历史、浏览器、需求管理与定时任务；连接和需求管理沿用渠道门控。打开菜单不改变会话树的位置和可用高度。
+- 进入子页面后「更多」保持选中，菜单不自动弹出；重新打开时标明当前页。创建定时任务仍归属快速对话。
+- 鼠标悬停「更多」即可打开二级菜单，不移动输入焦点；移入菜单保持展开，离开两者后收起。点击外部不抢回焦点。触屏可点开，键盘可用方向键进入、Esc 返回触发按钮。 菜单与内置浏览器的原生 WebView 相交时，宿主暂时隐藏网页以保证菜单可点击。关闭后恢复网页，无重叠时保持显示。
+- 工作空间、置顶和近期列表按项目及任务 UUID 共享活动状态。加载期间只要同一任务发生过活动变更，即使经过完整的一轮又回到空闲，旧分页也不能重新点亮运行标记。客户端只为已加载任务保留活动版本，同一任务的详情刷新继承版本，替换为新任务实例时重新开始。
+- 会话侧栏进入上下文管理时默认打开角色；从输入框进入时直接打开指定页签。角色、连接器和技能分别对应 `/chat/contexts/profiles`、`/chat/contexts/mcp` 和 `/chat/contexts/skills`，切换、刷新和历史导航均按路由恢复。
 - 上下文管理当前提供角色管理（Profile Management），用于维护工作流节点引用的 profile；列表拆成“自定义角色 / 内置角色”双 tab，自定义角色维护独立分页与过滤，内置角色单独浏览。内置角色与自定义角色卡片使用同一套紧凑密度基线，桌面常见宽度下优先维持一行 3 张卡片，再按宽度退化。浏览器预览 mock 与桌面端 Tauri 数据通路必须分层隔离，不能在正式路径复用 mock 状态；该分层由前端 Vitest 回归测试持续覆盖 runtime 选择、facade 透传和 desktop/browser 双实现语义。
 - 上下文管理的 MCP 管理页按“自定义 MCP / 内置 MCP”分段展示。自定义 MCP 允许用户新增、编辑、删除和启停；内置 MCP 由渠道配置注入，只允许用户查看、诊断、查看工具列表和启停，不能编辑或删除。内置 MCP 仅在对应渠道声明 `builtinMcpServers` 时注入，首次注入使用渠道配置的 `enabled` 默认值；后续启动同步只刷新名称、连接方式和帮助信息，必须保留用户在本机选择的启停状态。MCP 工具列表通过后端 `tools/list` 获取，stdio transport 必须在同一个子进程会话中先完成 `initialize`，再等待 `tools/list` 的 JSON-RPC 响应，不能把 initialize 响应误当作工具列表结果。Gold Band 设置页和存储层继续使用内部 transport + map 结构；发送 ACP `session/new|load` 时必须转换为 ACP `mcpServers` wire format：stdio 不带 `type`，HTTP/SSE 使用 `type: "http"|"sse"`，`env` 与 `headers` 均为 `{ name, value }` 数组，不能透传内部 `id`、`transport` 或对象 map。
 - 模型管理保持占位，可显示 disabled 或 coming soon 状态。
@@ -103,13 +106,13 @@ Agent 管理
 - 原始帧查看器采用受约束的纵向 Flex 布局：搜索、筛选、排序、每页条数和翻页操作作为不可压缩的顶部工具栏，帧列表占据剩余高度并独立滚动。右侧资源宿主和独立 Raw 画布均不滚动整个查看器；展开长帧或滚动列表不得带走顶部控件，窄面板继续自然换行。列表沿用主题滚动条和原有分页接口，不新增滚动监听或加载策略。
 - 会话标题栏中的“系统提示 / 原始帧”是打开或聚焦右侧资源的动作入口，不承担资源选中态；当前激活状态只由右侧 Tab 表达。只有不存在会话工作区、按钮确实在当前页面切换 Raw 画布的旧页面，才允许“原始帧”按钮显示选中态。
 - 工作流编辑草稿独立于 Tab 描述符按资源 key 做有限运行期缓存。收起右栏、切换 Tab 或暂时切走会话不能丢草稿；主动关闭存在未保存定义或模型绑定修改的编辑 Tab 必须确认。编辑资源只在激活时按完整 workspace locator 读取 Task authoring 聚合，运行图继续读取当前 run snapshot；保存复用 canonical `saveTaskWorkflow` 协议，以返回的最新 `WorkflowVm` 更新草稿基线，并刷新当前会话 run snapshot。
-- 资源以稳定 `resourceKey` 去重；关闭当前 Tab 后激活相邻 Tab，关闭最后一个 Tab 后同步收起右侧工作区并清空激活态；需要继续使用空白入口时，可通过顶栏右栏开关重新打开。不把资源集合是否为空当成自动恢复展开的理由。Tab 条允许原生横向滚动；只有 `scrollWidth` 实际超过 `clientWidth` 时才显示紧凑的完整 Tab 菜单，未溢出时不长期占用标题栏空间。Tab 条与会话正文、设置页和资源树共用 `gold-themed-scrollbar` 的平台能力分支，不得为了独立压缩高度而切换到另一套浏览器滚动条渲染路径。Tab 采用有间距的轻量标签布局：激活项使用圆角弱底色和正常前景色，关闭按钮常显但降低透明度；未激活项透明，仅在 hover 时出现弱底色和关闭按钮。不使用整格矩形填充、竖分隔线或底部选中横线。
+- 资源以稳定 `resourceKey` 去重；关闭当前资源后焦点回到相邻已打开资源，关闭最后一个资源后抽屉回到空状态并清空激活态（`requestedOpen` 保持不变）。不把资源集合是否为空当成自动恢复展开的理由。抽屉不再渲染横向 Tab 条：Tab 集合是内部状态（去重、LRU、scope 恢复），导航与关闭统一由右侧图标栏承载，资源内容占满抽屉可用高度。
 - 只挂载激活 Tab 的内容 DOM。非激活资源仅保留轻量定位、状态、attention、有限分页窗口与滚动恢复状态，不长期隐藏挂载多个消息视口。
 - Agent 分支的可展示条件由分支领域数据决定：非根 `branchId` 已返回 canonical `branchExecution` 时即为有效会话，不得继续等待只属于根会话的 system prompt、配置选项或 Gold Band user prompt。`interrupted` 等历史分支也必须在首次有效查询后停止初始化重试。
 - 已打开 Agent 的完整但有限语义窗口进入由 `acpChatResourceCacheSessionCount` 控制的内存 LRU，默认最多 8 个 branch key；切换 Tab 时先同步恢复会话、事件窗口和滚动锚点，再在后台刷新 canonical 数据。缓存未命中才展示加载壳，刷新不得把已经可审计的内容退回“加载中”。
-- 右侧 Dock 与紧凑宽度 Sheet 共用同一 Tab state 和内容组件。窗口自动收窄只隐藏 Dock，不自动用 Sheet 覆盖中间内容；用户在紧凑模式显式点击资源链接时才打开 Sheet。
-- 用户手动关闭工作区只改变会话 Shell 级 `requestedOpen`，不删除 Tab；自动折叠、进入没有右栏能力的运行模式/管理页面以及资源 scope 切换都只改变有效呈现，不得覆盖手动开关意图。
-- `requestedOpen` 与 `tabs` 独立建模：共享顶栏右栏开关可以在 `tabs=[]` 时展开空白入口页。`requestedOpen`、打开动作 revision 与当前运行期宽度投影归属会话 Shell，由快速对话和具体会话详情共享；快速对话使用 `draft:<projectId>` scope，具体会话使用 `conversation:<projectId>:<taskId>:<runId>` scope，只有 Tab 与激活态在当前 scope 内读写。资源描述符必须携带相同 `scopeKey`，不允许旧会话资源写入新会话。内置浏览器是唯一应用级例外：各 scope 只保存是否挂了 `browser` 投影 Tab，内部页与 Cookie 属于进程单例，不复制进会话资源 LRU。
+- 右侧 Dock 抽屉承载当前激活 Tab 的内容；窗口自动收窄只隐藏 Dock 抽屉，常驻图标栏保持可见以便用户重新打开资源，不自动弹出 Sheet。空间不足时，显式打开或重新激活资源才用右侧 Sheet，唯一可交互的图标栏随内容进入弹层，原位置保留宽度；拉宽后恢复 Dock。异步收起确认只对原会话、原激活项和原打开版本生效；导航、项目记忆和右侧 Sheet 不同时显示。手动展开与自动折叠共用宽度预算，仅实际存在图标栏时扣减 48px。
+- 用户手动关闭工作区只改变会话 Shell 级 `requestedOpen`，不删除 Tab；自动折叠、进入没有右栏能力的运行模式/管理页面以及资源 scope 切换都只改变有效呈现，不得覆盖手动开关意图。图标栏底部的收起开关与顶栏时代的右栏开关同属 Shell 级用户意图。
+- 资源入口以常驻右侧图标栏承载：图标栏固定 48px 宽、不可拖拽、不随抽屉收起而隐藏，纵向排列当前 scope 可用的资源入口。固定入口（工作空间文件、源码管理、内置浏览器、终端、运行目录等）始终显示；没有固定入口的临时资源（Agent 分支会话、工作流视图、文件 diff、附件预览等）打开期间以动态图标出现在固定入口下方，attention 用角标表达，关闭资源后动态图标消失。图标使用项目 Tooltip 与 `aria-label`；点击固定或动态图标打开/聚焦对应资源，已有资源按稳定键激活，保留文件预览；再次点击可见的当前图标收起整个工作区，保留所有资源和激活项，收起时点击恢复。选中图标以面板同色背景和反向圆角接入内容面，右上圆角仅由紧邻图标栏的最外侧面板承担。Agent 订阅实时提醒，独立文件显示读取、保存错误和冲突，文件类图标复用来源右键菜单。抽屉内容区宽度仍可拖拽并按既有 conversation preference 持久化，图标栏底部提供收起/展开抽屉的开关。标题栏不再提供右栏开关按钮，也不存在 "+ 新建 Tab" 菜单与空白入口页；`requestedOpen` 与 `tabs` 的独立建模语义保持不变，图标点击通过 `openResource`/`activateTab`/`closeWorkspace` 驱动；仅独立关闭按钮通过 `closeTab` 移除当前资源。图标栏纵向空间不足时自身滚动，不压缩固定入口。
 - 会话资源轻量状态进入 24 项运行期 LRU，只在用户进入 scope、打开或操作资源时更新访问顺序，后台流式事件不 touch。第 25 个有状态 scope 淘汰最久未访问项；被淘汰会话再次进入时 Tab 与激活态为空，但右栏是否展开仍服从 Shell 级用户意图。快速对话创建新会话时删除 draft 资源，不迁移可能带会话归属的 Tab；Shell 级展开意图无需迁移。
 - ACP Session VM、有限事件窗口、正文 hydrate 标记和滚动/分页锚点按同一 resource key 进入统一重资源 LRU；容量由 `acpChatResourceCacheSessionCount` 控制，默认 8。淘汰必须原子释放同一 resource 的全部可重建投影，禁止独立顺序造成部分大对象继续驻留。live branch snapshot 继续使用自身 64 项轻量上限，并保护仍有订阅者的条目。
 - Tab 与激活态只保存在当前应用进程内，重启后清空；右侧工作区像素宽度不属于会话内容，继续写入用户级 conversation preference 并跨重启全局恢复，切换会话不得造成宽度跳变。
@@ -174,7 +177,7 @@ Agent 管理
 - 小窗口下优先保证中间页面核心内容；左侧导航和右侧辅助工作区按统一状态机自动收起，并保留显式恢复入口
 - 应用整窗统一使用共享顶栏，不保留额外原生 header；macOS 仅保留系统左上角 traffic lights，Windows/Linux 使用顶栏右侧自定义窗口按钮
 - 顶栏颜色跟随当前主题切换，浅色与深色主题都维持同一套结构
-- 共享顶栏统一使用 36px 紧凑高度；品牌图标容器为 28×36px，应用品牌标题使用独立的 16px/700 字重，不继承全局界面强调所用的 520 `font-bold` 映射。Logo 以此共享规格填充容器，保证在紧凑顶栏中具备与标题相称的视觉权重。左右栏开关继续使用 28px 点击区和 14px 对称 `PanelLeft/PanelRight` 图标。顶栏左侧按“品牌 icon+标题、左侧导航开关”排列，右侧工作区开关放在顶栏尾部操作区。Windows/Linux 中它位于自定义窗口控制组之前，自定义窗口按钮填满顶栏高度但保留既有横向点击宽度；macOS 的原生 traffic lights 仍由品牌前方安全区占位，右栏开关通过正常 flex 流停在顶栏右端，不使用绝对坐标。打开态仅使用低对比 titlebar hover surface，不增加强边框。右栏按钮只在快速对话与会话详情页展示，观察期内不展示 Workbench / Conversation 形态切换控件。
+- 共享顶栏统一使用 36px 紧凑高度；品牌图标容器为 28×36px，应用品牌标题使用独立的 16px/700 字重，不继承全局界面强调所用的 520 `font-bold` 映射。Logo 以此共享规格填充容器，保证在紧凑顶栏中具备与标题相称的视觉权重。左栏开关继续使用 28px 点击区和 14px `PanelLeft` 图标；右栏开关已由常驻右侧图标栏替代（见 §4），顶栏尾部不再提供右栏切换按钮。打开态仅使用低对比 titlebar hover surface，不增加强边框。右侧图标栏只在快速对话与会话详情页展示，观察期内不展示 Workbench / Conversation 形态切换控件。
 - 共享顶栏除按钮、输入等交互控件外都属于窗口拖拽命中区；鼠标拖拽与双击最大化统一由 Tauri `data-tauri-drag-region` 注入脚本管理，WebView2 `app-region: drag` 仅作为 Windows 触摸/触控笔补充。禁止 React `mousedown` 再手动调用 `startDragging()`，避免同一手势重复进入 TAO 原生拖拽生命周期；交互控件必须显式退出拖拽区
 - 侧边栏折叠/展开使用平滑宽度过渡，不做瞬时消失；内容透明度可略早于宽度收起，以减少视觉突兀
 - 顶栏与侧边栏默认共用同一 surface 底色，并去掉强横向分割线；右侧主区使用左上圆角和主题化主 surface 阴影表达统一的前后层级，主区圆角后方露出的底色继续复用 sidebar surface，而不是把侧边栏自身裁成圆角，避免角后方出现异色小方块。主区统一消费 `--workspace-main-surface-shadow`，但大面积工作区不得直接叠加以底部层级为主的 composer material shadow，否则其侧向扩散会与环境层重合而形成深色灰带。最终投影按方向分工：左侧与四周环境层使用零偏移、零 spread、16px blur 和主题 `--gold-window-edge-shadow` 的 45%；顶部层使用 `0 -8px 16px -8px` 和同一主题色的 85%，利用负 spread 将增强限制在顶部，避免加深长边。中心区与展开后的右侧工作区必须由各自不会裁切的 surface host 消费同一 token，使顶部层级连续；中心区左侧不得再叠加实体 `border-left`，避免系统缩放后形成粗硬边，中心与右侧之间仅由 resize handle 表达可调整边界。承载左中右面板的工作区容器必须纵向放行投影越过顶部边界，同时在横向使用 `overflow: clip` 阻止贴近窗口边缘的投影扩大页面滚动宽度，内层 `<main>` 只负责背景、顶部边界与内容裁切。禁止按页面写死阴影值、正 spread 或多层同向投影；顶部专用负 spread 不得在左侧长边形成可辨识加深或圆角灰块
@@ -280,6 +283,8 @@ MVP 中应用壳由 `web/src/components/Shell.tsx` 实现：
 - 2026-09-02：会话模式侧栏固定导航区新增「连接」入口（`ConversationPage.kind = 'connections-terminal'`，deep link `/chat/connections`），与 Agent / 上下文 / 运行模式 / 定时任务同级，属不绑定 workspace 的用户级页面；受管连接与终端是有意保留的隔离能力，主路径仍不提供 command bar / slash command / terminal input / chat input。页面定位、数据模型与安全边界见 [连接与终端](terminal-and-connections.md)。
 - 2026-09-17 Windows 无边框边缘缩放：内置浏览器启用 `unstable` 后，主 WebView 以 `WindowChild` 创建，runtime 跳过 `TAURI_DRAG_RESIZE_WINDOW`。Win10 关闭 native shadow 后没有 DWM 外侧缩放框，冷启动即无法拖边；Win11 仍可由 DWM 非客户区缩放。宿主在窗口就绪后重新断言 `resizable` 挂上 Tauri overlay，并在 child WebView `HWND_TOP` 之后再把它抬到最前。不恢复 Win10 native shadow，也不改用 HTML 缩放手柄。
 - 2026-09-22 Windows 10 外侧系统阴影：TAO undecorated shadow 仍保持关闭。普通窗口用 DWM 底边 1px frame extension 在窗口外侧绘制四边投影；最大化或全屏收回边距。`app-outline` 内侧边界保留。窗口重建时重新安装，已有窗口只同步当前边距。投影浓淡保持系统默认，不在内容四周留透明带加绘阴影。
+- 2026-12-14 右侧工作区改为常驻图标栏 + 抽屉：顶栏右栏开关（`PanelRight`）与 "+ 新建 Tab" 菜单、空白入口页、紧凑宽度 Sheet 一并删除；新增固定 48px 宽的常驻右侧图标栏（`data-right-workspace-icon-rail`，`data-theme-role="sidebar"`，消费 `bg-sidebar`/`bg-sidebar-accent` 语义 token），纵向展示当前 scope 可用资源入口，点击即通过 `openResource` 在右侧 Dock 抽屉展开，图标栏底部提供抽屉收起/展开开关。抽屉内容区宽度拖拽与 `rightWorkspace.width` 持久化链路不变；`requestedOpen`/openRevision Shell 级语义与窄窗自动折叠（只收抽屉、保留意图）不变。共享顶栏同时移除「打开终端」按钮：终端入口由图标栏承载，Cmd/Ctrl+T 全局快捷键保留。会话消息区的「附连接」入口从消息列表左上角迁移到 composer 草稿箱旁（`ConversationComposerConnectionRefs`）。
+- 2026-12-14 抽屉 Tab 条删除：Dock 抽屉只渲染当前激活资源内容，横向 Tab 条与溢出菜单不再挂载，导航与关闭统一由图标栏承载；没有固定图标的临时资源以动态图标（`data-right-workspace-rail-dynamic`）出现在固定入口下方，点击激活图标关闭资源（toggle）。autoCollapse 测量改为扣除图标栏常驻宽度，并给 PanelGroup 兜底 `min-w-0`，保证任何窗口宽度下图标栏不被抽屉挤出窗口。附件右键菜单（复制/在文件管理器中打开/引用到对话）从已删除的 Tab 条迁移到交付卡附件行本身（`WorkspaceSourceFileMenu` 直挂附件行）；可分离面板资源的「在独立窗口打开」按钮保留为抽屉顶部极简头部。随 Tab 条删除，失去消费者的 i18n key `workspace.closeTab`、`workspace.allTabs` 从全部语言文件移除。
 
 ---
 

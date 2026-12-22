@@ -67,6 +67,16 @@ pub struct ProfileEntry {
     pub path: String,
 }
 
+/// The Multica catalog lists metadata, never a role's executable content.
+#[derive(Debug, Clone)]
+pub struct ProfileInventoryEntry {
+    pub id: String,
+    pub name: String,
+    pub summary: String,
+    pub is_built_in: bool,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileList {
@@ -574,7 +584,10 @@ pub(crate) fn list_profiles(
     language: DesktopLanguage,
 ) -> Result<ProfileList> {
     let mut profiles = Vec::new();
-    profiles.extend(read_profile_dir(paths, ProfileScope::User)?);
+    profiles.extend(read_profile_files(
+        committed_profile_files(paths)?,
+        ProfileScope::User,
+    ));
     profiles.extend(built_in_profiles(language));
     profiles.sort_by(|left, right| {
         left.name
@@ -585,18 +598,77 @@ pub(crate) fn list_profiles(
     Ok(ProfileList { profiles })
 }
 
+pub(super) fn profile_inventory(
+    paths: &GoldBandPaths,
+    language: DesktopLanguage,
+) -> Result<Vec<ProfileInventoryEntry>> {
+    let files = committed_profile_files(paths)?;
+    let mut entries = Vec::new();
+    for path in files {
+        let file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        let Some(fields) = crate::frontmatter::read_role_header(file).with_context(|| {
+            format!(
+                "multica.workflow.local-role-identity-undetermined: {}",
+                path.file_name().unwrap_or_default()
+            )
+        })?
+        else {
+            continue;
+        };
+        let Ok(id) = stored_profile_id(&fields, &path) else {
+            continue;
+        };
+        entries.push(ProfileInventoryEntry {
+            id,
+            name: stored_profile_name(&fields),
+            summary: fields
+                .get("summary")
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_default(),
+            is_built_in: false,
+            updated_at: fields
+                .get("updatedAt")
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_else(local_timestamp),
+        });
+    }
+    entries.extend(
+        available_default_profile_seeds().map(|seed| ProfileInventoryEntry {
+            id: seed.id.into(),
+            name: seed.name.value(language).into(),
+            summary: seed.summary.value(language).into(),
+            is_built_in: true,
+            updated_at: BUILT_IN_PROFILE_TIMESTAMP.into(),
+        }),
+    );
+    entries.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then(b.is_built_in.cmp(&a.is_built_in))
+            .then(a.id.cmp(&b.id))
+    });
+    Ok(entries)
+}
+
 pub(crate) fn show_profile(
     paths: &GoldBandPaths,
     id: &str,
     language: DesktopLanguage,
 ) -> Result<ProfileEntry> {
-    find_profile_by_id(paths, id, language)?.ok_or_else(|| anyhow!("profile `{id}` not found"))
+    lookup_profile(id, language, || committed_profile_files(paths))?
+        .ok_or_else(|| anyhow!("profile `{id}` not found"))
 }
 
 pub(crate) fn create_profile(paths: &GoldBandPaths, input: ProfileInput) -> Result<ProfileEntry> {
-    let entry = prepare_profile_entry(paths, input, false)?;
-    write_profile(paths, &entry)?;
-    show_profile(paths, &entry.id, DesktopLanguage::ZhCn)
+    crate::storage::configuration::with_configuration(&paths.user_gold_band_dir(), || {
+        let entry = prepare_profile_entry(paths, input, false)?;
+        write_profile(paths, &entry)?;
+        show_profile(paths, &entry.id, DesktopLanguage::ZhCn)
+    })
 }
 
 /// Allocate the exact identity and canonical fields without publishing the profile.
@@ -605,10 +677,16 @@ pub(super) fn prepare_profile_entry(
     input: ProfileInput,
     forged: bool,
 ) -> Result<ProfileEntry> {
+    let mut entry = new_profile_entry(next_profile_id(paths)?, input, forged)?;
+    entry.path = profile_path(paths, entry.scope, &entry.name, &entry.id)?.to_string();
+    Ok(entry)
+}
+
+fn new_profile_entry(id: String, input: ProfileInput, forged: bool) -> Result<ProfileEntry> {
     ensure_profile_input(&input)?;
     let now = local_timestamp();
-    let mut entry = ProfileEntry {
-        id: next_profile_id(paths)?,
+    Ok(ProfileEntry {
+        id,
         name: input.name.trim().to_string(),
         summary: input.summary.trim().to_string(),
         summary_source: input.summary.trim().to_string(),
@@ -620,9 +698,7 @@ pub(super) fn prepare_profile_entry(
         created_at: now.clone(),
         updated_at: now,
         path: String::new(),
-    };
-    entry.path = profile_path(paths, entry.scope, &entry.name, &entry.id)?.to_string();
-    Ok(entry)
+    })
 }
 
 pub(crate) fn import_profiles_from_folder(
@@ -929,49 +1005,15 @@ pub struct MulticaRoleExchange {
 /// 还原；id/createdAt/updatedAt/dynamicTemplate 原样保留（multica 不理解内容，附加键合法）。
 pub fn profile_to_multica_exchange(profile: &ProfileEntry) -> MulticaRoleExchange {
     let slug = profile.id.clone();
-    let dynamic_template = if profile.dynamic_template {
-        "true"
-    } else {
-        "false"
-    };
-    let updates = [
-        FrontmatterUpdate {
-            key: "name",
-            value: &slug,
-            source: None,
-        },
-        FrontmatterUpdate {
-            key: "description",
-            value: &profile.summary,
-            source: None,
-        },
-        FrontmatterUpdate {
-            key: "title",
-            value: &profile.name,
-            source: None,
-        },
-        FrontmatterUpdate {
-            key: "id",
-            value: &profile.id,
-            source: None,
-        },
-        FrontmatterUpdate {
-            key: "createdAt",
-            value: &profile.created_at,
-            source: None,
-        },
-        FrontmatterUpdate {
-            key: "updatedAt",
-            value: &profile.updated_at,
-            source: None,
-        },
-        FrontmatterUpdate {
-            key: "dynamicTemplate",
-            value: dynamic_template,
-            source: None,
-        },
-    ];
-    let content = render_frontmatter_document(&updates, &profile.content);
+    // Serialize typed fields so YAML-looking strings (e.g. `null` and `0x10`)
+    // keep their identity on every hop, while dynamicTemplate remains a boolean.
+    let fields = json!({
+        "name": slug, "description": profile.summary, "title": profile.name,
+        "id": profile.id, "createdAt": profile.created_at, "updatedAt": profile.updated_at,
+        "dynamicTemplate": profile.dynamic_template,
+    });
+    let header = serde_yaml::to_string(&fields).expect("string fields are YAML serializable");
+    let content = format!("---\n{header}---\n{}", profile.content);
     MulticaRoleExchange {
         name: slug,
         description: profile.summary.clone(),
@@ -1019,23 +1061,229 @@ pub fn multica_exchange_to_profile_input(
     // （工单按 failed 上报，不把半成品正文当角色正文落库）。
     let document = parse_frontmatter_document(&exchange.content)
         .context("multica role exchange content is not a valid frontmatter document")?;
-    // 交换文档规范示例在闭合 fence 后留一个空行（`---\n\n<正文>`），本地格式 body 紧贴 fence
-    // （`render_frontmatter_document`）；落库前归一掉这一条框架换行，保证往返字节一致。
+    // Standalone third-party role documents may contain a framing blank line.
     let body = document
         .body
         .strip_prefix("\r\n")
         .or_else(|| document.body.strip_prefix('\n'))
         .unwrap_or(&document.body);
-    let display_name = first_non_empty(&document.fields, &["title", "name"])
-        .unwrap_or_else(|| exchange.name.clone());
+    Ok(role_input_from_document(
+        exchange,
+        &document.fields,
+        body,
+        used_names,
+    ))
+}
+
+pub(super) fn is_builtin_role_id(id: &str) -> bool {
+    id.starts_with("pf-builtin-")
+}
+
+/// Bundled roles (unlike standalone copies) are addressed by an externally supplied ID.
+pub(super) fn bundle_role_input(exchange: &MulticaRoleExchange) -> Result<ProfileInput> {
+    let id = &exchange.name;
+    anyhow::ensure!(
+        crate::storage::configuration::is_bundle_slug(id),
+        "multica.workflow.invalid-role-id"
+    );
+    anyhow::ensure!(
+        exchange.is_builtin == is_builtin_role_id(id)
+            && (!exchange.is_builtin || DEFAULT_PROFILE_SEEDS.iter().any(|s| s.id == id)),
+        "multica.workflow.role-scope-mismatch: {id}"
+    );
+    let document = parse_frontmatter_document(&exchange.content)
+        .map_err(|_| anyhow!("multica.workflow.invalid-role-document: {id}"))?;
+    anyhow::ensure!(
+        document.fields.get("name") == Some(id)
+            && (!document.field_sources.contains_key("id")
+                || document.fields.get("id") == Some(id))
+            && document.fields.get("id").is_none_or(|value| value == id),
+        "multica.workflow.role-identity-mismatch: {id}"
+    );
+    let (input, _) =
+        role_input_from_document(exchange, &document.fields, &document.body, &BTreeSet::new());
+    anyhow::ensure!(
+        input.dynamic_template
+            || !document
+                .fields
+                .get("dynamicTemplate")
+                .is_some_and(|v| v.trim() == "true"),
+        "multica.workflow.invalid-role-template: {id}"
+    );
+    Ok(input)
+}
+
+pub(super) fn bundle_role_markdown(
+    id: &str,
+    mut input: ProfileInput,
+    used_names: &mut BTreeSet<String>,
+) -> Result<String> {
+    input.name = resolve_unique_name(&input.name, used_names);
+    used_names.insert(input.name.clone());
+    let entry = new_profile_entry(id.to_owned(), input, false)?;
+    // Imported IDs are not necessarily pf-* (e.g. a quoted YAML numeric slug).
+    // Let the YAML serializer preserve all canonical fields as strings.
+    let fields: BTreeMap<_, _> = profile_frontmatter_updates(&entry)
+        .into_iter()
+        .map(|u| (u.key, u.value))
+        .collect();
+    Ok(format!(
+        "---\n{}---\n{}",
+        serde_yaml::to_string(&fields)?,
+        entry.content
+    ))
+}
+
+/// Read bounded metadata in one directory pass. Only requested bodies reach the caller,
+/// on the same confined, non-link handle used to establish their canonical identity.
+pub(super) fn visit_bundle_roles(
+    paths: &GoldBandPaths,
+    required: &BTreeSet<&str>,
+    language: DesktopLanguage,
+    visit: impl FnMut(ProfileEntry) -> Result<()>,
+) -> Result<BTreeSet<String>> {
+    let mut visit = visit;
+    Ok(scan_bundle_roles(
+        &paths.user_gold_band_dir(),
+        required,
+        language,
+        Some(&mut visit),
+    )?
+    .names)
+}
+
+pub(super) struct BundleRoleInventory {
+    pub ids: BTreeSet<String>,
+    pub names: BTreeSet<String>,
+}
+
+pub(super) fn bundle_role_inventory(
+    root: &Utf8Path,
+    required: &BTreeSet<&str>,
+    language: DesktopLanguage,
+) -> Result<BundleRoleInventory> {
+    scan_bundle_roles(root, required, language, None)
+}
+
+fn scan_bundle_roles(
+    root: &Utf8Path,
+    required: &BTreeSet<&str>,
+    language: DesktopLanguage,
+    mut export: Option<&mut dyn FnMut(ProfileEntry) -> Result<()>>,
+) -> Result<BundleRoleInventory> {
+    use std::io::{Read, Seek};
+    let mut inventory = BundleRoleInventory {
+        ids: BTreeSet::new(),
+        names: BTreeSet::new(),
+    };
+    for seed in available_default_profile_seeds() {
+        inventory.names.insert(seed.name.value(language).to_owned());
+        if required.contains(seed.id) {
+            inventory.ids.insert(seed.id.into());
+            if let Some(visit) = &mut export {
+                visit(built_in_profile_by_id(seed.id, language).expect("available seed"))?;
+            }
+        }
+    }
+    let path = root.join("context/profiles");
+    if required.iter().all(|id| is_builtin_role_id(id)) || !path.try_exists()? {
+        return Ok(inventory);
+    }
+    crate::storage::configuration::check_workflow_bundle_paths(root)?;
+    let owner = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
+    let dir = owner.open_dir(path.strip_prefix(root)?)?;
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    } // FILE_FLAG_OPEN_REPARSE_POINT
+    for entry in dir.entries()? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(filename) = name.to_str().map(Utf8Path::new) else {
+            continue;
+        };
+        if filename.extension() != Some("md") {
+            continue;
+        }
+        let ty = entry.file_type()?;
+        anyhow::ensure!(!ty.is_symlink(), "multica.workflow.profile-link");
+        if !ty.is_file() {
+            continue;
+        }
+        let mut file = dir.open_with(filename, &options)?;
+        let meta = file.metadata()?;
+        #[cfg(windows)]
+        {
+            use cap_std::fs::MetadataExt;
+            anyhow::ensure!(
+                meta.file_attributes() & 0x400 == 0,
+                "multica.workflow.profile-link"
+            );
+        }
+        anyhow::ensure!(meta.is_file(), "multica.workflow.invalid-storage-target");
+        let Some(fields) = crate::frontmatter::read_role_header(&mut file).with_context(|| {
+            format!("multica.workflow.local-role-identity-undetermined: {filename}")
+        })?
+        else {
+            continue;
+        };
+        let Ok(id) = stored_profile_id(&fields, filename) else {
+            continue;
+        };
+        inventory.names.insert(stored_profile_name(&fields));
+        if !required.contains(id.as_str()) || is_builtin_role_id(&id) {
+            continue;
+        }
+        anyhow::ensure!(
+            inventory.ids.insert(id.clone()),
+            "multica.workflow.ambiguous-role: {id}"
+        );
+        let Some(visit) = &mut export else {
+            continue;
+        };
+        let limit = super::MulticaWorkflowExchange::MAX_WIRE_BYTES as u64;
+        anyhow::ensure!(meta.len() <= limit, "multica.workflow.profile-read-limit");
+        file.rewind()?;
+        let mut text = String::new();
+        file.take(limit + 1).read_to_string(&mut text)?;
+        anyhow::ensure!(
+            text.len() as u64 <= limit,
+            "multica.workflow.profile-read-limit"
+        );
+        let local_path = path.join(filename);
+        let parsed = parse_profile_text(&local_path, &text)
+            .with_context(|| format!("multica.workflow.unreadable-role: {id}"))?;
+        anyhow::ensure!(
+            parsed.id == id,
+            "multica.workflow.local-role-identity-undetermined: {filename}"
+        );
+        visit(local_profile_entry(parsed, ProfileScope::User, &local_path))?;
+    }
+    Ok(inventory)
+}
+
+fn role_input_from_document(
+    exchange: &MulticaRoleExchange,
+    fields: &BTreeMap<String, String>,
+    body: &str,
+    used_names: &BTreeSet<String>,
+) -> (ProfileInput, MulticaInstallOutcome) {
+    let display_name =
+        first_non_empty(fields, &["title", "name"]).unwrap_or_else(|| exchange.name.clone());
     let summary = if !exchange.description.trim().is_empty() {
         exchange.description.trim().to_string()
     } else {
-        first_non_empty(&document.fields, &["summary", "description"])
-            .unwrap_or_else(|| display_name.clone())
+        first_non_empty(fields, &["summary", "description"]).unwrap_or_else(|| display_name.clone())
     };
-    let dynamic_template = document
-        .fields
+    let dynamic_template = fields
         .get("dynamicTemplate")
         .is_some_and(|value| value.trim() == "true")
         && dynamic_template_body_renders(body);
@@ -1046,7 +1294,7 @@ pub fn multica_exchange_to_profile_input(
     } else {
         MulticaInstallOutcome::RenamedCopy
     };
-    Ok((
+    (
         ProfileInput {
             name: resolved_name,
             summary,
@@ -1054,7 +1302,7 @@ pub fn multica_exchange_to_profile_input(
             dynamic_template,
         },
         outcome,
-    ))
+    )
 }
 
 fn summary_from_body(body: &str) -> String {
@@ -1149,17 +1397,58 @@ pub(super) fn update_resolved_profile(
         updated_at: local_timestamp(),
         path: String::new(),
     };
-    entry.path = profile_path(paths, entry.scope, &entry.name, &entry.id)?.to_string();
-    let old_profile_path = existing.path.clone();
-    let old_path = Utf8PathBuf::from(old_profile_path.as_str());
-    let old_content = fs::read_to_string(old_path.as_std_path()).ok();
-    if old_profile_path != entry.path {
-        if old_path.exists() {
-            fs::remove_file(old_path.as_std_path())?;
+    let old_path = Utf8Path::new(&existing.path);
+    let dir = paths.user_context_profiles_dir();
+    anyhow::ensure!(
+        old_path.parent() == Some(&dir),
+        "profile path outside user profile directory"
+    );
+    let metadata = fs::symlink_metadata(old_path)?;
+    anyhow::ensure!(
+        metadata.is_file() && !metadata.is_symlink(),
+        "profile target is not a regular file"
+    );
+    let old_content = fs::read_to_string(old_path)?;
+    let markdown = update_frontmatter_document(
+        &old_content,
+        &profile_frontmatter_updates(&entry),
+        &entry.content,
+    )?;
+    // Only move display-name-backed files on an actual rename. Imported roles have
+    // an ID-based locator; their title is not a filename and can be arbitrarily long.
+    let path = if existing.name != entry.name
+        && old_path == profile_path(paths, entry.scope, &existing.name, &entry.id)?
+    {
+        profile_path(paths, entry.scope, &entry.name, &entry.id)?
+    } else {
+        old_path.to_owned()
+    };
+    anyhow::ensure!(
+        path.parent() == Some(&dir),
+        "profile path outside user profile directory"
+    );
+    let moved = old_path != path;
+    if moved {
+        if fs::symlink_metadata(&path).is_ok() {
+            // Permit a case-only rename of this same path on Windows, never replace another entry.
+            anyhow::ensure!(
+                path.canonicalize_utf8()? == old_path.canonicalize_utf8()?
+                    && !fs::symlink_metadata(&path)?.is_symlink(),
+                "profile rename target exists"
+            );
         }
+        fs::rename(old_path, &path)?;
     }
-    write_profile_preserving_frontmatter(paths, &entry, old_content.as_deref())?;
-    show_profile(paths, &entry.id, DesktopLanguage::ZhCn)
+    if let Err(error) = crate::storage::atomic_write_file(path.as_std_path(), |file| {
+        std::io::Write::write_all(file, markdown.as_bytes())
+    }) {
+        if moved {
+            fs::rename(&path, old_path).context("restore original profile path")?;
+        }
+        return Err(error.into());
+    }
+    entry.path = path.into_string();
+    Ok(entry)
 }
 
 pub(crate) fn delete_profile(paths: &GoldBandPaths, id: &str) -> Result<()> {
@@ -1185,15 +1474,21 @@ pub(crate) fn find_profile_by_id(
     id: &str,
     language: DesktopLanguage,
 ) -> Result<Option<ProfileEntry>> {
+    lookup_profile(id, language, || profile_files(paths, ProfileScope::User))
+}
+
+fn lookup_profile(
+    id: &str,
+    language: DesktopLanguage,
+    files: impl FnOnce() -> Result<Vec<Utf8PathBuf>>,
+) -> Result<Option<ProfileEntry>> {
     if id.trim().is_empty() {
         return Ok(None);
     }
     if let Some(profile) = built_in_profile_by_id(id, language) {
         return Ok(Some(profile));
     }
-    Ok(read_profile_dir(paths, ProfileScope::User)?
-        .into_iter()
-        .find(|profile| profile.id == id))
+    Ok(read_profile_files(files()?, ProfileScope::User).find(|profile| profile.id == id))
 }
 
 /// Resolve one authoring batch with at most one pass through the user directory.
@@ -1395,47 +1690,78 @@ fn built_in_profile_content(key: &str, language: DesktopLanguage) -> String {
     composed
 }
 
-fn read_profile_dir(paths: &GoldBandPaths, scope: ProfileScope) -> Result<Vec<ProfileEntry>> {
+fn profile_files(paths: &GoldBandPaths, scope: ProfileScope) -> Result<Vec<Utf8PathBuf>> {
     let dir = profile_dir(paths, scope)?;
     if !dir.exists() {
         return Ok(Vec::new());
     }
-    let mut profiles = Vec::new();
-    let mut entries = fs::read_dir(dir.as_std_path())?
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .collect::<Vec<_>>();
-    entries.sort();
-    for path in entries {
-        let Some(path) = Utf8PathBuf::from_path_buf(path).ok() else {
-            continue;
-        };
-        if path.extension() != Some("md") {
-            continue;
-        }
-        let parsed = match parse_profile_file(&path) {
-            Ok(parsed) => parsed,
+    Ok(fs::read_dir(dir.as_std_path())?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter_map(|entry| Utf8PathBuf::from_path_buf(entry.path()).ok())
+        .filter(|path| path.extension() == Some("md"))
+        .collect())
+}
+
+// Snapshot membership after recovery, while no bundle can be partly published. Sorting,
+// opening files and reading their content are not part of the configuration transaction.
+fn committed_profile_files(paths: &GoldBandPaths) -> Result<Vec<Utf8PathBuf>> {
+    crate::storage::configuration::with_configuration(&paths.user_gold_band_dir(), || {
+        profile_files(paths, ProfileScope::User)
+    })
+}
+
+fn read_profile_files(
+    mut files: Vec<Utf8PathBuf>,
+    scope: ProfileScope,
+) -> impl Iterator<Item = ProfileEntry> {
+    files.sort();
+    files
+        .into_iter()
+        .filter_map(move |path| match parse_profile_file(&path) {
+            Ok(parsed) => Some(local_profile_entry(parsed, scope, &path)),
             Err(error) => {
-                warn!("skipping unreadable profile `{path}`: {:#}", error);
-                continue;
+                warn!("skipping unreadable profile `{path}`: {error:#}");
+                None
             }
-        };
-        profiles.push(ProfileEntry {
-            id: parsed.id,
-            name: parsed.name,
-            summary: parsed.summary,
-            summary_source: parsed.summary_source,
-            content: parsed.content,
-            dynamic_template: parsed.dynamic_template,
-            scope,
-            is_built_in: false,
-            forged: parsed.forged,
-            created_at: parsed.created_at,
-            updated_at: parsed.updated_at,
-            path: path.to_string(),
-        });
+        })
+}
+
+fn read_profile_dir(paths: &GoldBandPaths, scope: ProfileScope) -> Result<Vec<ProfileEntry>> {
+    Ok(read_profile_files(profile_files(paths, scope)?, scope).collect())
+}
+
+fn local_profile_entry(
+    parsed: ParsedProfile,
+    scope: ProfileScope,
+    path: &Utf8Path,
+) -> ProfileEntry {
+    ProfileEntry {
+        id: parsed.id,
+        name: parsed.name,
+        summary: parsed.summary,
+        summary_source: parsed.summary_source,
+        content: parsed.content,
+        dynamic_template: parsed.dynamic_template,
+        scope,
+        is_built_in: false,
+        forged: parsed.forged,
+        created_at: parsed.created_at,
+        updated_at: parsed.updated_at,
+        path: path.to_string(),
     }
-    Ok(profiles)
+}
+
+fn stored_profile_id(fields: &BTreeMap<String, String>, path: &Utf8Path) -> Result<String> {
+    fields
+        .get("id")
+        .map(|value| value.trim().to_string())
+        .or_else(|| {
+            path.file_stem()?
+                .rsplit_once('-')
+                .map(|(_, id)| id.to_string())
+        })
+        .ok_or_else(|| anyhow!("profile `{path}` is missing id"))
 }
 
 fn stored_profile_name(fields: &BTreeMap<String, String>) -> String {
@@ -1446,19 +1772,23 @@ fn stored_profile_name(fields: &BTreeMap<String, String>) -> String {
         .to_owned()
 }
 
+#[cfg(test)]
+thread_local! { pub(super) static BEFORE_BODY_READ: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) }; }
+
 fn parse_profile_file(path: &Utf8Path) -> Result<ParsedProfile> {
+    #[cfg(test)]
+    if let Some(check) = BEFORE_BODY_READ.take() {
+        check();
+    }
     let content = fs::read_to_string(path.as_std_path())?;
+    parse_profile_text(path, &content)
+}
+
+fn parse_profile_text(path: &Utf8Path, content: &str) -> Result<ParsedProfile> {
     let document =
-        parse_frontmatter_document(&content).with_context(|| format!("profile `{path}`"))?;
+        parse_frontmatter_document(content).with_context(|| format!("profile `{path}`"))?;
     let fields = document.fields;
-    let id = fields
-        .get("id")
-        .map(|value| value.trim().to_string())
-        .or_else(|| {
-            path.file_stem()
-                .and_then(|stem| stem.rsplit_once('-').map(|(_, id)| id.to_string()))
-        })
-        .ok_or_else(|| anyhow!("profile `{path}` is missing id"))?;
+    let id = stored_profile_id(&fields, path)?;
     let now = local_timestamp();
     Ok(ParsedProfile {
         id,
@@ -1498,29 +1828,6 @@ pub(super) fn write_profile(paths: &GoldBandPaths, profile: &ProfileEntry) -> Re
     let path = profile_path(paths, profile.scope, &profile.name, &profile.id)?;
     ensure_parent_dir(&path)?;
     fs::write(path.as_std_path(), profile_markdown(profile))?;
-    Ok(())
-}
-
-fn write_profile_preserving_frontmatter(
-    paths: &GoldBandPaths,
-    profile: &ProfileEntry,
-    old_content: Option<&str>,
-) -> Result<()> {
-    if profile.is_built_in || profile.scope == ProfileScope::BuiltIn {
-        return Err(ProfileCommandError::ReadonlyBuiltIn.into());
-    }
-    let path = profile_path(paths, profile.scope, &profile.name, &profile.id)?;
-    ensure_parent_dir(&path)?;
-    let markdown = if let Some(old_content) = old_content {
-        update_frontmatter_document(
-            old_content,
-            &profile_frontmatter_updates(profile),
-            &profile.content,
-        )?
-    } else {
-        profile_markdown(profile)
-    };
-    fs::write(path.as_std_path(), markdown)?;
     Ok(())
 }
 
@@ -1706,6 +2013,77 @@ profile body
         assert_eq!(profile.summary_source, "审查角色，\n用于检查实现质量。");
         assert_eq!(profile.content, "profile body\n");
         assert!(!profile.dynamic_template);
+    }
+
+    #[test]
+    fn multica_review_edit_installed_role_preserves_path_and_original_on_rename_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths =
+            GoldBandPaths::new(Utf8PathBuf::from_path_buf(tmp.path().join("repo")).unwrap());
+        let dir = paths.user_context_profiles_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shared-pf-role.md");
+        let name = "long".repeat(80);
+        fs::write(
+            &path,
+            format!("---\nid: pf-role\nname: {name}\nsummary: s\n---\noriginal"),
+        )
+        .unwrap();
+        let update = |name: &str| ProfileInput {
+            name: name.into(),
+            summary: "s".into(),
+            content: "edited".into(),
+            dynamic_template: false,
+        };
+        let saved = update_profile(&paths, "pf-role", update(&name)).unwrap();
+        assert_eq!(saved.path, path.as_str());
+        // Local display-name-backed paths keep their normal rename behavior. A failed
+        // move to an occupied/non-file destination cannot remove or truncate the source.
+        let ordinary = create_profile(&paths, update("Local")).unwrap();
+        let original = fs::read(&ordinary.path).unwrap();
+        fs::create_dir(dir.join(format!("Occupied-{}.md", ordinary.id))).unwrap();
+        assert!(update_profile(&paths, &ordinary.id, update("Occupied")).is_err());
+        assert_eq!(fs::read(&ordinary.path).unwrap(), original);
+        let renamed = update_profile(&paths, &ordinary.id, update("Available")).unwrap();
+        assert_eq!(
+            Utf8Path::new(&renamed.path),
+            dir.join(format!("Available-{}.md", ordinary.id))
+        );
+        assert!(!Utf8Path::new(&ordinary.path).exists());
+    }
+
+    #[test]
+    fn multica_review_unrelated_bad_header_does_not_read_large_body_or_block_bundle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths =
+            GoldBandPaths::new(Utf8PathBuf::from_path_buf(tmp.path().join("repo")).unwrap());
+        let dir = paths.user_context_profiles_dir();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("shared-pf-ok.md"),
+            "---\nid: pf-ok\nname: Role\n---\nbody",
+        )
+        .unwrap();
+        let path = dir.join("unrelated.md");
+        fs::write(&path, "---\nname: [unterminated\n---\n").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(super::super::MulticaWorkflowExchange::MAX_WIRE_BYTES as u64 + 1)
+            .unwrap();
+        let mut seen = Vec::new();
+        visit_bundle_roles(
+            &paths,
+            &BTreeSet::from(["pf-ok"]),
+            DesktopLanguage::ZhCn,
+            |entry| {
+                seen.push(entry.id);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(seen, ["pf-ok"]);
     }
 
     #[test]

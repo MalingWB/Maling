@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use super::{RuntimeAssetLease, WORK_EXPIRED};
+use super::{RuntimeAssetLease, WORK_EXPIRED, run_mutation_before};
 use anyhow::{Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use gold_band::skill::{
@@ -15,7 +15,7 @@ use serde::{
     Deserialize, Deserializer, Serialize,
     de::{IgnoredAny, SeqAccess, Visitor},
 };
-use tauri::{AppHandle, Manager, Runtime};
+use tauri::{AppHandle, Runtime};
 
 use super::{
     ASSET_TYPE_SKILL, completed_uninstall_report, emit_runtime_asset_installed,
@@ -25,7 +25,6 @@ use crate::multica::client::{
     MulticaClient, RuntimeAssetPayload, RuntimeAssetSummary, RuntimeAssetsInstallReport,
     RuntimeAssetsReportResult, RuntimeAssetsRequest,
 };
-use crate::state::DesktopState;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -289,46 +288,14 @@ fn install_result(
     )
 }
 
-/// Binding writers (including same-generation membership, 404 and auth invalidation)
-/// serialize on WorkspaceSync. The returned guard pins all three facts through the rename.
 fn write_authority<'a, R: Runtime>(
     app: &'a AppHandle<R>,
     claim: &super::RuntimeAssetBinding,
     until: std::time::Instant,
 ) -> Result<std::sync::MutexGuard<'a, u64>> {
-    use crate::multica::{loop_::WorkspaceSync, state::SharedMulticaState};
-    let stale = || anyhow!("runtime Skill claim no longer authorized");
-    use std::sync::TryLockError;
-    let sync = app.try_state::<WorkspaceSync>().ok_or_else(stale)?.inner();
-    let try_authorize = || -> Result<Option<_>> {
-        let binding = match sync.try_binding() {
-            Ok(guard) => guard,
-            Err(TryLockError::WouldBlock) => return Ok(None),
-            Err(TryLockError::Poisoned(_)) => return Err(stale()),
-        };
-        ensure!(*binding == claim.session, stale());
-        let desktop = app.try_state::<DesktopState>().ok_or_else(stale)?;
-        let Some(member) = desktop.try_multica_workspace_member(&claim.workspace_id)? else {
-            return Ok(None);
-        };
-        ensure!(member, stale());
-        let shared = app.try_state::<SharedMulticaState>().ok_or_else(stale)?;
-        let state = match shared.try_lock() {
-            Ok(state) => state,
-            Err(TryLockError::WouldBlock) => return Ok(None),
-            Err(TryLockError::Poisoned(_)) => return Err(stale()),
-        };
-        ensure!(
-            !state.auth_invalidated
-                && state.runtime_id(&claim.workspace_id) == Some(claim.runtime_id.as_str()),
-            stale()
-        );
-        Ok(Some(binding))
-    };
     // This runs on a blocking worker. Never wait for a competing lock while holding another.
     loop {
-        ensure!(std::time::Instant::now() < until, WORK_EXPIRED);
-        if let Some(binding) = try_authorize()? {
+        if let Some(binding) = claim.try_authorize(app, until)? {
             return Ok(binding);
         }
         std::thread::sleep(
@@ -386,38 +353,6 @@ fn execute<G>(
         },
         change,
     ))
-}
-
-async fn run_mutation_before<T: Send + 'static>(
-    until: std::time::Instant,
-    mutate: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
-    use std::time::Instant;
-
-    ensure!(Instant::now() < until, WORK_EXPIRED);
-    // Exactly one party can take the queued job: the worker to execute it, or the timer to
-    // expire it. Unlike JoinHandle::abort alone, this tells us whether failure is reportable.
-    let taken = Arc::new(AtomicBool::new(false));
-    let worker = Arc::clone(&taken);
-    let mut job = tokio::task::spawn_blocking(move || {
-        ensure!(
-            Instant::now() < until && !worker.swap(true, Ordering::AcqRel),
-            WORK_EXPIRED
-        );
-        mutate()
-    });
-    match tokio::time::timeout_at(until.into(), &mut job).await {
-        Ok(result) => result?,
-        Err(_) if !taken.swap(true, Ordering::AcqRel) => {
-            job.abort(); // best effort queue cleanup; the worker gate forbids a late write
-            Err(anyhow!(WORK_EXPIRED))
-        }
-        Err(_) => job.await?, // worker already started: report only the real transaction result
-    }
 }
 
 pub(super) async fn handle<R: Runtime>(

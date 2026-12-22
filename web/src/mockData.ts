@@ -75,7 +75,7 @@ function localTimestamp(date = new Date()) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
-function runtimeDisplay(status?: string | null, outcome?: string | null, current = false, pauseReason?: string | null) {
+export function runtimeDisplay(status?: string | null, outcome?: string | null, current = false, pauseReason?: string | null) {
   if (outcome === 'success') return { code: 'success', tone: 'success', icon: 'check', terminal: true, resumable: false, reasonCode: pauseReason ?? null, blockingError: false };
   if (outcome === 'failure') return { code: outcome, tone: 'danger', icon: 'error', terminal: true, resumable: false, reasonCode: pauseReason ?? null, blockingError: false };
   if (outcome === 'killed') return { code: outcome, tone: 'danger', icon: 'error', terminal: true, resumable: false, reasonCode: pauseReason ?? null, blockingError: true };

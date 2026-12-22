@@ -89,6 +89,16 @@ describe('UI locale loading contract', () => {
     }
   });
 
+  it('keeps composer hints focused on the @ and / shortcuts in every locale', () => {
+    for (const [locale, { acp }] of Object.entries(localeCatalogs)) {
+      for (const hint of [acp.shortcuts, acp.shortcutsWithRole]) {
+        expect(hint, locale).toContain('@');
+        expect(hint, locale).toContain('/');
+        expect(hint, locale).not.toMatch(/[+＋]/);
+      }
+    }
+  });
+
   it('keeps every locale key set identical to English', () => {
     const baseline = leafKeys(en).sort();
     for (const [locale, catalog] of Object.entries(localeCatalogs)) {

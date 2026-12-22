@@ -16,7 +16,7 @@ import { displayAppError } from '../i18n';
 import { agentDiagnosticShortReason } from '@/lib/agent-diagnostic';
 import { applyAgentDiagnosticUpdate } from '@/lib/agent-diagnostic-update';
 import type {
-  AppErrorVm, ImportedProfileRecord, ImportProfilesResult, ProfileFieldFallback, ProfileInput, ProfileListVm, ProfileScope, ProfileVm,
+  AppErrorVm, ContextManagementTab, ImportedProfileRecord, ImportProfilesResult, ProfileFieldFallback, ProfileInput, ProfileListVm, ProfileScope, ProfileVm,
   McpServerVm, SkillListVm, SkillMetaVm, SkillContentVm, AgentRegistryVm, ToolInfo, ForgeSourceItemVm, ConversationWorkspaceVm,
 } from '../types';
 import { AgentIdentityLabel } from '@/components/AgentIdentityLabel';
@@ -67,13 +67,14 @@ import { useEventDrivenRefresh } from '@/lib/use-event-driven-refresh';
 import { initialProfileImportState, profileImportReducer } from '@/lib/profile-import-state';
 
 type ProfileSheetMode = 'view' | 'create' | 'edit';
-type ContextTab = 'profiles' | 'mcp' | 'skills';
 type ProfileListTab = 'built-in' | 'custom';
 /// SKILL 区的三个页签：全局 / 项目 / 已安装的 Claude Code plugin。
 type SkillTab = 'global' | 'project' | 'plugins';
 
 interface ContextManagementPageProps {
-  initialTab?: 'profiles' | 'mcp' | 'skills';
+  initialTab?: ContextManagementTab;
+  tab?: ContextManagementTab;
+  onTabChange?: (tab: ContextManagementTab) => void;
   agentRegistry: AgentRegistryVm | null;
   onAgentRegistryChange: Dispatch<SetStateAction<AgentRegistryVm | null>>;
   /// Return true only once the anchored draft or direct run has accepted the materials.
@@ -93,14 +94,15 @@ function EntityRefreshButton({ label, loading, onRefresh }: { label: string; loa
   );
 }
 
-export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, onForgeItems, initialTab = 'profiles' }: ContextManagementPageProps) {
+export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, onForgeItems, tab, onTabChange, initialTab = 'profiles' }: ContextManagementPageProps) {
   const readOnly = useReadOnlyExperience();
   const measuredProfileListRef = useWebviewMeasuredContainer<HTMLDivElement>('profile-list');
   const { t } = useTranslation();
   const [vm, setVm] = useState<ProfileListVm | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<ContextTab>(initialTab);
+  const [localTab, setLocalTab] = useState(initialTab);
+  const activeTab = tab ?? localTab;
   const [profileListTab, setProfileListTab] = useState<ProfileListTab>(readOnly ? 'built-in' : 'custom');
   const [builtInQuery, setBuiltInQuery] = useState('');
   const [customQuery, setCustomQuery] = useState('');
@@ -706,7 +708,7 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
         navigationLabel={t('contextManagement.title')}
         actions={forgeAction}
         navigation={(
-          <Tabs value={activeTab} onValueChange={(value) => setActiveTab(value as ContextTab)}>
+          <Tabs value={activeTab} onValueChange={(value) => (onTabChange ?? setLocalTab)(value as ContextManagementTab)}>
             <TabsList variant="line" className="rounded-none">
               <TabsTrigger value="profiles">{t('contextManagement.profileManagement')}</TabsTrigger>
               <TabsTrigger value="mcp">{t('contextManagement.tabs.mcp', 'MCP 管理')}</TabsTrigger>

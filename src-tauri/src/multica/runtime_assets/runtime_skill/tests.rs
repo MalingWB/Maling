@@ -1,5 +1,7 @@
 use super::*;
+use crate::state::DesktopState;
 use serde_json::{Value, json};
+use tauri::Manager;
 
 fn request(action: &str, item: &str, slug: Option<&str>, payload: Value) -> RuntimeAssetsRequest {
     serde_json::from_str(&json!({"action":action,"asset_type":"skill", "item_id":item,"slug":slug,"payload":payload}).to_string()).unwrap()
@@ -404,7 +406,7 @@ async fn runtime_skill_rejects_revoked_claims_from_the_work_order_entrypoint() {
             let result: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(result["status"], "failed", "{reason}: {result}");
             assert_eq!(
-                result["error"], "runtime Skill claim no longer authorized",
+                result["error"], "runtime asset claim no longer authorized",
                 "{reason}"
             );
         };

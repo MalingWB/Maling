@@ -223,7 +223,7 @@ export function useAgentCommands(
   const snapshot = current?.key === key ? current?.snapshot : undefined;
   const native = sessionCommands ?? snapshot?.catalog?.acpCommands;
   const skills = snapshot?.catalog?.skillCommands ?? EMPTY_COMMANDS;
-  const commands = useMemo(() => mergeSlashCommandSources(native, skills), [native, skills]);
+  const commands = useMemo(() => mergeSlashCommandSources(native, EMPTY_COMMANDS), [native]);
   const retry = useCallback(() => { if (key) subscriptions.get(key)?.retry(); }, [key]);
   const hasSessionCommands = sessionCommands != null;
   const status: Snapshot['status'] = hasSessionCommands
@@ -234,12 +234,27 @@ export function useAgentCommands(
     catalogKey: key,
     hasSessionCommands,
     commands,
+    skills,
     status,
     error: hasSessionCommands ? snapshot?.readError : snapshot?.error,
     missing: !native && snapshot?.missing,
     loadingSkills: snapshot?.loadingSkills,
     retry,
   };
+}
+
+// The + menu and drafts containing inline Skills need local sources, never an ACP probe.
+export function useSkillCatalog(key: string | null | undefined, active: boolean) {
+  useEffect(() => {
+    if (!key || !active) return;
+    let disposed = false;
+    let release: (() => void) | undefined;
+    // Child effects run before the composer has subscribed to its new scope.
+    queueMicrotask(() => {
+      if (!disposed) release = subscriptions.get(key)?.menu(false);
+    });
+    return () => { disposed = true; release?.(); };
+  }, [key, active]);
 }
 
 export function useCommandMenuProbe(result: ReturnType<typeof useAgentCommands> | undefined, open: boolean) {

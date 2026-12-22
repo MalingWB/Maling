@@ -16,8 +16,8 @@ const materialize = vi.hoisted(() => vi.fn());
 vi.mock('@/api', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/api')>(),
   materializeConversationAttachments: materialize,
-  getAgentCommandCatalog: async (agentType: string, _path: string, projectId: string) => ({
-    agentType, projectId, skillCommands: [], acpCommands: [{ name: 'status', description: 'Show status' }],
+  getAgentCommandCatalog: async (agentType: string, _path: string, projectId: string, includeSkills: boolean) => ({
+    agentType, projectId, skillCommands: includeSkills ? [{ name: 'review', description: 'Local Skill' }] : [], acpCommands: [{ name: 'status', description: 'Show status' }],
   }),
 }));
 
@@ -177,7 +177,17 @@ describe('composer attachments', () => {
       useEffect(() => prefill('requirement', seed), [prefill]);
       return null;
     }
-    const { send } = await renderComposer(onSubmit, { prefill: <Prefill /> });
+    const { send, textarea, input } = await renderComposer(onSubmit, { prefill: <Prefill /> });
+    expect(textarea.placeholder).toContain('@');
+    const scrollIntoView = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = vi.fn();
+    try {
+      await input('/');
+      expect(textarea.placeholder).toMatch(/@.*\//);
+      await input('requirement');
+    } finally {
+      HTMLElement.prototype.scrollIntoView = scrollIntoView;
+    }
     await act(async () => container.querySelector<HTMLButtonElement>('[data-composer-remote-attachment-chip] button')!.click());
     await act(async () => send.click());
     expect(container.textContent).toContain('temporary failure');

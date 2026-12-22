@@ -50,6 +50,8 @@ export interface AcpConversationComposerProps {
   quotes: readonly ComposerQuote[];
   workspaceFiles: readonly ComposerWorkspaceFileRef[];
   contextError: string | null;
+  draftError?: string | null;
+  validateHistory?: (text: string) => string | null;
   onRemoveQuote: (id: string) => void;
   onRemoveWorkspaceFile: (id: string) => void;
   onOpenWorkspaceFile: (file: ComposerWorkspaceFileRef) => void;
@@ -100,6 +102,9 @@ export interface AcpConversationComposerProps {
   queueSubmit: boolean;
   /** Composer draft box entry, rendered beside the attachment button. */
   draftBox?: ReactNode;
+  addMenu?: ((editor: { value: string; onChange: (value: string) => void }) => ReactNode) | null;
+  roleChip?: ReactNode;
+  connectionContext?: ReactNode;
   supersededSession?: {
     label: string;
     href: string;
@@ -134,7 +139,7 @@ export function AcpConversationComposer(props: AcpConversationComposerProps) {
     onDragOver={(event) => event.preventDefault()} onDrop={(event) => event.preventDefault()}
     onPaste={(event) => event.preventDefault()} onFilesChange={noop} onPickFiles={noop}
     canStop={false} canSubmit={false} canSubmitHistory={false} sendButtonBusy={false} showRuntimeContinue={false}
-    configBar={null} supersededSession={null} />;
+    configBar={null} addMenu={null} roleChip={null} connectionContext={null} supersededSession={null} />;
 }
 
 export function AcpStopButton({ onStop, stopInProgress, stopCommandInFlight }: Pick<
@@ -163,6 +168,9 @@ export function AcpStopButton({ onStop, stopInProgress, stopCommandInFlight }: P
 }
 
 function AcpConversationComposerContent({
+  addMenu,
+  roleChip,
+  connectionContext,
   historyLocator,
   prompt,
   onPromptChange,
@@ -173,6 +181,8 @@ function AcpConversationComposerContent({
   quotes,
   workspaceFiles,
   contextError,
+  draftError,
+  validateHistory,
   onRemoveQuote,
   onRemoveWorkspaceFile,
   onOpenWorkspaceFile,
@@ -238,7 +248,9 @@ function AcpConversationComposerContent({
     draftIdentity, disabled: inputDisabled, onChange: onPromptChange,
     onCommitHistory: onHistoryTextCommit,
   });
-  const effectiveCanSubmit = history.browsing ? canSubmitHistory && Boolean(history.value.trim()) : canSubmit;
+  // Validation belongs to the visible text. Committing a recalled entry relinquishes the original draft.
+  const validationError = history.browsing ? validateHistory?.(history.value) : draftError;
+  const effectiveCanSubmit = !validationError && (history.browsing ? canSubmitHistory && Boolean(history.value.trim()) : canSubmit);
   const inputScrollRef = useRef<HTMLDivElement | null>(null);
   const resize = useComposerResize({
     getBaseHeight: () => inputScrollRef.current?.getBoundingClientRect().height ?? 0,
@@ -247,7 +259,7 @@ function AcpConversationComposerContent({
   const submit = () => {
     if (effectiveCanSubmit) onSubmit(history.commitHistory() ?? undefined);
   };
-  const continueAndSend = runtimeContinueKind === 'continue-current-attempt' && effectiveCanSubmit;
+  const continueAndSend = runtimeContinueKind === 'continue-current-attempt' && (effectiveCanSubmit || Boolean(validationError));
   const runtimeContinueLabel = runtimeContinueKind === 'recover-completed-attempt'
     ? t('acp.recoverWorkflow')
     : continueAndSend
@@ -295,10 +307,11 @@ function AcpConversationComposerContent({
         >
           {!inputDisabled && !attachedPanelVisible ? <ComposerResizeHandle resize={resize} /> : null}
           <ComposerContextArea
+            connectionContext={connectionContext}
             quotes={history.browsing ? [] : quotes}
             workspaceFiles={history.browsing ? [] : workspaceFiles}
             attachments={history.browsing ? [] : attachments}
-            error={contextError}
+            error={validationError ?? (history.browsing ? null : contextError)}
             onRemoveQuote={onRemoveQuote}
             onRemoveWorkspaceFile={onRemoveWorkspaceFile}
             onOpenWorkspaceFile={onOpenWorkspaceFile}
@@ -389,6 +402,7 @@ function AcpConversationComposerContent({
                 className="hidden"
                 onChange={onFilesChange}
               />
+              {addMenu?.(history)}
               <PromptInputAction tooltip={t('acp.attachHint')}>
                 <Button
                   className="size-7 rounded-full"
@@ -402,9 +416,10 @@ function AcpConversationComposerContent({
                 </Button>
               </PromptInputAction>
               {draftBox}
-              <div className="min-w-0 flex-1">{configBar}</div>
+              {roleChip}
             </div>
             <PromptInputActions className={ACP_SESSION_COMPOSER_LAYOUT.trailingActionsClassName}>
+              {configBar}
               {canStop ? (
                 <AcpStopButton
                   onStop={onStop}
@@ -419,7 +434,7 @@ function AcpConversationComposerContent({
                     className={ACP_SESSION_COMPOSER_LAYOUT.actionButtonClassName}
                     size="sm"
                     variant="secondary"
-                    disabled={runtimeContinueSubmitting || runtimeContinueReadiness?.kind === 'busy'}
+                    disabled={runtimeContinueSubmitting || runtimeContinueReadiness?.kind === 'busy' || (continueAndSend && !effectiveCanSubmit)}
                     aria-label={runtimeContinueHint}
                     aria-describedby={runtimeContinueBusyMessage ? runtimeContinueBusyReasonId : undefined}
                     onClick={() => { void onRuntimeContinue(continueAndSend ? history.commitHistory() ?? undefined : undefined); }}

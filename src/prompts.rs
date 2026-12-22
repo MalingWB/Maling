@@ -115,6 +115,8 @@ pub const RUNTIME_REMOTE_TASK_CONTEXT: LocalizedText =
     localized_prompt_zh_en!("runtime/remote_task_context.md");
 pub const RUNTIME_REMOTE_TASK_PARENT_OUTPUT: LocalizedText =
     localized_prompt_zh_en!("runtime/remote_task_parent_output.md");
+pub const RUNTIME_REMOTE_TASK_HANDOFF_NOTE: LocalizedText =
+    localized_prompt_zh_en!("runtime/remote_task_handoff_note.md");
 pub const RUNTIME_REMOTE_TASK_COMPLETION_PROTOCOL: LocalizedText =
     localized_prompt_zh_en!("runtime/remote_task_completion_protocol.md");
 pub const RUNTIME_REMOTE_TASK_DPMS_GATE: LocalizedText =
@@ -135,6 +137,7 @@ pub const RUNTIME_WORKFLOW_RESUME: LocalizedText = localized_prompt!("runtime/wo
 pub const CONNECTION_TOOL_USAGE: LocalizedText = localized_prompt!("connections/tool-usage.md");
 pub const RUNTIME_USER_ROLE_MESSAGE: LocalizedText =
     localized_prompt!("runtime/user_role_message.md");
+pub const RUNTIME_CLEAR_USER_ROLE: LocalizedText = localized_prompt!("runtime/clear_user_role.md");
 pub const RUNTIME_USER_QUOTE: LocalizedText = localized_prompt!("runtime/user_quote.md");
 pub const RUNTIME_USER_FILES: LocalizedText = localized_prompt!("runtime/user_files.md");
 pub const CICD_GOAL: LocalizedText = localized_prompt_zh_en!("runtime/cicd-goal.md");
@@ -301,6 +304,10 @@ pub const BUNDLED_PROMPTS: &[(&str, LocalizedText)] = &[
         RUNTIME_REMOTE_TASK_PARENT_OUTPUT,
     ),
     (
+        "runtime/remote_task_handoff_note.md",
+        RUNTIME_REMOTE_TASK_HANDOFF_NOTE,
+    ),
+    (
         "runtime/remote_task_completion_protocol.md",
         RUNTIME_REMOTE_TASK_COMPLETION_PROTOCOL,
     ),
@@ -329,6 +336,7 @@ pub const BUNDLED_PROMPTS: &[(&str, LocalizedText)] = &[
     ("runtime/workflow_resume.md", RUNTIME_WORKFLOW_RESUME),
     ("connections/tool-usage.md", CONNECTION_TOOL_USAGE),
     ("runtime/user_role_message.md", RUNTIME_USER_ROLE_MESSAGE),
+    ("runtime/clear_user_role.md", RUNTIME_CLEAR_USER_ROLE),
     ("runtime/user_quote.md", RUNTIME_USER_QUOTE),
     ("runtime/user_files.md", RUNTIME_USER_FILES),
     ("runtime/cicd-goal.md", CICD_GOAL),
@@ -604,6 +612,33 @@ mod tests {
         let en = assert_fully_rendered(RUNTIME_REMOTE_TASK_PARENT_OUTPUT_EN, ctx);
         assert!(en.contains("execution context"));
         assert!(en.contains("部署地址: https://t.example.com"));
+    }
+
+    #[test]
+    fn remote_task_handoff_note_labels_only_present_content() {
+        for (template, scope, heading) in [
+            (
+                RUNTIME_REMOTE_TASK_HANDOFF_NOTE.zh_cn,
+                "【指派说明】\n请优先按以下范围执行：",
+                "【任务内容】",
+            ),
+            (
+                RUNTIME_REMOTE_TASK_HANDOFF_NOTE.en,
+                "[Assignment instructions]\nPrioritize the following scope:",
+                "[Task content]",
+            ),
+        ] {
+            let note_only = json!({"handoff_note": "A", "body": null});
+            assert_eq!(
+                assert_fully_rendered(template, note_only),
+                format!("{scope}\nA")
+            );
+            let both = json!({"handoff_note": "A", "body": "B"});
+            assert_eq!(
+                assert_fully_rendered(template, both),
+                format!("{scope}\nA\n\n{heading}\nB")
+            );
+        }
     }
 
     #[test]

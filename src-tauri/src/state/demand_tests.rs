@@ -237,6 +237,7 @@ fn demand_catalog_creation_benchmark() {
                     name: format!("command-{n}"),
                     description: "Synthetic".into(),
                     input_hint: None,
+                    skill_source: None,
                 })
                 .collect(),
             updated_at: "1Z".into(),
@@ -508,6 +509,7 @@ fn check_selection_launch(interleave: SelectionInterleave) {
                                 name: "fresh".into(),
                                 description: "Synthetic".into(),
                                 input_hint: None,
+                                skill_source: None,
                             }])),
                         })
                     })
@@ -914,6 +916,7 @@ fn demand_no_notification_keeps_commands() {
             name: "prior".into(),
             description: String::new(),
             input_hint: None,
+            skill_source: None,
         }];
         state
             .record_agent_commands(&id, root, expected.clone())
@@ -1025,6 +1028,7 @@ fn demand_catalog_write_benchmark() {
                     name: format!("command-{i}"),
                     description: "Synthetic".into(),
                     input_hint: None,
+                    skill_source: None,
                 })
                 .collect::<Vec<_>>();
             let vm = state
@@ -1096,6 +1100,7 @@ fn demand_catalog_contention_benchmark() {
                 name: format!("command-{i}"),
                 description: "Synthetic".into(),
                 input_hint: None,
+                skill_source: None,
             })
             .collect::<Vec<_>>();
         let publishers = (0..4)

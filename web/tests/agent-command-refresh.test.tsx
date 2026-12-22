@@ -2,7 +2,8 @@
 import { act, StrictMode, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
-import { useAgentCommands, useCommandMenuProbe } from '../src/hooks/useAgentCommands';
+import { useAgentCommands, useCommandMenuProbe, useSkillCatalog } from '../src/hooks/useAgentCommands';
+import { buildSlashCatalog, flattenSlashCatalog } from '../src/lib/slash-command';
 import { useSlashCommandController } from '../src/hooks/useSlashCommandController';
 import { SlashCommandMenu } from '../src/components/conversation/SlashCommandMenu';
 import { getAgentCommandCatalog, probeAgent, cancelAgentProbe } from '../src/api';
@@ -18,6 +19,11 @@ vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
 let dispose: (() => void) | undefined;
 afterEach(() => { dispose?.(); handlers.clear(); vi.clearAllMocks(); });
 
+function commandNames(result: ReturnType<typeof useAgentCommands>) {
+  const groups = buildSlashCatalog('', [], result.commands, result.skills);
+  return flattenSlashCatalog(groups).map(item => item.name).join(',');
+}
+
 const cold: AcpCommandCatalogVm = {
   agentType: 'codex-acp', projectId: 'p', acpCommands: null, updatedAt: null, skillCommands: [],
 };
@@ -29,7 +35,7 @@ it('reports a failed catalog read without losing a prior observation', async () 
   }).mockRejectedValueOnce({ code: 'agent.command-read-failed' });
   function Consumer() {
     const result = useAgentCommands('codex-acp', 'C:/repo');
-    return <div>{result.status} {result.commands.map(command => command.name).join(',')}</div>;
+    return <div>{result.status} {commandNames(result)}</div>;
   }
   const host = document.createElement('div');
   const root = createRoot(host);
@@ -39,6 +45,51 @@ it('reports a failed catalog read without losing a prior observation', async () 
     for (const handler of handlers) handler({ payload: { agentType: 'codex-acp', projectId: 'p' } });
   });
   expect(host.textContent).toBe('failed known');
+});
+
+it('drops stale skills on agent switch and settles an empty or failed lookup', async () => {
+  const row = { name: 'review', description: 'Review' };
+  vi.mocked(getAgentCommandCatalog).mockImplementation(async (agentType, _path, _project, includeSkills) => {
+    if (agentType === 'three') throw new Error('offline');
+    return { ...cold, agentType, acpCommands: [], skillCommands: agentType === 'one' && includeSkills ? [row] : [] };
+  });
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  dispose = () => act(() => root.unmount());
+  function Consumer({ agent }: { agent: string }) {
+    const catalog = useAgentCommands(agent, 'C:/repo');
+    useCommandMenuProbe(catalog, true);
+    return <span>{catalog.status}:{catalog.skills.map(skill => skill.name).join()}</span>;
+  }
+  for (const [agent, state] of [['one','idle:review'],['two','idle:'],['three','failed:'],['','idle:']]) {
+    await act(async () => root.render(<Consumer agent={agent} />));
+    expect(host.textContent).toBe(state);
+  }
+});
+
+it('resolves inline Skill sources for the current scope without an ACP probe', async () => {
+  vi.mocked(getAgentCommandCatalog).mockImplementation(async (agentType, _path, projectId, includeSkills) => ({
+    ...cold, agentType, projectId: projectId!,
+    skillCommands: includeSkills ? [{ name: 'review', description: '', skillSource: projectId }] : [],
+  }));
+  function SkillConsumer({ scope, active }: { scope: string | null; active: boolean }) {
+    useSkillCatalog(scope, active);
+    return null;
+  }
+  function Composer({ project, active }: { project: string; active: boolean }) {
+    const catalog = useAgentCommands('codex-acp', 'C:/repo', null, project);
+    return <><SkillConsumer scope={catalog.catalogKey} active={active} />{catalog.skills[0]?.skillSource}</>;
+  }
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  dispose = () => act(() => root.unmount());
+  await act(async () => root.render(<Composer project="one" active={false} />));
+  expect(getAgentCommandCatalog).toHaveBeenCalledExactlyOnceWith('codex-acp', 'C:/repo', 'one', false);
+  await act(async () => root.render(<Composer project="one" active />));
+  expect(host.textContent).toBe('one');
+  await act(async () => root.render(<Composer project="two" active />));
+  expect(host.textContent).toBe('two');
+  expect(probeAgent).not.toHaveBeenCalled();
 });
 
 it('shares requests and ignores diagnostics for another agent or workspace', async () => {
@@ -113,7 +164,7 @@ it('probes once per menu intent, retains Skills and releases only the last consu
   function Consumer({ open }: {open: boolean}) {
     const result = useAgentCommands('codex-acp', 'C:/repo', null, 'p');
     useCommandMenuProbe(result, open);
-    return <div>{result.status} {result.commands.map(command => command.name).join(',')}</div>;
+    return <div>{result.status} {commandNames(result)}</div>;
   }
   const host = document.createElement('div');
   const root = createRoot(host);
@@ -144,7 +195,7 @@ it('an explicit empty session overrides the project commands without probing', a
   function Consumer() {
     const result = useAgentCommands('codex-acp', 'C:/repo', [], 'p');
     useCommandMenuProbe(result, true);
-    return <div>{result.commands.map(command => command.name).join(',')}</div>;
+    return <div>{commandNames(result)}</div>;
   }
   const host = document.createElement('div');
   const root = createRoot(host);
@@ -162,7 +213,7 @@ function renderProbe(strict = false) {
     const result = useAgentCommands('codex-acp', path, null, 'p');
     useCommandMenuProbe(result, open);
     return <button onClick={result.retry}>
-      {result.status} {result.missing ? 'missing' : ''} {result.commands.map(command => command.name).join(',')}
+      {result.status} {result.missing ? 'missing' : ''} {commandNames(result)}
     </button>;
   }
   const render = (path = 'C:/repo', open = true) => act(async () => {
@@ -297,7 +348,7 @@ it('scans Skills only once when two closed consumers reopen after spaced invalid
   function Consumer({ open }: { open: boolean }) {
     const result = useAgentCommands('codex-acp', 'C:/repo', null, 'p');
     useCommandMenuProbe(result, open);
-    return <div>{result.commands.map(command => command.name).join(',')}</div>;
+    return <div>{commandNames(result)}</div>;
   }
   const host = document.createElement('div');
   const root = createRoot(host);
@@ -410,7 +461,7 @@ it('opens a cold slash menu only on user input, shows failure, and can retry wit
     const agent = useAgentCommands('codex-acp', 'C:/repo', null, 'p');
     const menu = useSlashCommandController({
       input, textareaRef, onInputChange: setInput, agentCommands: agent,
-      contextKey: agent.catalogKey, commands: agent.commands,
+      contextKey: agent.catalogKey, groups: buildSlashCatalog('', [], agent.commands, agent.skills),
     });
     return <SlashCommandMenu variant="inline" open={menu.isOpen} groups={menu.filteredGroups}
       activeIndex={menu.activeIndex} onActiveIndexChange={menu.setActiveIndex}

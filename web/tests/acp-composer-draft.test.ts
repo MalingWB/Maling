@@ -21,6 +21,16 @@ function attachment(id: string, size = 1, preview = false): AttachmentItem {
 describe('ACP follow-up composer draft store', () => {
   afterEach(() => vi.restoreAllMocks());
 
+  it('remembers a removed role without blocking a draft or queue handoff', () => {
+    const store = new AcpComposerDraftStore();
+    const empty = { ...store.read('session'), role: null };
+    store.write('session', empty);
+    expect(store.read('session').role).toBeNull();
+    expect(store.restoreIfEmpty('session', { ...empty, content: 'queued' })).toBe(true);
+    expect(store.read('session').content).toBe('queued');
+    expect(store.restoreIfEmpty('session', empty)).toBe(false);
+  });
+
   it('restores queued content, attachment paths, and structured quotes as one composer draft', () => {
     const draft = queuedPromptToAcpComposerDraft({
       content: '继续处理',
@@ -53,7 +63,7 @@ describe('ACP follow-up composer draft store', () => {
       attachmentPaths: [],
       role,
     });
-    expect(restored.content).toBe('@开发 ');
+    expect(restored.content).toBe('');
     expect(restored.role).toEqual(role);
 
     const spacedRole = { profileId: 'pf-data', name: 'Data Scientist', content: 'saved snapshot' };
@@ -64,7 +74,7 @@ describe('ACP follow-up composer draft store', () => {
       role: spacedRole,
     });
     expect(spaced.role).toEqual(spacedRole);
-    expect(spaced.content).toBe('@Data-Scientist 爱仕达');
+    expect(spaced.content).toBe('爱仕达');
   });
 
   it('restores source identity immediately and enriches a turn file without exposing its internal ID', () => {

@@ -177,8 +177,8 @@ export interface RemoteTaskVm {
   status: string;
   workspaceId: string;
   title: string;
-  /// claim 响应里解析出的需求正文（quick-create/chat/comment/autopilot/handoff 来源优先级取首个非空，无则 null）。
-  /// 仅 claim 后回填；pending 列表（看板读取）该字段恒为 null——预填 composer 必须先 claim。
+  /// 后端组装的完整预填文本。待执行摘要为 null；只读详情中此字段为 null 时，composer 才回退到标题。
+  /// 用户可编辑预填内容，发送时才 claim。
   requirement: string | null;
   lastActivityAt: string | null;
   /// 终态行（completed/failed）才回填：本地 run 链接，供整行点击 onSelectRun(projectId, taskId, runId) 直达会话。
@@ -729,6 +729,7 @@ export interface AcpCommandItemVm {
   name: string;
   description: string;
   inputHint?: string | null;
+  skillSource?: string;
 }
 
 export interface AcpCommandCatalogVm {
@@ -1137,6 +1138,7 @@ export interface GitBranchStatusVm {
 
 export interface GitWorkspaceStatusVm {
   snapshotRevision: string;
+  statisticsRevision?: string;
   branch: GitBranchStatusVm;
   conflicts: GitFileChangeVm[];
   staged: GitFileChangeVm[];
@@ -1326,7 +1328,7 @@ export type GitBranchChangeRequestVm = (
 ) & { expectedRevision: string };
 
 export type GitMutationVm =
-  | { kind: 'discard-path'; path: string }
+  | { kind: 'discard-path'; path: string; contentRevision: string }
   | { kind: 'stage-paths'; paths: string[] }
   | { kind: 'stage-all' }
   | { kind: 'unstage-paths'; paths: string[] }
@@ -2152,6 +2154,7 @@ export interface AcpLogRepairVm {
 }
 
 export interface AcpSessionVm {
+  activeRole?: UserPromptRole | null;
   branchId: string;
   parentBranchId?: string | null;
   readOnly: boolean;
@@ -2743,6 +2746,8 @@ export type DesktopUiMode = 'conversation' | 'workbench';
 
 export type RunModeManagementTab = 'auto' | 'workflow';
 
+export type ContextManagementTab = 'profiles' | 'mcp' | 'skills';
+
 export type ConversationPage =
   | { kind: 'browser' }
   | { kind: 'conversation-home' }
@@ -2764,7 +2769,7 @@ export type ConversationPage =
   | { kind: 'run-mode-management'; initialTab?: RunModeManagementTab; templateId?: string; projectId?: string; taskId?: string; taskUuid?: string; runId?: string }
   | { kind: 'remote-tasks' }
   | { kind: 'agents' }
-  | { kind: 'contexts' }
+  | { kind: 'contexts'; tab?: ContextManagementTab }
   | { kind: 'scheduled-tasks' }
   | { kind: 'scheduled-task-detail'; projectId: string; scheduledTaskId: string; taskId?: string; runId?: string; occurrenceId?: string }
   | { kind: 'connections-terminal' }
@@ -2840,6 +2845,7 @@ export interface ConnectionRunLocatorVm {
 /** Read model of a live terminal session for the tab bar. */
 export interface TerminalSessionVm {
   sessionId: string;
+  scopeKey?: string | null;
   kind: TerminalSessionKind;
   cwd?: string | null;
   /** Free-form tab title override (remote sessions: `连接名 (host:port)`). */
@@ -3097,6 +3103,8 @@ export interface ConversationSidebarBootstrapVm {
 }
 
 export interface ConversationTaskRowVm {
+  /** Client-only, scoped to the loaded task instance. Equal phases can span an entire turn. */
+  activityRevision?: number;
   projectId: string;
   taskId: string;
   taskUuid?: string | null;

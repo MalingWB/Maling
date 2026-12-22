@@ -456,6 +456,20 @@ impl App {
         Ok(build_summaries(&store, self.credential_store.as_ref()))
     }
 
+    pub fn server_connection_summary(&self, id: &str) -> Result<ServerConnectionSummary> {
+        let store = self.load_server_connection_store()?;
+        let connection = store
+            .connections
+            .iter()
+            .find(|row| row.id == id)
+            .ok_or(ServerConnectionCommandError::NotFound)?;
+        Ok(build_summary(
+            connection,
+            &store,
+            self.credential_store.as_ref(),
+        ))
+    }
+
     /// Returns a single full connection by id.
     pub fn get_server_connection(&self, id: &str) -> Result<ServerConnection> {
         let store = self.load_server_connection_store()?;
@@ -601,7 +615,7 @@ impl App {
     pub fn create_server_connection(
         &self,
         input: ServerConnectionInput,
-    ) -> Result<ServerConnection> {
+    ) -> Result<ServerConnectionSummary> {
         validate_connection_input(&input)?;
         // 【P3-10】Serialized load-modify-save: the id is derived from the
         // current store (`next_server_connection_id`, a UUIDv4 — see C4-7
@@ -615,7 +629,7 @@ impl App {
     fn create_server_connection_locked(
         &self,
         input: ServerConnectionInput,
-    ) -> Result<ServerConnection> {
+    ) -> Result<ServerConnectionSummary> {
         let mut store = self.load_server_connection_store()?;
         let name = normalized_name(&input.name);
         if store
@@ -660,14 +674,18 @@ impl App {
             let _ = self.credential_store.delete_secret(&id);
             return Err(error);
         }
-        Ok(connection)
+        Ok(build_summary(
+            &connection,
+            &store,
+            self.credential_store.as_ref(),
+        ))
     }
 
     pub fn update_server_connection(
         &self,
         id: &str,
         input: ServerConnectionInput,
-    ) -> Result<ServerConnection> {
+    ) -> Result<ServerConnectionSummary> {
         validate_connection_input(&input)?;
         // 【P3-10】The whole load-modify-save runs under the store's file lock,
         // including the keyring call: two concurrent updates of the SAME
@@ -683,7 +701,7 @@ impl App {
         &self,
         id: &str,
         input: ServerConnectionInput,
-    ) -> Result<ServerConnection> {
+    ) -> Result<ServerConnectionSummary> {
         let mut store = self.load_server_connection_store()?;
         let index = store
             .connections
@@ -745,7 +763,11 @@ impl App {
                     },
                 )?;
         }
-        Ok(connection)
+        Ok(build_summary(
+            &connection,
+            &store,
+            self.credential_store.as_ref(),
+        ))
     }
 
     pub fn delete_server_connection(&self, id: &str) -> Result<ServerConnectionStore> {
@@ -1010,7 +1032,8 @@ mod tests {
         write_binding_test_run(&app);
         let connection = app
             .create_server_connection(input("wb-prod", "10.0.0.5"))
-            .unwrap();
+            .unwrap()
+            .connection;
 
         // Bind persists the non-secret spec onto the run.
         let spec = app
@@ -1073,13 +1096,20 @@ mod tests {
         let (app, _temp) = connection_app();
         let outer = app
             .create_server_connection(input("gateway-outer", "10.0.0.1"))
-            .unwrap();
+            .unwrap()
+            .connection;
         let mut inner_input = input("gateway-inner", "10.0.0.2");
         inner_input.jump_ref = Some(outer.id.clone());
-        let inner = app.create_server_connection(inner_input).unwrap();
+        let inner = app
+            .create_server_connection(inner_input)
+            .unwrap()
+            .connection;
         let mut target_input = input("target", "10.0.0.3");
         target_input.jump_ref = Some(inner.id.clone());
-        let target = app.create_server_connection(target_input).unwrap();
+        let target = app
+            .create_server_connection(target_input)
+            .unwrap()
+            .connection;
 
         let error = app.resolve_ssh_request(&target.id).unwrap_err();
         assert_eq!(
@@ -1098,7 +1128,7 @@ mod tests {
         let mut key_input = input("wb-key", "10.0.0.9");
         key_input.auth_method = ConnectionAuthMethod::PublicKey;
         key_input.key_path = Some("/home/ops/.ssh/id_ed25519".to_string());
-        let connection = app.create_server_connection(key_input).unwrap();
+        let connection = app.create_server_connection(key_input).unwrap().connection;
 
         let spec = app
             .bind_run_connection("task-001", "run-001", &connection.id)
@@ -1111,6 +1141,39 @@ mod tests {
     }
 
     #[test]
+    fn saved_connection_summary_contract() {
+        let (app, _temp) = connection_app();
+        let gateway = app
+            .create_server_connection(input("gateway", "10.0.0.1"))
+            .unwrap()
+            .connection;
+        let mut data = input("target", "10.0.0.2");
+        data.jump_ref = Some(gateway.id.clone());
+        data.secret = Some("test-only-value".into());
+        let saved = app.create_server_connection(data.clone()).unwrap();
+        let json = serde_json::to_value(&saved).unwrap();
+        assert_eq!(
+            json,
+            serde_json::to_value(app.server_connection_summary(&saved.connection.id).unwrap())
+                .unwrap()
+        );
+        assert_eq!(json["credentialRef"], true);
+        assert_eq!(json["jumpLabel"], "gateway");
+        assert_eq!(json["jumpMissing"], false);
+        assert!(!json.to_string().contains("test-only-value"));
+        data.secret = None;
+        for clear in [false, true] {
+            data.clear_secret = clear;
+            let updated = app
+                .update_server_connection(&saved.connection.id, data.clone())
+                .unwrap();
+            let json = serde_json::to_value(updated).unwrap();
+            assert_eq!(json["credentialRef"], !clear);
+            assert_eq!(json["jumpLabel"], "gateway");
+        }
+    }
+
+    #[test]
     fn server_connections_crud_credential_and_reference_integrity() {
         let (app, _temp) = connection_app();
 
@@ -1120,7 +1183,8 @@ mod tests {
         // Create two connections, one a jump gateway for the other.
         let gateway = app
             .create_server_connection(input("gateway", "10.0.0.1"))
-            .unwrap();
+            .unwrap()
+            .connection;
         assert!(
             gateway.id.starts_with("conn-"),
             "stable connector id prefix"
@@ -1129,7 +1193,10 @@ mod tests {
         let mut target_input = input("target", "10.0.0.2");
         target_input.secret = None;
         target_input.jump_ref = Some(gateway.id.clone());
-        let target = app.create_server_connection(target_input).unwrap();
+        let target = app
+            .create_server_connection(target_input)
+            .unwrap()
+            .connection;
         assert_eq!(target.jump_ref.as_deref(), Some(gateway.id.as_str()));
 
         // Credential presence is reflected in the list summary; target has none.
@@ -1166,7 +1233,8 @@ mod tests {
         // Self-reference via update is rejected as a cycle.
         let self_conn = app
             .create_server_connection(input("still", "10.0.0.5"))
-            .unwrap();
+            .unwrap()
+            .connection;
         let mut self_update = input("still", "10.0.0.5");
         self_update.jump_ref = Some(self_conn.id.clone());
         assert_eq!(
@@ -1263,7 +1331,10 @@ mod tests {
         let (app, _temp) = connection_app();
         let mut dynamic_input = input("dynamic-otp", "10.0.0.9");
         dynamic_input.secret = None;
-        let connection = app.create_server_connection(dynamic_input).unwrap();
+        let connection = app
+            .create_server_connection(dynamic_input)
+            .unwrap()
+            .connection;
 
         let request = app.resolve_ssh_request(&connection.id).unwrap();
         match request.auth {
@@ -1433,7 +1504,8 @@ mod tests {
         failing.fail_writes.store(false, Ordering::SeqCst);
         let connection = app
             .create_server_connection(input("svc", "10.0.0.7"))
-            .unwrap();
+            .unwrap()
+            .connection;
         assert_eq!(
             app.credential_store
                 .get_secret(&connection.id)
@@ -1488,7 +1560,8 @@ mod tests {
         failing.fail_writes.store(false, Ordering::SeqCst);
         let connection = app
             .create_server_connection(input("svc-clear", "10.0.0.11"))
-            .unwrap();
+            .unwrap()
+            .connection;
 
         let mut clear_input = input("svc-clear", "10.0.0.11");
         clear_input.secret = None;
@@ -1521,7 +1594,8 @@ mod tests {
         let (app, _temp) = connection_app();
         let connection = app
             .create_server_connection(input("svc-del", "10.0.0.12"))
-            .unwrap();
+            .unwrap()
+            .connection;
         assert!(app.credential_store.has_secret(&connection.id).unwrap());
 
         let guard = block_config_replacement(&app.paths.server_connections_file());
@@ -1546,7 +1620,8 @@ mod tests {
         let (app, _temp) = connection_app();
         let connection = app
             .create_server_connection(input("svc-ok", "10.0.0.13"))
-            .unwrap();
+            .unwrap()
+            .connection;
 
         // Update with a new secret rotates the stored credential.
         let mut rotated = input("svc-ok", "10.0.0.13");
@@ -1581,7 +1656,8 @@ mod tests {
         failing.fail_writes.store(false, Ordering::SeqCst);
         let connection = app
             .create_server_connection(input("svc-orphan", "10.0.0.14"))
-            .unwrap();
+            .unwrap()
+            .connection;
         assert!(app.credential_store.has_secret(&connection.id).unwrap());
 
         // Arm only the keyring delete path.
@@ -1634,7 +1710,13 @@ mod tests {
             .collect();
         let created: Vec<ServerConnection> = handles
             .into_iter()
-            .map(|handle| handle.join().expect("create thread").expect("create"))
+            .map(|handle| {
+                handle
+                    .join()
+                    .expect("create thread")
+                    .expect("create")
+                    .connection
+            })
             .collect();
 
         let mut ids: Vec<&str> = created.iter().map(|item| item.id.as_str()).collect();
@@ -1668,10 +1750,12 @@ mod tests {
         let app = Arc::new(app);
         let first = app
             .create_server_connection(input("svc-a", "10.0.0.31"))
-            .unwrap();
+            .unwrap()
+            .connection;
         let second = app
             .create_server_connection(input("svc-b", "10.0.0.32"))
-            .unwrap();
+            .unwrap()
+            .connection;
 
         let first_writer = {
             let app = Arc::clone(&app);
