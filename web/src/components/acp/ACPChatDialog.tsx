@@ -405,9 +405,11 @@ export interface AcpDirectSessionHeaderProps {
   onTitleChange?: (title: string) => void;
   /** Absent while the conversation's residency is unknown or not editable. */
   resident?: ResidentPinToggleProps;
-  /** 工作流铸造会话:打开铸造预览 Tab(方案 §5.2,Forge 会话常驻入口)。 */
+  /** 工作流铸造会话:打开铸造预览 Tab(方案 §5.2,Forge 会话常驻入口)。
+   * `pendingCount` 为头部摘要投影的待决定数量；null 表示未加载，不显示为 0。 */
   forgePreview?: {
     onOpen: () => void;
+    pendingCount?: number | null;
   };
   /** 普通直接会话:铸造为工作流入口 A(方案 §5,G3:Forge 会话不显示)。 */
   forgeWorkflow?: {
@@ -8517,7 +8519,7 @@ export function ACPSessionHeader({
         </div>
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
           {directSessionHeader?.resident ? <ResidentPinToggle {...directSessionHeader.resident} /> : null}
-          {directSessionHeader?.forgePreview && <ForgeConversationAction preview onClick={directSessionHeader.forgePreview.onOpen} />}
+          {directSessionHeader?.forgePreview && <ForgeConversationAction preview count={directSessionHeader.forgePreview.pendingCount} onClick={directSessionHeader.forgePreview.onOpen} />}
           {directSessionHeader?.forgeWorkflow && <ForgeConversationAction onClick={() => directSessionHeader.forgeWorkflow?.onOpen(forgeSourceSession && forgeSourceBranch(forgeSourceSession))} />}
           {showSystemPromptAction ? (
             <Button

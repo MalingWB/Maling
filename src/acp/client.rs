@@ -19281,6 +19281,7 @@ do {
             name: "commit".into(),
             description: String::new(),
             input_hint: None,
+            skill_source: None,
         }];
         for restored in [false, true] {
             prompt.user_prompt = "/commit  --scope=ui".into();

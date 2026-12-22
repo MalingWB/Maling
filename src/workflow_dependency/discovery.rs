@@ -573,6 +573,39 @@ fn file_kind(path: &str) -> Option<Kind> {
     }
 }
 
+/// Only known host locators disappear from review. The separate `file_kind`
+/// read restrictions still apply to identically named files at other locations.
+fn host_configuration(path: &str) -> bool {
+    const HOST_FILES: &[&str] = &[
+        "mcp.json",
+        ".mcp.json",
+        "hooks.json",
+        "plugin.json",
+        "hooks/hooks.json",
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+        ".claude-plugin/plugin.json",
+        ".codebuddy-plugin/plugin.json",
+        ".workbuddy-plugin/plugin.json",
+    ];
+    HOST_FILES
+        .iter()
+        .any(|file| path.eq_ignore_ascii_case(file))
+}
+
+/// Normalize-rejected spellings (hidden or manifest dot-directories, escaped
+/// roots) cannot be declared definitions; classify the raw shape so host
+/// wiring is dropped from candidates before it can surface as a todo item.
+fn raw_host_configuration(value: &str) -> bool {
+    let mut rest = rooted_reference(value, PLUGIN_ROOTS)
+        .or_else(|| rooted_reference(value, SKILL_ROOTS))
+        .unwrap_or(value);
+    while let Some(stripped) = rest.strip_prefix("./").or_else(|| rest.strip_prefix("../")) {
+        rest = stripped;
+    }
+    host_configuration(rest)
+}
+
 impl Discovery {
     fn queue(
         &mut self,
@@ -726,13 +759,17 @@ impl Discovery {
         let mut seen: BTreeMap<String, usize> = BTreeMap::new();
         while let Some(edge) = pending.pop_front() {
             self.check()?;
-            let Target {
+            // Host configuration is an environment declaration: no candidate, no read.
+            let Some(Target {
                 key,
                 kind,
                 name,
                 mut status,
                 mut path,
-            } = scope.resolve(&edge);
+            }) = scope.resolve(&edge)
+            else {
+                continue;
+            };
             if !blocked.0.is_empty()
                 && let (Some(base), Some(rel)) = (scope.base, &path)
                 && blocked.blocks(&base.join(rel))
@@ -832,18 +869,22 @@ struct Target {
 }
 
 impl Scope<'_> {
-    fn resolve(&self, edge: &Edge) -> Target {
+    /// `None` drops a host-configuration reference before it can become a
+    /// candidate or trigger a read.
+    fn resolve(&self, edge: &Edge) -> Option<Target> {
         let raw = edge.target.as_str();
-        let unresolved = |kind: Kind, status: Status| Target {
-            key: format!(":{kind:?}:{raw}"),
-            kind,
-            name: if status == Status::Unsupported && kind != Kind::Hook {
-                UNKNOWN.to_owned()
-            } else {
-                label(raw).to_owned()
-            },
-            status,
-            path: None,
+        let unresolved = |kind: Kind, status: Status| {
+            Some(Target {
+                key: format!(":{kind:?}:{raw}"),
+                kind,
+                name: if status == Status::Unsupported && kind != Kind::Hook {
+                    UNKNOWN.to_owned()
+                } else {
+                    label(raw).to_owned()
+                },
+                status,
+                path: None,
+            })
         };
         let (key, path) = match edge.kind {
             Some(kind @ (Kind::Cli | Kind::Mcp | Kind::Hook)) => {
@@ -891,6 +932,9 @@ impl Scope<'_> {
                 } else {
                     normalize(&edge.base, value)
                 };
+                if relative.is_none() && raw_host_configuration(value) {
+                    return None;
+                }
                 let Some(path) = relative else {
                     return unresolved(
                         edge.kind
@@ -902,6 +946,9 @@ impl Scope<'_> {
                 (definition_key(&path), path)
             }
         };
+        if self.definitions.get(&key).is_none() && host_configuration(&path) {
+            return None;
+        }
         let def = self.definitions.get(&key);
         let inferred = file_kind(&path);
         let kind = def
@@ -943,6 +990,6 @@ impl Scope<'_> {
         } else {
             target.path = Some(path);
         }
-        target
+        Some(target)
     }
 }

@@ -154,6 +154,166 @@ fn confirmed_turn_cannot_introduce_an_unreviewed_worker_dependency() {
     );
 }
 
+#[test]
+fn pending_decisions_summary_returns_only_current_revision_and_count() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = app_at(temp.path());
+    let (id, uuid) = source_interview(&app);
+    let mut plan = clarify();
+    plan["openQuestions"] = json!(["business question one", "business question two"]);
+    assert!(turn(&app, &id, "pending", plan).spec_updated);
+    let count = || {
+        json!(
+            app.forge_spec_summary_for_instance(&id, &uuid)
+                .unwrap()
+                .unwrap()
+        )
+    };
+    let first = app.forge_spec(&id).unwrap().unwrap();
+    assert_eq!(
+        count(),
+        json!({"revision": first.revision, "openQuestionCount": 2})
+    );
+    assert!(
+        app.forge_spec_summary_for_instance(&id, "different-instance")
+            .is_err()
+    );
+    assert!(turn(&app, &id, "resolved", clarify()).spec_updated);
+    assert_eq!(
+        count(),
+        json!({"revision": first.revision+1, "openQuestionCount": 0})
+    );
+}
+
+#[test]
+fn approved_json_draft_diagnostics_follow_edits_without_publication() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = app_at(temp.path());
+    let (id, uuid) = source_interview(&app);
+    let preview = || json!(app.forge_spec_for_instance(&id, &uuid).unwrap().unwrap());
+    let library = app.paths.workflow_templates_file();
+    let before = std::fs::read(&library).ok();
+    assert!(turn(&app, &id, "review", clarify()).spec_updated);
+    let plan = preview();
+    assert!(plan["diagnostics"].is_null());
+    app.forge_confirm_generation(&id, &uuid, plan["revision"].as_u64().unwrap(), "generate")
+        .unwrap();
+    let checks = |complete: bool| {
+        ["quantity", "date"].map(|id| {
+            let mut s = stage(id);
+            s["outputKind"] = json!("json");
+            s["schemaHint"] = json!({"checked":"boolean"});
+            if complete {
+                s["successCondition"] = json!("$.checked == true");
+            }
+            s
+        })
+    };
+    let mut report = stage("report");
+    report["outputKind"] = json!("markdown");
+    let [q, d] = checks(false);
+    assert!(turn(&app, &id, "generate", json!({"stages":[q,d,report]})).spec_updated);
+    let errors = ["quantity", "date"]
+        .map(|stage| json!({"code":"forge/missing-success-condition","context":{"stage":stage}}));
+    let incomplete = preview();
+    assert_eq!(incomplete["diagnostics"], json!(errors));
+    report["artifact"] = json!("summary");
+    assert!(turn(&app, &id, "report-only", json!({"stages":[report]})).spec_updated);
+    let edited = preview();
+    assert!(edited["revision"].as_u64() > incomplete["revision"].as_u64());
+    assert_eq!(edited["diagnostics"], json!(errors));
+    assert!(turn(&app, &id, "repair", json!({"stages":checks(true)})).spec_updated);
+    assert_eq!(preview()["diagnostics"], json!([]));
+    assert_eq!(std::fs::read(&library).ok(), before);
+}
+
+/// Drive an approved first JSON generation up to, but not including, the preview
+/// read. Task creation here initializes the template library (`last_created_workflow`
+/// bookkeeping), which is fixture initialization, not a draft publication.
+fn approved_first_json_draft(app: &App, conditions: [&str; 2]) -> (String, String) {
+    let (id, uuid) = source_interview(app);
+    let mut plan = clarify();
+    plan["consensus"] =
+        json!("1. Check quantities.\n2. Check dates.\n3. Deliver the summary report.");
+    assert!(turn(app, &id, "plan", plan).spec_updated);
+    let revision = app.forge_spec(&id).unwrap().unwrap().revision;
+    let approved = app
+        .forge_confirm_generation(&id, &uuid, revision, "generate")
+        .unwrap();
+    let mut stages = Vec::new();
+    for (id, condition) in ["quantity", "date"].into_iter().zip(conditions) {
+        let mut s = stage(id);
+        s["outputKind"] = json!("json");
+        s["artifact"] = json!(id);
+        s["schemaHint"] = json!({"checked":"boolean"});
+        s["successCondition"] = json!(condition);
+        stages.push(s);
+    }
+    let mut report = stage("report");
+    report["outputKind"] = json!("markdown");
+    stages.push(report);
+    assert!(
+        turn(
+            app,
+            &id,
+            "generate",
+            json!({"stages":stages,"openQuestions":[]})
+        )
+        .spec_updated
+    );
+    assert_eq!(
+        app.forge_spec(&id).unwrap().unwrap().revision,
+        approved.spec.revision + 1
+    );
+    (id, uuid)
+}
+
+fn approved_first_json_preview(app: &App, conditions: [&str; 2]) -> (String, String, Value) {
+    let (id, uuid) = approved_first_json_draft(app, conditions);
+    let preview = json!(app.forge_spec_for_instance(&id, &uuid).unwrap().unwrap());
+    (id, uuid, preview)
+}
+
+#[test]
+fn approved_complete_json_first_generation_saves_on_first_attempt() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = app_at(temp.path());
+    let (id, uuid, preview) = approved_first_json_preview(&app, ["$.checked == true"; 2]);
+    assert_eq!(preview["diagnostics"], json!([]));
+    assert!(preview["draftRepairPrompt"].is_null());
+    let draft = app.forge_spec(&id).unwrap().unwrap();
+    assert_eq!(draft.revision, preview["revision"].as_u64().unwrap());
+    let saved = saved(app.forge_compile_for_instance(&draft, &id, &uuid, 1, None));
+    assert_eq!((saved.created_count, saved.updated_count), (1, 0));
+    assert_eq!(saved.template_ids.len(), 1);
+    assert!(saved.trial.is_some());
+}
+
+#[test]
+fn approved_invalid_json_first_generation_reports_each_stage_without_publishing() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = app_at(temp.path());
+    // Baseline after the fixture's own library initialization, before the first
+    // diagnostics read: the zero-write window covers the entire preview flow.
+    let (id, uuid) = approved_first_json_draft(&app, ["$.checked =~ true", "$.missing == true"]);
+    let library = app.paths.workflow_templates_file();
+    let before = std::fs::read(&library).ok();
+    let preview = json!(app.forge_spec_for_instance(&id, &uuid).unwrap().unwrap());
+    assert_eq!(
+        preview["diagnostics"],
+        json!([
+            {"code":"forge/invalid-success-expression","context":{"stage":"quantity"}},
+            {"code":"forge/unknown-success-path","context":{"stage":"date"}}
+        ])
+    );
+    assert!(preview["draftRepairPrompt"].is_string());
+    assert_eq!(
+        preview,
+        json!(app.forge_spec_for_instance(&id, &uuid).unwrap().unwrap())
+    );
+    assert_eq!(std::fs::read(&library).ok(), before);
+}
+
 const RULE: &str = "Require a signed receipt before release.";
 
 fn document_interview(

@@ -19,6 +19,7 @@ pub use session_source::{ForgeSourceMessage, ForgeSourceSession};
 use crate::app::{App, CreateTaskInput, TaskSummary, WorkflowModelBindings};
 use crate::forge::archive::{
     FirstPublication, ForgeDraft, TemplateBinding, checkpoint, load_authoring_checkpoint,
+    member_publication_digest,
 };
 use crate::forge::spec::ForgeError;
 use crate::forge::spec::ForgeSpec;
@@ -34,6 +35,17 @@ pub struct ForgeStageFailureBaseline {
     pub manual_check: bool,
 }
 
+/// Preview CAS baseline for one parallel group's own failure route. Groups have
+/// no manual check, so only the seen revision and the seen route participate.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeGroupFailureBaseline {
+    /// A group ID is local to its authored workflow.
+    pub workflow_id: String,
+    pub revision: u64,
+    pub on_failure: crate::forge::OnFailure,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ForgeTaskAccessError {
     #[error("forge/invalid-task-locator")]
@@ -44,6 +56,14 @@ pub enum ForgeTaskAccessError {
     SourceSessionUnavailable,
     #[error("forge/stale-message")]
     StaleMessage,
+}
+
+/// 铸造草稿的头部轻量摘要：revision 水位与待决定数量（见 `forge_get_spec_summary`）。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeSpecSummary {
+    pub revision: u64,
+    pub open_question_count: usize,
 }
 
 impl App {
@@ -160,7 +180,9 @@ impl App {
         Ok(crate::execution_plan::acquire_plan_write_wait(&key)?)
     }
 
-    /// Preview read: pin the directory and archive read to the same task instance.
+    /// Preview read: pin the directory, archive and publication receipt to the same
+    /// task instance. The receipt decides the pending (half-published) member; the
+    /// archive bindings decide publication state. Only diagnostics for retained output need a source read.
     pub fn forge_spec_for_instance(
         &self,
         task_id: &str,
@@ -168,12 +190,80 @@ impl App {
     ) -> Result<Option<ForgePreview>> {
         let _lock = self.forge_write_lock(task_id)?;
         let dir = self.forge_instance_dir(task_id, Some(task_uuid))?;
-        Ok(load_authoring_checkpoint(&dir)?.map(ForgePreview::from))
+        let Some(draft) = load_authoring_checkpoint(&dir)? else {
+            return Ok(None);
+        };
+        let receipt = FirstPublication::load(&dir);
+        let uncertain =
+            receipt.is_err() || matches!(&receipt, Ok(Some(p)) if p.task_uuid != task_uuid);
+        let pending = receipt
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .filter(|p| p.task_uuid == task_uuid && p.spec.revision >= draft.spec.revision);
+        drop(_lock);
+        let mut preview =
+            self.project_forge_preview(draft, pending.map(|p| p.workflow_id.as_str()))?;
+        if uncertain {
+            for member in preview.publications.values_mut() {
+                member.state = generation::ForgePublicationState::Unverified;
+                member.template_id = None;
+                member.trial = None;
+            }
+        }
+        Ok(Some(preview))
     }
 
     /// Current-task access for internal runtime callers, not preview IPC.
     pub fn forge_spec(&self, task_id: &str) -> Result<Option<ForgeSpec>> {
         Ok(load_authoring_checkpoint(&self.forge_task_dir(task_id)?)?.map(|draft| draft.spec))
+    }
+
+    /// Header watermark projection: revision plus the pending-question count.
+    ///
+    /// Same lock and instance identity as [`Self::forge_spec_for_instance`]:
+    /// the authoring write lock pins the archive to one task instance across
+    /// the UUID check and the read, so a concurrent rename/delete cannot swap
+    /// the directory in between. Only the two consumed fields are
+    /// deserialized — stages, settled turns, targets and materials are skipped
+    /// without materializing. Old-archive safety is unchanged: the same
+    /// `DraftMissing` refusal (conversation metadata without an archive) and
+    /// the same corrupt-archive error surface as the full reader; the summary
+    /// never widens access, it just reads less.
+    pub fn forge_spec_summary_for_instance(
+        &self,
+        task_id: &str,
+        task_uuid: &str,
+    ) -> Result<Option<ForgeSpecSummary>> {
+        let _lock = self.forge_write_lock(task_id)?;
+        let dir = self.forge_instance_dir(task_id, Some(task_uuid))?;
+        let path = crate::forge::archive::spec_archive_path(&dir);
+        match std::fs::File::open(path.as_std_path()) {
+            Ok(file) => {
+                #[derive(serde::Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct SummaryDraft {
+                    #[serde(default)]
+                    revision: u64,
+                    #[serde(default)]
+                    open_questions: Vec<serde::de::IgnoredAny>,
+                }
+                let draft: SummaryDraft = serde_json::from_reader(std::io::BufReader::new(file))?;
+                Ok(Some(ForgeSpecSummary {
+                    revision: draft.revision,
+                    open_question_count: draft.open_questions.len(),
+                }))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Same refusal as the full reader: a task that published
+                // conversation metadata must have a checkpoint to be readable.
+                if dir.join("authoring/conversation.json").try_exists()? {
+                    bail!(ForgeError::DraftMissing);
+                }
+                Ok(None)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// 试运行（方案 D1）：以模板创建真实 Task（origin=ForgeTrial）。
@@ -756,6 +846,12 @@ impl App {
                         saved.created_count += 1;
                         (id, Vec::new())
                     };
+                    let template = store
+                        .templates
+                        .iter()
+                        .find(|t| t.id == template_id)
+                        .expect("just saved");
+                    let trial = self.prepare_forge_trial(template)?.0;
                     if let Some(dir) = &dir {
                         let target = draft
                             .spec
@@ -765,14 +861,13 @@ impl App {
                             .expect("compiled archived workflow");
                         let workflow_id = w.id.clone();
                         *target = w;
-                        let template = store
-                            .templates
-                            .iter()
-                            .find(|t| t.id == template_id)
-                            .expect("just saved");
+                        // The digest proves this session published exactly this member
+                        // content; a later draft edit moves the read state to `modified`.
                         draft.targets.insert(
                             workflow_id,
-                            TemplateBinding::from(template).with_editable_roles(receipts),
+                            TemplateBinding::from(template)
+                                .with_editable_roles(receipts)
+                                .with_publication(member_publication_digest(target), trial.clone()),
                         );
                         // Authoring size was checked before publishing. Never reject the
                         // binding receipt of an already committed template on that basis.
@@ -783,15 +878,7 @@ impl App {
                         self.project_committed_forge_title(dir, &draft.spec)?;
                     }
                     recycle.extend(dropped);
-                    if saved.trial.is_none() {
-                        // Derive disclosure from the commit result, never a later library read.
-                        let template = store
-                            .templates
-                            .iter()
-                            .find(|t| t.id == template_id)
-                            .expect("just saved");
-                        saved.trial = Some(self.prepare_forge_trial(template)?.0);
-                    }
+                    saved.trial.get_or_insert(trial);
                     saved.template_ids.push(template_id);
                 }
                 saved.spec = dir.map(|_| draft.spec);
@@ -903,21 +990,26 @@ impl App {
         if !installed {
             self.install_forge_creation(Some(dir), &mut store, pending.template)?;
         }
+        // The resumed member is now committed: stamp its content digest before the
+        // binding enters the checkpoint, so reads report this exact draft as published.
+        let published_digest =
+            draft_member_digest_of(&pending.spec, &pending.workflow_id).ok_or_else(&unavailable)?;
+        let template = store
+            .templates
+            .iter()
+            .find(|t| t.id == template_id)
+            .expect("installed member");
+        let trial = self.prepare_forge_trial(template)?.0;
         let mut draft = ForgeDraft::publication_checkpoint(
             pending.spec,
             base,
             pending.workflow_id.clone(),
-            pending.binding,
+            pending
+                .binding
+                .with_publication(published_digest, trial.clone()),
         );
         let mut saved = pending.completed;
-        if saved.trial.is_none() {
-            let template = store
-                .templates
-                .iter()
-                .find(|t| t.id == template_id)
-                .expect("installed member");
-            saved.trial = Some(self.prepare_forge_trial(template)?.0);
-        }
+        saved.trial.get_or_insert(trial);
         saved.template_ids.push(template_id);
         saved.created_count += 1;
         checkpoint(dir, &mut draft)?;
@@ -1251,14 +1343,14 @@ impl App {
     ) -> Result<ForgeCompileOutcome> {
         Ok(ForgeCompileOutcome::Repairable {
             errors: errors.iter().map(ForgeErrorVm::from).collect(),
-            repair_prompt: self.render_forge_repair_prompt(errors, repair_attempt)?,
+            repair_prompt: self.render_forge_repair_prompt(errors, Some(repair_attempt))?,
         })
     }
 
     fn render_forge_repair_prompt(
         &self,
         errors: &[ForgeError],
-        repair_attempt: u32,
+        repair_attempt: Option<u32>,
     ) -> Result<String> {
         let errors = errors
             .iter()
@@ -1269,7 +1361,8 @@ impl App {
             crate::prompts::FORGE_SPEC_REPAIR.resolve(self.config.desktop_language),
             serde_json::json!({
                 "errors": errors.replace("</hidden>", "<\\/hidden>"),
-                "attempt": repair_attempt.clamp(1, FORGE_MAX_REPAIR_ATTEMPTS),
+                "draft_only": repair_attempt.is_none(),
+                "attempt": repair_attempt.map(|n| n.clamp(1, FORGE_MAX_REPAIR_ATTEMPTS)),
                 "max_attempts": FORGE_MAX_REPAIR_ATTEMPTS,
             }),
         )
@@ -1637,6 +1730,88 @@ impl App {
             .expect("merged workflow exists");
         if let Some(error) = crate::forge::spec::failure_target_errors(workflow)
             .into_iter()
+            .next()
+        {
+            return Err(error)?;
+        }
+        draft.spec = merged;
+        self.checkpoint_forge_draft(&task_dir, &mut draft)?;
+        Ok(draft.spec)
+    }
+
+    /// 在预览里改某个并行组自身的失败策略（整组重试 / 结束 / 跳回外部阶段 /
+    /// 从外部阶段重开一轮）。与阶段策略同一条合并入口（[`merge_delta`] 的
+    /// `parallelGroups` 整组替换），不产生第二套合并规则；组的 id、分支成员
+    /// 与并发上限保持原值，只覆盖 `onFailure`。
+    ///
+    /// 破坏组路由约束的取值（成员目标、组上 manual-check、带 continueSession
+    /// 的组跳转）由 [`ForgeWorkflow::validate_groups`] 拒绝，不落盘。组不存在时
+    /// 按用户看过的 revision 报冲突。
+    pub fn forge_update_group_failure_for_instance(
+        &self,
+        task_id: &str,
+        task_uuid: &str,
+        group_id: &str,
+        on_failure: crate::forge::OnFailure,
+        expected: &ForgeGroupFailureBaseline,
+    ) -> Result<ForgeSpec> {
+        let _lock = self.forge_write_lock(task_id)?;
+        let task_dir = self.forge_instance_dir(task_id, Some(task_uuid))?;
+        let mut draft = load_authoring_checkpoint(&task_dir)?
+            .with_context(|| format!("no forge draft for `{task_id}`"))?;
+        let base = &draft.spec;
+        let conflict = || ForgeError::RevisionConflict {
+            expected: expected.revision,
+            actual: base.revision,
+        };
+        let workflow = base
+            .workflows
+            .iter()
+            .find(|workflow| workflow.id == expected.workflow_id)
+            .ok_or_else(conflict)?;
+        let mut next = workflow
+            .parallel_groups
+            .iter()
+            .find(|g| g.id == group_id)
+            .ok_or_else(conflict)?
+            .clone();
+        anyhow::ensure!(
+            expected.revision <= base.revision && expected.on_failure == next.on_failure,
+            ForgeError::RevisionConflict {
+                expected: expected.revision,
+                actual: base.revision
+            }
+        );
+        next.on_failure = on_failure;
+        let workflow_id = workflow.id.clone();
+        let merged = crate::forge::interview::merge_delta(
+            base,
+            &crate::forge::interview::SpecDelta {
+                parallel_groups: Some(
+                    workflow
+                        .parallel_groups
+                        .iter()
+                        .map(|g| {
+                            if g.id == group_id {
+                                next.clone()
+                            } else {
+                                g.clone()
+                            }
+                        })
+                        .collect(),
+                ),
+                workflow_id: Some(workflow_id.clone()),
+                ..Default::default()
+            },
+        )?;
+        let workflow = merged
+            .workflows
+            .iter()
+            .find(|workflow| workflow.id == workflow_id)
+            .expect("merged workflow exists");
+        if let Some(error) = crate::forge::spec::failure_target_errors(workflow)
+            .into_iter()
+            .chain(workflow.validate_groups().err())
             .next()
         {
             return Err(error)?;
@@ -2039,6 +2214,14 @@ fn assign_draft_stage_ids(next: &mut ForgeSpec, baseline: Option<&ForgeDraft>) -
         owners.keys().copied().chain(group_ids),
     );
     Ok(())
+}
+
+/// The published-content digest of one draft member, by stable workflow id.
+fn draft_member_digest_of(spec: &ForgeSpec, workflow_id: &str) -> Option<String> {
+    spec.workflows
+        .iter()
+        .find(|w| w.id == workflow_id)
+        .map(member_publication_digest)
 }
 
 fn prepare_full_draft(submitted: &ForgeSpec, baseline: Option<ForgeDraft>) -> Result<ForgeDraft> {
@@ -3193,6 +3376,16 @@ pub(crate) fn truncate_to_first_node(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// 测试内取任务实例 UUID：预览写入口按实例定位。
+    /// 存档 revision > 0 表示草稿已在某个实例上落盘；UUID 由 forge_task 创建的实例持有。
+    fn task_uuid_of(app: &App, task_id: &str) -> String {
+        app.task_show(task_id)
+            .unwrap()
+            .uuid
+            .expect("forge task has an instance uuid")
+    }
+
     use crate::app::tests::{env_guard, test_app};
     use crate::forge::spec::{
         ForgeStage, ForgeWorkflow, OnFailure, SPEC_VERSION, StageOutputKind, StageRole,
@@ -4140,6 +4333,176 @@ pub(crate) mod tests {
         assert_eq!((retried.created_count, retried.updated_count), (1, 1));
         assert_eq!(retried.template_ids[0], targets[0]);
         assert_eq!(forged_count(&app), 2);
+    }
+
+    /// `forge_get_spec` 的逐成员 publication 投影：与 lifecycle、generation 两个模块的
+    /// 追加字段并列在同一 ForgePreview 上（generation 只加 diagnostics，本测试只认
+    /// publications）。状态只来自存档绑定、成员发布指纹与 first-publication 回执，
+    /// 不读模板库，也不把"模板存在"或"有 targets"当作本版已发布。
+    #[test]
+    fn preview_projects_per_member_publication_state_from_archive_facts_only() {
+        let (app, _temp, _guard) = forge_test_app();
+        let task_id = forge_task(&app);
+        let uuid = app.task_show(&task_id).unwrap().uuid.unwrap();
+        let projection = || {
+            let preview = app
+                .forge_spec_for_instance(&task_id, &uuid)
+                .unwrap()
+                .unwrap();
+            serde_json::to_value(&preview).unwrap()
+        };
+        let state_of = |value: &serde_json::Value, workflow: &str| -> String {
+            value["publications"][workflow]["state"]
+                .as_str()
+                .unwrap_or("<missing>")
+                .to_string()
+        };
+
+        // 未发布：没有绑定、没有回执。
+        let mut spec = sample_spec();
+        spec.name = None;
+        let mut second = sample_spec().workflows.remove(0);
+        second.stages[0].id = Some("s2".to_string());
+        second.name = "流程乙".to_string();
+        spec.workflows[0].name = "流程甲".to_string();
+        spec.workflows.push(second);
+        let archived = app.save_forge_spec(&task_id, &spec).unwrap();
+        let member_a = archived.workflows[0].id.clone();
+        let member_b = archived.workflows[1].id.clone();
+        let first = projection();
+        assert_eq!(state_of(&first, &member_a), "unpublished");
+        assert_eq!(state_of(&first, &member_b), "unpublished");
+
+        // 部分发布：第一条落库成功，第二条铸造角色失败（既有半发布现场）。
+        let mut broken = archived.clone();
+        broken.workflows[1].stages[0].role = StageRole::Custom {
+            profile_name: "   ".to_string(),
+        };
+        assert!(app.forge_compile(&broken, Some(&task_id), 1).is_err());
+        let partial = projection();
+        assert_eq!(state_of(&partial, &member_a), "published");
+        assert_eq!(state_of(&partial, &member_b), "unpublished");
+        assert!(
+            partial["publications"][&member_a]["trial"]["revision"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert!(partial["publications"][&member_b].get("trial").is_none());
+        assert_eq!(
+            partial["publications"][&member_a]["templateId"]
+                .as_str()
+                .map(String::from),
+            app.forge_template_targets(&task_id)
+                .unwrap()
+                .first()
+                .cloned()
+        );
+
+        // A 发布后只改 B：A 的内容指纹仍与本版一致，保持 published；
+        // B 本版从未发布，仍 unpublished（A 不因 B 的编辑回退）。
+        let mut revised = app.forge_spec(&task_id).unwrap().unwrap();
+        revised.workflows[1].stages[0].goal = "<输入>乙\n<产出>乙\n<边界>乙\n<验收>乙".into();
+        app.save_forge_spec(&task_id, &revised).unwrap();
+        let edited = projection();
+        assert_eq!(state_of(&edited, &member_a), "published");
+        assert_eq!(state_of(&edited, &member_b), "unpublished");
+
+        // A 发布后再改 A：指纹不再匹配本版草稿，A 变 modified（本版待重新保存），
+        // 不得继续显示已发布。
+        let mut revised = app.forge_spec(&task_id).unwrap().unwrap();
+        revised.workflows[0].stages[0].goal = "<输入>改\n<产出>改\n<边界>改\n<验收>改".into();
+        app.save_forge_spec(&task_id, &revised).unwrap();
+        let modified = projection();
+        assert_eq!(state_of(&modified, &member_a), "modified");
+        assert_eq!(state_of(&modified, &member_b), "unpublished");
+
+        // 首次发布回执未收口（创建成员的 checkpoint 已写但收口被外部打断）：
+        // 回执在草稿 revision 之后时是 pending，不得推断为已发布。
+        let mut recovered = app.forge_spec(&task_id).unwrap().unwrap();
+        recovered.workflows[1].stages[0].role = StageRole::Review;
+        expect_saved(app.forge_compile(&recovered, Some(&task_id), 1));
+        // 人为恢复半发布回执：把 spec.json 回退到回执的 revision 之上。
+        let dir = app.paths.task_dir(&task_id);
+        let current = app.forge_spec(&task_id).unwrap().unwrap();
+        let mut pending_draft = crate::forge::archive::load_draft(&dir)
+            .unwrap()
+            .expect("draft exists");
+        let receipt = FirstPublication {
+            task_uuid: uuid.clone(),
+            request: String::new(),
+            reopened_request: None,
+            workflow_id: member_b.clone(),
+            spec: current.clone(),
+            binding: TemplateBinding::Unverified,
+            template: {
+                let store = app.workflow_templates().unwrap();
+                store.templates.clone().into_iter().next().unwrap()
+            },
+            completed: ForgeCompileSaved::default(),
+            installing: false,
+        };
+        receipt.stage(&dir).unwrap();
+        let pending = projection();
+        assert_eq!(state_of(&pending, &member_b), "pending");
+        assert_eq!(
+            state_of(&pending, &member_a),
+            "published",
+            "the recovered batch also published A's edited contents"
+        );
+        crate::forge::archive::checkpoint(&dir, &mut pending_draft).unwrap();
+        assert_eq!(
+            state_of(&projection(), &member_b),
+            "published",
+            "a stale receipt must not regress a newer checkpoint"
+        );
+        FirstPublication::clear(&dir, false).unwrap();
+        let cleared = projection();
+        assert_eq!(state_of(&cleared, &member_b), "published");
+    }
+
+    #[test]
+    fn preview_publication_state_marks_unverified_bindings_as_insufficient_evidence() {
+        let (app, _temp, _guard) = forge_test_app();
+        let task_id = forge_task(&app);
+        let archived = app.save_forge_spec(&task_id, &sample_spec()).unwrap();
+        let member = archived.workflows[0].id.clone();
+        // 旧存档：实例级绑定没有作者态指纹（Unverified），读得到但不能当作已发布。
+        let dir = app.paths.task_dir(&task_id);
+        let mut draft = crate::forge::archive::load_draft(&dir)
+            .unwrap()
+            .expect("draft exists");
+        draft
+            .targets
+            .insert(member.clone(), TemplateBinding::Unverified);
+        crate::forge::archive::checkpoint(&dir, &mut draft).unwrap();
+        let uuid = app.task_show(&task_id).unwrap().uuid.unwrap();
+        let preview = app
+            .forge_spec_for_instance(&task_id, &uuid)
+            .unwrap()
+            .unwrap();
+        let value = serde_json::to_value(&preview).unwrap();
+        assert_eq!(value["publications"][&member]["state"], "unverified");
+        // 模板指纹字段缺失时模板名不投影：不读模板库补全。
+        assert!(value["publications"][&member].get("templateName").is_none());
+    }
+
+    /// 源模板反投影：绑定指向既有模板（有作者态指纹），但本会话从未发布过它——
+    /// 不能因"绑定存在"就显示已发布。
+    #[test]
+    fn preview_publication_state_treats_a_source_back_projection_as_unpublished() {
+        let (app, _temp, _guard) = forge_test_app();
+        let source = expect_saved(app.forge_compile(&sample_spec(), None, 1));
+        let task_id = forge_task(&app);
+        let spec = seed_source(&app, &task_id, &source.template_ids[0]);
+        let member = spec.workflows[0].id.clone();
+        let uuid = app.task_show(&task_id).unwrap().uuid.unwrap();
+        let preview = app
+            .forge_spec_for_instance(&task_id, &uuid)
+            .unwrap()
+            .unwrap();
+        let value = serde_json::to_value(&preview).unwrap();
+        assert_eq!(value["publications"][&member]["state"], "unpublished");
+        assert!(value["publications"][&member].get("templateId").is_none());
     }
 
     #[test]
@@ -5337,6 +5700,240 @@ description: 审计
         assert_eq!(saved.updated_count, 1);
         let updated = template_of(&app, &template_id);
         assert_eq!(edge_shape(&updated.workflow), edge_shape(&workflow));
+    }
+
+    /// 带并行组的草稿：组 id `gate`，两条分支各一个成员，组失败策略为 end。
+    fn grouped_spec() -> ForgeSpec {
+        let mut spec = sample_spec();
+        let mut stages: Vec<ForgeStage> = Vec::new();
+        for id in ["build", "render", "report"] {
+            let mut stage = spec.workflows[0].stages[0].clone();
+            stage.id = Some(id.to_string());
+            stage.on_failure = OnFailure::End;
+            stage.output_kind = StageOutputKind::None;
+            stage.success_condition = None;
+            stage.schema_hint = None;
+            stage.artifact = None;
+            stages.push(stage);
+        }
+        spec.workflows[0].stages = stages;
+        spec.workflows[0].parallel_groups = vec![crate::forge::spec::ForgeParallelGroup {
+            id: "gate".to_string(),
+            branches: vec![
+                crate::dsl::ParallelBranchDsl {
+                    id: "api".to_string(),
+                    stages: vec!["build".to_string()],
+                },
+                crate::dsl::ParallelBranchDsl {
+                    id: "ui".to_string(),
+                    stages: vec!["render".to_string()],
+                },
+            ],
+            max_parallel: 2,
+            on_failure: OnFailure::End,
+        }];
+        spec
+    }
+
+    #[test]
+    fn group_failure_cas_is_scoped_to_the_reviewed_workflow() {
+        let (app, _temp, _guard) = forge_test_app();
+        let task_id = forge_task(&app);
+        let mut spec = grouped_spec();
+        let mut second = spec.workflows[0].clone();
+        second.id.clear();
+        second.name.push_str(" II");
+        for stage in &mut second.stages {
+            stage.id.as_mut().unwrap().push('2');
+        }
+        for branch in &mut second.parallel_groups[0].branches {
+            branch.stages[0].push('2');
+        }
+        spec.workflows.push(second);
+        let initial = app.save_forge_spec(&task_id, &spec).unwrap();
+        let expected = serde_json::from_value(serde_json::json!({"workflowId": initial.workflows[1].id, "onFailure":"end", "revision":initial.revision})).unwrap();
+        app.forge_update_group_failure_for_instance(
+            &task_id,
+            &task_uuid_of(&app, &task_id),
+            "gate",
+            OnFailure::Retry,
+            &expected,
+        )
+        .unwrap();
+        let archived = app.forge_spec(&task_id).unwrap().unwrap();
+        assert_eq!(
+            archived.workflows[0].parallel_groups[0].on_failure,
+            OnFailure::End
+        );
+        assert_eq!(
+            archived.workflows[1].parallel_groups[0].on_failure,
+            OnFailure::Retry
+        );
+    }
+
+    #[test]
+    fn group_failure_changes_share_the_conversation_merge_with_cas() {
+        let (app, _temp, _guard) = forge_test_app();
+        let task_id = forge_task(&app);
+        let initial = app.save_forge_spec(&task_id, &grouped_spec()).unwrap();
+
+        // 组不存在：按用户看过的 revision 报冲突，存档不变。
+        let error = app
+            .forge_update_group_failure_for_instance(
+                &task_id,
+                &task_uuid_of(&app, &task_id),
+                "missing",
+                OnFailure::Retry,
+                &ForgeGroupFailureBaseline {
+                    workflow_id: initial.workflows[0].id.clone(),
+                    revision: initial.revision,
+                    on_failure: OnFailure::End,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ForgeError>().map(ForgeError::code),
+            Some("forge/revision-conflict")
+        );
+
+        // 看到的策略已过期（实际是 end，用户看到的是 retry）：拒绝。
+        let error = app
+            .forge_update_group_failure_for_instance(
+                &task_id,
+                &task_uuid_of(&app, &task_id),
+                "gate",
+                OnFailure::Retry,
+                &ForgeGroupFailureBaseline {
+                    workflow_id: initial.workflows[0].id.clone(),
+                    revision: initial.revision,
+                    on_failure: OnFailure::Retry,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ForgeError>().map(ForgeError::code),
+            Some("forge/revision-conflict")
+        );
+        assert_eq!(
+            spec_json(&app.forge_spec(&task_id).unwrap().unwrap()),
+            spec_json(&initial)
+        );
+
+        // 修改本身破坏组路由约束（组不接受 manual-check）：不落盘。
+        let error = app
+            .forge_update_group_failure_for_instance(
+                &task_id,
+                &task_uuid_of(&app, &task_id),
+                "gate",
+                OnFailure::ManualCheck,
+                &ForgeGroupFailureBaseline {
+                    workflow_id: initial.workflows[0].id.clone(),
+                    revision: initial.revision,
+                    on_failure: OnFailure::End,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ForgeError>().map(ForgeError::code),
+            Some("forge/invalid-spec")
+        );
+        assert_eq!(
+            spec_json(&app.forge_spec(&task_id).unwrap().unwrap()),
+            spec_json(&initial)
+        );
+
+        // 合法修改：组失败改为整组重试（join -> fork 失败边）。
+        let updated = app
+            .forge_update_group_failure_for_instance(
+                &task_id,
+                &task_uuid_of(&app, &task_id),
+                "gate",
+                OnFailure::Retry,
+                &ForgeGroupFailureBaseline {
+                    workflow_id: initial.workflows[0].id.clone(),
+                    revision: initial.revision,
+                    on_failure: OnFailure::End,
+                },
+            )
+            .unwrap();
+        let group = updated.workflows[0].parallel_groups.first().unwrap();
+        assert_eq!(group.on_failure, OnFailure::Retry);
+        // 其余内容原样保留：成员、上限与阶段。
+        assert_eq!(group.branches.len(), 2);
+        assert_eq!(group.max_parallel, 2);
+        assert_eq!(updated.workflows[0].stages.len(), 3);
+        assert_eq!(
+            spec_json(&app.forge_spec(&task_id).unwrap().unwrap()),
+            spec_json(&updated)
+        );
+
+        // 编译产物带整组重试边（gate -> gate 失败自环），成员失败边保持原样。
+        let saved = expect_saved(app.forge_compile(&updated, Some(&task_id), 1));
+        let template = template_of(&app, &saved.template_ids[0]);
+        let failure_edges: Vec<_> = template
+            .workflow
+            .edges
+            .iter()
+            .filter(|edge| edge.on == crate::dsl::EdgeOutcome::Failure)
+            .map(|edge| (edge.from.as_str(), edge.to.as_str()))
+            .collect();
+        assert!(failure_edges.contains(&("gate", "gate")));
+        assert!(!failure_edges.contains(&("gate", "$end")));
+    }
+
+    #[test]
+    fn group_failure_round_trip_preserves_the_archived_strategy() {
+        let (app, _temp, _guard) = forge_test_app();
+        let task_id = forge_task(&app);
+        let mut spec = grouped_spec();
+        spec.workflows[0].parallel_groups[0].on_failure = OnFailure::Jump {
+            stage: "report".to_string(),
+            continue_session: false,
+        };
+        let initial = app.save_forge_spec(&task_id, &spec).unwrap();
+
+        // 编译并反投影：组的失败策略照边还原。
+        let saved = expect_saved(app.forge_compile(&initial, Some(&task_id), 1));
+        let template_id = saved.template_ids[0].clone();
+        let back = app.forge_from_workflow(&template_id).unwrap();
+        let group = back.workflows[0].parallel_groups.first().unwrap();
+        assert_eq!(
+            group.on_failure,
+            OnFailure::Jump {
+                stage: "report".to_string(),
+                continue_session: false
+            }
+        );
+
+        // 预览把组策略改为「从 report 重开一轮」：编译产物是 gate 失败 -> $new-round(entry=report)。
+        let updated = app
+            .forge_update_group_failure_for_instance(
+                &task_id,
+                &task_uuid_of(&app, &task_id),
+                "gate",
+                OnFailure::NewRoundFrom("report".to_string()),
+                &ForgeGroupFailureBaseline {
+                    workflow_id: initial.workflows[0].id.clone(),
+                    revision: initial.revision,
+                    on_failure: OnFailure::Jump {
+                        stage: "report".to_string(),
+                        continue_session: false,
+                    },
+                },
+            )
+            .unwrap();
+        let saved = expect_saved(app.forge_compile(&updated, Some(&task_id), 1));
+        let template = template_of(&app, &saved.template_ids[0]);
+        let restart = template
+            .workflow
+            .edges
+            .iter()
+            .find(|edge| edge.from == "gate" && edge.on == crate::dsl::EdgeOutcome::Failure)
+            .expect("group failure edge");
+        assert_eq!(
+            (restart.to.as_str(), restart.new_round_entry.as_deref()),
+            (crate::dsl::NEW_ROUND_NODE, Some("report"))
+        );
     }
 
     #[test]

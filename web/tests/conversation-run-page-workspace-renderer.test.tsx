@@ -25,6 +25,9 @@ vi.mock('react-i18next', () => ({
 
 vi.mock('@/components/ui/tooltip', () => ({
   TooltipProvider: ({ children }: { children: unknown }) => children,
+  Tooltip: ({ children }: { children: unknown }) => children,
+  TooltipTrigger: ({ children }: { children: unknown }) => children,
+  TooltipContent: ({ children }: { children: unknown }) => children,
 }));
 
 vi.mock('@/components/ui/alert-dialog', () => ({
@@ -118,6 +121,8 @@ vi.mock('@/components/workspace/right-workspace-context', () => ({
 
 vi.mock('@/api', () => ({
   submitManualCheck: vi.fn(),
+  subscribeForgeTurnSettled: vi.fn(async () => vi.fn()),
+  forgeGetSpecSummary: vi.fn(async () => null),
 }));
 
 vi.mock('@/lib/conversation-runtime-workflow', () => ({
@@ -227,6 +232,44 @@ describe('ConversationRunPage workspace renderer lifecycle', () => {
     expect(container.textContent).not.toContain('manual-check');
     expect(container.textContent).not.toContain('branch');
     if (mode === 'sealed-source') expect(container.textContent).toContain('conversation.runtime.sourceSealed');
+  });
+
+  it('keeps a preview entry on a forge history view that opens this task preview and focuses the first question', async () => {
+    const forgeGetSpecSummary = vi.mocked(await import('@/api')).forgeGetSpecSummary;
+    forgeGetSpecSummary.mockResolvedValue({ revision: 3, openQuestionCount: 2 });
+    const display = { code: 'failure', tone: 'danger', icon: 'x', terminal: true, resumable: false, blockingError: false } as const;
+    const leaf: ConversationSessionLeafVm = {
+      roundId: 'round-1', nodeId: 'dev', attemptId: 'attempt-1', pathLabel: 'round-1/dev/attempt-1',
+      status: 'completed', outcome: 'failure', current: true, inherited: true, manualCheckPending: false,
+      workLocation: { kind: 'main' }, artifactCount: 0, attachmentCount: 0, runtimeDisplay: display,
+    };
+    const run: ConversationRunVm = {
+      ...(runSnapshot(1) as unknown as ConversationRunVm),
+      origin: 'forge', runMode: 'direct', taskUuid: 'uuid-1', runStatus: 'completed',
+      sessionTree: {
+        selectedSessionKey: leaf.pathLabel,
+        rounds: [{ roundId: 'round-1', index: 1, label: 'Round', status: 'completed', runtimeDisplay: display, nodes: [{
+          nodeId: 'dev', label: 'Dev', nodeType: 'worker', status: 'completed', runtimeDisplay: display, attempts: [leaf],
+        }] }],
+      },
+    };
+    await act(async () => root.render(<ConversationRunPage
+      run={run} taskTitle="Forge" appConfig={{} as never} agentRegistry={null}
+      onRerun={vi.fn()} onEditWorkflow={vi.fn()} onSelectSession={vi.fn()} followMode="manual"
+      initialSessionTreeExpansion={{}} onSessionTreeExpansionChange={vi.fn()}
+    />));
+    // 历史轮次详情里 Direct 聊天头部已卸载：预览入口仍在，并带待办数。
+    const badge = container.querySelector('[data-forge-pending-count]');
+    expect(badge?.getAttribute('data-forge-pending-count')).toBe('2');
+    expect(badge?.textContent).toContain('forge.preview.decisionsPending');
+    await act(async () => {
+      const open = [...container.querySelectorAll('button')].find(button => button.getAttribute('aria-label')?.includes('forge.preview.openPending'));
+      open?.click();
+    });
+    const previews = workspace.openResource.mock.calls.map(([item]) => item).filter(item => item.kind === 'forge-preview');
+    // 挂载自动打开 + 历史视图里的显式入口都指向本任务预览（同一 task 级 key）。
+    expect(previews.length).toBeGreaterThanOrEqual(1);
+    expect(previews.map(item => item.key)).toContain('forge-preview:project-1:task-1:uuid-1');
   });
 
   it.each(['runtime-controlled', 'non-runtime-controlled'] as const)(

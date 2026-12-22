@@ -84,6 +84,10 @@ export function forgeErrorText(t: TFunction, error: ForgeErrorVm, spec: ForgeSpe
     }
     case 'forge/missing-success-condition':
       return t('errors.forge.missing-success-condition', { stage });
+    case 'forge/invalid-success-expression':
+      return t('errors.forge.invalid-success-expression', { stage });
+    case 'forge/unknown-success-path':
+      return t('errors.forge.unknown-success-path', { stage });
     case 'forge/empty-stages':
       return t('errors.forge.empty-stages', { workflow: context.workflow ?? '' });
     case 'forge/too-many-stages':

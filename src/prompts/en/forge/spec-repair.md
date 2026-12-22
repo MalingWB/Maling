@@ -1,7 +1,7 @@
-Saving failed; repairing {{ attempt }}/{{ max_attempts }}
+{% if draft_only %}Fix the draft without publishing it.{% else %}Saving failed; repairing {{ attempt }}/{{ max_attempts }}{% endif %}
 
 <hidden data-gold-band-hidden="true" title="Forge Spec repair">
-The Forge Spec delta you output last round failed the pre-save validation after merging. Fix it and output the delta again; do not alter conclusions the user has already confirmed.
+{% if draft_only %}Correct the issues listed below in the current draft. Keep the approved plan unchanged and return a Spec delta.{% else %}The Forge Spec delta you output last round failed the pre-save validation after merging. Fix it and output the delta again; do not alter conclusions the user has already confirmed.{% endif %}
 
 Structured errors (error code → detail, all listed at once):
 

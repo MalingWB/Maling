@@ -89,7 +89,7 @@ fn condition_text(condition: &JsonConditionDsl) -> String {
 /// The display text of PathEquals is not necessarily a valid or equivalent expression.
 /// Keep its typed predicate when unchanged; the DSL validator checks any revised output.
 /// A missing predicate can only be inherited with the original output contract intact.
-pub(super) fn retained_json_worker<'a>(
+pub(crate) fn retained_json_worker<'a>(
     source: Option<&'a WorkflowDsl>,
     stage: &ForgeStage,
 ) -> Option<&'a crate::dsl::WorkerNode> {

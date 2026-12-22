@@ -67,6 +67,10 @@ pub enum ForgeError {
     /// stage 缺失成功条件。
     #[error("stage `{stage}` missing success condition")]
     MissingSuccessCondition { stage: String },
+    #[error("stage `{stage}` has an invalid success expression")]
+    InvalidSuccessExpression { stage: String },
+    #[error("stage `{stage}` success condition references a path outside its output schema")]
+    UnknownSuccessPath { stage: String },
     /// stages 为空。
     #[error("workflow `{workflow}` has no stages")]
     EmptyStages { workflow: String },
@@ -123,6 +127,8 @@ impl ForgeError {
             Self::MissingName => "forge/missing-name",
             Self::MissingGoalElement { .. } => "forge/missing-goal-element",
             Self::MissingSuccessCondition { .. } => "forge/missing-success-condition",
+            Self::InvalidSuccessExpression { .. } => "forge/invalid-success-expression",
+            Self::UnknownSuccessPath { .. } => "forge/unknown-success-path",
             Self::EmptyStages { .. } => "forge/empty-stages",
             Self::CompileFailed { .. } => "forge/compile-failed",
             Self::UnresolvedQuestions { .. } => "forge/unresolved-questions",
@@ -456,6 +462,10 @@ pub struct ForgeStage {
 }
 
 impl ForgeStage {
+    pub(crate) fn lacks_json_condition(&self) -> bool {
+        self.output_kind == StageOutputKind::Json && is_blank(self.success_condition.as_deref())
+    }
+
     /// custom 角色的角色名（去首尾空白）；内置角色返回 `None`。
     ///
     /// 名称是创作标签。已绑定的角色由服务端 profileId 区分，同名不等于同一角色。
@@ -803,6 +813,16 @@ impl ForgeSpec {
         &self,
         retained: impl Fn(&ForgeWorkflow, &ForgeStage) -> bool,
     ) -> Vec<ForgeError> {
+        self.validate_all_with_condition_check(|w, s, id| {
+            (s.lacks_json_condition() && !retained(w, s))
+                .then(|| ForgeError::MissingSuccessCondition { stage: id.into() })
+        })
+    }
+
+    fn validate_all_with_condition_check(
+        &self,
+        condition_error: impl Fn(&ForgeWorkflow, &ForgeStage, &str) -> Option<ForgeError>,
+    ) -> Vec<ForgeError> {
         let mut errors = Vec::new();
         if self.workflows.is_empty() {
             errors.push(ForgeError::EmptyStages {
@@ -842,12 +862,7 @@ impl ForgeSpec {
                         element: element.as_str().to_string(),
                     });
                 }
-                if stage.output_kind == StageOutputKind::Json
-                    && is_blank(stage.success_condition.as_deref())
-                    && !retained(workflow, stage)
-                {
-                    errors.push(ForgeError::MissingSuccessCondition { stage: stage_id });
-                }
+                errors.extend(condition_error(workflow, stage, &stage_id));
             }
             errors.extend(workflow.validate_groups().err());
             errors.extend(failure_target_errors(workflow));
@@ -869,6 +884,62 @@ impl ForgeSpec {
     /// 是否已达可编译状态（openQuestions 清空 + 全部校验通过）。
     pub fn is_ready_to_compile(&self) -> bool {
         self.open_questions.is_empty() && self.validate().is_ok()
+    }
+
+    /// 首次生成完整性诊断：把编译前必须成立、且模型漏写时第一次保存才报的
+    /// 条件，前移到预览期就能看到。空列表只代表已检查的作者态条件成立，
+    /// 不能替代发布时的完整 DSL、绑定与版本校验。
+    ///
+    /// 校验维度：
+    /// - 必收敛字段缺失（goal 四要素、JSON 产物成功条件）；
+    /// - 失败目标非法（不在同一条工作流里）；
+    /// - 分组/角色结构冲突。
+    ///
+    /// 注意这不是 `validate_all` 的别名：诊断不包含 `open_questions`
+    /// 未清空——待澄清项是收敛过程的一部分，预览期显示「待澄清」区块
+    /// 而不是「缺字段」诊断。诊断随当前 revision 返回，不产生副作用。
+    pub fn first_generation_diagnostics<'a>(
+        &self,
+        retained: impl Fn(&ForgeWorkflow, &ForgeStage) -> Option<&'a crate::dsl::WorkerNode>,
+    ) -> Vec<ForgeError> {
+        use crate::dsl::{
+            JsonConditionDsl, parse_json_path, parse_success_expression_path,
+            simple_schema_contains_path,
+        };
+        let mut errors = self.validate_all_with_condition_check(|workflow, stage, id| {
+            if stage.output_kind != StageOutputKind::Json {
+                return None;
+            }
+            let source = retained(workflow, stage);
+            if stage.lacks_json_condition() {
+                return source
+                    .is_none()
+                    .then(|| ForgeError::MissingSuccessCondition { stage: id.into() });
+            }
+            // Manual approval strips the executable output contract in the compiler.
+            if stage.manual_check || stage.on_failure == OnFailure::ManualCheck {
+                return None;
+            }
+            let path = match source.and_then(|w| w.success_condition.as_ref()) {
+                // The display text can contain operators in a literal key or RHS value.
+                Some(JsonConditionDsl::PathEquals { path, .. }) => parse_json_path(path),
+                _ => parse_success_expression_path(stage.success_condition.as_deref()?),
+            };
+            match path {
+                Err(_) => Some(ForgeError::InvalidSuccessExpression { stage: id.into() }),
+                Ok(path)
+                    if stage
+                        .schema_hint
+                        .as_ref()
+                        .is_some_and(|s| !simple_schema_contains_path(s, &path)) =>
+                {
+                    Some(ForgeError::UnknownSuccessPath { stage: id.into() })
+                }
+                Ok(_) => None,
+            }
+        });
+        errors.retain(|error| !matches!(error, ForgeError::UnresolvedQuestions { .. }));
+        errors
     }
 }
 
@@ -962,6 +1033,7 @@ pub fn spec_json_schema() -> serde_json::Value {
             "stage": {
                 "type": "object",
                 "required": ["role", "goal", "outputKind", "onFailure"],
+                "description": "首次生成的条件必填：outputKind 为 json 时 successCondition 必填；goal 四要素缺一不可。",
                 "properties": {
                     "id": { "type": "string" },
                     "dependencies": { "type": "array", "readOnly": true,
@@ -985,8 +1057,8 @@ pub fn spec_json_schema() -> serde_json::Value {
                     "profileId": { "type": "string", "readOnly": true },
                     "artifact": { "type": "string" },
                     "outputKind": { "enum": ["json", "markdown", "none"] },
-                    "schemaHint": {},
-                    "successCondition": { "type": "string" },
+                    "schemaHint": { "description": "outputKind 为 json 时给出（字段→类型说明），successCondition 引用的 path 须存在于其中" },
+                    "successCondition": { "type": "string", "description": "outputKind 为 json 时必填（如 `$.field == value`）" },
                     "onFailure": {
                         "oneOf": [
                             { "enum": ["retry", "manual-check", "end", "new-round"] },
@@ -995,7 +1067,13 @@ pub fn spec_json_schema() -> serde_json::Value {
                         ]
                     },
                     "manualCheck": { "type": "boolean" }
-                }
+                },
+                "allOf": [
+                    {
+                        "if": { "properties": { "outputKind": { "const": "json" } }, "required": ["outputKind"] },
+                        "then": { "required": ["successCondition"] }
+                    }
+                ]
             }
         }
     })
@@ -1397,6 +1475,122 @@ mod spec_tests {
         assert_eq!(
             serde_json::to_value(ForgeQuestion::ask("还有吗")).unwrap(),
             serde_json::json!({ "question": "还有吗" })
+        );
+    }
+
+    #[test]
+    fn first_generation_diagnostics_report_missing_fields_with_stage_location() {
+        // 红测试起点：新 JSON 首次生成漏字段，第一次保存才报。诊断必须把
+        // 缺项连同 stage 定位提前到预览期返回。
+        let mut first = stage(StageRole::Dev, "<输入>a\n<产出>b\n<验收>c".to_string());
+        first.id = Some("s1".to_string());
+        first.output_kind = StageOutputKind::Json;
+        first.success_condition = None;
+        let second = stage(StageRole::Accept, base_goal());
+        let spec = spec_with(vec![workflow_with(vec![first, second])]);
+        let errors = spec.first_generation_diagnostics(|_, _| None);
+        let codes: Vec<&str> = errors.iter().map(ForgeError::code).collect();
+        assert_eq!(
+            codes,
+            [
+                "forge/missing-goal-element",
+                "forge/missing-success-condition"
+            ]
+        );
+        // 结构化上下文带 stage 定位，前端据此定位到卡片。
+        let serialized = serde_json::to_value(&errors[1]).unwrap();
+        assert_eq!(serialized["context"]["stage"], "s1");
+        // 待澄清项不算「缺字段」诊断：预览期显示的是待澄清区块。
+        let mut with_questions = valid_spec();
+        with_questions.open_questions = vec![ForgeQuestion::ask("未定")];
+        assert!(
+            with_questions
+                .first_generation_diagnostics(|_, _| None)
+                .is_empty()
+        );
+        // 完整草稿 → 空。
+        assert!(
+            valid_spec()
+                .first_generation_diagnostics(|_, _| None)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn first_generation_diagnostics_respect_the_retained_exception() {
+        // 可信存量例外：绑定来源里保留的 schema-only/结构化 PathEquals 旧节点
+        // 缺少表达式形态的成功条件时，诊断不把它当缺项——与编译同一可信来源
+        // 规则，不得破坏可信 schema-only 与结构化 PathEquals（验收原则）。
+        let mut legacy = stage(StageRole::Dev, base_goal());
+        legacy.id = Some("legacy".to_string());
+        legacy.output_kind = StageOutputKind::Json;
+        legacy.success_condition = None;
+        let spec = spec_with(vec![workflow_with(vec![legacy])]);
+        let worker = serde_json::from_value(serde_json::json!({"id":"legacy", "output":{"kind":"json","artifact":"legacy","schema":{}}})).unwrap();
+        let retained = |_: &ForgeWorkflow, stage: &ForgeStage| {
+            (stage.id.as_deref() == Some("legacy")).then_some(&worker)
+        };
+        assert!(spec.first_generation_diagnostics(retained).is_empty());
+        // 同一份草稿，不在可信例外里时仍要报缺项。
+        assert_eq!(
+            spec.first_generation_diagnostics(|_, _| None)[0].code(),
+            "forge/missing-success-condition"
+        );
+    }
+
+    #[test]
+    fn cross_workflow_failure_target_reports_unknown_target() {
+        // 目标在另一条工作流：同一条工作流内不存在 → 既有 unknown 校验
+        // 按原样报告，不增加新错误码；上下文仍带 stage 与 target。
+        let mut jump = custom("audit", "审计员", None, None);
+        jump.on_failure = OnFailure::Jump {
+            stage: "dev".to_string(),
+            continue_session: true,
+        };
+        let dev = {
+            let mut dev = stage(StageRole::Dev, base_goal());
+            dev.id = Some("dev".to_string());
+            dev
+        };
+        let mut other = workflow_with(vec![dev]);
+        other.name = "另一条工作流".to_string();
+        let spec = spec_with(vec![workflow_with(vec![jump]), other]);
+        let errors = spec.first_generation_diagnostics(|_, _| None);
+        let codes: Vec<&str> = errors.iter().map(ForgeError::code).collect();
+        assert_eq!(codes, ["forge/unknown-failure-target"]);
+        let serialized = serde_json::to_value(&errors[0]).unwrap();
+        assert_eq!(serialized["context"]["stage"], "audit");
+        assert_eq!(serialized["context"]["target"], "dev");
+    }
+
+    #[test]
+    fn schema_documents_conditional_required_for_first_generation() {
+        let schema = spec_json_schema();
+        let stage_def = &schema["$defs"]["stage"];
+        let description = stage_def["description"].as_str().unwrap();
+        assert!(description.contains("successCondition"));
+        let all_of = stage_def["allOf"].as_array().unwrap();
+        let conditional = &all_of[0];
+        assert_eq!(
+            conditional["if"]["properties"]["outputKind"]["const"],
+            "json"
+        );
+        let then_required = conditional["then"]["required"].as_array().unwrap();
+        assert_eq!(
+            then_required,
+            &serde_json::json!(["successCondition"])
+                .as_array()
+                .unwrap()
+                .clone()
+        );
+        // 历史阶段的字段保持可选（required 不扩大）。
+        let required = stage_def["required"].as_array().unwrap();
+        assert_eq!(
+            required,
+            &serde_json::json!(["role", "goal", "outputKind", "onFailure"])
+                .as_array()
+                .unwrap()
+                .clone()
         );
     }
 

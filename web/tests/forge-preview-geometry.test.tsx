@@ -94,8 +94,8 @@ afterEach(async () => {
   host.remove();
   vi.unstubAllGlobals();
 });
-async function render(direction: 'RIGHT' | 'DOWN', onFailure: 'end' | 'retry') {
-  getSpec.mockResolvedValue(fixture(onFailure));
+async function render(direction: 'RIGHT' | 'DOWN', onFailure: 'end' | 'retry', spec = fixture(onFailure)) {
+  getSpec.mockResolvedValue(spec);
   await act(async () =>
     root.render(
       <ForgePreviewPanel
@@ -151,6 +151,18 @@ it('uses the existing canvas height budget for all the controls in the expanded 
   const height = parseFloat(host.querySelector<HTMLElement>('[data-forge-spec-graph]')!.style.height);
   // A seven-node split must not be scaled as if it were three workers and a single endpoint.
   expect(height).toBeGreaterThanOrEqual(Math.min(560, contentHeight * 0.8));
+});
+
+it.each(['DOWN', 'RIGHT'] as const)('routes a worker retry back to that worker in %s', async direction => {
+  const spec = fixture('end');
+  spec.workflows![0].stages[0].onFailure = 'retry';
+  spec.workflows![0].stages[2].onFailure = { goto: 'checks', continueSession: false };
+  await render(direction, 'end', spec);
+  const failureEdges = frame.edges.filter(e => e.style?.stroke === 'var(--destructive)');
+  for (const [from, to] of [['api', 'api'], ['report', fork]]) {
+    expect(failureEdges.find(e => e.source === from && e.target === to)?.data?.route).toBeDefined();
+  }
+  expect(failureEdges.some(e => e.source === 'report' && ['api', 'ui'].includes(e.target))).toBe(false);
 });
 
 it('keeps the success topology in model order when the join retries the fork', async () => {

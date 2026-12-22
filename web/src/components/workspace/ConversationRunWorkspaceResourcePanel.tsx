@@ -5,7 +5,9 @@ import { getAcpRawFrames, getAcpSession, getAgentRegistry, getConversationExecut
 import { RawFrameViewer, SystemPromptPanel } from '@/components/acp/ACPChatDialog';
 import type { AcpDraftPrefillResult, AcpPromptSubmitResult } from '@/components/acp/ACPChatDialog';
 import { CompactionSummaryWorkspacePanel } from './CompactionSummaryWorkspacePanel';
+import { Button } from '@/components/ui/button';
 import { ForgePreviewPanel } from './ForgePreviewPanel';
+import type { ForgePreviewSession } from './forge-preview-session';
 import type { CompactionSummaryWorkspaceResource } from './right-workspace-context';
 import { resolveGoldBandHiddenSection } from '@/components/acp/hiddenPromptSections';
 import { GraphView } from '@/components/GraphView';
@@ -91,8 +93,10 @@ interface ConversationRunWorkspaceResourcePanelProps {
   onForgePrefillPrompt?: (text: string) => AcpDraftPrefillResult;
   /// 打开已保存的工作流查看。
   onViewForgeWorkflow?: (templateId: string) => void;
+  onReturnToForgePreview?: () => void;
   /// 当前会话这一轮还在进行：预览里会写草稿的操作等它结束。
   forgeConversationActive?: boolean;
+  forgeSession?: ForgePreviewSession;
   /** Fires after an execution-plan save fully committed so the owner can refresh the run projection. */
   onExecutionPlanSaved?: (saved: ExecutionPlanSaveResultVm) => void | Promise<void>;
   onNodeOpenSession?: (node: GraphNodeVm) => void;
@@ -110,7 +114,7 @@ export function conversationRunWorkspacePropsAreEqual(
   if (prev.onForgeTrialSessionStarted !== next.onForgeTrialSessionStarted) return false;
   if (prev.onForgePrompt !== next.onForgePrompt) return false;
   if (prev.onForgePrefillPrompt !== next.onForgePrefillPrompt) return false;
-  if (prev.onViewForgeWorkflow !== next.onViewForgeWorkflow) return false;
+  if (prev.onViewForgeWorkflow !== next.onViewForgeWorkflow || prev.onReturnToForgePreview !== next.onReturnToForgePreview) return false;
   if (prev.onExecutionPlanSaved !== next.onExecutionPlanSaved) return false;
   if (prev.onNodeOpenSession !== next.onNodeOpenSession) return false;
   if (prev.onNodeRetry !== next.onNodeRetry) return false;
@@ -122,7 +126,7 @@ export function conversationRunWorkspacePropsAreEqual(
   if (prev.resource.kind === 'workflow-view') return sameScope && prev.run.workflowGraph === next.run.workflowGraph;
   if (prev.resource.kind === 'workflow-edit' || prev.resource.kind === 'auto-config') return sameScope;
   // 预览只订阅轮次收口事件，不跟着流式期间的 run 快照重渲染；只看它真正依赖的「这一轮是否进行中」。
-  if (prev.resource.kind === 'forge-preview') return sameScope && prev.forgeConversationActive === next.forgeConversationActive;
+  if (prev.resource.kind === 'forge-preview') return sameScope && prev.forgeSession === next.forgeSession && prev.forgeConversationActive === next.forgeConversationActive;
   return prev.run === next.run && prev.resource === next.resource;
 }
 
@@ -136,7 +140,9 @@ function ConversationRunWorkspaceResourcePanelComponent({
   onForgePrompt,
   onForgePrefillPrompt,
   onViewForgeWorkflow,
+  onReturnToForgePreview,
   forgeConversationActive = false,
+  forgeSession,
   onExecutionPlanSaved,
   onNodeOpenSession,
   onNodeRetry,
@@ -169,7 +175,9 @@ function ConversationRunWorkspaceResourcePanelComponent({
     return <SystemPromptWorkspacePanel resource={resource} />;
   }
   if (resource.kind === 'hidden-prompt-section') {
-    return <HiddenPromptSectionWorkspacePanel resource={resource} />;
+    const l = resource.locator;
+    const matches = run.origin === 'forge' && !!run.taskUuid && run.taskUuid === l.taskUuid && run.projectId === l.projectId && run.taskId === l.taskId && run.runId === l.runId;
+    return <HiddenPromptSectionWorkspacePanel key={resource.key} resource={resource} onReturn={matches ? onReturnToForgePreview : undefined} />;
   }
   if (resource.kind === 'compaction-summary') {
     return <CompactionSummaryWorkspacePanel key={resource.key} resource={resource} />;
@@ -179,6 +187,7 @@ function ConversationRunWorkspaceResourcePanelComponent({
     return (
       <ForgePreviewPanel
         key={resource.key}
+        session={forgeSession}
         resource={resource}
         onWorkflowTemplatesChange={onWorkflowTemplatesChange}
         onTrialSessionStarted={onForgeTrialSessionStarted}
@@ -710,9 +719,10 @@ function SystemPromptWorkspacePanel({ resource }: { resource: SystemPromptWorksp
 }
 
 function HiddenPromptSectionWorkspacePanel({
-  resource,
+  resource, onReturn,
 }: {
   resource: HiddenPromptSectionWorkspaceResource;
+  onReturn?: () => void;
 }) {
   const { t } = useTranslation();
   const [content, setContent] = useState<string | null>(null);
@@ -754,13 +764,23 @@ function HiddenPromptSectionWorkspacePanel({
   }, [resource.key, t]);
   if (loading) return <WorkspaceLoadingState />;
   if (error) return <WorkspaceErrorState message={error} />;
-  return (
+  const details = (
     <SystemPromptPanel
       prompt={content}
       documentKey={resource.key}
       resourceKind={resource.kind}
       emptyMessage={t('acp.hiddenPromptUnavailable')}
     />
+  );
+  if (!onReturn) return details;
+  return (
+    <section className="flex min-h-0 flex-1 flex-col">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-1.5 text-xs text-muted-foreground">
+        <span>{t('forge.preview.historyInstruction')}</span>
+        <Button size="sm" variant="ghost" data-return-to-forge onClick={onReturn}>{t('forge.preview.returnToPreview')}</Button>
+      </div>
+      {details}
+    </section>
   );
 }
 

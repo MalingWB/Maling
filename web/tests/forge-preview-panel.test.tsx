@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 
-import React, { act } from 'react';
+import React, { act, useMemo } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -8,6 +8,7 @@ const forgeGetSpecMock = vi.fn();
 const confirmGeneration = vi.fn();
 const reviewDependencies = vi.fn();
 const setStageFailure = vi.fn();
+const setGroupFailure = vi.fn();
 const forgeCompileMock = vi.fn();
 const forgeStartTrialMock = vi.fn();
 let settledListener: ((event: ForgeTurnSettledEventVm) => void) | null = null;
@@ -26,6 +27,7 @@ vi.mock('../src/api', async () => {
     forgeConfirmGeneration: (...args: unknown[]) => confirmGeneration(...args),
     forgeReviewDependencies: (...args: unknown[]) => reviewDependencies(...args),
     forgeSetStageFailure: (...args: unknown[]) => setStageFailure(...args),
+    forgeSetGroupFailure: (...args: unknown[]) => setGroupFailure(...args),
     forgeCompile: (...args: unknown[]) => forgeCompileMock(...args),
     forgeStartTrial: (...args: unknown[]) => forgeStartTrialMock(...args),
     forgeLaunchTrial: async () => ({ id: 'fixture-run' }),
@@ -46,6 +48,7 @@ vi.mock('@/components/acp/ACPChatDialog', () => ({
 }));
 
 import { ForgePreviewPanel } from '@/components/workspace/ForgePreviewPanel';
+import { useForgePreviewSession } from '@/components/workspace/forge-preview-session';
 import { ConversationRunWorkspaceResourcePanel } from '@/components/workspace/ConversationRunWorkspaceResourcePanel';
 import type { ForgePreviewWorkspaceResource } from '@/components/workspace/right-workspace-context';
 import type { ForgeTurnSettledEventVm } from '../src/api/client';
@@ -180,6 +183,60 @@ describe('ForgePreviewPanel', () => {
   afterEach(async () => {
     await act(async () => root.unmount());
     host.remove();
+  });
+
+  it('shows expression and schema path errors on their own stages without sending or saving', async () => {
+    const stages = [{ ...stage, id: 'quantity', successCondition: '$.ok =~ true' }, { ...stage, id: 'date', successCondition: '$.missing == true' }];
+    forgeGetSpecMock.mockResolvedValue({ ...converged, revision: 7, workflows: [{ name: 'Checks', stages }],
+      diagnostics: [{ code: 'forge/invalid-success-expression', context: { stage: 'quantity' } },
+        { code: 'forge/unknown-success-path', context: { stage: 'date' } }], draftRepairPrompt: '修正草稿' });
+    const send = vi.fn();
+    await act(async () => root.render(<ForgePreviewPanel resource={resource} onSubmitPrompt={send} />));
+    expect(host.querySelector('[data-forge-stage-card="quantity"] [data-forge-diagnostic]')?.textContent).toContain('成功条件不是有效的比较表达式');
+    expect(host.querySelector('[data-forge-stage-card="date"] [data-forge-diagnostic]')?.textContent).toContain('成功条件引用了产物结构中未声明的路径');
+    expect(host.querySelector('[data-forge-save]')).toBeNull();
+    expect(forgeCompileMock).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('repairs draft diagnostics once on request and only rechecks the matching turn', async () => {
+    const checks = ['quantity', 'date'].map(id => ({ ...stage, id, successCondition: undefined }));
+    const draft = { ...converged, revision: 7, workflows: [{ name: 'Checks', stages: checks }],
+      diagnostics: checks.map(s => ({ code: 'forge/missing-success-condition', context: { stage: s.id } })),
+      draftRepairPrompt: '请修正 quantity 和 date 的草稿。' };
+    forgeGetSpecMock.mockResolvedValue(draft);
+    const send = vi.fn().mockResolvedValue('accepted');
+    await act(async () => root.render(<ForgePreviewPanel resource={resource} onSubmitPrompt={send} />));
+    expect(host.querySelectorAll('[data-forge-stage-card] [data-forge-diagnostic]')).toHaveLength(2);
+    const repair = () => host.querySelector<HTMLButtonElement>('[data-forge-repair-draft]');
+    expect(send).not.toHaveBeenCalled();
+    expect(host.querySelector('[data-forge-save]')).toBeNull();
+    await act(async () => { repair()!.click(); repair()!.click(); });
+    expect(send).toHaveBeenCalledExactlyOnceWith(draft.draftRepairPrompt, expect.any(String));
+    await act(async () => settledListener!(settled('completed', true, 'unrelated')));
+    expect(repair()!.disabled).toBe(true);
+    const done = settled('completed', true, send.mock.calls[0][1]);
+    forgeGetSpecMock.mockResolvedValue({ ...draft, revision: 8, diagnostics: [], draftRepairPrompt: undefined });
+    await act(async () => { settledListener!(done); settledListener!(done); });
+    expect(host.querySelector('[data-forge-save]')).not.toBeNull();
+    expect(repair()).toBeNull();
+    expect(forgeCompileMock).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('hands an unconfirmed draft repair back without publishing or leaving the draft locked', async () => {
+    forgeGetSpecMock.mockResolvedValue({ ...converged, revision: 7,
+      diagnostics: [{ code: 'forge/missing-success-condition', context: { stage: 'quantity' } }], draftRepairPrompt: '修正草稿' });
+    const send = vi.fn().mockResolvedValue('accepted');
+    await act(async () => root.render(<ForgePreviewPanel resource={resource} onSubmitPrompt={send} />));
+    const repair = () => host.querySelector<HTMLButtonElement>('[data-forge-repair-draft]')!;
+    await act(async () => repair().click());
+    expect(repair().disabled).toBe(true);
+    await act(async () => settledListener!({ ...settled('completed', false), promptId: null, error: { code: 'forge/turn-unconfirmed', detail: '' } }));
+    expect(host.querySelector('[data-forge-delta-notice]')).not.toBeNull();
+    expect(repair().disabled).toBe(false);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(forgeCompileMock).not.toHaveBeenCalled();
   });
 
   it('shows the proposal before decisions and lets the footer reveal materials without approving them', async () => {
@@ -842,6 +899,49 @@ describe('ForgePreviewPanel', () => {
     expect(destination('tests')).toEqual(destination('ui'));
     expect(destination(destination('tests')[0])).toEqual(['report']);
     expect(routes.some(r => r.endsWith('/success/api') && routes.includes(r.replace('/success/api', '/success/ui')))).toBe(true);
+  });
+
+  it('writes the group card CAS, projects the receipt and reloads its archived outer route', async () => {
+    const group = { id: 'checks', maxParallel: 2, branches: [{ id: 'q', stages: ['quantity'] }, { id: 'd', stages: ['date'] }] };
+    const specWith = (onFailure: ForgeStageVm['onFailure'], revision: number): ForgeSpecVm => ({ ...converged, revision,
+      workflows: [{ id: 'wf-check', name: 'Review', stages: ['quantity','date','report'].map(id => ({...stage, id})), parallelGroups: [{ ...group, onFailure }] }] });
+    let archive = specWith('end', 7);
+    forgeGetSpecMock.mockImplementation(async () => archive);
+    setGroupFailure.mockImplementation(async (_p, _t, _u, _g, policy) => (archive = specWith(policy, 8)));
+    const render = () => act(async () => root.render(<ForgePreviewPanel resource={resource} />));
+    await render();
+    const card = () => host.querySelector<HTMLElement>('[data-forge-group-card="checks"]');
+    expect(card()).not.toBeNull();
+    const combo = () => card()!.querySelector<HTMLButtonElement>('[role="combobox"]')!;
+    HTMLElement.prototype.scrollIntoView ??= () => {};
+    await act(async () => combo().dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })));
+    const option = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(el => el.textContent === '跳回指定阶段')
+      ?? [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(el => el.textContent?.includes('跳'));
+    expect(option).toBeTruthy();
+    await act(async () => option!.click());
+    expect(setGroupFailure).toHaveBeenCalledExactlyOnceWith(resource.projectId, resource.taskId, resource.taskUuid, 'checks', {goto: 'report'},
+      {workflowId:'wf-check', revision:7, onFailure:'end'});
+    expect(card()!.textContent).toContain('report');
+    expect(card()!.querySelector('[role="checkbox"]')).toBeNull();
+    await act(async () => root.render(null));
+    await render();
+    expect(card()!.textContent).toContain('report');
+    expect(host.querySelector('[data-route="$forge:wf-check:join:checks/failure/report"]')).not.toBeNull();
+  });
+
+  it('shows the actual retry scope for a branch worker and a report routed back to its group', async () => {
+    forgeGetSpecMock.mockResolvedValue({ ...converged, workflows: [{ id: 'order', name: 'fixture',
+      stages: [{ ...stage, id: 'quantity', onFailure: 'retry' }, { ...stage, id: 'date', onFailure: 'end' },
+        { ...stage, id: 'report', onFailure: { goto: 'checks', continueSession: false } }],
+      parallelGroups: [{ id: 'checks', branches: [{ id: 'q', stages: ['quantity'] }, { id: 'd', stages: ['date'] }], maxParallel: 2, onFailure: 'end' }],
+    }] });
+    await act(async () => root.render(<ForgePreviewPanel resource={resource} />));
+    await until(() => !!host.querySelector('[data-forge-stage-failure="report"]'));
+    const routes = [...host.querySelectorAll('[data-route]')].map(e => e.getAttribute('data-route'));
+    expect(routes).toContain('quantity/failure/quantity');
+    expect(routes).toContain('report/failure/$forge:order:fork:checks');
+    expect(host.querySelector('[data-forge-stage-failure="report"]')?.textContent).toMatch(/重新执行整组.*quantity.*date/);
+    expect(host.querySelector('[data-forge-stage-failure="quantity"]')?.textContent).toContain('仅重试：quantity');
   });
 
   it('structures the natural colon form of goal elements into labeled rows', async () => {
@@ -1530,6 +1630,79 @@ describe('ForgePreviewPanel', () => {
       await act(async () => settledListener?.(settled('completed', true)));
       await until(() => host.querySelector('[data-forge-delta-notice]') === null);
     });
+
+    it('keeps a committed save visible if the separate library refresh was unavailable', async () => {
+      forgeGetSpecMock.mockResolvedValue(converged);
+      forgeCompileMock.mockResolvedValue({ ...savedCreated, templates: null });
+      const refresh = vi.fn();
+      await act(async () => root.render(<ForgePreviewPanel resource={resource} onWorkflowTemplatesChange={refresh} />));
+      await until(() => button(host, '保存为工作流')?.disabled === false);
+      await act(async () => button(host, '保存为工作流')?.click());
+      expect(button(host, '试运行第一步')?.disabled).toBe(false);
+      expect(refresh).not.toHaveBeenCalled();
+      expect(forgeCompileMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('reopens a published member with its reviewed trial without publishing or running again', async () => {
+      const workflow = { ...converged.workflows![0], id: 'order' };
+      forgeGetSpecMock.mockResolvedValue({ ...converged, workflows: [workflow], revision: 4,
+        publications: { order: { state: 'published', templateId: trial.templateId, trial } } });
+      const view = vi.fn();
+      await act(async () => root.render(<ForgePreviewPanel resource={resource} onViewWorkflow={view} />));
+      await until(() => !!host.querySelector('[data-forge-publication="published"]'));
+      expect(button(host, '保存为工作流')).toBeUndefined();
+      expect(button(host, '试运行第一步')?.disabled).toBe(false);
+      await act(async () => button(host, '查看工作流')?.click());
+      expect(view).toHaveBeenCalledWith(trial.templateId);
+      expect(button(host, '另存为新工作流')?.disabled).toBe(false);
+      expect(forgeStartTrialMock).not.toHaveBeenCalled();
+      expect(forgeCompileMock).not.toHaveBeenCalled();
+    });
+
+    it('shows per-member publication states and keeps half-published distinct from published', async () => {
+      const first = { ...converged.workflows![0], id: 'wf-first', name: '流程甲' };
+      const second = { ...converged.workflows![0], id: 'wf-second', name: '流程乙' };
+      const draft = { ...converged, revision: 3, name: null, workflows: [first, second] };
+      forgeGetSpecMock.mockResolvedValue(draft);
+      await act(async () => root.render(<ForgePreviewPanel resource={resource} />));
+      await until(() => host.querySelectorAll('[data-forge-publication]').length === 2);
+      // 没有投影键：按未发布兜底，不把「模板存在」当已发布。
+      expect(host.querySelector('[data-forge-publication="unpublished"]')).not.toBeNull();
+      expect(host.querySelector('[data-forge-publication="published"]')).toBeNull();
+
+      const partial = {
+        ...draft,
+        revision: 4,
+        publications: { 'wf-first': { state: 'published', templateId: 'wf-1' }, 'wf-second': { state: 'unpublished' } },
+      };
+      forgeGetSpecMock.mockResolvedValue(partial);
+      await act(async () => settledListener?.(settled('completed', true)));
+      await until(() => host.querySelector('[data-forge-publication="published"]') !== null);
+      expect(host.querySelectorAll('[data-forge-publication="published"]')).toHaveLength(1);
+      expect(host.querySelectorAll('[data-forge-publication="unpublished"]')).toHaveLength(1);
+
+      // 半发布回执：pending 不伪装成 published，也不触发任何写操作。
+      const pending = {
+        ...partial,
+        revision: 5,
+        publications: { 'wf-first': { state: 'published', templateId: 'wf-1' }, 'wf-second': { state: 'pending' } },
+      };
+      forgeGetSpecMock.mockResolvedValue(pending);
+      await act(async () => settledListener?.(settled('completed', true)));
+      await until(() => host.querySelector('[data-forge-publication="pending"]') !== null);
+      expect(forgeCompileMock).not.toHaveBeenCalled();
+      expect(confirmGeneration).not.toHaveBeenCalled();
+
+      // 旧证据不足：unverified 与未发布分开展示。
+      const unverified = {
+        ...partial,
+        revision: 6,
+        publications: { 'wf-first': { state: 'unverified' }, 'wf-second': { state: 'unverified' } },
+      };
+      forgeGetSpecMock.mockResolvedValue(unverified);
+      await act(async () => settledListener?.(settled('completed', true)));
+      await until(() => host.querySelectorAll('[data-forge-publication="unverified"]').length === 2);
+    });
   });
 });
 
@@ -1593,5 +1766,44 @@ describe('ConversationRunWorkspaceResourcePanel (forge-preview memo boundary)', 
     const registry = { agents: [] } as unknown as AgentRegistryVm;
     await act(async () => root.render(<ConversationRunWorkspaceResourcePanel resource={resource} run={streamed} agentRegistry={registry} onForgeTrialSessionStarted={onForgeTrialSessionStarted} onForgePrompt={onForgePrompt} />));
     expect(graphViewRender.count).toBe(baseline + 1);
+  });
+
+  it('locates the first question once per explicit request and not on refreshes', async () => {
+    HTMLElement.prototype.scrollIntoView ??= () => {};
+    const spec = { ...sampleSpec, openQuestions: ['目标数据库未定？', '缓存策略未定？'] };
+    forgeGetSpecMock.mockResolvedValue(spec);
+    let focusCalls = 0;
+    const section = host.querySelector.bind(host);
+    const spy = vi.spyOn(HTMLElement.prototype, 'focus').mockImplementation(function (this: HTMLElement) {
+      if (this === host.querySelector('[data-forge-question]')) focusCalls += 1;
+    });
+    // 面板带宿主 session 渲染:显式请求经 session.requestQuestionFocus 发出。
+    const readSummary = vi.fn(async () => ({ revision: 1, openQuestionCount: 2 }));
+    function Harness() {
+      const input = useMemo(() => ({
+        projectId: resource.projectId, taskId: resource.taskId, taskUuid: resource.taskUuid,
+        key: resource.key, readSpecSummary: readSummary,
+      }), []);
+      const session = useForgePreviewSession(input, { keyedScope: resource.key, active: true });
+      return <>
+        <button type="button" data-request-focus onClick={() => session.requestQuestionFocus()}>focus</button>
+        <ForgePreviewPanel resource={resource} session={session} />
+      </>;
+    }
+    await act(async () => root.render(<Harness />));
+    await until(() => section('[data-forge-question]') !== null);
+    expect(focusCalls).toBe(0);
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-request-focus]')!.click());
+    expect(focusCalls).toBe(1);
+    // 同一请求水位内重复渲染（spec 重新读取/刷新）不重复抢焦点。
+    await act(async () => { settledListener?.(settled('completed', false)); });
+    forgeGetSpecMock.mockResolvedValue({ ...spec, openQuestions: ['目标数据库未定？'] });
+    await act(async () => { settledListener?.(settled('completed', true)); });
+    await until(() => host.querySelectorAll('[data-forge-question]').length === 1);
+    expect(focusCalls).toBe(1);
+    // 第二次显式请求再次定位一次。
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-request-focus]')!.click());
+    expect(focusCalls).toBe(2);
+    spy.mockRestore();
   });
 });

@@ -68,6 +68,8 @@ function ScopedInventory(props: PluginForgeAssetsProps) {
     const plugin = plugins?.find(item => installationKey(item) === detailKey);
     return plugin ? summarizePlugin(plugin) : null;
   }, [detailKey, plugins, summaries]);
+  const activeDetail = useRef(detail);
+  activeDetail.current = detail;
   useEffect(() => { if (page !== currentPage) setPage(currentPage); }, [currentPage, page]);
   const hosts = useMemo(() => new Map(props.catalog?.map(host => [host.agentType, host])), [props.catalog]);
   const [operation, setOperation] = useState<'pick' | 'confirm' | null>(null);
@@ -196,6 +198,8 @@ function ScopedInventory(props: PluginForgeAssetsProps) {
           if (selection || busy.current || (event.target instanceof Element && event.target.closest('[data-entity-refresh]'))) event.preventDefault();
         }}
         onCloseAutoFocus={event => {
+          // A later sheet owns focus now. Restoring its opener would dismiss it as an outside interaction.
+          if (activeDetail.current) { event.preventDefault(); return; }
           if (opener.current?.isConnected && (document.activeElement === document.body || document.activeElement?.closest('[data-plugin-sheet]'))) {
             event.preventDefault();
             opener.current.focus({ preventScroll: true });

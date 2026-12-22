@@ -4110,6 +4110,9 @@ export const browserApi: RuntimeApi = {
   forgeGetSpec(_projectId: string, _taskId: string) {
     return Promise.resolve(null);
   },
+  forgeGetSpecSummary(_projectId: string, _taskId: string, _taskUuid: string) {
+    return Promise.resolve(null);
+  },
   forgeReviewDependencies() { return browserCommandError('workflow-dependency.unsupported'); },
   pickWorkflowDependency() { return browserCommandError('workflow-dependency.unsupported'); },
   listWorkflowDependencyServers() { return browserCommandError('workflow-dependency.unsupported'); },
@@ -4135,6 +4138,9 @@ export const browserApi: RuntimeApi = {
     return Promise.reject(new Error('forge is desktop-only'));
   },
   forgeSetStageFailure(_projectId: string, _taskId: string, _stageId: string, _onFailure) {
+    return Promise.reject(new Error('forge is desktop-only'));
+  },
+  forgeSetGroupFailure(_projectId: string, _taskId: string, _taskUuid: string, _groupId: string, _onFailure) {
     return Promise.reject(new Error('forge is desktop-only'));
   },
   async createConversationRun(input) {

@@ -7611,7 +7611,11 @@ mod tests {
                 content_revision,
             },
         };
-        assert!(service.execute_mutation(&root, &request).is_err());
+        assert!(
+            service
+                .execute_mutation(&root, &request, || Ok(false))
+                .is_err()
+        );
         assert_eq!(std::fs::read_to_string(root.join(path)).unwrap(), "working");
     }
 
@@ -7630,7 +7634,11 @@ mod tests {
             },
         };
         std::fs::write(root.join(path), "after!").unwrap();
-        assert!(service.execute_mutation(&root, &request).is_err());
+        assert!(
+            service
+                .execute_mutation(&root, &request, || Ok(false))
+                .is_err()
+        );
         assert_eq!(std::fs::read_to_string(root.join(path)).unwrap(), "after!");
     }
 

@@ -236,6 +236,10 @@ export function revokeWorkflowDependency(...args: Parameters<RuntimeApi['revokeW
   return getRuntimeApi().revokeWorkflowDependency(...args);
 }
 
+export function forgeGetSpecSummary(...args: Parameters<RuntimeApi['forgeGetSpecSummary']>) {
+  return getRuntimeApi().forgeGetSpecSummary(...args);
+}
+
 export function forgeGetSpec(projectId: string, taskId: string, taskUuid: string) {
   return getRuntimeApi().forgeGetSpec(projectId, taskId, taskUuid);
 }
@@ -262,6 +266,10 @@ export function forgeStartTrial(projectId: string, templateId: string, revision:
 
 export function forgeSetStageFailure(projectId: string, taskId: string, stageId: string, onFailure: Parameters<RuntimeApi['forgeSetStageFailure']>[3], taskUuid: string, expected: Parameters<RuntimeApi['forgeSetStageFailure']>[5]) {
   return getRuntimeApi().forgeSetStageFailure(projectId, taskId, stageId, onFailure, taskUuid, expected);
+}
+
+export function forgeSetGroupFailure(...args: Parameters<RuntimeApi['forgeSetGroupFailure']>) {
+  return getRuntimeApi().forgeSetGroupFailure(...args);
 }
 
 export function saveWorkflowTemplate(name: string, workflow: Parameters<ReturnType<typeof getRuntimeApi>['saveWorkflowTemplate']>[1], modelBindings?: Parameters<ReturnType<typeof getRuntimeApi>['saveWorkflowTemplate']>[2]) {

@@ -2038,6 +2038,8 @@ export interface GraphAttemptVm {
 }
 
 export interface GraphEdgeVm {
+  /** Authored source ID; a group exit is drawn from its visual join instead. */
+  definitionSource?: string;
   from: string;
   to: string;
   label: string;
@@ -3733,6 +3735,9 @@ export interface ForgeWorkflowVm {
 }
 
 export interface ForgeSpecVm {
+  /** Preview-only, derived from this revision; absent on definition-only receipts. */
+  diagnostics?: ForgeErrorVm[];
+  draftRepairPrompt?: string;
   dependencyCandidates?: DependencyCandidate[];
   dependencyPlan?: DependencyDecision[];
   revision?: number;
@@ -3746,6 +3751,18 @@ export interface ForgeSpecVm {
   workflows?: ForgeWorkflowVm[];
   /// 后端统一序列化为对象；字符串形态只在旧存档里出现。
   openQuestions?: Array<string | ForgeQuestionVm>;
+  /// ForgePreview 顶层字段（serde flatten 后与 Spec 同层）：逐成员发布投影，
+  /// 以草稿工作流稳定 ID 为键。旧版后端/浏览器桩不返回时按未发布兜底展示由
+  /// 调用方决定，这里只声明契约。
+  publications?: Record<string, ForgeMemberPublicationVm>;
+}
+
+/** 逐成员的发布状态：后端 ForgePreview 投影（camelCase，state 为 kebab-case）。 */
+export interface ForgeMemberPublicationVm {
+  state: 'published' | 'modified' | 'pending' | 'unverified' | 'unpublished';
+  trial?: ForgeTrialInfo;
+  /** published 成员已提交的模板 id；其余状态不带。 */
+  templateId?: string;
 }
 
 /// Spec 校验错误的结构化投影：前端按 `code` 本地化，`context` 是错误的字段明细。
@@ -3770,7 +3787,7 @@ export type ForgeCompileOutcomeVm =
     templateIds: string[];
     createdCount: number;
     updatedCount: number;
-    templates: WorkflowTemplateStore;
+    templates: WorkflowTemplateStore | null;
   }
   | {
     status: 'repairable';

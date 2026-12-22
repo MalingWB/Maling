@@ -1,4 +1,4 @@
-import { AlarmClock, Bot, Braces, FileCode2, FileDiff, FileText, FolderOpen, GitBranch, Globe, Hammer, PanelRightClose, PencilLine, Settings2, SquareTerminal, TriangleAlert, Workflow } from 'lucide-react';
+import { AlarmClock, Bot, Braces, Eye, FileCode2, FileDiff, FileText, FolderOpen, GitBranch, Globe, Hammer, PanelRightClose, PencilLine, Settings2, SquareTerminal, TriangleAlert, Workflow } from 'lucide-react';
 
 import { memo, type ReactNode, useMemo } from 'react';
 import { ExternalLink, LoaderCircle, X } from 'lucide-react';
@@ -351,7 +351,7 @@ function workspaceTabIcon(tab: RightWorkspaceResource) {
   return tab.kind === 'agent-transcript'
     ? <Bot className="size-3.5 shrink-0" />
     : tab.kind === 'workflow-view'
-    ? <GitBranch className="size-3.5 shrink-0" />
+    ? <Eye className="size-3.5 shrink-0" />
     : tab.kind === 'workflow-edit'
       ? <PencilLine className="size-3.5 shrink-0" />
       : tab.kind === 'auto-config'

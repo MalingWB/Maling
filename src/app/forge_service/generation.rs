@@ -27,15 +27,120 @@ pub struct ForgePreview {
     pub dependency_candidates: Vec<DependencyCandidate>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dependency_plan: Vec<DependencyDecision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<Vec<super::ForgeErrorVm>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_repair_prompt: Option<String>,
+    /// Per-member publication projection, keyed by workflow id. Archive facts and
+    /// the first-publication receipt only; never a template-library existence check.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub publications: BTreeMap<String, ForgeMemberPublication>,
 }
 
-impl From<ForgeDraft> for ForgePreview {
-    fn from(draft: ForgeDraft) -> Self {
+/// 只读投影：本成员当前这一版草稿的发布事实。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeMemberPublication {
+    /// `published`：本版草稿内容与最近一次成功发布的成员指纹一致。
+    /// `modified`：发布过，但当前草稿又改了；本版未发布，不得提供运行入口。
+    /// `pending`：首次发布回执未收口，半发布现场，不得当作已发布。
+    /// `unverified`：旧档绑定证据不足（无作者态指纹），可读不可写。
+    /// `unpublished`：从未在本会话发布（含源模板反投影的绑定）。
+    pub state: ForgePublicationState,
+    /// The committed template id for `published`/`modified` members (the copy target).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub template_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trial: Option<super::ForgeTrialInfo>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ForgePublicationState {
+    Published,
+    Modified,
+    Pending,
+    Unverified,
+    Unpublished,
+}
+
+impl ForgePreview {
+    /// `pending_receipt`：尚未收口的首次发布回执所在的工作流 ID。同一锁内读取，
+    /// 与存档一致地投影；`None` 表示没有待收口回执。
+    ///
+    pub(super) fn with_publications(
+        draft: ForgeDraft,
+        pending_receipt: Option<&str>,
+        diagnostics: Option<Vec<super::ForgeErrorVm>>,
+        draft_repair_prompt: Option<String>,
+    ) -> Self {
+        use crate::forge::archive::{MemberPublication, TemplateBinding};
+        let pending = pending_receipt.unwrap_or_default();
+        let mut publications = BTreeMap::new();
+        for workflow in &draft.spec.workflows {
+            let (state, template_id, trial) = if !pending.is_empty()
+                && pending == workflow.id.as_str()
+            {
+                (ForgePublicationState::Pending, None, None)
+            } else {
+                match draft.targets.get(&workflow.id) {
+                    Some(TemplateBinding::Bound {
+                        authoring_etag: None,
+                        ..
+                    })
+                    | Some(TemplateBinding::Unverified) => {
+                        (ForgePublicationState::Unverified, None, None)
+                    }
+                    Some(TemplateBinding::Bound {
+                        authoring_etag: Some(_),
+                        publication: Some(MemberPublication::Source),
+                        ..
+                    }) => (ForgePublicationState::Unpublished, None, None),
+                    Some(TemplateBinding::Bound {
+                        template_id,
+                        publication: Some(MemberPublication::Published { digest, trial }),
+                        ..
+                    }) => {
+                        let current = crate::forge::archive::member_publication_digest(workflow);
+                        if trial.template_id != *template_id {
+                            (ForgePublicationState::Unverified, None, None)
+                        } else if current == *digest {
+                            (
+                                ForgePublicationState::Published,
+                                Some(template_id.clone()),
+                                Some(trial.clone()),
+                            )
+                        } else {
+                            (
+                                ForgePublicationState::Modified,
+                                Some(template_id.clone()),
+                                None,
+                            )
+                        }
+                    }
+                    Some(TemplateBinding::Bound {
+                        publication: None, ..
+                    }) => (ForgePublicationState::Unverified, None, None),
+                    None => (ForgePublicationState::Unpublished, None, None),
+                }
+            };
+            publications.insert(
+                workflow.id.clone(),
+                ForgeMemberPublication {
+                    state,
+                    template_id,
+                    trial,
+                },
+            );
+        }
         Self {
             spec: draft.spec,
             consensus: draft.interview.map(|review| review.consensus),
             dependency_candidates: draft.dependencies.dependency_candidates,
             dependency_plan: draft.dependencies.dependency_plan,
+            publications,
+            diagnostics,
+            draft_repair_prompt,
         }
     }
 }
@@ -109,6 +214,55 @@ pub(super) struct InternalizedSource<'a> {
 }
 
 impl App {
+    pub(super) fn project_forge_preview(
+        &self,
+        draft: ForgeDraft,
+        pending: Option<&str>,
+    ) -> Result<ForgePreview> {
+        if draft.interview.is_some() {
+            return Ok(ForgePreview::with_publications(draft, pending, None, None));
+        }
+        // Unbound generation never opens the library. Resolve typed contracts only on
+        // bound workers, sharing one read-only snapshot across eligible members.
+        let store = std::cell::OnceCell::new();
+        let mut sources = BTreeMap::new();
+        for w in &draft.spec.workflows {
+            let binding = draft.targets.get(&w.id);
+            if let Some(crate::forge::archive::TemplateBinding::Bound {
+                bound_stage_ids,
+                authoring_etag: Some(_),
+                ..
+            }) = binding
+                && w.stages.iter().any(|s| {
+                    s.output_kind == crate::forge::spec::StageOutputKind::Json
+                        && s.id.as_ref().is_some_and(|id| {
+                            bound_stage_ids.as_ref().is_none_or(|ids| ids.contains(id))
+                        })
+                })
+            {
+                let library = store.get_or_init(|| self.read_workflow_templates());
+                if let Ok(library) = library
+                    && let Ok(Some(source)) = self.resolve_forge_binding(library, binding, &w.id)
+                {
+                    sources.insert(w.id.as_str(), &source.workflow);
+                }
+            }
+        }
+        let errors = draft.spec.first_generation_diagnostics(|w, s| {
+            crate::forge::project::retained_json_worker(sources.get(w.id.as_str()).copied(), s)
+        });
+        let prompt = (!errors.is_empty())
+            .then(|| self.render_forge_repair_prompt(&errors, None))
+            .transpose()?;
+        let diagnostics = errors.iter().map(super::ForgeErrorVm::from).collect();
+        Ok(ForgePreview::with_publications(
+            draft,
+            pending,
+            Some(diagnostics),
+            prompt,
+        ))
+    }
+
     pub(crate) fn seed_forge_interview(
         &self,
         task_id: &str,
@@ -294,7 +448,7 @@ impl App {
             publication.commit()?;
         }
         result?;
-        Ok(draft.into())
+        self.project_forge_preview(draft, None)
     }
 
     pub(super) fn internalized_sources<'a>(

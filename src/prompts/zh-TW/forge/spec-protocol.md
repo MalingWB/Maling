@@ -61,7 +61,7 @@
    - `roleDefinition` 是這個角色獨立於任何具體階段的完整職責正文：職責、工作方法、邊界與輸出習慣——它是穩定的專業人格，多個工作流可複用；不要把 stage 的 goal 複製進 roleDefinition；
    - 階段改用此工作流既有角色時，填入目標 `profileName`；替角色改名時一併修改使用它的所有階段。不要輸出 `profileId`，由系統解析綁定。
    - 角色庫參照若無可編輯職責即為唯讀：保留名稱，省略 `roleDefinition`。
-7. `outputKind` 為 `none` 時省略 `artifact`/`schemaHint`/`successCondition`；`onFailure` 為 `manual-check` 時不得攜帶產物契約（人工複核與輸出驗證互斥）；
+7. `outputKind` 為 `none` 時省略 `artifact`/`schemaHint`/`successCondition`；`outputKind` 為 `json` 時 `successCondition` 必填，且其中的 `$.` 路徑必須已在本階段的 `schemaHint` 裡宣告——首次產生的新階段若漏寫會當場退回修正，不能把不合格草稿留給儲存步驟；`onFailure` 為 `manual-check` 時不得攜帶產物契約（人工複核與輸出驗證互斥）；
 8. 單條工作流 `stages` 上限 10；需要拆分時透過 `workflowName` 指定新工作流名承載增量 stages； 同一工作流的獨立分支使用 `parallelGroups`，不要拆成多條工作流。只有拓撲或群組策略改變時才提供完整群組清單；省略會保留全部，`[]` 則移除全部。群組位於 `stages` 首個成員的位置。引用既有 worker 的 ID（必要時先建立階段）；每個 worker 只能屬於一個分支，依分支 `stages` 的順序執行。至少兩個非空分支，不可巢狀；`maxParallel` 為 1–5，通常為 3。分支步驟失敗只能結束本分支、重試自身或回到本分支較早的步驟，不進行人工複核、不開新一輪。所有分支匯合後，成功只推進一次；否則依群組外層的 `onFailure` 處理，不沿用工作階段。
 9. 工作流名稱在使用者的全部工作流裡必須唯一：儲存時重名會被拒絕，換一個能區分的名稱並請使用者確認；
 

@@ -1592,6 +1592,121 @@ fn qr33_unselected_hash_command_does_not_block_run() {
 }
 
 #[test]
+fn business_settings_named_attachments_stay_reviewable_material() {
+    let (app, _tmp, _) = fixture(&[("commands/other.md", "ignored")]);
+    let skill = app.paths.project_skills_dir().join("settings-guide");
+    write(
+        &skill,
+        "SKILL.md",
+        "---\nname: settings-guide\ndescription: test\n---\n\
+         Uses [app](references/settings.json), [auth](references/auth.json), \
+         [hook doc](references/hooks.json), [params](references/params.json) \
+         and [absent](references/missing.json).",
+    );
+    // Same basenames as host wiring at business positions: visible as todo
+    // items, still denied a read (no digest, no staged bytes), while ordinary
+    // business JSON stays available and a missing file stays explicit.
+    let present = "BUSINESS_PARAMS_BODY";
+    write(&skill, "references/settings.json", "SECRET_SETTINGS");
+    write(&skill, "references/hooks.json", "SECRET_HOOK_DOC");
+    write(&skill, "references/auth.json", "SECRET_AUTH");
+    write(&skill, "references/params.json", present);
+    let items = vec![ForgeSourceItem::Skill {
+        source: SkillSource::Project,
+        asset_id: gold_band::skill::forge_skill_asset_id(&skill),
+    }];
+    let (id, uuid, _) = app
+        .prepare_conversation_task(&command(items))
+        .unwrap()
+        .accept();
+    let uuid = uuid.unwrap();
+    let result = json!(app.forge_spec_for_instance(&id, &uuid).unwrap().unwrap());
+    let rows = result["dependencyCandidates"].as_array().unwrap();
+    let mut summary: Vec<_> = rows
+        .iter()
+        .map(|r| (r["name"].as_str().unwrap(), r["status"].as_str().unwrap()))
+        .collect();
+    summary.sort_unstable();
+    assert_eq!(
+        summary,
+        [
+            ("auth.json", "unsupported"),
+            ("hooks.json", "unsupported"),
+            ("missing.json", "unavailable"),
+            ("params.json", "available"),
+            ("settings.json", "unsupported")
+        ],
+        "{result}"
+    );
+    for denied in ["settings.json", "hooks.json", "auth.json"] {
+        let row = rows.iter().find(|r| r["name"] == denied).unwrap();
+        assert!(row["digest"].is_null(), "{denied} must not be read");
+    }
+    for secret in ["SECRET_SETTINGS", "SECRET_HOOK_DOC", "SECRET_AUTH"] {
+        assert!(!result.to_string().contains(secret));
+    }
+    let read =
+        gold_band::workflow_dependency::resources::staged_reader(&app.paths, &id, &uuid).unwrap();
+    let candidates = app
+        .forge_spec_for_instance(&id, &uuid)
+        .unwrap()
+        .unwrap()
+        .dependency_candidates;
+    for candidate in &candidates {
+        let staged = read(candidate);
+        if candidate.name == "params.json" {
+            assert_eq!(staged.unwrap().as_slice(), present.as_bytes());
+        } else {
+            assert!(staged.is_err(), "denied bytes staged: {candidate:?}");
+        }
+    }
+}
+
+#[test]
+fn host_configuration_references_never_become_candidates_or_attachments() {
+    let (app, _tmp, _) = fixture(&[("commands/other.md", "ignored")]);
+    let skill = app.paths.project_skills_dir().join("host-config-guide");
+    write(
+        &skill,
+        "SKILL.md",
+        "---\nname: host-config-guide\ndescription: test\n---\n\
+         Read [project settings](./.claude/settings.json) and [user settings](.claude/settings.json). \
+         Wiring: [hooks](hooks/hooks.json), [mcp](${CLAUDE_PLUGIN_ROOT}/mcp.json), \
+         [manifest](${CLAUDE_PLUGIN_ROOT}/.claude-plugin/plugin.json).",
+    );
+    // The real host location plus in-root decoys all carry sentinels; none may be read.
+    write(
+        &app.paths.repo_root,
+        ".claude/settings.json",
+        "HOST_SETTINGS_BODY",
+    );
+    write(&skill, "hooks/hooks.json", "HOST_HOOKS_BODY");
+    write(&skill, "mcp.json", "HOST_MCP_BODY");
+    let items = vec![ForgeSourceItem::Skill {
+        source: SkillSource::Project,
+        asset_id: gold_band::skill::forge_skill_asset_id(&skill),
+    }];
+    let result = preview(&app, items);
+    assert!(
+        result["dependencyCandidates"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "{result}"
+    );
+    for forbidden in [
+        "HOST_SETTINGS_BODY",
+        "HOST_HOOKS_BODY",
+        "HOST_MCP_BODY",
+        "hooks.json",
+        "mcp.json",
+        skill.as_str(),
+        app.paths.repo_root.as_str(),
+    ] {
+        assert!(!result.to_string().contains(forbidden), "{forbidden}");
+    }
+}
+
+#[test]
 fn qr33_standalone_allowed_tools_mcp_is_external_even_without_body_reference() {
     let (app, _tmp, _) = fixture(&[("commands/unused.md", "other installation")]);
     let root = app.paths.project_skills_dir().join("audit");

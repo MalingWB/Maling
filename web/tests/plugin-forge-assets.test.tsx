@@ -480,6 +480,19 @@ describe('PluginForgeAssets', () => {
     expect(host.textContent).toContain('WorkBuddy · 手动来源');
   });
 
+  it('keeps a newly opened plugin sheet when focus restoration for the previous sheet arrives late', async () => {
+    listInstalledPluginsMock.mockResolvedValue([deployTools, { ...deployTools, pluginId: 'other', name: 'Second plugin' }]);
+    await render();
+    const first = await openDetails(0);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      await act(async () => first.querySelector<HTMLButtonElement>('[data-plugin-done]')!.click());
+      await openDetails(1);
+      await act(async () => { await vi.runOnlyPendingTimersAsync(); });
+      expect(document.querySelector('[data-plugin-sheet]')).not.toBeNull();
+    } finally { vi.useRealTimers(); }
+  });
+
   it('labels bundled and registered desktop material without implying enablement; only a pinned source can be forgotten', async () => {
     listInstalledPluginsMock.mockResolvedValue([
       { ...deployTools, providerId: 'workbuddy', provenance: 'desktop-bundled' },

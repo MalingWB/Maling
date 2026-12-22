@@ -244,6 +244,12 @@ export interface ForgeTurnSettledEventVm {
   error?: { code: string; detail: string } | null;
 }
 
+/** 铸造草稿的轻量摘要：会话头部待办数投影，不含草稿正文/历史/材料正文。 */
+export interface ForgeSpecSummaryVm {
+  revision: number;
+  openQuestionCount: number;
+}
+
 export interface ConversationRunStateUpdatedEventVm {
   eventKind: 'node-started' | 'run-paused' | 'run-completed' | 'run-recovered';
   projectId: string;
@@ -744,6 +750,8 @@ export interface RuntimeApi {
   forgeSourceDigest(projectId: string, taskId: string, session?: import('../types').ForgeSourceSessionVm): Promise<ForgeSourceDigestVm>;
   forgeItemsDigest(projectId: string, items: ForgeSourceItemVm[]): Promise<ForgeSourceSummaryVm[]>;
   forgeGetSpec(projectId: string, taskId: string, taskUuid: string): Promise<ForgeSpecVm | null>;
+  /** 轻量草稿摘要（会话头部待办数）：只取数量与 revision，不读正文。 */
+  forgeGetSpecSummary(projectId: string, taskId: string, taskUuid: string): Promise<import('./client').ForgeSpecSummaryVm | null>;
   forgeConfirmGeneration(projectId: string, taskId: string, taskUuid: string, revision: number, promptId: string, decisions?: DependencyDecision[]): Promise<ForgeSpecVm>;
   forgeReviewDependencies(projectId: string, taskId: string, taskUuid: string, revision: number, decisions: DependencyDecision[]): Promise<ForgeSpecVm>;
   pickWorkflowDependency(projectId: string, kind: DependencyKind): Promise<WorkflowDependency | null>;
@@ -763,6 +771,8 @@ export interface RuntimeApi {
   forgeStartTrial(projectId: string, templateId: string, revision: string, intent: string): Promise<ForgeSessionCreatedVm>;
   /** 在预览里直接改某个阶段的失败策略；返回合并后的 Spec，目标无效时以 `forge/unknown-failure-target` 拒绝。 */
   forgeSetStageFailure(projectId: string, taskId: string, stageId: string, onFailure: ForgeOnFailureVm, taskUuid: string, expected: { revision: number; onFailure: ForgeOnFailureVm; manualCheck: boolean }): Promise<ForgeSpecVm>;
+  /** 在预览里改某个并行组自身的失败策略；返回合并后的 Spec，路由破坏以结构化错误拒绝。 */
+  forgeSetGroupFailure(projectId: string, taskId: string, taskUuid: string, groupId: string, onFailure: ForgeOnFailureVm, expected: { workflowId: string; revision: number; onFailure: ForgeOnFailureVm }): Promise<ForgeSpecVm>;
   rerunConversationTask(projectId: string, taskId: string): Promise<ConversationRunVm>;
   updateTaskMetadata(projectId: string, taskId: string, taskUuid: string, title: string, description?: string | null): Promise<ConversationTaskRowVm>;
   deleteConversationTask(projectId: string, taskId: string, taskUuid: string): Promise<ConversationSidebarBootstrapVm>;

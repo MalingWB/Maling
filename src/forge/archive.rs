@@ -30,9 +30,24 @@ pub(crate) enum TemplateBinding {
         /// Missing in older instance-only checkpoints: readable, but copy-only.
         #[serde(default)]
         authoring_etag: Option<String>,
+        /// Source bindings and committed publications have different evidence. `None`
+        /// is a legacy checkpoint with no publication proof; this field never grants write access.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        publication: Option<MemberPublication>,
     },
     /// A pre-checkpoint archive has no proof of the original installed instance.
     Unverified,
+}
+
+/// Source-only and published are different facts. An old binding with neither is unverified.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum MemberPublication {
+    Source,
+    Published {
+        digest: String,
+        trial: crate::app::forge_service::ForgeTrialInfo,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -58,6 +73,19 @@ impl TemplateBinding {
         self
     }
 
+    /// Stamp the member content digest of this successful publication checkpoint.
+    /// Only projection facts: read paths compare it against the current draft.
+    pub fn with_publication(
+        mut self,
+        digest: String,
+        trial: crate::app::forge_service::ForgeTrialInfo,
+    ) -> Self {
+        if let Self::Bound { publication, .. } = &mut self {
+            *publication = Some(MemberPublication::Published { digest, trial });
+        }
+        self
+    }
+
     pub fn editable_role(&self, id: &str) -> Option<&RoleBaseline> {
         match self {
             Self::Bound { editable_roles, .. } => editable_roles.get(id),
@@ -74,6 +102,10 @@ impl From<&crate::app::WorkflowTemplate> for TemplateBinding {
             instance_id: template.workflow.id.clone(),
             bound_stage_ids: Some(template_worker_ids(template)),
             authoring_etag: Some(authoring_etag(template)),
+            // A back-projection or the staged first-publication receipt binds the
+            // source without claiming a publication of this session's draft; the
+            // digest is stamped only by the committing checkpoint.
+            publication: Some(MemberPublication::Source),
         }
     }
 }
@@ -88,6 +120,15 @@ pub(crate) fn template_worker_ids(template: &crate::app::WorkflowTemplate) -> BT
             _ => None,
         })
         .collect()
+}
+
+/// Content digest of one member workflow as it stood when its last successful
+/// publication checkpoint committed. Compared against the current draft member
+/// on read paths only; it never grants write authority.
+pub(crate) fn member_publication_digest(workflow: &crate::forge::spec::ForgeWorkflow) -> String {
+    blake3::hash(&serde_json::to_vec(workflow).expect("member is serializable"))
+        .to_hex()
+        .to_string()
 }
 
 /// Template fields that `project::write_back` can replace. Bind to the actual source or

@@ -420,7 +420,7 @@ fn mixed_material_case(internalize: bool) {
                 &ctx.round_id,
                 &ctx.node_id,
                 &ctx.attempt_id,
-                "Generate the reviewed plan".into(),
+                "Generate the reviewed plan".to_owned(),
                 Some(id.into()),
                 None,
             )
@@ -532,7 +532,7 @@ fn mixed_material_case(internalize: bool) {
                 &ctx.round_id,
                 &ctx.node_id,
                 &ctx.attempt_id,
-                "Revise".into(),
+                "Revise".to_owned(),
                 Some("approved".into()),
                 None,
             )
