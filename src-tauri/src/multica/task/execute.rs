@@ -27,6 +27,7 @@ use tauri::{AppHandle, Manager, Runtime};
 use super::{Access, MulticaError, board::RemoteQueueLocator, bridge, with_registration};
 use crate::{
     commands::{CommandErrorVm, CommandResult, command_error},
+    multica::client::RUNTIME_TASK_DELIVERY_V1,
     state::DesktopState,
 };
 
@@ -245,6 +246,9 @@ pub(crate) async fn start_remote_queued_task<R: Runtime>(
         || request.locator.registration_id != registration.registration_id
     {
         return Err(ipc_error(MulticaError::RuntimeOffline));
+    }
+    if !registration.has_capability(RUNTIME_TASK_DELIVERY_V1) {
+        return Err(ipc_error(MulticaError::NodeDeliveryUnavailable));
     }
     if request.locator.remote_task_id.trim().is_empty()
         || request.project_id.trim().is_empty()

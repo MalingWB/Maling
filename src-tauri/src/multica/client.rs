@@ -148,11 +148,12 @@ pub struct RuntimeRow {
     pub enabled_capabilities: Vec<String>,
 }
 
-fn deserialize_vec_or_null<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+fn deserialize_vec_or_null<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
 {
-    Ok(Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_default())
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// fail 请求（接入方案 C7：body error + failure_reason）。
@@ -195,7 +196,7 @@ pub struct DaemonTaskBoardResponse {
     pub runtime_id: Option<String>,
     #[serde(default)]
     pub done_window_floor: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_vec_or_null")]
     pub issues: Vec<DaemonTaskBoardIssue>,
     #[serde(default)]
     pub next_cursor: Option<String>,
@@ -224,7 +225,7 @@ pub struct DaemonTaskBoardIssue {
     pub release_plan_id: Option<String>,
     #[serde(default)]
     pub release_plan_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_vec_or_null")]
     pub tasks: Vec<DaemonTaskBoardRow>,
     #[serde(default)]
     pub tasks_total: Option<u64>,
@@ -347,8 +348,68 @@ pub struct DaemonTask {
     pub flow_round: Option<u32>,
     #[serde(default)]
     pub flow_node_run_id: Option<String>,
+    /// 任务令牌（`mat_`，仅 claim 响应提供一次；preview 缺失为 None）。
     #[serde(default)]
+    pub(crate) auth_token: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_vec_or_null")]
     pub issue_attachments: Vec<serde_json::Value>,
+}
+
+// ===== 云端工作流正式契约：任务令牌 / 写结果语义 / 结论提交（2026-12-22 契约答复 一.2.3-一.4）=====
+
+/// 写请求结果三态（结论提交 / 任务生命周期 / 阻塞）：
+/// - `Accepted`：2xx，服务端已受理；
+/// - `Rejected`：服务端明确拒绝（400/401/403/404/409/422/503），不重放；
+/// - `Unknown`：结果不明（其它状态码或网络/传输错误），需查证而非自动重放。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DaemonWriteOutcome {
+    Accepted,
+    Rejected,
+    Unknown,
+}
+
+/// `POST /api/issues/{issue_id}/flow/complete` body（FlowOutput：fields + note 全空 = 无输出提交）。
+#[derive(Debug, Default, Serialize)]
+pub(crate) struct FlowCompleteBody {
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub fields: std::collections::BTreeMap<String, serde_json::Value>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub note: String,
+}
+
+/// `POST /api/issues/{issue_id}/flow/round-conclusion` body（reason 必填；bug_ids 始终序列化，
+/// 空数组表示 issue 名下全部 open 缺陷）。
+#[derive(Debug, Default, Serialize)]
+pub(crate) struct FlowRoundFailBody {
+    pub reason: String,
+    pub bug_ids: Vec<String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub fields: std::collections::BTreeMap<String, serde_json::Value>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub note: String,
+}
+
+/// `PUT /api/issues/{issue_id}` 受阻状态分支 body（status + block 三字段）。
+#[derive(Debug, Default, Serialize)]
+pub(crate) struct BlockIssueBody {
+    pub status: String,
+    pub block_category: String,
+    pub block_reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_issue_id: Option<String>,
+}
+
+/// claim 响应包装（`{"task": AgentTaskResponse|null}`；缺失/null → None）。
+#[derive(Debug, Deserialize)]
+struct DaemonClaimResponse {
+    #[serde(default)]
+    task: Option<DaemonTask>,
+}
+
+/// `GET /api/daemon/tasks/{task_id}/status` 响应（缺失/非字符串 → 反序列化失败）。
+#[derive(Debug, Deserialize)]
+struct DaemonTaskStatusResponse {
+    status: String,
 }
 
 /// B2 项目选项（`GET .../projects`，不分页）。
@@ -1122,6 +1183,197 @@ impl MulticaClient {
             .map_err(|e| MulticaError::NetworkFailed(format!("GET {path} failed: {e}")))
     }
 
+    // ===== 云端工作流正式契约：任务令牌 / 指定任务生命周期 / 结论提交 =====
+
+    /// 以指定 Bearer 替换当前 token，复制 http 连接池与 base_url。
+    ///
+    /// 新客户端**不携带原 PAT**；用于以 `mat_` 任务令牌调用成员面端点（flow 结论 / 阻塞）。
+    pub(crate) fn with_token(&self, token: impl Into<String>) -> MulticaClient {
+        MulticaClient {
+            http: self.http.clone(),
+            base_url: self.base_url.clone(),
+            token: Some(token.into()),
+        }
+    }
+
+    /// `POST /api/daemon/runtimes/{runtime_id}/tasks/{task_id}/claim` —— 指定领取。
+    ///
+    /// 单次请求、空 body、Bearer self.token；不附加 `X-Workspace-ID` / `X-Actor-Source` /
+    /// `X-Task-ID`。2xx 解析 `{"task": DaemonTask|null}`（缺失/null → None）；404 = 不可领 →
+    /// None；401 → TokenInvalid；403 → AuthFailed；其它非 2xx → NetworkFailed。
+    pub(crate) async fn daemon_claim_task(
+        &self,
+        runtime_id: &str,
+        task_id: &str,
+    ) -> Result<Option<DaemonTask>, MulticaError> {
+        let path = format!("/api/daemon/runtimes/{runtime_id}/tasks/{task_id}/claim");
+        let resp = self
+            .empty_post(&path)
+            .await
+            .map_err(|e| MulticaError::NetworkFailed(format!("POST {path} failed: {e}")))?;
+        let status = resp.status();
+        if status.is_success() {
+            let parsed = resp
+                .json::<DaemonClaimResponse>()
+                .await
+                .map_err(|e| MulticaError::NetworkFailed(format!("decode {path} failed: {e}")))?;
+            return Ok(parsed.task);
+        }
+        match status.as_u16() {
+            404 => Ok(None),
+            401 => Err(MulticaError::TokenInvalid(format!("{path}: HTTP {status}"))),
+            403 => Err(MulticaError::AuthFailed(format!("{path}: HTTP {status}"))),
+            _ => Err(MulticaError::NetworkFailed(format!(
+                "{path}: HTTP {status}"
+            ))),
+        }
+    }
+
+    /// `POST /api/daemon/runtimes/{runtime_id}/tasks/{task_id}/start` —— 启动确认（单次请求）。
+    pub(crate) async fn daemon_start_task(
+        &self,
+        runtime_id: &str,
+        task_id: &str,
+    ) -> DaemonWriteOutcome {
+        let path = format!("/api/daemon/runtimes/{runtime_id}/tasks/{task_id}/start");
+        self.empty_write_post(&path).await
+    }
+
+    /// `POST /api/daemon/runtimes/{runtime_id}/tasks/{task_id}/release` —— 释放（幂等，单次请求）。
+    pub(crate) async fn daemon_release_task(
+        &self,
+        runtime_id: &str,
+        task_id: &str,
+    ) -> DaemonWriteOutcome {
+        let path = format!("/api/daemon/runtimes/{runtime_id}/tasks/{task_id}/release");
+        self.empty_write_post(&path).await
+    }
+
+    /// `GET /api/daemon/tasks/{task_id}/status` —— 实时核权任务状态。
+    ///
+    /// 2xx 解析 `{"status": String}`（缺失/非字符串 → NetworkFailed）；404 → None；
+    /// 401 → TokenInvalid；403 → AuthFailed；其它 → NetworkFailed。
+    pub(crate) async fn daemon_task_status(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<String>, MulticaError> {
+        let path = format!("/api/daemon/tasks/{task_id}/status");
+        let resp = self.daemon_get(&path, &[]).await?;
+        let status = resp.status();
+        if status.is_success() {
+            let parsed = resp
+                .json::<DaemonTaskStatusResponse>()
+                .await
+                .map_err(|e| MulticaError::NetworkFailed(format!("decode {path} failed: {e}")))?;
+            return Ok(Some(parsed.status));
+        }
+        match status.as_u16() {
+            404 => Ok(None),
+            401 => Err(MulticaError::TokenInvalid(format!("{path}: HTTP {status}"))),
+            403 => Err(MulticaError::AuthFailed(format!("{path}: HTTP {status}"))),
+            _ => Err(MulticaError::NetworkFailed(format!(
+                "{path}: HTTP {status}"
+            ))),
+        }
+    }
+
+    /// `POST /api/daemon/runtimes/{runtime_id}/tasks/{task_id}/prepare-lease` —— 幂等续期 prepare lease。
+    pub(crate) async fn daemon_prepare_lease(
+        &self,
+        runtime_id: &str,
+        task_id: &str,
+    ) -> DaemonWriteOutcome {
+        let path = format!("/api/daemon/runtimes/{runtime_id}/tasks/{task_id}/prepare-lease");
+        self.empty_write_post(&path).await
+    }
+
+    /// `POST /api/issues/{issue_id}/flow/complete` —— 通过结论。
+    ///
+    /// 使用 `self.token` 作为 Bearer（任务令牌调用方须用 [`with_token`](Self::with_token)，
+    /// 不自动回退/混用 PAT）；单次请求，不解析响应体。
+    pub(crate) async fn flow_complete(
+        &self,
+        issue_id: &str,
+        body: &FlowCompleteBody,
+    ) -> DaemonWriteOutcome {
+        let path = format!("/api/issues/{issue_id}/flow/complete");
+        self.daemon_post_json(&path, body).await
+    }
+
+    /// `POST /api/issues/{issue_id}/flow/round-conclusion` —— 不通过结论（认证同 [`flow_complete`]）。
+    pub(crate) async fn flow_round_conclusion(
+        &self,
+        issue_id: &str,
+        body: &FlowRoundFailBody,
+    ) -> DaemonWriteOutcome {
+        let path = format!("/api/issues/{issue_id}/flow/round-conclusion");
+        self.daemon_post_json(&path, body).await
+    }
+
+    /// `PUT /api/issues/{issue_id}` —— 受阻（认证同 [`flow_complete`]；只提交状态 + block 三字段）。
+    pub(crate) async fn update_issue_blocked(
+        &self,
+        issue_id: &str,
+        body: &BlockIssueBody,
+    ) -> DaemonWriteOutcome {
+        let path = format!("/api/issues/{issue_id}");
+        self.daemon_put_json(&path, body).await
+    }
+
+    /// 单次空 body POST（Bearer self.token，不加 `X-Workspace-ID`）。
+    async fn empty_post(&self, path: &str) -> Result<Response, reqwest::Error> {
+        let mut req = self.http.request(Method::POST, self.url(path));
+        if let Some(t) = self.token.as_deref().filter(|t| !t.is_empty()) {
+            req = req.bearer_auth(t);
+        }
+        req.header(reqwest::header::CONTENT_LENGTH, "0")
+            .send()
+            .await
+    }
+
+    /// 空 body 写请求 → [`DaemonWriteOutcome`]（网络/发送错误 → Unknown）。
+    async fn empty_write_post(&self, path: &str) -> DaemonWriteOutcome {
+        match self.empty_post(path).await {
+            Ok(resp) => write_outcome_from_status(resp.status()),
+            Err(_) => DaemonWriteOutcome::Unknown,
+        }
+    }
+
+    /// 单次 JSON POST → [`DaemonWriteOutcome`]（不套 `map_status`，不解析响应体）。
+    async fn daemon_post_json<T: Serialize + ?Sized>(
+        &self,
+        path: &str,
+        body: &T,
+    ) -> DaemonWriteOutcome {
+        self.write_json_outcome(Method::POST, path, body).await
+    }
+
+    /// 单次 JSON PUT → [`DaemonWriteOutcome`]（不套 `map_status`，不解析响应体）。
+    async fn daemon_put_json<T: Serialize + ?Sized>(
+        &self,
+        path: &str,
+        body: &T,
+    ) -> DaemonWriteOutcome {
+        self.write_json_outcome(Method::PUT, path, body).await
+    }
+
+    /// 单次 JSON 写请求：Bearer self.token，只取状态码；错误/发送失败 → Unknown。
+    async fn write_json_outcome<T: Serialize + ?Sized>(
+        &self,
+        method: Method,
+        path: &str,
+        body: &T,
+    ) -> DaemonWriteOutcome {
+        let mut req = self.http.request(method, self.url(path));
+        if let Some(t) = self.token.as_deref().filter(|t| !t.is_empty()) {
+            req = req.bearer_auth(t);
+        }
+        match req.json(body).send().await {
+            Ok(resp) => write_outcome_from_status(resp.status()),
+            Err(_) => DaemonWriteOutcome::Unknown,
+        }
+    }
+
     // ===== skill 同步：发现/导入上报 + 拉取 REST（设计 §3-§5）=====
 
     /// `POST /api/daemon/runtimes/{rid}/local-skills/{requestId}/result` —— 上报发现结果。
@@ -1582,6 +1834,18 @@ fn map_daemon_options_status(path: &str, status: StatusCode) -> Result<(), Multi
         404 => MulticaError::TaskNotFound,
         _ => MulticaError::NetworkFailed(format!("{path}: HTTP {status}")),
     })
+}
+
+/// 写请求状态码映射：2xx → Accepted；明确拒绝（400/401/403/404/409/422/503）→ Rejected；
+/// 其它状态码（含其它 4xx 如 408/429 与 5xx）→ Unknown（结果不明，需查证而非自动重放）。
+fn write_outcome_from_status(status: StatusCode) -> DaemonWriteOutcome {
+    if status.is_success() {
+        return DaemonWriteOutcome::Accepted;
+    }
+    match status.as_u16() {
+        400 | 401 | 403 | 404 | 409 | 422 | 503 => DaemonWriteOutcome::Rejected,
+        _ => DaemonWriteOutcome::Unknown,
+    }
 }
 
 /// 从裸数组或对象包装键中提取数组（`keys` 按优先级尝试）。
@@ -2830,6 +3094,10 @@ pub(crate) mod tests {
             .expect("request target")
     }
 
+    fn request_body(request: &str) -> &str {
+        request.split_once("\r\n\r\n").expect("request split").1
+    }
+
     #[tokio::test]
     async fn daemon_task_board_encodes_query_and_parses_full_response() {
         let body = r#"{
@@ -3278,5 +3546,541 @@ pub(crate) mod tests {
             assert!(matches!(error, MulticaError::NetworkFailed(_)), "{error:?}");
             assert_eq!(handle.join().unwrap().len(), 1);
         }
+    }
+
+    // ===== 云端工作流正式契约：任务令牌 / 指定任务生命周期 / 结论提交 =====
+
+    #[test]
+    fn daemon_task_board_treats_null_and_missing_collections_as_empty() {
+        // 终审容错：issues 缺失或显式 null 均读作空向量（不因旧服务端/异常响应整体失败）。
+        let board: DaemonTaskBoardResponse = serde_json::from_str(r#"{"issues":null}"#).unwrap();
+        assert!(board.issues.is_empty());
+
+        let board: DaemonTaskBoardResponse = serde_json::from_str("{}").unwrap();
+        assert!(board.issues.is_empty());
+
+        // 组内 tasks 显式 null / 缺失同理。
+        let board: DaemonTaskBoardResponse =
+            serde_json::from_str(r#"{"issues":[{"issue_id":"issue-1","tasks":null}]}"#).unwrap();
+        assert_eq!(board.issues.len(), 1);
+        assert_eq!(board.issues[0].issue_id, "issue-1");
+        assert!(board.issues[0].tasks.is_empty());
+
+        let board: DaemonTaskBoardResponse =
+            serde_json::from_str(r#"{"issues":[{"issue_id":"issue-2"}]}"#).unwrap();
+        assert_eq!(board.issues.len(), 1);
+        assert!(board.issues[0].tasks.is_empty());
+    }
+
+    #[test]
+    fn daemon_task_parses_null_issue_attachments_and_optional_auth_token() {
+        // 终审容错：issue_attachments 显式 null / 缺失 → 空向量；auth_token 仅 claim 提供。
+        let task: DaemonTask =
+            serde_json::from_str(r#"{"id":"task-1","issue_attachments":null}"#).unwrap();
+        assert_eq!(task.id.as_deref(), Some("task-1"));
+        assert!(task.issue_attachments.is_empty());
+        assert!(task.auth_token.is_none());
+
+        let task: DaemonTask = serde_json::from_str(r#"{"id":"task-2"}"#).unwrap();
+        assert!(task.issue_attachments.is_empty());
+        assert!(task.auth_token.is_none());
+
+        let task: DaemonTask =
+            serde_json::from_str(r#"{"id":"task-3","auth_token":"mat_x"}"#).unwrap();
+        assert_eq!(task.auth_token.as_deref(), Some("mat_x"));
+    }
+
+    #[tokio::test]
+    async fn with_token_replaces_bearer_without_old_pat() {
+        // with_token 复制连接配置并替换 Bearer；原 PAT 不再出现在任何请求头。
+        let (base, handle) = mock_http_responses(vec![(200, "{}")]);
+        let client = test_client(base).with_token("mat_task_token_123");
+        let outcome = client.daemon_start_task("rt-1", "task-1").await;
+        assert_eq!(outcome, DaemonWriteOutcome::Accepted);
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        let lower = requests[0].to_lowercase();
+        assert!(
+            lower.contains("authorization: bearer mat_task_token_123"),
+            "{}",
+            requests[0]
+        );
+        assert!(!lower.contains("pat-test"), "{}", requests[0]);
+    }
+
+    #[tokio::test]
+    async fn daemon_claim_task_parses_task_and_auth_token() {
+        let (base, handle) = mock_http_responses(vec![(
+            200,
+            r#"{"task":{"id":"task-1","runtime_id":"rt-1","status":"dispatched","flow_node_run_id":"fnr-1","auth_token":"mat_abc123"}}"#,
+        )]);
+        let task = test_client(base)
+            .daemon_claim_task("rt-1", "task-1")
+            .await
+            .expect("claim must succeed")
+            .expect("task present");
+        assert_eq!(task.id.as_deref(), Some("task-1"));
+        assert_eq!(task.runtime_id.as_deref(), Some("rt-1"));
+        assert_eq!(task.status.as_deref(), Some("dispatched"));
+        assert_eq!(task.flow_node_run_id.as_deref(), Some("fnr-1"));
+        assert_eq!(task.auth_token.as_deref(), Some("mat_abc123"));
+
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert!(
+            request.starts_with("POST /api/daemon/runtimes/rt-1/tasks/task-1/claim HTTP/1.1\r\n"),
+            "{request}"
+        );
+        assert!(request_body(request).is_empty(), "{request}");
+        let lower = request.to_lowercase();
+        assert!(
+            lower.contains("authorization: bearer pat-test"),
+            "{request}"
+        );
+        for forbidden in ["x-workspace-id", "x-actor-source", "x-task-id"] {
+            assert!(!lower.contains(forbidden), "{request}");
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_claim_task_returns_none_for_missing_or_null_task() {
+        for body in ["{}", r#"{"task":null}"#] {
+            let (base, handle) = mock_http_responses(vec![(200, body.to_string())]);
+            let task = test_client(base)
+                .daemon_claim_task("rt-1", "task-1")
+                .await
+                .expect("missing/null task is not an error");
+            assert!(task.is_none());
+            let requests = handle.join().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert!(
+                requests[0]
+                    .starts_with("POST /api/daemon/runtimes/rt-1/tasks/task-1/claim HTTP/1.1\r\n"),
+                "{}",
+                requests[0]
+            );
+            assert!(request_body(&requests[0]).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_claim_task_maps_contract_statuses() {
+        // 404 = 不可领取 → None（非错误），单次请求。
+        let (base, handle) = mock_http_responses(vec![(404, r#"{"error":"task not claimable"}"#)]);
+        let task = test_client(base)
+            .daemon_claim_task("rt-1", "task-1")
+            .await
+            .expect("404 means not claimable");
+        assert!(task.is_none());
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0]
+                .starts_with("POST /api/daemon/runtimes/rt-1/tasks/task-1/claim HTTP/1.1\r\n"),
+            "{}",
+            requests[0]
+        );
+        assert!(request_body(&requests[0]).is_empty());
+
+        macro_rules! check_err {
+            ($status:expr, $pattern:pat) => {{
+                let (base, handle) =
+                    mock_http_responses(vec![($status, r#"{"error":"sensitive detail"}"#)]);
+                let error = test_client(base)
+                    .daemon_claim_task("rt-1", "task-1")
+                    .await
+                    .expect_err("must fail");
+                let message = format!("{error:?}");
+                assert!(matches!(error, $pattern), "{message}");
+                assert!(!message.contains("sensitive detail"), "{message}");
+                assert_eq!(handle.join().unwrap().len(), 1, "single attempt, no retry");
+            }};
+        }
+        check_err!(401, MulticaError::TokenInvalid(_));
+        check_err!(403, MulticaError::AuthFailed(_));
+        check_err!(400, MulticaError::NetworkFailed(_));
+        check_err!(500, MulticaError::NetworkFailed(_));
+
+        // 2xx 但 task 形状非法 → NetworkFailed（不静默当作 None）。
+        let (base, handle) = mock_http_responses(vec![(200, r#"{"task":5}"#)]);
+        let error = test_client(base)
+            .daemon_claim_task("rt-1", "task-1")
+            .await
+            .expect_err("invalid task shape must fail");
+        assert!(matches!(error, MulticaError::NetworkFailed(_)), "{error:?}");
+        assert_eq!(handle.join().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn daemon_start_release_prepare_lease_map_statuses_without_retry() {
+        macro_rules! check {
+            ($endpoint:ident, $path:expr, $status:expr, $expected:pat) => {{
+                let (base, handle) =
+                    mock_http_responses(vec![($status, r#"{"error":"sensitive detail"}"#)]);
+                let outcome = test_client(base).$endpoint("rt-1", "task-1").await;
+                assert!(
+                    matches!(outcome, $expected),
+                    "status {} -> {:?}",
+                    $status,
+                    outcome
+                );
+                let requests = handle.join().unwrap();
+                assert_eq!(requests.len(), 1, "single attempt, no retry");
+                let request = &requests[0];
+                assert!(
+                    request.starts_with(concat!("POST ", $path, " HTTP/1.1\r\n")),
+                    "{request}"
+                );
+                assert!(request_body(request).is_empty(), "{request}");
+                let lower = request.to_lowercase();
+                assert!(
+                    lower.contains("authorization: bearer pat-test"),
+                    "{request}"
+                );
+                assert!(!lower.contains("x-workspace-id"), "{request}");
+            }};
+        }
+        macro_rules! check_endpoint {
+            ($endpoint:ident, $path:expr) => {
+                check!($endpoint, $path, 200, DaemonWriteOutcome::Accepted);
+                for status in [400u16, 409, 422, 503] {
+                    check!($endpoint, $path, status, DaemonWriteOutcome::Rejected);
+                }
+                for status in [408u16, 429, 500] {
+                    check!($endpoint, $path, status, DaemonWriteOutcome::Unknown);
+                }
+            };
+        }
+
+        check_endpoint!(
+            daemon_start_task,
+            "/api/daemon/runtimes/rt-1/tasks/task-1/start"
+        );
+        check_endpoint!(
+            daemon_release_task,
+            "/api/daemon/runtimes/rt-1/tasks/task-1/release"
+        );
+        check_endpoint!(
+            daemon_prepare_lease,
+            "/api/daemon/runtimes/rt-1/tasks/task-1/prepare-lease"
+        );
+    }
+
+    #[tokio::test]
+    async fn daemon_task_status_parses_status_string() {
+        let (base, handle) = mock_http_responses(vec![(200, r#"{"status":"running"}"#)]);
+        let status = test_client(base)
+            .daemon_task_status("task-1")
+            .await
+            .expect("status query must succeed");
+        assert_eq!(status.as_deref(), Some("running"));
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert!(
+            request.starts_with("GET /api/daemon/tasks/task-1/status HTTP/1.1\r\n"),
+            "{request}"
+        );
+        let lower = request.to_lowercase();
+        assert!(
+            lower.contains("authorization: bearer pat-test"),
+            "{request}"
+        );
+        assert!(!lower.contains("x-workspace-id"), "{request}");
+    }
+
+    #[tokio::test]
+    async fn daemon_task_status_maps_contract_statuses() {
+        // 404 = 任务不可见/已删 → None（调用方据此中断本地执行），单次请求。
+        let (base, handle) = mock_http_responses(vec![(404, r#"{"error":"not found"}"#)]);
+        let status = test_client(base)
+            .daemon_task_status("task-1")
+            .await
+            .expect("404 means task gone");
+        assert!(status.is_none());
+        assert_eq!(handle.join().unwrap().len(), 1);
+
+        macro_rules! check_err {
+            ($status:expr, $pattern:pat) => {{
+                let (base, handle) =
+                    mock_http_responses(vec![($status, r#"{"error":"sensitive detail"}"#)]);
+                let error = test_client(base)
+                    .daemon_task_status("task-1")
+                    .await
+                    .expect_err("must fail");
+                let message = format!("{error:?}");
+                assert!(matches!(error, $pattern), "{message}");
+                assert!(!message.contains("sensitive detail"), "{message}");
+                assert_eq!(handle.join().unwrap().len(), 1, "single attempt, no retry");
+            }};
+        }
+        check_err!(401, MulticaError::TokenInvalid(_));
+        check_err!(403, MulticaError::AuthFailed(_));
+        check_err!(500, MulticaError::NetworkFailed(_));
+
+        // 2xx 但 status 缺失/非字符串 → NetworkFailed。
+        for body in ["{}", r#"{"status":5}"#, r#"{"status":null}"#] {
+            let (base, handle) = mock_http_responses(vec![(200, body.to_string())]);
+            let error = test_client(base)
+                .daemon_task_status("task-1")
+                .await
+                .expect_err("invalid status shape must fail");
+            assert!(matches!(error, MulticaError::NetworkFailed(_)), "{error:?}");
+            assert_eq!(handle.join().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn flow_complete_uses_task_token_and_serializes_body_conditionally() {
+        // fields/note 非空：均出现在 JSON body；Bearer 为 mat_，不携带旧 PAT。
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert("summary".to_string(), json!("done"));
+        let (base, handle) = mock_http_responses(vec![(200, r#"{"issue":{"id":"issue-1"}}"#)]);
+        let client = test_client(base).with_token("mat_flow_token");
+        let outcome = client
+            .flow_complete(
+                "issue-1",
+                &FlowCompleteBody {
+                    fields,
+                    note: "all good".into(),
+                },
+            )
+            .await;
+        assert_eq!(outcome, DaemonWriteOutcome::Accepted);
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert!(
+            request.starts_with("POST /api/issues/issue-1/flow/complete HTTP/1.1\r\n"),
+            "{request}"
+        );
+        let lower = request.to_lowercase();
+        assert!(
+            lower.contains("authorization: bearer mat_flow_token"),
+            "{request}"
+        );
+        assert!(!lower.contains("pat-test"), "{request}");
+        assert!(!lower.contains("x-workspace-id"), "{request}");
+        let body: serde_json::Value = serde_json::from_str(request_body(request)).unwrap();
+        assert_eq!(body, json!({"fields":{"summary":"done"},"note":"all good"}));
+
+        // 空 fields / 空 note：两个字段都省略（body 为空对象）。
+        let (base, handle) = mock_http_responses(vec![(200, "{}")]);
+        let client = test_client(base).with_token("mat_flow_token");
+        let outcome = client
+            .flow_complete("issue-1", &FlowCompleteBody::default())
+            .await;
+        assert_eq!(outcome, DaemonWriteOutcome::Accepted);
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        let body: serde_json::Value = serde_json::from_str(request_body(&requests[0])).unwrap();
+        assert_eq!(body, json!({}));
+    }
+
+    #[tokio::test]
+    async fn flow_complete_maps_write_outcomes() {
+        macro_rules! check {
+            ($status:expr, $expected:expr) => {{
+                // 响应体故意非 JSON：证明不解析响应体（受理只由状态码决定）。
+                let (base, handle) =
+                    mock_http_responses(vec![($status, "not json response body")]);
+                let client = test_client(base).with_token("mat_flow_token");
+                let outcome = client
+                    .flow_complete("issue-1", &FlowCompleteBody::default())
+                    .await;
+                assert_eq!(outcome, $expected, "status {}", $status);
+                let requests = handle.join().unwrap();
+                assert_eq!(requests.len(), 1, "single attempt, no retry");
+                assert!(
+                    requests[0]
+                        .starts_with("POST /api/issues/issue-1/flow/complete HTTP/1.1\r\n"),
+                    "{}",
+                    requests[0]
+                );
+            }};
+        }
+        check!(200, DaemonWriteOutcome::Accepted);
+        check!(400, DaemonWriteOutcome::Rejected);
+        check!(409, DaemonWriteOutcome::Rejected);
+        check!(503, DaemonWriteOutcome::Rejected);
+        check!(500, DaemonWriteOutcome::Unknown);
+    }
+
+    #[tokio::test]
+    async fn flow_round_conclusion_serializes_reason_bug_ids_and_fields() {
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert("detail".to_string(), json!({"k": 1}));
+        let (base, handle) = mock_http_responses(vec![(200, "{}")]);
+        let client = test_client(base).with_token("mat_round_token");
+        let outcome = client
+            .flow_round_conclusion(
+                "issue-1",
+                &FlowRoundFailBody {
+                    reason: "missing target".into(),
+                    bug_ids: vec!["bug-1".into(), "bug-2".into()],
+                    fields,
+                    note: "see bugs".into(),
+                },
+            )
+            .await;
+        assert_eq!(outcome, DaemonWriteOutcome::Accepted);
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert!(
+            request.starts_with("POST /api/issues/issue-1/flow/round-conclusion HTTP/1.1\r\n"),
+            "{request}"
+        );
+        let lower = request.to_lowercase();
+        assert!(
+            lower.contains("authorization: bearer mat_round_token"),
+            "{request}"
+        );
+        assert!(!lower.contains("pat-test"), "{request}");
+        let body: serde_json::Value = serde_json::from_str(request_body(request)).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "reason": "missing target",
+                "bug_ids": ["bug-1", "bug-2"],
+                "fields": {"detail": {"k": 1}},
+                "note": "see bugs"
+            })
+        );
+
+        // bug_ids 空数组仍出现；fields/note 空时省略字段。
+        let (base, handle) = mock_http_responses(vec![(200, "{}")]);
+        let client = test_client(base).with_token("mat_round_token");
+        let outcome = client
+            .flow_round_conclusion(
+                "issue-1",
+                &FlowRoundFailBody {
+                    reason: "failed".into(),
+                    bug_ids: vec![],
+                    fields: Default::default(),
+                    note: String::new(),
+                },
+            )
+            .await;
+        assert_eq!(outcome, DaemonWriteOutcome::Accepted);
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        let body: serde_json::Value = serde_json::from_str(request_body(&requests[0])).unwrap();
+        assert_eq!(body, json!({"reason": "failed", "bug_ids": []}));
+        assert!(body.get("fields").is_none());
+        assert!(body.get("note").is_none());
+    }
+
+    #[tokio::test]
+    async fn flow_round_conclusion_maps_write_outcomes() {
+        macro_rules! check {
+            ($status:expr, $expected:expr) => {{
+                let (base, handle) = mock_http_responses(vec![($status, "not json response body")]);
+                let client = test_client(base).with_token("mat_round_token");
+                let outcome = client
+                    .flow_round_conclusion("issue-1", &FlowRoundFailBody::default())
+                    .await;
+                assert_eq!(outcome, $expected, "status {}", $status);
+                let requests = handle.join().unwrap();
+                assert_eq!(requests.len(), 1, "single attempt, no retry");
+                assert!(
+                    requests[0]
+                        .starts_with("POST /api/issues/issue-1/flow/round-conclusion HTTP/1.1\r\n"),
+                    "{}",
+                    requests[0]
+                );
+            }};
+        }
+        check!(200, DaemonWriteOutcome::Accepted);
+        check!(409, DaemonWriteOutcome::Rejected);
+        check!(500, DaemonWriteOutcome::Unknown);
+    }
+
+    #[tokio::test]
+    async fn update_issue_blocked_puts_issue_status_and_block_fields() {
+        let (base, handle) = mock_http_responses(vec![
+            (200, r#"{"issue":{"id":"issue-1"}}"#),
+            (200, "{}"),
+            (400, "rejected"),
+        ]);
+        let client = test_client(base).with_token("mat_block_token");
+
+        let outcome = client
+            .update_issue_blocked(
+                "issue-1",
+                &BlockIssueBody {
+                    status: "blocked".into(),
+                    block_category: "issue".into(),
+                    block_reason: "waiting on upstream issue".into(),
+                    block_issue_id: Some("issue-2".into()),
+                },
+            )
+            .await;
+        assert_eq!(outcome, DaemonWriteOutcome::Accepted);
+
+        let outcome = client
+            .update_issue_blocked(
+                "issue-1",
+                &BlockIssueBody {
+                    status: "blocked".into(),
+                    block_category: "other".into(),
+                    block_reason: "environment".into(),
+                    block_issue_id: None,
+                },
+            )
+            .await;
+        assert_eq!(outcome, DaemonWriteOutcome::Accepted);
+
+        let outcome = client
+            .update_issue_blocked(
+                "issue-1",
+                &BlockIssueBody {
+                    status: "blocked".into(),
+                    block_category: "other".into(),
+                    block_reason: "bad".into(),
+                    block_issue_id: None,
+                },
+            )
+            .await;
+        assert_eq!(outcome, DaemonWriteOutcome::Rejected);
+
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 3);
+        for request in &requests {
+            assert!(
+                request.starts_with("PUT /api/issues/issue-1 HTTP/1.1\r\n"),
+                "{request}"
+            );
+            let lower = request.to_lowercase();
+            assert!(
+                lower.contains("authorization: bearer mat_block_token"),
+                "{request}"
+            );
+            assert!(!lower.contains("pat-test"), "{request}");
+            assert!(!lower.contains("x-workspace-id"), "{request}");
+        }
+        let first_body: serde_json::Value =
+            serde_json::from_str(request_body(&requests[0])).unwrap();
+        assert_eq!(
+            first_body,
+            json!({
+                "status": "blocked",
+                "block_category": "issue",
+                "block_reason": "waiting on upstream issue",
+                "block_issue_id": "issue-2"
+            })
+        );
+        let second_body: serde_json::Value =
+            serde_json::from_str(request_body(&requests[1])).unwrap();
+        assert_eq!(
+            second_body,
+            json!({
+                "status": "blocked",
+                "block_category": "other",
+                "block_reason": "environment"
+            })
+        );
+        assert!(second_body.get("block_issue_id").is_none());
     }
 }

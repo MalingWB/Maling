@@ -465,6 +465,10 @@ fn run() -> anyhow::Result<()> {
             app.manage::<std::sync::Arc<dyn multica::task::board::TaskBoardSource>>(
                 std::sync::Arc::new(board_source),
             );
+            let task_gateway = multica::task::gateway::HttpGateway::new(app.handle().clone());
+            app.manage::<std::sync::Arc<dyn gold_band::app::multica_task::Gateway>>(
+                std::sync::Arc::new(task_gateway),
+            );
             start_business_runtime(app.handle().clone());
             // 连接→对话 阶段4：起连接 MCP 工具 server（复用刚 manage 的
             // TerminalSessionState/TerminalHistoryStore，与用户终端 UI 共享会话）。

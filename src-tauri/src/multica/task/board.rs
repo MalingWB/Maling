@@ -2,10 +2,7 @@
 
 use std::{collections::HashSet, sync::Arc};
 
-use gold_band::{
-    app::multica_task::{Gateway, Target},
-    multica_delivery::local::PendingScope,
-};
+use gold_band::{app::multica_task::Target, multica_delivery::local::PendingScope};
 use serde::{Deserialize, Deserializer, Serialize};
 use tauri::{AppHandle, Manager, Runtime};
 
@@ -468,7 +465,8 @@ pub(crate) async fn preview_remote_queued_task<R: Runtime>(
     app: AppHandle<R>,
     locator: RemoteQueueLocator,
 ) -> CommandResult<RemoteQueuePreviewVm> {
-    let can_execute = app.try_state::<Arc<dyn Gateway>>().is_some();
+    let can_execute =
+        super::gateway::execution_enabled(&app, &locator.workspace_id, &locator.registration_id);
     read(
         app,
         locator.workspace_id.clone(),

@@ -1,0 +1,919 @@
+//! Pure/in-memory tests for the production HTTP gateway: token table bounds,
+//! claim mapping, conclusion mapping, validation and local capability gates.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gold_band::{
+    app::multica_task::{Claim, Gateway, Target},
+    config::{RemoteRetryOwner, RemoteTranscriptOrigin},
+    multica_delivery::{
+        BlockCategory, DefectSeverity, Delivery, DeliveryFields, FieldValue, FoundStage, NewDefect,
+        local::{DeliveryTask, PendingScope, SubmissionReply, SubmissionRequest},
+    },
+    runtime::RunState,
+};
+use serde_json::{Number, json};
+use tauri::Manager;
+use uuid::Uuid;
+
+use crate::multica::{
+    client::{
+        DaemonTask, DaemonTaskFlow, DaemonTaskFlowNode, DaemonTaskFlowRun, DaemonWriteOutcome,
+        RUNTIME_TASK_DELIVERY_V1,
+    },
+    shared_state,
+    state::RuntimeRegistration,
+    task::gateway::{
+        CLAIM_TTL, ClaimRejection, HttpGateway, StartAction, StoredClaim, SubmissionBody, TokenKey,
+        TokenTable, apply_registration, execution_enabled, fields_to_json, map_claim,
+        map_submission, registration_execution_enabled, start_action, started_task_matches,
+        submission_reply,
+    },
+};
+
+struct DummyGateway;
+
+impl Gateway for DummyGateway {
+    fn ready(&self, _: &Target) -> bool {
+        false
+    }
+
+    fn claim_queued(&self, _: &Target) -> Option<Claim> {
+        None
+    }
+
+    fn register(&self, _: &Target, _: &DeliveryTask, _: &RunState) -> bool {
+        false
+    }
+
+    fn start(&self, _: &Target, _: &DeliveryTask) -> bool {
+        false
+    }
+
+    fn live(&self, _: &Target, _: &DeliveryTask, _: Option<&[u8]>) -> bool {
+        false
+    }
+
+    fn send(&self, _: &Target, _: SubmissionRequest<'_>) -> SubmissionReply {
+        SubmissionReply::Unknown
+    }
+}
+
+fn target() -> Target {
+    Target {
+        scope: PendingScope {
+            origin: RemoteTranscriptOrigin {
+                server: "http://127.0.0.1:1".into(),
+                account: "test@example.invalid".into(),
+            },
+            workspace_id: "ws".into(),
+            runtime_id: "runtime".into(),
+        },
+        generation: 0,
+        remote_task_id: "remote-task".into(),
+    }
+}
+
+fn target_with(workspace: &str, runtime: &str, generation: u64, remote: &str) -> Target {
+    let mut target = target();
+    target.scope.workspace_id = workspace.into();
+    target.scope.runtime_id = runtime.into();
+    target.generation = generation;
+    target.remote_task_id = remote.into();
+    target
+}
+
+fn daemon_task() -> DaemonTask {
+    DaemonTask {
+        id: Some("remote-task".into()),
+        runtime_id: Some("runtime".into()),
+        workspace_id: Some("ws".into()),
+        issue_id: Some("issue".into()),
+        issue_description: Some("task body".into()),
+        agent_id: Some("agent".into()),
+        auth_token: Some("mat_secret_token".into()),
+        flow: Some(DaemonTaskFlow {
+            run: Some(DaemonTaskFlowRun {
+                id: Some("flow-run".into()),
+                seq: None,
+            }),
+            node: Some(DaemonTaskFlowNode {
+                id: Some("dev".into()),
+                ..Default::default()
+            }),
+            round: Some(2),
+            output_schema: None,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn delivery_task(target: &Target) -> DeliveryTask {
+    DeliveryTask {
+        owner: RemoteRetryOwner {
+            origin: target.scope.origin.clone(),
+            workspace_id: target.scope.workspace_id.clone(),
+            runtime_id: target.scope.runtime_id.clone(),
+            agent_id: "agent".into(),
+            issue_id: Some("issue".into()),
+            project_id: "project".into(),
+            task_uuid: "task-uuid".into(),
+            run_uuid: "run-uuid".into(),
+        },
+        remote_task_id: target.remote_task_id.clone(),
+        flow_run_id: "flow-run".into(),
+        flow_node_id: "dev".into(),
+        flow_round: 2,
+    }
+}
+
+fn token_claim(token: &str, expires_at: Instant) -> StoredClaim {
+    StoredClaim {
+        token: token.into(),
+        issue_id: "issue".into(),
+        agent_id: "agent".into(),
+        flow_run_id: "flow-run".into(),
+        flow_node_id: "dev".into(),
+        flow_round: 2,
+        schema: Some(b"[]".to_vec()),
+        registered: None,
+        expires_at,
+    }
+}
+
+fn rejected(task: DaemonTask) -> ClaimRejection {
+    map_claim(&target(), task, Instant::now(), CLAIM_TTL)
+        .err()
+        .expect("claim must be rejected")
+}
+
+fn request_with<'a>(task: &'a DeliveryTask, delivery: &'a Delivery) -> SubmissionRequest<'a> {
+    SubmissionRequest {
+        task,
+        revision: 2,
+        operation_id: Uuid::new_v4(),
+        delivery,
+    }
+}
+
+// ---- token table ----
+
+#[test]
+fn token_table_isolates_full_scope_and_removes_only_the_target() {
+    let now = Instant::now();
+    let mut table = TokenTable::new(16);
+    let server = {
+        let mut target = target();
+        target.scope.origin.server = "http://127.0.0.1:2".into();
+        target
+    };
+    let account = {
+        let mut target = target();
+        target.scope.origin.account = "other@example.invalid".into();
+        target
+    };
+    let keys = vec![
+        TokenKey::from_target(&target()),
+        TokenKey::from_target(&target_with("other-ws", "runtime", 0, "remote-task")),
+        TokenKey::from_target(&target_with("ws", "other-runtime", 0, "remote-task")),
+        TokenKey::from_target(&target_with("ws", "runtime", 1, "remote-task")),
+        TokenKey::from_target(&target_with("ws", "runtime", 0, "other-task")),
+        TokenKey::from_target(&server),
+        TokenKey::from_target(&account),
+    ];
+    for (index, key) in keys.iter().enumerate() {
+        table.insert(
+            key.clone(),
+            token_claim(&format!("token-{index}"), now + Duration::from_secs(60)),
+            now,
+        );
+    }
+    assert_eq!(table.len(), keys.len());
+    for (index, key) in keys.iter().enumerate() {
+        assert_eq!(
+            table.get_mut(key, now).unwrap().token,
+            format!("token-{index}")
+        );
+    }
+    assert_eq!(table.remove(&keys[0]).unwrap().token, "token-0");
+    assert_eq!(table.len(), keys.len() - 1);
+    assert!(table.get(&keys[0], now).is_none());
+    assert!(table.get_mut(&keys[0], now).is_none());
+    assert_eq!(table.get(&keys[1], now).unwrap().token, "token-1");
+    for (index, key) in keys.iter().enumerate().skip(1) {
+        assert_eq!(
+            table.get_mut(key, now).unwrap().token,
+            format!("token-{index}")
+        );
+    }
+}
+
+#[test]
+fn token_table_prunes_expired_entries_on_lookup_and_insert() {
+    let now = Instant::now();
+    let mut table = TokenTable::new(4);
+    let key = TokenKey::from_target(&target());
+    table.insert(
+        key.clone(),
+        token_claim("expiring", now + Duration::from_secs(10)),
+        now,
+    );
+    assert!(table.get_mut(&key, now + Duration::from_secs(9)).is_some());
+    assert!(table.get_mut(&key, now + Duration::from_secs(10)).is_none());
+    assert_eq!(table.len(), 0);
+
+    table.insert(
+        key.clone(),
+        token_claim("short", now + Duration::from_secs(5)),
+        now,
+    );
+    let other = TokenKey::from_target(&target_with("other-ws", "runtime", 0, "remote-task"));
+    table.insert(
+        other.clone(),
+        token_claim("long", now + Duration::from_secs(20)),
+        now,
+    );
+    // Inserting after the short entry expired prunes it.
+    let third = TokenKey::from_target(&target_with("ws", "runtime", 1, "remote-task"));
+    table.insert(
+        third,
+        token_claim("later", now + Duration::from_secs(30)),
+        now + Duration::from_secs(6),
+    );
+    assert_eq!(table.len(), 2);
+    assert!(table.get_mut(&key, now + Duration::from_secs(6)).is_none());
+    assert!(
+        table
+            .get_mut(&other, now + Duration::from_secs(6))
+            .is_some()
+    );
+}
+
+#[test]
+fn token_table_capacity_evicts_the_earliest_expiring_entry() {
+    let now = Instant::now();
+    let mut table = TokenTable::new(2);
+    let first = TokenKey::from_target(&target_with("ws", "runtime", 0, "task-a"));
+    let second = TokenKey::from_target(&target_with("ws", "runtime", 0, "task-b"));
+    let third = TokenKey::from_target(&target_with("ws", "runtime", 0, "task-c"));
+    table.insert(
+        first.clone(),
+        token_claim("a", now + Duration::from_secs(10)),
+        now,
+    );
+    table.insert(
+        second.clone(),
+        token_claim("b", now + Duration::from_secs(20)),
+        now,
+    );
+    table.insert(
+        third.clone(),
+        token_claim("c", now + Duration::from_secs(30)),
+        now,
+    );
+    assert_eq!(table.len(), 2);
+    assert!(table.get_mut(&first, now).is_none());
+    assert!(table.get_mut(&second, now).is_some());
+    assert!(table.get_mut(&third, now).is_some());
+
+    // Replacing an existing key at capacity does not evict another entry.
+    table.insert(
+        second.clone(),
+        token_claim("b-2", now + Duration::from_secs(25)),
+        now,
+    );
+    assert_eq!(table.len(), 2);
+    assert_eq!(table.get_mut(&second, now).unwrap().token, "b-2");
+    assert!(table.get_mut(&third, now).is_some());
+}
+
+#[test]
+fn stored_claim_debug_redacts_the_task_token() {
+    let claim = token_claim("mat_do_not_print", Instant::now() + Duration::from_secs(30));
+    let debug = format!("{claim:?}");
+    assert!(!debug.contains("mat_do_not_print"));
+    assert!(debug.contains("<redacted>"));
+}
+
+// ---- claim mapping ----
+
+#[test]
+fn claim_mapping_accepts_valid_claim_and_defaults_schema_to_empty_array() {
+    let now = Instant::now();
+    let target = target();
+    let (claim, stored) = map_claim(&target, daemon_task(), now, CLAIM_TTL).unwrap();
+    assert!(claim.target == target);
+    assert_eq!(claim.agent_id, "agent");
+    assert_eq!(claim.issue_id, "issue");
+    assert_eq!(claim.flow_run_id, "flow-run");
+    assert_eq!(claim.flow_node_id, "dev");
+    assert_eq!(claim.flow_round, 2);
+    assert_eq!(claim.content, "task body");
+    assert_eq!(claim.output_schema.as_deref(), Some(&b"[]"[..]));
+    assert_eq!(stored.token, "mat_secret_token");
+    assert_eq!(stored.issue_id, "issue");
+    assert_eq!(stored.agent_id, "agent");
+    assert_eq!(stored.flow_run_id, "flow-run");
+    assert_eq!(stored.flow_node_id, "dev");
+    assert_eq!(stored.flow_round, 2);
+    assert_eq!(stored.schema.as_deref(), Some(&b"[]"[..]));
+    assert!(stored.registered.is_none());
+    assert_eq!(stored.expires_at, now + CLAIM_TTL);
+
+    // Null output_schema is the same authoritative empty schema; round falls
+    // back to task.flow_round and missing description becomes empty content.
+    let mut task = daemon_task();
+    task.issue_description = None;
+    task.flow_round = Some(3);
+    {
+        let flow = task.flow.as_mut().unwrap();
+        flow.round = None;
+        flow.output_schema = Some(serde_json::Value::Null);
+    }
+    let (claim, stored) = map_claim(&target, task, now, CLAIM_TTL).unwrap();
+    assert_eq!(claim.flow_round, 3);
+    assert_eq!(claim.content, "");
+    assert_eq!(claim.output_schema.as_deref(), Some(&b"[]"[..]));
+    assert_eq!(stored.flow_round, 3);
+}
+
+#[test]
+fn claim_mapping_serializes_explicit_output_schema() {
+    let schema = json!({"type": "object", "required": ["summary"]});
+    let mut task = daemon_task();
+    task.flow.as_mut().unwrap().output_schema = Some(schema.clone());
+    let (claim, stored) = map_claim(&target(), task, Instant::now(), CLAIM_TTL).unwrap();
+    let expected = serde_json::to_vec(&schema).unwrap();
+    assert_eq!(claim.output_schema.as_deref(), Some(expected.as_slice()));
+    assert_eq!(stored.schema.as_deref(), Some(expected.as_slice()));
+}
+
+#[test]
+fn claim_mapping_rejects_incomplete_or_mismatched_tasks() {
+    let mut task = daemon_task();
+    task.id = Some("other-task".into());
+    assert_eq!(rejected(task), ClaimRejection::IdentityMismatch);
+
+    let mut task = daemon_task();
+    task.id = None;
+    assert_eq!(rejected(task), ClaimRejection::IdentityMismatch);
+
+    let mut task = daemon_task();
+    task.runtime_id = Some("other-runtime".into());
+    assert_eq!(rejected(task), ClaimRejection::IdentityMismatch);
+
+    let mut task = daemon_task();
+    task.workspace_id = Some("other-ws".into());
+    assert_eq!(rejected(task), ClaimRejection::IdentityMismatch);
+
+    let mut task = daemon_task();
+    task.agent_id = None;
+    assert_eq!(rejected(task), ClaimRejection::MissingAgent);
+
+    let mut task = daemon_task();
+    task.agent_id = Some("  ".into());
+    assert_eq!(rejected(task), ClaimRejection::MissingAgent);
+
+    let mut task = daemon_task();
+    task.issue_id = None;
+    assert_eq!(rejected(task), ClaimRejection::MissingIssue);
+
+    let mut task = daemon_task();
+    task.auth_token = None;
+    assert_eq!(rejected(task), ClaimRejection::MissingToken);
+
+    let mut task = daemon_task();
+    task.auth_token = Some(String::new());
+    assert_eq!(rejected(task), ClaimRejection::MissingToken);
+
+    let mut task = daemon_task();
+    task.flow = None;
+    assert_eq!(rejected(task), ClaimRejection::MissingFlow);
+
+    let mut task = daemon_task();
+    task.flow.as_mut().unwrap().run = None;
+    assert_eq!(rejected(task), ClaimRejection::MissingFlowRun);
+
+    let mut task = daemon_task();
+    task.flow.as_mut().unwrap().run.as_mut().unwrap().id = Some(" ".into());
+    assert_eq!(rejected(task), ClaimRejection::MissingFlowRun);
+
+    let mut task = daemon_task();
+    task.flow.as_mut().unwrap().node = None;
+    assert_eq!(rejected(task), ClaimRejection::MissingFlowNode);
+
+    let mut task = daemon_task();
+    task.flow.as_mut().unwrap().node.as_mut().unwrap().id = None;
+    assert_eq!(rejected(task), ClaimRejection::MissingFlowNode);
+
+    let mut task = daemon_task();
+    task.flow_round = None;
+    task.flow.as_mut().unwrap().round = Some(0);
+    assert_eq!(rejected(task), ClaimRejection::InvalidRound);
+
+    let mut task = daemon_task();
+    task.flow_round = Some(0);
+    task.flow.as_mut().unwrap().round = None;
+    assert_eq!(rejected(task), ClaimRejection::InvalidRound);
+
+    let mut task = daemon_task();
+    task.flow_round = None;
+    task.flow.as_mut().unwrap().round = None;
+    assert_eq!(rejected(task), ClaimRejection::InvalidRound);
+
+    // Successfully mapped task returns None only for valid input.
+    assert!(map_claim(&target(), daemon_task(), Instant::now(), CLAIM_TTL).is_ok());
+}
+
+// ---- submission mapping ----
+
+#[test]
+fn submission_mapping_serializes_pass_fields_and_empty_output() {
+    let mut fields = DeliveryFields::new();
+    fields.insert("count".into(), FieldValue::Number(Number::from(7)));
+    fields.insert("text".into(), FieldValue::Text("hello".into()));
+    fields.insert(
+        "file".into(),
+        FieldValue::File("00000000-0000-4000-8000-000000000001".into()),
+    );
+    fields.insert(
+        "material".into(),
+        FieldValue::Material("https://example.invalid/ref".into()),
+    );
+    let pass = Delivery::Pass {
+        fields: fields.clone(),
+        note: Some("done".into()),
+    };
+    let SubmissionBody::Complete(body) = map_submission(&pass).unwrap() else {
+        panic!("pass must map to flow complete");
+    };
+    assert_eq!(
+        serde_json::to_value(&body).unwrap(),
+        json!({
+            "fields": {
+                "count": 7,
+                "text": "hello",
+                "file": "00000000-0000-4000-8000-000000000001",
+                "material": "https://example.invalid/ref"
+            },
+            "note": "done"
+        })
+    );
+    assert_eq!(fields_to_json(&fields).len(), 4);
+
+    let empty = Delivery::Pass {
+        fields: DeliveryFields::new(),
+        note: None,
+    };
+    let SubmissionBody::Complete(body) = map_submission(&empty).unwrap() else {
+        panic!("empty pass must map to flow complete");
+    };
+    assert_eq!(serde_json::to_value(&body).unwrap(), json!({}));
+}
+
+#[test]
+fn submission_mapping_serializes_fail_reason_bug_ids_and_refuses_defects() {
+    let bug_a = Uuid::parse_str("00000000-0000-4000-8000-00000000000a").unwrap();
+    let bug_b = Uuid::parse_str("00000000-0000-4000-8000-00000000000b").unwrap();
+    let mut fields = DeliveryFields::new();
+    fields.insert("summary".into(), FieldValue::Text("failed".into()));
+    let fail = Delivery::Fail {
+        fields,
+        note: Some("try again".into()),
+        reason: "missing result".into(),
+        defects: vec![],
+        bug_ids: vec![bug_b, bug_a],
+    };
+    let SubmissionBody::RoundFail(body) = map_submission(&fail).unwrap() else {
+        panic!("fail must map to round conclusion");
+    };
+    let value = serde_json::to_value(&body).unwrap();
+    assert_eq!(value["reason"], "missing result");
+    assert_eq!(
+        value["bug_ids"],
+        json!([bug_b.to_string(), bug_a.to_string()])
+    );
+    assert_eq!(value["fields"], json!({"summary": "failed"}));
+    assert_eq!(value["note"], "try again");
+
+    let with_defects = Delivery::Fail {
+        fields: DeliveryFields::new(),
+        note: None,
+        reason: "missing result".into(),
+        defects: vec![NewDefect {
+            title: "defect".into(),
+            severity: DefectSeverity::Major,
+            found_stage: FoundStage::Dev,
+        }],
+        bug_ids: vec![],
+    };
+    assert!(map_submission(&with_defects).is_none());
+
+    let empty = Delivery::Fail {
+        fields: DeliveryFields::new(),
+        note: None,
+        reason: "missing result".into(),
+        defects: vec![],
+        bug_ids: vec![],
+    };
+    let SubmissionBody::RoundFail(body) = map_submission(&empty).unwrap() else {
+        panic!("empty fail must map to round conclusion");
+    };
+    assert_eq!(
+        serde_json::to_value(&body).unwrap(),
+        json!({"reason": "missing result", "bug_ids": []})
+    );
+}
+
+#[test]
+fn blocked_submission_maps_all_categories() {
+    let upstream = Delivery::Blocked {
+        category: BlockCategory::Upstream,
+        reason: "waiting upstream".into(),
+    };
+    let SubmissionBody::Blocked(body) = map_submission(&upstream).unwrap() else {
+        panic!("blocked must map to issue status update");
+    };
+    assert_eq!(
+        serde_json::to_value(&body).unwrap(),
+        json!({
+            "status": "blocked",
+            "block_category": "upstream",
+            "block_reason": "waiting upstream"
+        })
+    );
+
+    let issue_id = Uuid::parse_str("00000000-0000-4000-8000-0000000000cc").unwrap();
+    let issue = Delivery::Blocked {
+        category: BlockCategory::Issue(issue_id),
+        reason: "blocked by issue".into(),
+    };
+    let SubmissionBody::Blocked(body) = map_submission(&issue).unwrap() else {
+        panic!("blocked must map to issue status update");
+    };
+    assert_eq!(
+        serde_json::to_value(&body).unwrap(),
+        json!({
+            "status": "blocked",
+            "block_category": "issue",
+            "block_reason": "blocked by issue",
+            "block_issue_id": issue_id.to_string()
+        })
+    );
+
+    let other = Delivery::Blocked {
+        category: BlockCategory::Other,
+        reason: "other reason".into(),
+    };
+    let SubmissionBody::Blocked(body) = map_submission(&other).unwrap() else {
+        panic!("blocked must map to issue status update");
+    };
+    assert_eq!(
+        serde_json::to_value(&body).unwrap(),
+        json!({
+            "status": "blocked",
+            "block_category": "other",
+            "block_reason": "other reason"
+        })
+    );
+}
+
+#[test]
+fn send_refuses_unknown_claim_and_unsubmitted_defects_without_network() {
+    let app = tauri::test::mock_app();
+    let gateway = HttpGateway::new(app.handle().clone());
+    let target = target();
+    let task = delivery_task(&target);
+    let pass = Delivery::Pass {
+        fields: DeliveryFields::new(),
+        note: None,
+    };
+
+    // No claim for this target.
+    assert_eq!(
+        gateway.send(&target, request_with(&task, &pass)),
+        SubmissionReply::Unknown
+    );
+
+    let now = Instant::now();
+    let key = TokenKey::from_target(&target);
+    let (_, stored) = map_claim(&target, daemon_task(), now, CLAIM_TTL).unwrap();
+    gateway
+        .claims
+        .lock()
+        .unwrap()
+        .insert(key.clone(), stored, now);
+    // Claimed but not registered: live and send must refuse; send consumes the
+    // claim because submission is terminal for that target.
+    assert!(!gateway.live(&target, &task, Some(b"[]")));
+    assert_eq!(
+        gateway.send(&target, request_with(&task, &pass)),
+        SubmissionReply::Unknown
+    );
+    assert!(gateway.claims.lock().unwrap().get(&key, now).is_none());
+
+    let (_, mut stored) = map_claim(&target, daemon_task(), now, CLAIM_TTL).unwrap();
+    assert!(apply_registration(&mut stored, &target, &task));
+    gateway
+        .claims
+        .lock()
+        .unwrap()
+        .insert(key.clone(), stored, now);
+
+    // Defects still present locally: refuse and never send.
+    let defects = Delivery::Fail {
+        fields: DeliveryFields::new(),
+        note: None,
+        reason: "missing result".into(),
+        defects: vec![NewDefect {
+            title: "defect".into(),
+            severity: DefectSeverity::Major,
+            found_stage: FoundStage::Dev,
+        }],
+        bug_ids: vec![],
+    };
+    let reply = gateway.send(&target, request_with(&task, &defects));
+    assert_eq!(reply, SubmissionReply::Unknown);
+    assert!(gateway.claims.lock().unwrap().get(&key, now).is_none());
+
+    // Start/send path without a PAT client fails closed and drops the claim.
+    let now = Instant::now();
+    let (_, mut stored) = map_claim(&target, daemon_task(), now, CLAIM_TTL).unwrap();
+    assert!(apply_registration(&mut stored, &target, &task));
+    gateway
+        .claims
+        .lock()
+        .unwrap()
+        .insert(key.clone(), stored, now);
+    assert_eq!(
+        gateway.send(&target, request_with(&task, &pass)),
+        SubmissionReply::Unknown
+    );
+    assert!(gateway.claims.lock().unwrap().get(&key, now).is_none());
+}
+
+#[test]
+fn write_outcomes_map_to_submission_replies() {
+    assert_eq!(
+        submission_reply(DaemonWriteOutcome::Accepted),
+        SubmissionReply::Accepted
+    );
+    assert_eq!(
+        submission_reply(DaemonWriteOutcome::Rejected),
+        SubmissionReply::Rejected
+    );
+    assert_eq!(
+        submission_reply(DaemonWriteOutcome::Unknown),
+        SubmissionReply::Unknown
+    );
+}
+
+// ---- stored claim/task matching ----
+
+#[test]
+fn stored_task_matching_and_registration_reject_identity_mismatches() {
+    let target = target();
+    let now = Instant::now();
+    let (_, mut stored) = map_claim(&target, daemon_task(), now, CLAIM_TTL).unwrap();
+    let task = delivery_task(&target);
+    assert!(!started_task_matches(&stored, &target, &task));
+    assert!(apply_registration(&mut stored, &target, &task));
+    assert!(started_task_matches(&stored, &target, &task));
+    // Exact re-registration is idempotent.
+    assert!(apply_registration(&mut stored, &target, &task));
+
+    let mut mismatched = task.clone();
+    mismatched.owner.issue_id = Some("other-issue".into());
+    assert!(!started_task_matches(&stored, &target, &mismatched));
+    mismatched.owner.issue_id = None;
+    assert!(!started_task_matches(&stored, &target, &mismatched));
+
+    let mut project = task.clone();
+    project.owner.project_id = "other-project".into();
+    assert!(!started_task_matches(&stored, &target, &project));
+
+    let mut task_uuid = task.clone();
+    task_uuid.owner.task_uuid = "other-task-uuid".into();
+    assert!(!started_task_matches(&stored, &target, &task_uuid));
+
+    let mut run_uuid = task.clone();
+    run_uuid.owner.run_uuid = "other-run-uuid".into();
+    assert!(!started_task_matches(&stored, &target, &run_uuid));
+
+    let mut flow = task.clone();
+    flow.flow_round += 1;
+    assert!(!started_task_matches(&stored, &target, &flow));
+
+    let other_target = target_with("other-ws", "runtime", 0, "remote-task");
+    assert!(!started_task_matches(&stored, &other_target, &task));
+
+    // An already registered mapping cannot be overwritten by another project.
+    assert!(!apply_registration(&mut stored, &target, &project));
+    assert_eq!(stored.registered.as_ref().unwrap().project_id, "project");
+
+    // Incomplete local mapping is rejected.
+    let mut blank = task.clone();
+    blank.owner.run_uuid = " ".into();
+    assert!(!apply_registration(&mut stored, &target, &blank));
+}
+
+#[test]
+fn live_requires_matching_task_and_raw_schema_and_drops_expired_claims() {
+    let app = tauri::test::mock_app();
+    let gateway = HttpGateway::new(app.handle().clone());
+    let target = target();
+    let task = delivery_task(&target);
+    let key = TokenKey::from_target(&target);
+    let now = Instant::now();
+
+    let (_, mut stored) = map_claim(&target, daemon_task(), now, CLAIM_TTL).unwrap();
+    assert!(apply_registration(&mut stored, &target, &task));
+    gateway
+        .claims
+        .lock()
+        .unwrap()
+        .insert(key.clone(), stored, now);
+    assert!(gateway.live(&target, &task, Some(b"[]")));
+    assert!(!gateway.live(&target, &task, None));
+    assert!(!gateway.live(&target, &task, Some(b"[1]")));
+    let mut wrong_issue = task.clone();
+    wrong_issue.owner.issue_id = Some("other-issue".into());
+    assert!(!gateway.live(&target, &wrong_issue, Some(b"[]")));
+
+    let explicit = json!({"type": "object"});
+    let mut explicit_task = daemon_task();
+    explicit_task.flow.as_mut().unwrap().output_schema = Some(explicit.clone());
+    let (_, mut stored) = map_claim(&target, explicit_task, now, CLAIM_TTL).unwrap();
+    assert!(apply_registration(&mut stored, &target, &task));
+    gateway
+        .claims
+        .lock()
+        .unwrap()
+        .insert(key.clone(), stored, now);
+    let schema = serde_json::to_vec(&explicit).unwrap();
+    assert!(gateway.live(&target, &task, Some(&schema)));
+    assert!(!gateway.live(&target, &task, Some(b"[]")));
+
+    let (_, mut expired) = map_claim(&target, daemon_task(), now, Duration::ZERO).unwrap();
+    assert!(apply_registration(&mut expired, &target, &task));
+    gateway
+        .claims
+        .lock()
+        .unwrap()
+        .insert(key.clone(), expired, now);
+    assert!(!gateway.live(&target, &task, Some(b"[]")));
+    assert_eq!(gateway.claims.lock().unwrap().len(), 0);
+
+    assert!(!gateway.live(
+        &target_with("ws", "runtime", 1, "remote-task"),
+        &task,
+        Some(b"[]")
+    ));
+}
+
+#[test]
+fn start_fails_closed_without_registered_claim_or_pat_client() {
+    let app = tauri::test::mock_app();
+    let gateway = HttpGateway::new(app.handle().clone());
+    let target = target();
+    let task = delivery_task(&target);
+    assert!(!gateway.start(&target, &task));
+
+    let now = Instant::now();
+    let key = TokenKey::from_target(&target);
+    let (_, stored) = map_claim(&target, daemon_task(), now, CLAIM_TTL).unwrap();
+    gateway
+        .claims
+        .lock()
+        .unwrap()
+        .insert(key.clone(), stored, now);
+    // Claimed but not registered yet.
+    assert!(!gateway.start(&target, &task));
+    let mut wrong_issue = task.clone();
+    wrong_issue.owner.issue_id = Some("other-issue".into());
+    assert!(!gateway.start(&target, &wrong_issue));
+
+    let mut stored = gateway.claims.lock().unwrap().remove(&key).unwrap();
+    assert!(apply_registration(&mut stored, &target, &task));
+    gateway
+        .claims
+        .lock()
+        .unwrap()
+        .insert(key.clone(), stored, now);
+    // Registered claim without a DesktopState PAT client fails closed without
+    // touching the network and drops the local claim.
+    assert!(!gateway.start(&target, &task));
+    assert!(gateway.claims.lock().unwrap().get(&key, now).is_none());
+}
+
+#[test]
+fn start_convergence_handles_confirmed_dispatched_and_unknown_statuses() {
+    for outcome in [DaemonWriteOutcome::Rejected, DaemonWriteOutcome::Unknown] {
+        assert_eq!(
+            start_action(outcome, Ok(Some("running"))),
+            StartAction::Confirmed
+        );
+        assert_eq!(
+            start_action(outcome, Ok(Some("dispatched"))),
+            StartAction::Release
+        );
+        assert_eq!(
+            start_action(outcome, Ok(Some("completed"))),
+            StartAction::Fail
+        );
+        assert_eq!(start_action(outcome, Ok(Some("failed"))), StartAction::Fail);
+        assert_eq!(start_action(outcome, Ok(None)), StartAction::Fail);
+        // Unknown status must never trigger a remote release.
+        assert_eq!(start_action(outcome, Err(())), StartAction::Fail);
+    }
+    assert_eq!(
+        start_action(DaemonWriteOutcome::Accepted, Err(())),
+        StartAction::Confirmed
+    );
+}
+
+// ---- local readiness / capability gates ----
+
+#[test]
+fn http_gateway_ready_fails_closed_without_desktop_config() {
+    let app = tauri::test::mock_app();
+    let shared = shared_state();
+    shared.lock().unwrap().set_runtime_id_with_capabilities(
+        "ws",
+        "runtime",
+        vec![RUNTIME_TASK_DELIVERY_V1.to_string()],
+    );
+    app.manage(shared);
+    let gateway = HttpGateway::new(app.handle().clone());
+    assert!(!gateway.ready(&target()));
+    assert!(gateway.claim_queued(&target()).is_none());
+}
+
+#[test]
+fn registration_execution_enabled_checks_id_and_capability() {
+    let enabled = RuntimeRegistration {
+        runtime_id: "runtime".into(),
+        registration_id: "reg".into(),
+        enabled_capabilities: vec![RUNTIME_TASK_DELIVERY_V1.to_string()],
+    };
+    assert!(registration_execution_enabled(Some(&enabled), "reg"));
+    assert!(!registration_execution_enabled(Some(&enabled), "other"));
+    assert!(!registration_execution_enabled(None, "reg"));
+    let disabled = RuntimeRegistration {
+        runtime_id: "runtime".into(),
+        registration_id: "reg".into(),
+        enabled_capabilities: vec![],
+    };
+    assert!(!registration_execution_enabled(Some(&disabled), "reg"));
+}
+
+#[test]
+fn execution_enabled_requires_installed_gateway_matching_registration_and_capability() {
+    let app = tauri::test::mock_app();
+    let shared = shared_state();
+    app.manage(shared.clone());
+    shared.lock().unwrap().set_runtime_id_with_capabilities(
+        "ws",
+        "runtime",
+        vec![RUNTIME_TASK_DELIVERY_V1.to_string()],
+    );
+    let registration_id = shared.lock().unwrap().runtime_ids["ws"]
+        .registration_id
+        .clone();
+
+    // Without an installed Gateway the capability alone is insufficient.
+    assert!(!execution_enabled(app.handle(), "ws", &registration_id));
+
+    app.manage::<Arc<dyn Gateway>>(Arc::new(DummyGateway));
+    assert!(execution_enabled(app.handle(), "ws", &registration_id));
+    assert!(!execution_enabled(app.handle(), "ws", "other-registration"));
+    assert!(!execution_enabled(
+        app.handle(),
+        "other-ws",
+        &registration_id
+    ));
+
+    // Replacement registration without the enabled capability is refused.
+    shared.lock().unwrap().set_runtime_id("ws", "runtime");
+    let no_capability = shared.lock().unwrap().runtime_ids["ws"]
+        .registration_id
+        .clone();
+    assert!(!execution_enabled(app.handle(), "ws", &no_capability));
+    assert!(!execution_enabled(app.handle(), "ws", &registration_id));
+
+    // Lock contention fails closed, then recovers once the lock is released.
+    shared.lock().unwrap().set_runtime_id_with_capabilities(
+        "ws",
+        "runtime",
+        vec![RUNTIME_TASK_DELIVERY_V1.to_string()],
+    );
+    let current = shared.lock().unwrap().runtime_ids["ws"]
+        .registration_id
+        .clone();
+    let guard = shared.lock().unwrap();
+    assert!(!execution_enabled(app.handle(), "ws", &current));
+    drop(guard);
+    assert!(execution_enabled(app.handle(), "ws", &current));
+}

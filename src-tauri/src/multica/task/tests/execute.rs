@@ -2,6 +2,7 @@
 //! request validation, and the full fixture-driven Direct/Workflow paths.
 use super::*;
 use crate::commands::CommandResult;
+use crate::multica::client::RUNTIME_TASK_DELIVERY_V1;
 use crate::multica::task::{
     board::RemoteQueueLocator,
     execute::{StartRemoteTaskRequest, start_remote_queued_task},
@@ -229,6 +230,53 @@ async fn start_remote_task_requires_gateway_valid_registration_and_request() {
         "delivery.invalid_request",
     );
 
+    assert_eq!(gateway.claims.load(Ordering::SeqCst), 0);
+    assert!(gateway.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn start_remote_task_requires_enabled_delivery_capability() {
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let (app, project, target) = desktop(home);
+    let handle = app.handle();
+    let shared = app.state::<SharedMulticaState>().inner().clone();
+    let gateway = MockGateway::new(&target, &project, "direct fixture request");
+    let erased: Arc<dyn Gateway> = gateway.clone();
+    app.manage(erased);
+
+    shared.lock().unwrap().set_runtime_id("ws", "runtime");
+    let registration_id = shared.lock().unwrap().runtime_ids["ws"]
+        .registration_id
+        .clone();
+    expect_error(
+        start_remote_queued_task(
+            handle.clone(),
+            start_request(&target, &registration_id, &project),
+        )
+        .await,
+        "multica.node-delivery-unavailable",
+    );
+    assert_eq!(gateway.claims.load(Ordering::SeqCst), 0);
+    assert!(gateway.calls.lock().unwrap().is_empty());
+
+    shared.lock().unwrap().set_runtime_id_with_capabilities(
+        "ws",
+        "runtime",
+        vec![RUNTIME_TASK_DELIVERY_V1.to_string()],
+    );
+    let registration_id = shared.lock().unwrap().runtime_ids["ws"]
+        .registration_id
+        .clone();
+    // The gate passes once the capability is enabled; the invalid request then
+    // reaches its own validation error.
+    let mut invalid = start_request(&target, &registration_id, &project);
+    invalid.agent_type = None;
+    expect_error(
+        start_remote_queued_task(handle.clone(), invalid).await,
+        "delivery.invalid_request",
+    );
     assert_eq!(gateway.claims.load(Ordering::SeqCst), 0);
     assert!(gateway.calls.lock().unwrap().is_empty());
 }

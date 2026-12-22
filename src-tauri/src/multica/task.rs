@@ -27,6 +27,7 @@ use crate::state::DesktopState;
 
 pub(crate) mod board;
 pub(crate) mod execute;
+pub(crate) mod gateway;
 pub(crate) mod pending;
 pub(crate) mod source;
 #[cfg(test)]
@@ -238,6 +239,15 @@ impl<R: Runtime> Gateway for DesktopGateway<R> {
         }
         let claim = self.gateway.claim_queued(target)?;
         self.available(target).then_some(claim)
+    }
+
+    fn release(&self, target: &Target) -> bool {
+        // Release only happens between claim and the confirmed start, before
+        // an ActiveRemoteRun exists. Pin it to this binding/registration rather
+        // than active_runs so a partially inserted run cannot block rollback.
+        *target == self.binding.target
+            && self.binding.with_current(&self.app, &self.shared, |_| true)
+            && self.gateway.release(target)
     }
 
     fn register(&self, target: &Target, task: &DeliveryTask, run: &RunState) -> bool {

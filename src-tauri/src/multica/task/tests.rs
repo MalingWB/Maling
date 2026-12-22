@@ -32,6 +32,7 @@ use tauri::{Manager, test::MockRuntime};
 
 mod board;
 mod execute;
+mod gateway;
 mod pending;
 mod source;
 mod success;
@@ -163,7 +164,11 @@ fn configured_desktop(
         .unwrap();
     let app = tauri::test::mock_app();
     let shared = shared_state();
-    shared.lock().unwrap().set_runtime_id("ws", "runtime");
+    shared.lock().unwrap().set_runtime_id_with_capabilities(
+        "ws",
+        "runtime",
+        vec![crate::multica::client::RUNTIME_TASK_DELIVERY_V1.to_string()],
+    );
     app.manage(shared);
     let desktop = DesktopState::new(context);
     let report = desktop

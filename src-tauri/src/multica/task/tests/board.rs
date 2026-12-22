@@ -16,6 +16,41 @@ use std::sync::{
 };
 use tauri::Manager;
 
+use crate::multica::client::RUNTIME_TASK_DELIVERY_V1;
+use gold_band::{
+    app::multica_task::{Claim, Gateway},
+    multica_delivery::local::{DeliveryTask, SubmissionReply, SubmissionRequest},
+    runtime::RunState,
+};
+
+struct InstalledGateway;
+
+impl Gateway for InstalledGateway {
+    fn ready(&self, _: &Target) -> bool {
+        false
+    }
+
+    fn claim_queued(&self, _: &Target) -> Option<Claim> {
+        None
+    }
+
+    fn register(&self, _: &Target, _: &DeliveryTask, _: &RunState) -> bool {
+        false
+    }
+
+    fn start(&self, _: &Target, _: &DeliveryTask) -> bool {
+        false
+    }
+
+    fn live(&self, _: &Target, _: &DeliveryTask, _: Option<&[u8]>) -> bool {
+        false
+    }
+
+    fn send(&self, _: &Target, _: SubmissionRequest<'_>) -> SubmissionReply {
+        SubmissionReply::Unknown
+    }
+}
+
 const PLAN: &str = "-90071992547409931234";
 const UNAVAILABLE: &str = "multica.node-delivery-unavailable";
 const STALE: &str = "multica.runtime-offline";
@@ -463,6 +498,41 @@ async fn task_board_one_page_per_call_with_independent_group_task_and_option_cur
             .active_runs
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn task_board_preview_can_execute_requires_gateway_registration_and_capability() {
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let (app, _, target) = desktop(home);
+    let handle = app.handle();
+    app.manage::<Arc<dyn TaskBoardSource>>(Source::new(target));
+    let shared = app.state::<SharedMulticaState>().inner().clone();
+    shared.lock().unwrap().set_runtime_id_with_capabilities(
+        "ws",
+        "runtime",
+        vec![RUNTIME_TASK_DELIVERY_V1.to_string()],
+    );
+    let page = json!(board(handle.clone(), query("")).await.unwrap());
+    let id = page["registrationId"].as_str().unwrap().to_owned();
+    let detail = json!(preview(handle.clone(), locator(&id)).await.unwrap());
+    assert_eq!(detail["canExecute"], false, "no gateway installed");
+
+    app.manage::<Arc<dyn Gateway>>(Arc::new(InstalledGateway));
+    let detail = json!(preview(handle.clone(), locator(&id)).await.unwrap());
+    assert_eq!(detail["canExecute"], true);
+
+    shared.lock().unwrap().set_runtime_id("ws", "runtime");
+    let page = json!(board(handle.clone(), query("")).await.unwrap());
+    let no_capability_id = page["registrationId"].as_str().unwrap().to_owned();
+    let detail = json!(
+        preview(handle.clone(), locator(&no_capability_id))
+            .await
+            .unwrap()
+    );
+    assert_eq!(detail["canExecute"], false, "capability missing");
+    error(preview(handle.clone(), locator(&id)).await, STALE);
 }
 
 #[tokio::test]

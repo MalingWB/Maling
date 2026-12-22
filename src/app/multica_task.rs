@@ -57,6 +57,13 @@ pub trait Gateway: Send + Sync + 'static {
     /// Requires both write protection and capability negotiation on this generation.
     fn ready(&self, target: &Target) -> bool;
     fn claim_queued(&self, target: &Target) -> Option<Claim>;
+    /// Best-effort release of a claimed task that was never started.
+    /// Called only after a successful claim and before a confirmed start.
+    /// It must not release or roll back a task once start was confirmed, and
+    /// implementations must be idempotent because a release reply may be lost.
+    fn release(&self, _target: &Target) -> bool {
+        false
+    }
     fn register(&self, target: &Target, task: &DeliveryTask, run: &RunState) -> bool;
     /// True only for an explicitly confirmed start of the registered execution.
     fn start(&self, target: &Target, task: &DeliveryTask) -> bool;
@@ -65,6 +72,36 @@ pub trait Gateway: Send + Sync + 'static {
     fn live(&self, target: &Target, task: &DeliveryTask, schema: Option<&[u8]>) -> bool;
     /// Recheck the pinned claim at transport. Ambiguous replies are Unknown.
     fn send(&self, target: &Target, request: SubmissionRequest<'_>) -> SubmissionReply;
+}
+
+/// Releases a claimed but unstarted task when a failure path unwinds, and stays
+/// inert once the confirmed start has been invoked.
+struct ReleaseGuard {
+    gateway: Arc<dyn Gateway>,
+    target: Target,
+    armed: bool,
+}
+
+impl ReleaseGuard {
+    fn new(gateway: Arc<dyn Gateway>, target: Target) -> Self {
+        Self {
+            gateway,
+            target,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ReleaseGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.gateway.release(&self.target);
+        }
+    }
 }
 
 /// The command is the trusted local configuration for the previewed content,
@@ -93,6 +130,9 @@ pub fn run(
     let claim = gateway
         .claim_queued(&target)
         .ok_or(StoreError::InvalidClaim)?;
+    // Every failure between this claim and the confirmed start returns the
+    // task to the remote queue instead of leaving it dispatched but unstarted.
+    let mut release_guard = ReleaseGuard::new(Arc::clone(&gateway), target.clone());
     ensure!(
         claim.target == target && claim.content == command.content,
         StoreError::InvalidClaim
@@ -128,12 +168,15 @@ pub fn run(
         flow_round: claim.flow_round,
     };
     task.validate()?;
+    ensure!(gateway.ready(&target), StoreError::InvalidClaim);
     ensure!(
-        gateway.ready(&target)
-            && gateway.register(&target, &task, initial)
-            && gateway.start(&target, &task),
+        gateway.register(&target, &task, initial),
         StoreError::InvalidClaim
     );
+    // The confirmed start is the irreversible boundary: after invoking start,
+    // the adapter owns failure and ambiguity, so root never releases the task.
+    release_guard.disarm();
+    ensure!(gateway.start(&target, &task), StoreError::InvalidClaim);
     // The confirmed start names both local IDs. No subsequent binding failure
     // may roll them back, even if the very first live check loses the claim.
     let accepted = prepared.accept();
