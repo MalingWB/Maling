@@ -10,6 +10,42 @@ fn changed() -> RevisionChanges {
 }
 
 #[test]
+fn v9_upgrade_preserves_the_saved_manual_draft_and_exact_edit_occupation() {
+    for occupied in [false, true] {
+        let (_tmp, paths, task) = setup();
+        let store = DeliveryStore::open(&paths).unwrap();
+        let (live, revision) = publish(&store, &task, None, PASS);
+        let claim = || Some(live.clone());
+        let first = take_plain(&store, &live, revision, 0);
+        let saved = store.save_edit(&first.ticket, changed(), claim).unwrap();
+        let before = if occupied {
+            take_plain(&store, &live, saved, 2).record
+        } else {
+            manual_record(&store, &live, saved, 2)
+        };
+        restore_legacy(&store, 9);
+        drop(store);
+
+        let reopened = DeliveryStore::open(&paths).unwrap();
+        let after = record(&reopened, &task);
+        assert!(!after.has_missing_result() && after.manual_only);
+        assert_eq!(after.version(), before.version());
+        assert_eq!(after.is_editing(), occupied);
+        assert_eq!(after.draft, before.draft);
+        assert_eq!(after.submission, None);
+        if occupied {
+            conflict(reopened.take_over_edit(edit_cmd(&task, saved, 2), claim));
+            let edit = reopened
+                .retake_edit(edit_cmd(&task, saved, 3), claim)
+                .unwrap();
+            assert_eq!(edit.ticket.generation(), 5);
+        } else {
+            manual_record(&reopened, &live, saved, 2);
+        }
+    }
+}
+
+#[test]
 fn only_explicit_retake_recovers_a_reopened_editor_and_only_a_new_turn_restores_auto() {
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();

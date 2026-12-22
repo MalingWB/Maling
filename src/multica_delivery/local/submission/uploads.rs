@@ -206,7 +206,7 @@ fn plan(
         let db = store.connection()?;
         let mut stmt = db.prepare(
             "SELECT snapshot_id, attachments, attachment_bytes FROM deliveries
-             WHERE task_key=?1 AND revision=?2 AND task=?3 AND result IS NOT NULL",
+             WHERE task_key=?1 AND revision=?2 AND task=?3 AND result IS NOT NULL AND missing_result=0",
         )?;
         let mut rows = stmt.query(params![key, record.revision, binding])?;
         Manifest::read(rows.next()?.ok_or(StoreError::Conflict)?)?

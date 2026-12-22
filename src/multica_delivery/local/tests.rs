@@ -7,6 +7,7 @@ use crate::multica_delivery::{BlockCategory, FieldValue};
 use source::DirectFixture;
 
 mod disk;
+mod missing;
 mod submission;
 
 const PASS: &[u8] = br#"{"conclusion":"pass"}"#;
@@ -403,7 +404,9 @@ fn materials_bind_the_full_claim_root_and_exact_offered_set() {
         store.promote(author, &f.finish()),
         Err(StoreError::File(FileError::UnregisteredMaterial { .. }))
     ));
-    assert!(record(&store, &task).draft.is_none());
+    let saved = record(&store, &task);
+    assert!(saved.draft.is_none());
+    assert!(!saved.has_missing_result());
 }
 
 #[test]
@@ -486,11 +489,14 @@ fn test_failure_recovers_defects_and_opens_only_the_frozen_report_at_its_version
         )
         .unwrap();
     assert!(open(&task.owner, revision, "report").is_err());
-    assert!(matches!(
-        reopened.promote(next, &retry.finish()),
-        Err(StoreError::File(_))
-    ));
-    assert!(record(&reopened, &task).draft.is_none());
+    let missing = reopened.promote(next, &retry.finish()).unwrap();
+    assert_eq!(missing, revision + 2);
+    let saved = record(&reopened, &task);
+    assert_eq!(saved.revision, missing);
+    assert!(saved.has_missing_result());
+    assert!(saved.draft.is_none());
+    assert!(open(&task.owner, revision, "report").is_err());
+    assert!(open(&task.owner, missing, "report").is_err());
 }
 
 #[test]
@@ -643,6 +649,7 @@ fn stale_turn_conflicts_before_reading_its_missing_result() {
     assert_eq!(current.revision, new.revision());
     assert_eq!(current.source, retry.source);
     assert!(current.draft.is_none());
+    assert!(!current.has_missing_result());
 }
 
 #[test]
@@ -671,7 +678,7 @@ fn direct_can_freeze_before_run_completion_but_only_publish_after_success() {
                 early.pending_interaction,
             )
             .unwrap();
-        assert!(frozen.files.id().is_none());
+        assert!(frozen.files.as_ref().unwrap().id().is_none());
         assert!(record(&store, &task).draft.is_none());
         if retry == 0 {
             assert!(matches!(
@@ -849,7 +856,10 @@ fn schema_is_strict_before_reservation_and_enforced_at_freeze() {
         store.promote(turn, &f.finish()),
         Err(StoreError::File(FileError::Schema(_)))
     ));
-    assert!(record(&store, &task).draft.is_none());
+    let saved = record(&store, &task);
+    assert_eq!(saved.revision, 1);
+    assert!(saved.draft.is_none());
+    assert!(!saved.has_missing_result());
 }
 
 #[cfg(unix)]

@@ -323,6 +323,7 @@ impl<'a> Published<'a> {
             .load_detail(
                 owner,
                 &task.remote_task_id,
+                Some(task),
                 SUBMISSION_DETAIL_SQL,
                 |row, _| {
                     Ok(
@@ -336,9 +337,6 @@ impl<'a> Published<'a> {
                 },
             )?
             .ok_or(StoreError::NotFound)?;
-        if record.task != *task {
-            return Err(StoreError::InvalidClaim);
-        }
         if !matches_version(record.version()) {
             return Err(StoreError::Conflict);
         }
@@ -423,7 +421,7 @@ impl<'a> Published<'a> {
         let record = &self.record;
         let proof = tx.query_row(
             "SELECT manual_only, revision_proof FROM deliveries WHERE task_key=?1 AND revision=?2
-             AND task=?3 AND source=?4 AND output_schema IS ?5 AND result IS NOT NULL
+             AND task=?3 AND source=?4 AND output_schema IS ?5 AND result IS NOT NULL AND missing_result=0
              AND confirmation_generation=?6 AND defects_confirmed=?7 AND edit_generation=?8",
             params![
                 self.key,

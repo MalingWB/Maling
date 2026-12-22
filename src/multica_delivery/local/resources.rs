@@ -557,7 +557,10 @@ mod tests {
         let schema =
             serde_json::from_str(r#"[{"key":"a","type":"file"},{"key":"b","type":"file"}]"#)
                 .unwrap();
-        output.freeze(registry.root(), &schema, None).unwrap()
+        output
+            .freeze(registry.root(), &schema, None)
+            .unwrap()
+            .expect("published draft")
     }
 
     #[test]
@@ -816,7 +819,13 @@ mod tests {
             .unwrap();
         // Reuse the actual candidate slot so the lock file exists and is free
         // after publication. A missing lock must not mask a bad reference check.
-        let id = draft.files.id().expect("attachment snapshot").to_owned();
+        let id = draft
+            .files
+            .as_ref()
+            .expect("draft")
+            .id()
+            .expect("attachment snapshot")
+            .to_owned();
         let slot = store
             .connection()
             .unwrap()

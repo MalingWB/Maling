@@ -131,6 +131,37 @@ fn only_the_first_confirmed_creation_intent_can_register_and_terminal_drops_rele
 }
 
 #[test]
+fn missing_integrity_sweep_retains_abandoned_intent_slot_until_marker_repair() {
+    let (_tmp, registry, key, id) = fixture();
+    let mut slot = registry.execution(&key, id, true).unwrap();
+    let original = slot.resource.slot;
+    drop(slot.lock.take()); // Process exit leaves the first Intent and its registration.
+    drop(slot);
+    let set_missing = |missing: bool| {
+        assert_eq!(
+            registry
+                .connection()
+                .unwrap()
+                .execute(
+                    "UPDATE deliveries SET missing_result=?1 WHERE task_key=?2",
+                    params![missing, key],
+                )
+                .unwrap(),
+            1
+        );
+    };
+    set_missing(true);
+    registry.sweep().unwrap();
+    assert_eq!(
+        registered_slot(&registry.connection().unwrap(), &key, &id.to_string()).unwrap(),
+        Some(original)
+    );
+    set_missing(false);
+    registry.sweep().unwrap();
+    assert_eq!(count(&registry), 0);
+}
+
+#[test]
 fn deferred_cleanup_retains_the_rejected_operation_until_replacement_is_safe() {
     use crate::multica_delivery::local::submission::release_for_replacement;
 

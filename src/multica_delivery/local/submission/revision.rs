@@ -193,7 +193,7 @@ impl DeliveryStore {
         };
         let ((generation, confirmed), anchor, manifest) = metadata.ok_or(StoreError::Corrupt)?;
         confirmation::validate_submission(&record, generation, confirmed)?;
-        let (schema, _) =
+        let schema =
             checked_schema(record.output_schema.as_deref()).map_err(|_| StoreError::Corrupt)?;
         schema.validate(draft).map_err(|_| StoreError::Corrupt)?;
         let key = store::key(&task.owner, &task.remote_task_id)?;
@@ -337,7 +337,7 @@ impl DeliveryStore {
                 let same: bool = self.connection()?.query_row(
                     "SELECT EXISTS(SELECT 1 FROM deliveries
                      WHERE task_key=?1 AND revision=?2 AND task=?3 AND source=?4
-                       AND output_schema IS ?5 AND snapshot_id IS ?6 AND result IS NOT NULL
+                       AND output_schema IS ?5 AND snapshot_id IS ?6 AND result IS NOT NULL AND missing_result=0
                        AND edit_generation=?7)",
                     params![
                         key,
@@ -374,7 +374,8 @@ impl DeliveryStore {
                 "UPDATE deliveries SET revision=?6, result=?7, snapshot_id=?8,
                     confirmation_generation=0, defects_confirmed=0, manual_only=1, revision_proof=?9,
                     edit_generation=?10
-                 WHERE task_key=?1 AND revision=?2 AND task=?3 AND source=?4 AND output_schema IS ?5",
+                 WHERE task_key=?1 AND revision=?2 AND task=?3 AND source=?4 AND output_schema IS ?5
+                   AND result IS NOT NULL AND missing_result=0",
                 params![key, old, raw_task, source, binding.output_schema, revision, candidate.result, candidate.id(), proof, edit_generation],
             )? != 1 {
                 return Err(StoreError::Conflict);

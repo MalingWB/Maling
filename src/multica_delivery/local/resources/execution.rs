@@ -49,8 +49,8 @@ impl Resource {
                     o.step_field,o.step_ordinal,d.revision AS published_revision
              FROM delivery_operations o JOIN deliveries d ON d.task_key=o.task_key
              WHERE o.task_key=?1 AND o.operation_id=?2 AND o.mode='explicit' AND o.step_field IS NULL
-               AND d.snapshot_id IS NULL AND d.result IS NOT NULL AND d.defects_confirmed=1
-               AND d.confirmation_generation % 2 = 1",
+               AND d.snapshot_id IS NULL AND d.result IS NOT NULL AND d.missing_result=0
+               AND d.defects_confirmed=1 AND d.confirmation_generation % 2 = 1",
             params![key, self.id],
             |row| {
                 let revision = row.get("published_revision")?;

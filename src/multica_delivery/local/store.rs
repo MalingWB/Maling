@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::{
@@ -84,7 +84,7 @@ pub(super) fn open(root: &Path) -> Result<Connection, StoreError> {
     )?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
-    if !(0..=9).contains(&version) {
+    if !(0..=10).contains(&version) {
         return Err(StoreError::Unavailable);
     }
     if version == 0 {
@@ -144,7 +144,13 @@ pub(super) fn open(root: &Path) -> Result<Connection, StoreError> {
         tx.execute_batch(
             "ALTER TABLE deliveries ADD COLUMN edit_generation INTEGER NOT NULL DEFAULT 0;",
         )?;
-        tx.pragma_update(None, "user_version", 9)?;
+    }
+    if version < 10 {
+        // An old NULL result proves neither a successful finish nor a missing file.
+        tx.execute_batch(
+            "ALTER TABLE deliveries ADD COLUMN missing_result INTEGER NOT NULL DEFAULT 0;",
+        )?;
+        tx.pragma_update(None, "user_version", 10)?;
     }
     tx.commit()?;
     Ok(conn)
@@ -156,6 +162,20 @@ pub(super) fn encode(value: &impl Serialize) -> Result<Vec<u8>, StoreError> {
 
 pub(super) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, StoreError> {
     serde_json::from_slice(bytes).map_err(|_| StoreError::Corrupt)
+}
+
+pub(super) fn decode_turn_source(
+    bytes: &[u8],
+    owner: &RemoteRetryOwner,
+    revision: u64,
+    missing_result: bool,
+) -> Result<DeliverySource, StoreError> {
+    let source: DeliverySource = decode(bytes)?;
+    // A confirmed absence requires both a begin and a publication by this Run.
+    if missing_result && (revision < 2 || !source.validate(owner)) {
+        return Err(StoreError::Corrupt);
+    }
+    Ok(source)
 }
 
 // An ordered tuple, not delimiter concatenation. The remaining claim attributes
@@ -213,40 +233,47 @@ impl<'a> PendingTurn<'a> {
         let scope = submission::operation_scope(&task.owner)?;
         let source = encode(next)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current = tx
-            .query_row(
-                "SELECT revision, task=?2 AND output_schema IS ?3, source, snapshot_id,
-                    attachment_bytes, result IS NOT NULL, manual_only, revision_proof, edit_generation
-             FROM deliveries WHERE task_key=?1",
-                params![key, binding, schema],
-                |row| {
-                    Ok((
-                        row.get::<_, u64>(0)?,
-                        row.get::<_, bool>(1)?,
-                        row.get::<_, Vec<u8>>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                        row.get::<_, u64>(4)?,
-                        row.get::<_, bool>(5)?,
-                        super::revision_proof(row),
-                        row.get::<_, u64>("edit_generation").map_err(|_| StoreError::Corrupt),
-                    ))
-                },
-            )
-            .optional()?;
-        // Check the full binding before inspecting or releasing any operation.
-        let published_revision = match &current {
-            None if expected == DeliveryVersion::unedited(0) => None,
-            Some((actual, true, _, _, _, published, _, generation))
-                if *actual != 0 && *actual == expected.revision =>
-            {
-                let generation = generation.as_ref().map_err(|_| StoreError::Corrupt)?;
-                if *generation % 2 == 1 || *generation != expected.edit_generation {
+        let current = {
+            let mut stmt = tx.prepare(concat!(
+                "SELECT revision, task=?2 AND output_schema IS ?3 AS matches_claim, source, snapshot_id,
+                        attachment_bytes, CASE WHEN result IS NOT NULL THEN 1 ELSE 0 END AS published,
+                        manual_only, revision_proof, edit_generation, ",
+                checked_missing_sql!(),
+                " FROM deliveries WHERE task_key=?1"
+            ))?;
+            let mut rows = stmt.query(params![key, binding, schema])?;
+            if let Some(row) = rows.next()? {
+                // Check the full binding before exposing corruption or releasing an operation.
+                let actual = row.get::<_, u64>("revision")?;
+                if actual == 0
+                    || actual != expected.revision
+                    || !row.get::<_, bool>("matches_claim")?
+                {
                     return Err(StoreError::Conflict);
                 }
-                published.then_some(*actual)
+                let generation = row
+                    .get::<_, u64>("edit_generation")
+                    .map_err(|_| StoreError::Corrupt)?;
+                if generation % 2 == 1 || generation != expected.edit_generation {
+                    return Err(StoreError::Conflict);
+                }
+                // Even the unoccupied fast path must not erase contradictory facts.
+                let missing_result = super::checked_missing(row)?;
+                Some((
+                    row.get::<_, bool>("published")?.then_some(actual),
+                    row.get::<_, Vec<u8>>("source")?,
+                    missing_result,
+                    row.get::<_, Option<String>>("snapshot_id")?,
+                    row.get::<_, u64>("attachment_bytes")?,
+                    super::revision_proof(row)?,
+                ))
+            } else if expected == DeliveryVersion::unedited(0) {
+                None
+            } else {
+                return Err(StoreError::Conflict);
             }
-            _ => return Err(StoreError::Conflict),
         };
+        let published_revision = current.as_ref().and_then(|row| row.0);
         let released = submission::release_for_replacement(
             &tx,
             &key,
@@ -265,14 +292,15 @@ impl<'a> PendingTurn<'a> {
                     params![key, binding, schema, revision, source])?;
                 None
             }
-            Some((_, _, prior, id, bytes, _, proof, _)) => {
-                let prior: DeliverySource = decode(&prior)?;
+            Some((_, prior, missing_result, id, bytes, proof)) => {
+                let prior =
+                    decode_turn_source(&prior, &task.owner, expected.revision, missing_result)?;
                 if let Some(checked) = replacement {
                     if checked.source != prior {
                         return Err(StoreError::Conflict);
                     }
                     checked.basis.recheck(&tx, &key, expected.revision)?;
-                } else if proof?.is_some() {
+                } else if proof.is_some() {
                     return Err(StoreError::Corrupt);
                 }
                 // A fresh revision does not make a replayed ACP invocation newer.
@@ -284,7 +312,7 @@ impl<'a> PendingTurn<'a> {
                     return Err(StoreError::Conflict);
                 }
                 if tx.execute(
-                    "UPDATE deliveries SET revision=?2, source=?3, result=NULL, snapshot_id=NULL,
+                    "UPDATE deliveries SET revision=?2, source=?3, missing_result=0, result=NULL, snapshot_id=NULL,
                             attachments=NULL, attachment_bytes=0,
                             confirmation_generation=0, defects_confirmed=0,
                             manual_only=0, revision_proof=NULL, edit_generation=0
@@ -318,19 +346,35 @@ impl<'a> PendingTurn<'a> {
     }
 }
 
+// Preflight and the only publication CAS bind exactly the same unoccupied turn.
+macro_rules! pending_turn_sql {
+    () => {
+        concat!(
+            " WHERE task_key=?1 AND revision=?2 AND task=?3 AND source=?4 AND output_schema IS ?5
+              AND missing_result=0 AND ",
+            clean_turn_sql!(),
+            " AND NOT EXISTS (SELECT 1 FROM delivery_operations WHERE task_key=?1)"
+        )
+    };
+}
+
 impl DeliveryStore {
     pub(super) fn freeze_candidate(
         &self,
         turn: DeliveryTurn,
     ) -> Result<FrozenDelivery, StoreError> {
         let key = key(&turn.task.owner, &turn.task.remote_task_id)?;
+        let binding = encode(&turn.task)?;
         let source = encode(&turn.source)?;
         // Reject superseded callbacks before touching their output. Release the read
         // guard here; only the final CAS below fences replacements during the copy.
         let pending: bool = self.connection()?.query_row(
-            "SELECT EXISTS(SELECT 1 FROM deliveries
-             WHERE task_key=?1 AND revision=?2 AND source=?3 AND result IS NULL)",
-            params![key, turn.revision, source],
+            concat!(
+                "SELECT EXISTS(SELECT 1 FROM deliveries",
+                pending_turn_sql!(),
+                ")"
+            ),
+            params![key, turn.revision, binding, source, turn.output_schema],
             |row| row.get(0),
         )?;
         if !pending {
@@ -343,6 +387,8 @@ impl DeliveryStore {
         Ok(FrozenDelivery {
             root: turn.root,
             key,
+            binding,
+            output_schema: turn.output_schema,
             revision: turn.revision,
             source: turn.source,
             files,
@@ -362,8 +408,13 @@ impl DeliveryStore {
         }
         check_root(&self.root)?;
         let source = encode(&candidate.source)?;
-        let manifest = encode(&candidate.files.attachments)?;
-        let mut candidate = Some(candidate);
+        let manifest = candidate
+            .files
+            .as_ref()
+            .map(|files| encode(&files.attachments))
+            .transpose()?;
+        let mut candidate = candidate;
+        let mut published = PublishedSnapshot(None);
         let mut conn = self.connection()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -371,8 +422,9 @@ impl DeliveryStore {
         operation(PendingPublication {
             tx,
             candidate: &mut candidate,
-            source,
-            manifest,
+            source: &source,
+            manifest: manifest.as_deref(),
+            published: &mut published,
         })
     }
 }
@@ -395,18 +447,30 @@ pub(super) fn transfer_snapshot(
     frozen.transfer(tx, key, bytes)
 }
 
+// Detach after releasing both locks, even if the caller unwinds after commit.
+struct PublishedSnapshot(Option<files::Frozen>);
+
+impl Drop for PublishedSnapshot {
+    fn drop(&mut self) {
+        if let Some(files) = self.0.take() {
+            files.persist();
+        }
+    }
+}
+
 /// A borrowed, one-shot publication capability. No file handles or transaction
 /// can escape the scope that acquired the writer.
 pub(crate) struct PendingPublication<'a> {
     tx: rusqlite::Transaction<'a>,
-    candidate: &'a mut Option<FrozenDelivery>,
-    source: Vec<u8>,
-    manifest: Vec<u8>,
+    candidate: &'a mut FrozenDelivery,
+    source: &'a [u8],
+    manifest: Option<&'a [u8]>,
+    published: &'a mut PublishedSnapshot,
 }
 
 impl PendingPublication<'_> {
     pub(crate) fn commit_direct(self, finish: &DeliveryFinish<'_>) -> Result<u64, StoreError> {
-        let candidate = self.candidate.as_ref().ok_or(StoreError::InvalidSource)?;
+        let candidate = &self.candidate;
         if !matches!(&finish.completion, DeliveryCompletion::Direct { .. })
             || !candidate.source.accepts(finish)
         {
@@ -423,7 +487,7 @@ impl PendingPublication<'_> {
         pending: Option<&AcpPromptInteractionIdentity>,
         control: Option<&DeliveryControl<'_>>,
     ) -> Result<u64, StoreError> {
-        let candidate = self.candidate.as_ref().ok_or(StoreError::InvalidSource)?;
+        let candidate = &self.candidate;
         if !end.accepts(&candidate.source, current, lifecycle, pending, control) {
             return Err(StoreError::InvalidSource);
         }
@@ -433,26 +497,48 @@ impl PendingPublication<'_> {
     pub(super) fn commit_candidate(self) -> Result<u64, StoreError> {
         let Self {
             tx,
-            candidate: slot,
+            candidate,
             source,
             manifest,
+            published,
         } = self;
-        let candidate = slot.as_ref().ok_or(StoreError::InvalidSource)?;
-        let frozen = &candidate.files;
-        let snapshot = frozen.id();
-        let bytes: u64 = frozen.attachments.iter().map(|a| a.bytes).sum();
+        let revision = next_revision(candidate.revision)?;
+        let (result, snapshot, bytes) = match &candidate.files {
+            Some(files) => (
+                Some(files.result.as_slice()),
+                files.id(),
+                files.attachments.iter().map(|a| a.bytes).sum::<u64>(),
+            ),
+            None => (None, None, 0),
+        };
         if tx.execute(
-            "UPDATE deliveries SET revision=revision+1, result=?4, snapshot_id=?5, attachments=?6, attachment_bytes=?7
-             WHERE task_key=?1 AND revision=?2 AND source=?3 AND result IS NULL",
-            params![candidate.key, candidate.revision, source, frozen.result, snapshot, manifest, bytes],
-        )? != 1 {
+            concat!(
+                "UPDATE deliveries SET revision=?6, result=?7, snapshot_id=?8,
+                 attachments=?9, attachment_bytes=?10, missing_result=?11",
+                pending_turn_sql!()
+            ),
+            params![
+                candidate.key,
+                candidate.revision,
+                candidate.binding,
+                source,
+                candidate.output_schema,
+                revision,
+                result,
+                snapshot,
+                manifest,
+                bytes,
+                candidate.files.is_none()
+            ],
+        )? != 1
+        {
             return Err(StoreError::Conflict);
         }
-        transfer_snapshot(&tx, &candidate.key, frozen, bytes)?;
-        let revision = candidate.revision + 1;
+        if let Some(files) = &candidate.files {
+            transfer_snapshot(&tx, &candidate.key, files, bytes)?;
+        }
         tx.commit()?;
-        // Detach only after the registration and reference have committed together.
-        slot.take().expect("committed candidate").files.persist();
+        published.0 = candidate.files.take();
         Ok(revision)
     }
 }

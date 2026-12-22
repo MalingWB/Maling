@@ -193,7 +193,7 @@ impl DeliveryStore {
                 "UPDATE deliveries SET edit_generation=?6, manual_only=1, revision_proof=?7,
                         confirmation_generation=?8, defects_confirmed=0
                  WHERE task_key=?1 AND revision=?2 AND task=?3 AND source=?4 AND output_schema IS ?5
-                   AND edit_generation=?9 AND confirmation_generation=?10 AND result IS NOT NULL",
+                   AND edit_generation=?9 AND confirmation_generation=?10 AND result IS NOT NULL AND missing_result=0",
                 params![
                     key,
                     binding.revision,

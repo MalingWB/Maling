@@ -58,6 +58,32 @@ fn v8_upgrade_keeps_all_conclusion_states_pending_evidence_and_the_published_sna
     check_conclusion_upgrade(8);
 }
 
+#[test]
+fn v9_upgrade_keeps_all_conclusion_states_pending_evidence_and_the_published_snapshot() {
+    check_conclusion_upgrade(9);
+}
+
+#[test]
+fn v9_upgrade_does_not_infer_a_missing_result_from_an_unpublished_turn() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let f = DirectFixture::new(&task.owner, "prompt-1", 0);
+    let turn = store
+        .begin(&task, None, f.source.clone(), unedited(0))
+        .unwrap();
+    let revision = turn.revision();
+    drop(turn);
+    restore_legacy(&store, 9);
+    drop(store);
+
+    let reopened = reopen_upgraded(&paths, 0);
+    let pending = record(&reopened, &task);
+    assert_eq!(pending.version(), unedited(revision));
+    assert_eq!(pending.source, f.source);
+    assert!(pending.draft.is_none() && !pending.has_missing_result());
+    assert!(pending.submission.is_none() && !has_operation(&reopened));
+}
+
 fn check_conclusion_upgrade(from: u32) {
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
@@ -122,6 +148,7 @@ fn check_conclusion_upgrade(from: u32) {
     assert_no_creation(&reopened);
     assert_eq!(receipts(&reopened), 0);
     let detail = record(&reopened, &task);
+    assert!(!detail.has_missing_result());
     assert!(!detail.manual_only && !detail.is_editing());
     assert_eq!(detail.edit_generation, 0);
     assert_eq!(detail.revision, version);
@@ -401,6 +428,11 @@ fn v8_ready_preserves_the_original_proof_and_can_finish_without_another_upload()
     check_proven_ready_upgrade(8);
 }
 
+#[test]
+fn v9_ready_preserves_the_original_proof_and_can_finish_without_another_upload() {
+    check_proven_ready_upgrade(9);
+}
+
 fn check_proven_ready_upgrade(from: u32) {
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
@@ -476,6 +508,11 @@ fn v7_creation_ready_keeps_the_original_execution_owner_and_only_creates_the_suf
 #[test]
 fn v8_creation_ready_keeps_the_original_execution_owner_and_only_creates_the_suffix() {
     check_creation_ready_upgrade(8);
+}
+
+#[test]
+fn v9_creation_ready_keeps_the_original_execution_owner_and_only_creates_the_suffix() {
+    check_creation_ready_upgrade(9);
 }
 
 // 7a56f2ff6 kept v7's exact mixed Ready encoding. Only the platform-specific

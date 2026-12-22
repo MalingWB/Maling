@@ -76,7 +76,7 @@ pub(super) fn checked_draft(
 ) -> Result<(bool, BTreeSet<ResourceRef>), StoreError> {
     let draft = record.draft.as_ref().ok_or(StoreError::NotFound)?;
     let observe_only = purpose == DraftUse::Observe;
-    let (schema, _) = checked_schema(record.output_schema.as_deref())?;
+    let schema = checked_schema(record.output_schema.as_deref())?;
     let mut required = BTreeSet::new();
     let mut local = false;
     schema

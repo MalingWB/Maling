@@ -25,9 +25,10 @@ fn candidate(store: &DeliveryStore, task: &DeliveryTask, size: u64) -> FrozenDel
 
 fn publish_report(store: &DeliveryStore, task: &DeliveryTask) -> (u64, PathBuf) {
     let frozen = candidate(store, task, 7);
-    let path = store
-        .root
-        .join(format!("snapshot-{}", frozen.files.id().unwrap()));
+    let path = store.root.join(format!(
+        "snapshot-{}",
+        frozen.files.as_ref().unwrap().id().unwrap()
+    ));
     let f = DirectFixture::new(&task.owner, "prompt-1", 0);
     (store.publish(frozen, &f.finish(), None).unwrap(), path)
 }
@@ -263,9 +264,10 @@ fn zero_length_report_transfers_a_snapshot_but_a_fileless_draft_does_not() {
     let store = DeliveryStore::open(&paths).unwrap();
     let f = DirectFixture::new(&task.owner, "prompt-1", 0);
     let empty = candidate(&store, &task, 0);
-    let path = store
-        .root
-        .join(format!("snapshot-{}", empty.files.id().unwrap()));
+    let path = store.root.join(format!(
+        "snapshot-{}",
+        empty.files.as_ref().unwrap().id().unwrap()
+    ));
     let revision = store.publish(empty, &f.finish(), None).unwrap();
     let mut other = task.clone();
     other.remote_task_id = "fileless".into();
@@ -355,38 +357,47 @@ fn upgrading_v1_keeps_the_published_revision_bytes_and_unknown_directories() {
 #[test]
 fn v2_through_v8_keep_the_live_snapshot_slot_until_publication() {
     for version in 2..=8 {
-        let (_tmp, paths, task) = setup();
-        let store = DeliveryStore::open(&paths).unwrap();
-        let frozen = candidate(&store, &task, 7);
-        let id = frozen.files.id().unwrap();
-        let key = store::key(&task.owner, &task.remote_task_id).unwrap();
-        let slot = |db: &DeliveryStore| {
-            db.connection()
-                .unwrap()
-                .query_row(
-                    "SELECT slot FROM delivery_resources
-                     WHERE id=?1 AND kind='snapshot' AND bytes=7 AND task_key=?2",
-                    params![id, key],
-                    |row| row.get::<_, usize>(0),
-                )
-                .unwrap()
-        };
-        let original = slot(&store);
-        super::submission::restore_legacy(&store, version);
-        assert_eq!(slot(&store), original);
-        drop(store);
-
-        // The candidate retains its own slot lock across the second Store's migration.
-        let reopened = super::submission::reopen_upgraded(&paths, 0);
-        assert_eq!(slot(&reopened), original, "v{version}");
-        let f = DirectFixture::new(&task.owner, "prompt-1", 0);
-        let revision = reopened.publish(frozen, &f.finish(), None).unwrap();
-        assert_eq!(committed_bytes(&reopened), 7);
-        let report = reopened
-            .open_attachment(&task.owner, &task.remote_task_id, revision, "report")
-            .unwrap();
-        assert_eq!(std::io::read_to_string(report).unwrap().as_bytes(), &[0; 7]);
+        assert_live_snapshot_upgrade(version);
     }
+}
+
+#[test]
+fn v9_keeps_the_live_snapshot_slot_until_publication() {
+    assert_live_snapshot_upgrade(9);
+}
+
+fn assert_live_snapshot_upgrade(version: u32) {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let frozen = candidate(&store, &task, 7);
+    let id = frozen.files.as_ref().unwrap().id().unwrap();
+    let key = store::key(&task.owner, &task.remote_task_id).unwrap();
+    let slot = |db: &DeliveryStore| {
+        db.connection()
+            .unwrap()
+            .query_row(
+                "SELECT slot FROM delivery_resources
+                     WHERE id=?1 AND kind='snapshot' AND bytes=7 AND task_key=?2",
+                params![id, key],
+                |row| row.get::<_, usize>(0),
+            )
+            .unwrap()
+    };
+    let original = slot(&store);
+    super::submission::restore_legacy(&store, version);
+    assert_eq!(slot(&store), original);
+    drop(store);
+
+    // The candidate retains its own slot lock across the second Store's migration.
+    let reopened = super::submission::reopen_upgraded(&paths, 0);
+    assert_eq!(slot(&reopened), original, "v{version}");
+    let f = DirectFixture::new(&task.owner, "prompt-1", 0);
+    let revision = reopened.publish(frozen, &f.finish(), None).unwrap();
+    assert_eq!(committed_bytes(&reopened), 7);
+    let report = reopened
+        .open_attachment(&task.owner, &task.remote_task_id, revision, "report")
+        .unwrap();
+    assert_eq!(std::io::read_to_string(report).unwrap().as_bytes(), &[0; 7]);
 }
 
 #[test]
@@ -518,9 +529,10 @@ fn process_exit_reclaims_only_registered_unpublished_resources() {
             store
                 .root
                 .join(format!("snapshot-{}", material.files.id().unwrap())),
-            store
-                .root
-                .join(format!("snapshot-{}", draft.files.id().unwrap())),
+            store.root.join(format!(
+                "snapshot-{}",
+                draft.files.as_ref().unwrap().id().unwrap()
+            )),
         ];
         fs::write(
             root.join("abandoned.json"),

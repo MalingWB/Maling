@@ -206,9 +206,8 @@ fn record(finished: &Finished) -> DeliveryRecord {
 /// Assert that the published local draft is the `pass` the named node wrote in
 /// its own delivery turn, and nothing else.
 fn assert_published_pass(finished: &Finished, node: &str, outer: Option<&str>, revision: u64) {
-    let record = record(finished);
-    let locator = &record.source.locator;
-    assert_eq!(record.revision, revision);
+    let record = assert_author(finished, node, outer, revision);
+    assert!(!record.has_missing_result());
     assert!(
         matches!(
             &record.draft,
@@ -217,6 +216,32 @@ fn assert_published_pass(finished: &Finished, node: &str, outer: Option<&str>, r
         "unexpected draft: {:?}",
         record.draft
     );
+}
+
+fn assert_missing_result(
+    finished: &Finished,
+    node: &str,
+    outer: Option<&str>,
+    revision: u64,
+) -> DeliveryRecord {
+    let record = assert_author(finished, node, outer, revision);
+    assert!(record.has_missing_result());
+    assert!(record.draft.is_none());
+    assert_eq!(record.submission, None);
+    assert!(!record.manual_only);
+    assert_eq!(record.edit_generation, 0);
+    record
+}
+
+fn assert_author(
+    finished: &Finished,
+    node: &str,
+    outer: Option<&str>,
+    revision: u64,
+) -> DeliveryRecord {
+    let record = record(finished);
+    let locator = &record.source.locator;
+    assert_eq!(record.revision, revision);
     assert_eq!(
         record.source.run_uuid,
         finished.initial.uuid.clone().unwrap()
@@ -243,11 +268,15 @@ fn assert_published_pass(finished: &Finished, node: &str, outer: Option<&str>, r
         assert_eq!(outer, finished.initial.current_node.clone().unwrap());
     }
     assert_eq!(record.source.retry_attempt, 0);
+    record
 }
 
-fn assert_no_draft(finished: &Finished) {
-    let record = record(finished);
-    assert_eq!(record.revision, 1, "nothing began a second turn");
+fn assert_unsettled(record: &DeliveryRecord, begins: u64) {
+    assert_eq!(
+        record.revision, begins,
+        "only business begins may advance the revision"
+    );
+    assert!(!record.has_missing_result());
     assert!(
         record.draft.is_none(),
         "unexpected draft: {:?}",
@@ -434,7 +463,7 @@ fn auto_duplicate_end_is_rejected_before_session_admission() {
     ready
         .try_recv()
         .expect("duplicate End injected at Run completion");
-    assert_no_draft(&finished);
+    assert_unsettled(&record(&finished), 1);
     assert!(skipped_snapshot, "ambiguous End reached ACP admission");
 }
 
@@ -490,7 +519,7 @@ fn workflow_claim_revoked_before_acp_session_lock_prevents_publication() {
     );
     success(&finished);
     assert!(current.lock().unwrap().is_none(), "claim was not revoked");
-    assert_no_draft(&finished);
+    assert_unsettled(&record(&finished), 1);
 }
 
 #[test]
@@ -516,6 +545,30 @@ fn workflow_output_finalize_turn_carries_no_delivery_section() {
         [("dev".to_string(), true), ("dev".to_string(), false)]
     );
     assert_published_pass(&finished, "dev", None, 2);
+}
+
+#[test]
+fn workflow_hidden_finalize_confirms_missing_result_for_the_business_turn() {
+    let temp = tempdir().unwrap();
+    let command = single_worker_command(Some(serde_json::json!({
+        "kind": "json", "artifact": "implementation-result"
+    })));
+    let finished = run_fixture(&temp, "delivery-workflow-output-missing", &command);
+    let run = success(&finished);
+    assert_eq!(
+        prompts(&finished),
+        [("dev".to_string(), true), ("dev".to_string(), false)]
+    );
+    let record = assert_missing_result(&finished, "dev", None, 2);
+    let locator = &record.source.locator;
+    let attempt = AcpAttemptPaths::from_attempt_dir(finished.paths.attempt_dir(
+        &finished.task_id,
+        &run.id,
+        &locator.round_id,
+        &locator.node_id,
+        &locator.attempt_id,
+    ));
+    assert_business_before_finalize(&attempt, &record);
 }
 
 #[test]
@@ -887,9 +940,7 @@ fn workflow_materials_require_a_manifest_and_a_direct_success_edge() {
         let author = wire.last().unwrap();
         assert_eq!(author["delivery"], true);
         assert!(author["offered"].is_null());
-        let record = record(&finished);
-        assert_eq!(record.revision, 1);
-        assert!(record.draft.is_none());
+        assert_unsettled(&record(&finished), 1);
     }
 }
 
@@ -987,7 +1038,7 @@ fn workflow_turn_ending_without_a_draft_publishes_nothing() {
     );
     success(&finished);
     assert_eq!(prompts(&finished), [("dev".to_string(), true)]);
-    assert_no_draft(&finished);
+    assert_missing_result(&finished, "dev", None, 2);
 }
 
 #[test]
@@ -1100,7 +1151,12 @@ fn assert_auto_fanout_graph(finished: &Finished, author: &str) -> DynamicGraphSt
     let source = &record.source;
     assert_eq!(source.locator.node_id, author);
     assert_eq!(source.locator.attempt_id, dynamic_attempt_id(node(author)));
-    let attempt = dynamic_attempt(finished, &record);
+    assert_business_before_finalize(&dynamic_attempt(finished, &record), &record);
+    graph
+}
+
+fn assert_business_before_finalize(attempt: &AcpAttemptPaths, record: &DeliveryRecord) {
+    let source = &record.source;
     let business = crate::acp::timeline::read_indexed_timeline_item(
         &attempt.timeline,
         &source.prompt_event_id,
@@ -1117,7 +1173,10 @@ fn assert_auto_fanout_graph(finished: &Finished, author: &str) -> DynamicGraphSt
             .unwrap();
     assert!(finalize.hidden_from_chat && finalize.prompt_id.starts_with("artifact-finalize-"));
     assert_ne!(finalize.prompt_id, source.prompt_id);
-    graph
+    assert_ne!(
+        finalize.prompt_event_id.as_deref().unwrap(),
+        source.prompt_event_id
+    );
 }
 
 fn assert_auto_fanout_turns(
@@ -1185,9 +1244,7 @@ fn auto_fanout_missing_acceptance_draft_never_falls_back_to_bootstrap() {
     let temp = tempdir().unwrap();
     let finished = run_fixture(&temp, "delivery-auto-fanout-missing", &auto_command());
     assert_auto_fanout(&finished, ACCEPTANCE, false);
-    let record = record(&finished);
-    assert_eq!(record.revision, 2, "two begins, no publish");
-    assert!(record.draft.is_none());
+    assert_missing_result(&finished, ACCEPTANCE, Some("ai-dynamic"), 3);
 }
 
 fn fanout_materials(temp: &tempfile::TempDir, script: &str) -> Finished {
@@ -1396,9 +1453,7 @@ fn auto_fanout_materials_acceptance_successor_cannot_replay_old_ids() {
             .unwrap()["fields"]
     };
     assert_eq!(fields("worker-1"), fields(ACCEPTANCE));
-    let record = record(&finished);
-    assert_eq!(record.revision, 3, "three begins, no publication");
-    assert!(record.draft.is_none());
+    assert_unsettled(&record(&finished), 3);
 }
 
 #[test]
@@ -1406,9 +1461,7 @@ fn auto_fanout_materials_revoked_claim_blocks_publication() {
     let temp = tempdir().unwrap();
     let finished = fanout_materials(&temp, "delivery-auto-fanout-materials-revoke");
     assert_fanout_materials(&finished, ACCEPTANCE, 2, false);
-    let record = record(&finished);
-    assert_eq!(record.revision, 2, "two begins, no publication");
-    assert!(record.draft.is_none());
+    assert_unsettled(&record(&finished), 2);
 }
 
 #[test]
@@ -1437,8 +1490,7 @@ fn auto_successor_finalize_retry_preserves_the_reminder_budget() {
     let locator = &record.source.locator;
     assert_eq!(locator.node_id, "worker-1");
     assert_eq!(record.source.retry_attempt, 0);
-    assert_eq!(record.revision, 2, "two business begins, no publication");
-    assert!(record.draft.is_none());
+    assert_unsettled(&record, 2);
     assert_successor_finalize_retry(&finished, &record, MAX_ARTIFACT_FINALIZE_REMINDERS);
 
     // A pause on the original 503 is not reminder exhaustion. The leaf owns
@@ -1545,7 +1597,7 @@ fn auto_bootstrap_end_without_a_draft_publishes_nothing() {
     let finished = run_fixture(&temp, "delivery-auto-missing", &auto_command());
     success(&finished);
     assert_eq!(prompts(&finished), [("bootstrap".to_string(), true)]);
-    assert_no_draft(&finished);
+    assert_missing_result(&finished, "bootstrap", Some("ai-dynamic"), 2);
 }
 
 #[test]
@@ -1599,8 +1651,7 @@ fn auto_stop_during_retry_fence_records_no_retry() {
     assert_eq!(prompts(&finished), [("bootstrap".to_string(), true)]);
     let record = record(&finished);
     assert_eq!(path, dynamic_attempt(&finished, &record).snapshot);
-    assert_eq!(record.revision, 1);
-    assert!(record.draft.is_none());
+    assert_unsettled(&record, 1);
 
     let locator = &record.source.locator;
     let events = std::fs::read_to_string(finished.paths.dynamic_events_file(

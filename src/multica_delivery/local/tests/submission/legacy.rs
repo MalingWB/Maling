@@ -2,7 +2,7 @@
 //! from the public lifecycle before the fixture removes newer schema objects.
 use super::{DeliveryStore, GoldBandPaths};
 
-pub const MIGRATED_VERSION: u32 = 9;
+pub const MIGRATED_VERSION: u32 = 10;
 
 #[track_caller]
 pub fn reopen_upgraded(paths: &GoldBandPaths, expected_bytes: usize) -> DeliveryStore {
@@ -29,7 +29,8 @@ pub(super) fn reopen_unedited(paths: &GoldBandPaths, expected_bytes: usize) -> D
         .connection()
         .unwrap()
         .query_row(
-            "SELECT user_version, used, EXISTS(SELECT 1 FROM deliveries WHERE edit_generation IS NOT 0)
+            "SELECT user_version, used, EXISTS(SELECT 1 FROM deliveries
+                 WHERE edit_generation IS NOT 0 OR missing_result IS NOT 0)
              FROM pragma_user_version, quota",
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -40,12 +41,16 @@ pub(super) fn reopen_unedited(paths: &GoldBandPaths, expected_bytes: usize) -> D
 }
 
 pub fn restore(store: &DeliveryStore, version: u32) {
-    assert!((1..=8).contains(&version));
+    assert!((1..=9).contains(&version));
     let mut db = store.connection().unwrap();
     let tx = db.transaction().unwrap();
-    // 7a56f2ff6: v8 already persisted manual revisions and their original proof.
-    tx.execute_batch("ALTER TABLE deliveries DROP COLUMN edit_generation;")
+    tx.execute_batch("ALTER TABLE deliveries DROP COLUMN missing_result;")
         .unwrap();
+    if version < 9 {
+        tx.execute_batch("ALTER TABLE deliveries DROP COLUMN edit_generation;")
+            .unwrap();
+    }
+    // 7a56f2ff6: v8 already persisted manual revisions and their original proof.
     if version < 8 {
         tx.execute_batch(
             "ALTER TABLE deliveries DROP COLUMN revision_proof;

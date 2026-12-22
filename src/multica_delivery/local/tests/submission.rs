@@ -256,6 +256,78 @@ fn neither_a_result_on_disk_nor_a_stale_revision_is_a_published_pass() {
     ));
 }
 
+#[test]
+fn a_confirmed_missing_result_is_neither_a_draft_nor_a_resumable_operation() {
+    use StoreError::{Conflict, NotFound};
+
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let f = DirectFixture::new(&task.owner, "prompt-1", 0);
+    let turn = store
+        .begin(&task, None, f.source.clone(), unedited(0))
+        .unwrap();
+    let revision = store.promote(turn, &f.finish()).unwrap();
+    let before = record(&store, &task);
+    assert!(before.has_missing_result() && before.draft.is_none());
+    assert_eq!(before.version(), unedited(revision));
+    let claim = || Some(authority(&task, &f, None));
+    assert!(matches!(
+        store.review_draft(&task, revision, claim),
+        Err(NotFound)
+    ));
+    assert!(matches!(
+        store.review_defects(&task, revision, claim),
+        Err(NotFound)
+    ));
+    for mode in [Automatic, Explicit] {
+        let result = store.submit(
+            command(&task, before.version(), mode),
+            claim,
+            never_verify,
+            never_upload,
+            never_create,
+            never_send,
+        );
+        assert!(matches!(result, Err(NotFound)), "{mode:?}: {result:?}");
+    }
+
+    let edit = || EditCommand {
+        task: &task,
+        expected_revision: revision,
+        expected_edit_generation: before.edit_generation,
+    };
+    assert!(matches!(store.take_over_edit(edit(), claim), Err(Conflict)));
+    assert!(matches!(store.retake_edit(edit(), claim), Err(Conflict)));
+    let operation_id = uuid::Uuid::new_v4();
+    let revise = RevisionCommand {
+        task: &task,
+        expected_revision: revision,
+        operation_id,
+    };
+    assert!(matches!(
+        store.review_revision(revise, claim),
+        Err(Conflict)
+    ));
+    let resume = store.resume_ready(
+        ResumeReadyCommand {
+            task: &task,
+            expected_revision: revision,
+            operation_id,
+            expected_step: &SubmissionStep::CreateDefect { ordinal: 0 },
+        },
+        claim,
+        never_verify,
+        never_upload,
+        never_create,
+        never_send,
+    );
+    assert!(matches!(resume, Err(Conflict)), "{resume:?}");
+    let after = record(&store, &task);
+    assert_eq!(after.version(), before.version());
+    assert!(after.has_missing_result() && after.draft.is_none() && !after.manual_only);
+    assert!(after.submission.is_none() && !has_operation(&store));
+}
+
 fn assert_accepted_after_reopen(
     paths: &GoldBandPaths,
     live: &SubmissionAuthority,
@@ -486,11 +558,36 @@ fn damaged_published_result_is_reparsed_and_revalidated_against_the_claim() {
 }
 
 #[test]
+fn submit_exposes_a_contradictory_missing_result_only_to_the_exact_task() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let (live, revision) = publish(&store, &task, None, PASS);
+    inject_fault(&store, "UPDATE deliveries SET missing_result=1");
+
+    // The caller and live authority agree in every case, and all share the same lookup key.
+    let denied = |claim: &SubmissionAuthority| {
+        assert_denied(&store, &claim.task, unedited(revision), Some(claim))
+    };
+    let mut other = live.clone();
+    other.task.owner.agent_id.push('2');
+    other.source = DirectFixture::new(&other.task.owner, "prompt-1", 0).source;
+    assert!(matches!(denied(&other), StoreError::NotFound));
+    let mut next = live.clone();
+    next.task.flow_round += 1;
+    assert!(matches!(denied(&next), StoreError::InvalidClaim));
+    assert!(matches!(denied(&live), StoreError::Corrupt));
+}
+
+#[test]
 fn a_damaged_operation_is_not_absent_and_only_its_owner_sees_the_error() {
     for damage in [
         "UPDATE delivery_operations SET operation_id='not-a-uuid'",
         "UPDATE delivery_operations SET revision=revision+1",
         "UPDATE deliveries SET result=NULL",
+        "UPDATE deliveries SET missing_result=1",
+        // Leave only the operation in conflict with an otherwise valid missing result.
+        "UPDATE deliveries SET missing_result=1, result=NULL, attachments=NULL,
+            snapshot_id=NULL, attachment_bytes=0",
     ] {
         let (_tmp, paths, task) = setup();
         let store = DeliveryStore::open(&paths).unwrap();

@@ -243,19 +243,15 @@ fn assert_stale_resume_after_peer_conclusion(report: Option<Uuid>) {
     let mut stale_verifications = 0;
     let mut peer_verifications = 0;
     let mut conclusions = 0;
-    // The initial Ready projection omits attachments. Preparing the manifest is
-    // after that read but before the snapshot lock; only the peer may run here.
-    let manifest = AuthAction::Read {
-        table_name: "deliveries",
-        column_name: "attachments",
-    };
-    let (winner, stale) =
-        race_at_read(
-            &store,
-            manifest,
-            || {
+    let mut winner = None;
+    let stale = store.resume_ready(
+        resume(&task, &ready),
+        || {
+            // Published::load calls live after reading Ready but before acquiring the
+            // execution lock. The initial projection itself already reads attachments.
+            winner.get_or_insert_with(|| {
                 // Only the conclusion remains, so none of the receipts will change.
-                let winner = peer
+                let accepted = peer
                     .resume_ready(
                         resume(&task, &ready),
                         || Some(live.clone()),
@@ -281,29 +277,30 @@ fn assert_stale_resume_after_peer_conclusion(report: Option<Uuid>) {
                     .unwrap();
                 if report.is_none() {
                     // The slot disappeared through normal completion, not a damaged Ready record.
-                    let registered: bool = peer.connection().unwrap().query_row(
-                "SELECT EXISTS(SELECT 1 FROM delivery_resources WHERE kind=?1 AND id=?2)",
-                params![resources::EXECUTION, ready.operation_id.to_string()],
-                |row| row.get(0),
-            ).unwrap();
+                    let registered: bool = peer
+                        .connection()
+                        .unwrap()
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM delivery_resources WHERE kind=?1 AND id=?2)",
+                            params![resources::EXECUTION, ready.operation_id.to_string()],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
                     assert!(!registered, "the peer has not released its execution slot");
                 }
-                winner
-            },
-            || {
-                store.resume_ready(
-                    resume(&task, &ready),
-                    || Some(live.clone()),
-                    |_| {
-                        stale_verifications += 1;
-                        Ok(evidence(&task, ready.revision, &refs))
-                    },
-                    never_upload,
-                    never_create,
-                    never_send,
-                )
-            },
-        );
+                accepted
+            });
+            Some(live.clone())
+        },
+        |_| {
+            stale_verifications += 1;
+            Ok(evidence(&task, ready.revision, &refs))
+        },
+        never_upload,
+        never_create,
+        never_send,
+    );
+    let winner = winner.expect("resume did not reach the live check after reading Ready");
     assert_eq!(peer_verifications, 1);
     assert_eq!(conclusions, 1);
     assert_eq!(

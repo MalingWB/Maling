@@ -215,6 +215,7 @@ fn run_direct_follow_ups(
     assert_eq!(first.revision, 2);
     assert_eq!(first.source.prompt_id, INITIAL_DIRECT_TURN_ID);
     assert!(first.draft.is_some());
+    assert!(!first.has_missing_result());
     let l = &first.source.locator;
     let (task, id, round, node, attempt) = (
         &l.task_id,
@@ -256,8 +257,8 @@ fn run_direct_follow_ups(
             ("stale", 2),
             ("revoked", 4),
             ("missing", 5),
-            ("transient", 6),
-            ("retry", 7),
+            ("transient", 7),
+            ("retry", 8),
         ]
     };
     for &(operation, revision) in operations {
@@ -510,6 +511,10 @@ fn run_direct_follow_ups(
             let record = load();
             assert_eq!(record.revision, revision + 1);
             assert!(record.draft.is_none());
+            assert!(
+                !record.has_missing_result(),
+                "new begin must clear prior missing result"
+            );
             assert_eq!(record.source.prompt_id, turn);
             assert_eq!(record.source.retry_attempt, 0);
             assert_eq!(
@@ -562,19 +567,38 @@ fn run_direct_follow_ups(
             );
         }
         assert!(pending.draft.is_none());
+        assert!(
+            !pending.has_missing_result(),
+            "initial finish settled {turn}"
+        );
         if turn == "revoked" {
             *live.lock().unwrap() = None;
         }
         finish(turn, result.turn_outcome);
         let record = load();
-        if matches!(operation, "work" | "retry") {
-            assert_eq!(record.revision, revision + 2);
-            assert!(
-                matches!(record.draft, Some(Delivery::Pass { note: Some(note), .. }) if note == directory)
-            );
-        } else {
-            assert_eq!(record.revision, revision + 1);
-            assert!(record.draft.is_none());
+        assert_eq!(record.source, pending.source);
+        assert_eq!(
+            record.has_missing_result(),
+            operation == "missing",
+            "{operation}"
+        );
+        match operation {
+            "work" | "retry" => {
+                assert_eq!(record.revision, pending.revision + 1);
+                assert!(
+                    matches!(record.draft, Some(Delivery::Pass { note: Some(note), .. }) if note == directory)
+                );
+            }
+            "missing" => {
+                assert_eq!(record.revision, pending.revision + 1);
+                assert!(record.draft.is_none());
+                assert_eq!(record.submission, None);
+            }
+            "revoked" => {
+                assert_eq!(record.revision, pending.revision);
+                assert!(record.draft.is_none());
+            }
+            _ => panic!("unexpected finish: {operation}"),
         }
     }
     Ok(())
@@ -678,6 +702,7 @@ fn run_direct_first_turn(case: Case) {
                     .unwrap();
                 assert_eq!(pending.revision, 1);
                 assert!(pending.draft.is_none());
+                assert!(!pending.has_missing_result());
             }
             completion.emit_acp_turn_finished(context, &id, AGENT, outcome, progress, None);
         }
@@ -769,6 +794,11 @@ fn run_direct_first_turn(case: Case) {
         .unwrap()
         .unwrap();
     assert_eq!(record.task, claim);
+    assert_eq!(
+        record.has_missing_result(),
+        case == Case::MissingResult,
+        "{case:?}"
+    );
     assert_eq!(record.source.run_uuid, initial.uuid.unwrap());
     let locator = &record.source.locator;
     assert_eq!(locator.project_id, paths.project_id);
@@ -902,6 +932,11 @@ fn run_direct_first_turn(case: Case) {
     if matches!(case, Case::Pass | Case::WrongFinishFirst) {
         assert_eq!(record.revision, 2, "{case:?}");
         assert!(matches!(record.draft, Some(Delivery::Pass { .. })));
+        assert_wire_only_delivery(wire, &attempt, &record.source.prompt_event_id);
+    } else if case == Case::MissingResult {
+        assert_eq!(record.revision, 2);
+        assert!(record.draft.is_none());
+        assert_eq!(record.submission, None);
         assert_wire_only_delivery(wire, &attempt, &record.source.prompt_event_id);
     } else {
         assert_eq!(record.revision, 1, "{case:?}");

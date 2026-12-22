@@ -228,9 +228,10 @@ impl OutputDir {
         root: &Path,
         budget: &Arc<MaterialBudget>,
     ) -> Result<Frozen, StoreError> {
+        self.check_anchors(root)?;
         self.freeze_files(
             root,
-            MATERIALS,
+            (MATERIALS, Source::open(&self.turn, MATERIALS)?),
             MAX_MATERIALS_BYTES,
             FileError::InvalidMaterials,
             Some(budget),
@@ -271,10 +272,21 @@ impl OutputDir {
         root: &Path,
         schema: &OutputSchema,
         materials: impl IntoIterator<Item = (&'a str, &'a Attachment)> + Clone,
-    ) -> Result<Frozen, StoreError> {
+    ) -> Result<Option<Frozen>, StoreError> {
+        self.check_anchors(root)?;
+        // Only the first no-follow lookup of the result itself can attest absence.
+        // Once observed, even NotFound from opening that entry remains an error.
+        let meta = match cap::stat(&self.turn, RESULT.as_ref(), cap::FollowSymlinks::No) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.check_anchors(root)?;
+                return Ok(None);
+            }
+            Err(error) => return Err(FileError::from(error).into()),
+        };
         self.freeze_files(
             root,
-            RESULT,
+            (RESULT, Source::open_observed(&self.turn, RESULT, meta)?),
             MAX_DELIVERY_BYTES,
             FileError::Delivery(DeliveryError::TooLarge),
             None,
@@ -308,19 +320,18 @@ impl OutputDir {
                 Ok(inputs)
             },
         )
+        .map(Some)
     }
 
     fn freeze_files(
         &self,
         root: &Path,
-        manifest: &str,
+        (manifest, mut candidate): (&str, Source),
         limit: usize,
         too_large: FileError,
         budget: Option<&Arc<MaterialBudget>>,
         resolve: impl FnOnce(&[u8]) -> Result<Vec<Input>, FileError>,
     ) -> Result<Frozen, StoreError> {
-        self.check_anchors(root)?;
-        let mut candidate = Source::open(&self.turn, manifest)?;
         if candidate.stamp.bytes > limit as u64 {
             return Err(too_large.into());
         }
@@ -829,7 +840,12 @@ impl Source {
     // Names are one M0-validated component or generated internally. Reject
     // special files before open; enforce no-follow and recheck on the handle.
     fn open(parent: &File, name: &str) -> Result<Self, FileError> {
-        if !cap::stat(parent, name.as_ref(), cap::FollowSymlinks::No)?.is_file() {
+        let meta = cap::stat(parent, name.as_ref(), cap::FollowSymlinks::No)?;
+        Self::open_observed(parent, name, meta)
+    }
+
+    fn open_observed(parent: &File, name: &str, meta: cap::Metadata) -> Result<Self, FileError> {
+        if !meta.is_file() {
             return Err(FileError::UnsafeFile);
         }
         #[cfg(unix)]

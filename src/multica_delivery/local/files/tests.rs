@@ -33,6 +33,17 @@ fn turn() -> (TempDir, OutputDir) {
 }
 
 #[test]
+fn result_removed_after_stat_is_an_open_error_not_a_missing_result() {
+    let (_root, output) = turn();
+    let meta = cap::stat(&output.turn, RESULT.as_ref(), cap::FollowSymlinks::No).unwrap();
+    fs::remove_file(output.path().join(RESULT)).unwrap();
+    assert!(matches!(
+        Source::open_observed(&output.turn, RESULT, meta),
+        Err(FileError::Io(io::ErrorKind::NotFound))
+    ));
+}
+
+#[test]
 fn turns_are_isolated_and_only_committed_snapshots_survive() {
     let root = private_dir();
     let root = root.path();
@@ -42,17 +53,27 @@ fn turns_are_isolated_and_only_committed_snapshots_survive() {
     fs::write(output.path().join(RESULT), REPORT).unwrap();
     let retry = OutputDir::create(&registry, None).unwrap();
     assert_ne!(output.path(), retry.path());
-    assert!(retry.freeze(root, &schema(), None).is_err());
+    assert!(retry.freeze(root, &schema(), None).unwrap().is_none());
+    assert!(matches!(
+        output.freeze(root, &schema(), None),
+        Err(StoreError::File(FileError::Io(io::ErrorKind::NotFound)))
+    ));
     let source = output.path().join(FILES).join("a");
     fs::write(&source, b"one").unwrap();
     fs::create_dir(output.path().join(FILES).join("ignored")).unwrap();
-    let rollback = output.freeze(root, &schema(), None).unwrap();
+    let rollback = output
+        .freeze(root, &schema(), None)
+        .unwrap()
+        .expect("result");
     let path = rollback.dir.as_ref().unwrap().path().to_owned();
     assert!(path.exists());
     drop(rollback);
     assert!(!path.exists());
 
-    let frozen = output.freeze(root, &schema(), None).unwrap();
+    let frozen = output
+        .freeze(root, &schema(), None)
+        .unwrap()
+        .expect("result");
     assert_eq!(frozen.result, REPORT.as_bytes());
     assert_eq!(frozen.attachments.len(), 1);
     let attachment = frozen.attachments[0].clone();
@@ -136,7 +157,7 @@ fn bounded_result_uses_strict_m0_and_does_not_guess_material_locations() {
         br#"{"conclusion":"pass","fields":{"report":"https://example.org/a"}}"#.to_vec();
     exact.resize(MAX_DELIVERY_BYTES, b' ');
     fs::write(&path, &exact).unwrap();
-    let frozen = freeze().unwrap();
+    let frozen = freeze().unwrap().expect("result");
     assert_eq!(frozen.result, exact);
     assert!(frozen.attachments.is_empty());
     assert!(frozen.id().is_none());
@@ -245,7 +266,7 @@ fn failed_copy_returns_both_material_limits_without_releasing_other_reservations
     // Force the post-copy digest check to fail after the remaining space was reserved.
     let failed = output.freeze_files(
         root.path(),
-        MATERIALS,
+        (MATERIALS, Source::open(&output.turn, MATERIALS).unwrap()),
         MAX_MATERIALS_BYTES,
         FileError::InvalidMaterials,
         Some(&budget),
@@ -328,7 +349,7 @@ fn final_freeze_preflights_mixed_inputs_before_reading_selected_materials() {
         br#"{"conclusion":"pass","fields":{"report":{"file":"b"}}}"#,
     )
     .unwrap();
-    assert_eq!(freeze().unwrap().attachments.len(), 1);
+    assert_eq!(freeze().unwrap().expect("result").attachments.len(), 1);
     let mut fields = serde_json::json!({"report":{"file":"b"}});
     for i in 0..MAX_LOCAL_ATTACHMENTS {
         fields[format!("field{i}")] = serde_json::json!({"material_id":id});
@@ -474,7 +495,7 @@ fn hundred_mib_boundary_is_streamed_and_overflows_fail_before_copy() {
     ));
     fs::write(&result, REPORT).unwrap();
     let start = Instant::now();
-    let frozen = freeze().unwrap();
+    let frozen = freeze().unwrap().expect("result");
     let elapsed = start.elapsed();
     let attachment = &frozen.attachments[0];
     assert_eq!(attachment.bytes, MAX_ATTACHMENT_BYTES);

@@ -205,6 +205,7 @@ impl DeliveryStore {
             .load_detail(
                 &task.owner,
                 &task.remote_task_id,
+                None,
                 DEFECT_REVIEW_SQL,
                 |row, published| {
                     // Compare the full identity before copying any draft or manifest bytes.
@@ -345,7 +346,7 @@ impl DeliveryStore {
             if tx.execute(
                 "UPDATE deliveries SET confirmation_generation=?8, defects_confirmed=?9
                  WHERE task_key=?1 AND revision=?2 AND task=?3 AND source=?4
-                   AND output_schema IS ?5 AND result IS NOT NULL
+                   AND output_schema IS ?5 AND result IS NOT NULL AND missing_result=0
                    AND confirmation_generation=?6 AND defects_confirmed=?7 AND edit_generation=?10
                    AND NOT EXISTS (SELECT 1 FROM delivery_operations WHERE task_key=?1)",
                 params![

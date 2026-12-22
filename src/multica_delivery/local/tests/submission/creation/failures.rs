@@ -37,6 +37,53 @@ fn assert_no_replay(
 }
 
 #[test]
+fn missing_integrity_rejects_first_execution_registration_after_intent() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let (live, revision) = publish(&store, &task, None, PAIR);
+    let ticket = approve(&store, &live, revision);
+    // Damage only the marker after admission, before the slot's separate writer.
+    store
+        .connection()
+        .unwrap()
+        .execute_batch(
+            "CREATE TEMP TRIGGER damage_after_intent AFTER INSERT ON delivery_operations
+             WHEN NEW.state='intent' AND NEW.mode='explicit' AND NEW.step_ordinal=0
+             BEGIN
+                 UPDATE deliveries SET missing_result=1 WHERE task_key=NEW.task_key;
+             END;",
+        )
+        .unwrap();
+    let result = store.submit(
+        approved(&task, &ticket),
+        || Some(live.clone()),
+        never_verify,
+        never_upload,
+        never_create,
+        never_send,
+    );
+    assert!(matches!(result, Err(StoreError::Corrupt)), "{result:?}");
+    let slots: usize = store
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM delivery_resources WHERE kind=?1",
+            [resources::EXECUTION],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(slots, 0);
+    inject_fault(
+        &store,
+        "UPDATE deliveries SET missing_result=0 WHERE missing_result=1",
+    );
+    let op = record(&store, &task).submission.unwrap();
+    assert_eq!(op.state, SubmissionState::NotSent);
+    assert_eq!(op.step, CreateDefect { ordinal: 0 });
+    assert_receipts(&store, &task, revision, &[]);
+}
+
+#[test]
 fn lost_or_mismatched_create_reply_stops_at_unknown_without_recording_or_replaying_it() {
     for fault in [
         "lost",

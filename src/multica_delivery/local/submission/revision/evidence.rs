@@ -96,7 +96,7 @@ impl RevisionBasis {
             let tx = db.transaction_with_behavior(TransactionBehavior::Deferred)?;
             let same: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM deliveries WHERE task_key=?1 AND revision=?2
-                 AND confirmation_generation=?3 AND edit_generation=?4
+                 AND confirmation_generation=?3 AND edit_generation=?4 AND missing_result=0
                  AND EXISTS(SELECT 1 FROM delivery_operations WHERE task_key=?1)=?5)",
                 params![
                     key,
@@ -342,7 +342,7 @@ impl RevisionBasis {
             let mut stmt = db.prepare(
                 "SELECT result, snapshot_id, manual_only, revision_proof, confirmation_generation, defects_confirmed,
                  attachments IS ?3 AND attachment_bytes=?4 AS same_manifest
-                 FROM deliveries WHERE task_key=?1 AND revision=?2 AND edit_generation=?5",
+                 FROM deliveries WHERE task_key=?1 AND revision=?2 AND edit_generation=?5 AND missing_result=0",
             )?;
             let mut rows = stmt.query(params![
                 key,
@@ -417,6 +417,7 @@ impl Replacement {
             .load_detail(
                 &task.owner,
                 &task.remote_task_id,
+                None,
                 DEFECT_REVIEW_SQL,
                 |row, _| {
                     if row.get::<_, u64>("delivery_revision")? != expected.revision
