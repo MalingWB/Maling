@@ -603,6 +603,7 @@
     },
     "rightWorkspace": "右侧工作区",
     "openWorkspace": "展开右侧工作区",
+    "switchPreview": "右键切换已打开的文件",
     "closeWorkspace": "收起右侧工作区",
     "openNewTab": "打开新标签页",
     "panelFailed": "此标签页无法显示",
@@ -3826,7 +3827,8 @@
     }
   },
   "terminal": {
-    "panelTitle": "终端会话",
+    "panelTitle": "终端&远程连接",
+    "focusController": "切换到正在使用此终端的窗口",
     "panelDescription": "打开本地或远程终端",
     "newLocal": "新建本地终端",
     "close": "关闭会话",

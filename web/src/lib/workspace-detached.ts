@@ -11,7 +11,7 @@ import type { FileExplorerWindowView } from '@/components/workspace/files/file-e
 import type { SourceControlWindowView } from '@/components/workspace/source-control/source-control-store';
 import type { BrowserSessionState } from '@/components/workspace/browser/browser-session-store';
 
-export type PanelResource = Extract<RightWorkspaceResource, {kind: 'file-browser' | 'source-control' | 'conversation-directory' | 'file' | 'browser'}>;
+export type PanelResource = Extract<RightWorkspaceResource, {kind: 'file-browser' | 'source-control' | 'conversation-directory' | 'file' | 'browser' | 'terminal'}>;
 export interface PanelEnvironment {
   scope: ConversationWorkspaceScope | null;
   workLocation: SessionWorkLocationVm | null;
@@ -19,6 +19,7 @@ export interface PanelEnvironment {
   layout: AppConfigVm['workspaceLayout']['rightWorkspace']['file'];
   browserPreferences: BrowserPreferences;
   page: ConversationPage;
+  terminal?: { scopeKey: string | null; activeWorkspacePath: string | null; remoteConnectionsEnabled: boolean; workspaces: { projectId: string; name: string }[] };
 }
 type PanelViewState = { kind: 'file-browser'; value: FileExplorerWindowView }
   | { kind: 'source-control'; value: SourceControlWindowView }
@@ -35,7 +36,7 @@ export interface PanelTransfer {
 export const PanelEnvironmentContext = createContext<PanelEnvironment | null>(null);
 
 export function isPanelResource(resource: RightWorkspaceResource | null): resource is PanelResource {
-  return resource != null && ['file-browser', 'source-control', 'conversation-directory', 'file', 'browser'].includes(resource.kind);
+  return resource != null && ['file-browser', 'source-control', 'conversation-directory', 'file', 'browser', 'terminal'].includes(resource.kind);
 }
 
 export function panelKey(resource: PanelResource) {
@@ -79,6 +80,10 @@ function subscribe(listener: () => void) {
   subscribers.add(listener);
   if (isTauriRuntime()) void watchWorkspaceWindows().catch(() => {});
   return () => { subscribers.delete(listener); };
+}
+
+export function useWorkspaceOwnerRevision() {
+  return useSyncExternalStore(subscribe, () => revision);
 }
 
 export function workspaceWindowOwns(resource: RightWorkspaceResource) {
@@ -211,6 +216,11 @@ export function useWorkspaceWindow(resource: RightWorkspaceResource | null) {
     detached: Boolean(owner), busy, error,
     open: () => run(async () => {
       if (environment && isPanelResource(resource)) await openWorkspaceWindow(resource, environment);
+    }),
+    openTerminal: (terminal: NonNullable<PanelEnvironment['terminal']>, sessionId: string | null) => run(async () => {
+      if (environment && resource?.kind === 'terminal') {
+        await openWorkspaceWindow({ ...resource, selection: { scopeKey: terminal.scopeKey, sessionId } }, { ...environment, terminal });
+      }
     }),
     focus: () => run(() => focusWorkspaceWindow(resource)),
   };

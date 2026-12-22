@@ -7,9 +7,8 @@
 //! session/manager as the main window for free — this module only creates and
 //! tears down the window, and lets it route to the right isolated UI.
 //!
-//! Semantic model (agreed): the detached window's native close button ends the
-//! session; a separate "return to main window" action closes the window (the
-//! session keeps running and reappears in the main dock). Detached windows are
+//! Closing or docking a window releases only its view. Explicit session
+//! termination is handled by the terminal command. Detached windows are
 //! lifecycle children of the main window: they are enumerated + closed on app
 //! exit, and they never participate in the main window exit/close handshake.
 
@@ -21,7 +20,6 @@ use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use tracing::debug;
 
 use crate::commands::{CommandErrorVm, CommandResult};
-use crate::state::TerminalSessionState;
 
 /// Prefix for every detached window label so we can enumerate them on exit and
 /// distinguish them from the main window.
@@ -69,7 +67,7 @@ pub struct DetachedWindowVm {
     pub label: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct DetachedWindowRegistry {
     shared: std::sync::Arc<Mutex<HashSet<String>>>,
 }
@@ -85,22 +83,12 @@ impl DetachedWindowRegistry {
         }
     }
 
-    /// Removes `label`; returns whether it was still registered. The return
-    /// value is the "return to main window" discriminator for the Destroyed
-    /// hook: that path removes first, a native close does not.
+    /// Only the first removal publishes a window-closed notification.
     fn remove(&self, label: &str) -> bool {
         self.shared
             .lock()
             .map(|mut set| set.remove(label))
             .unwrap_or(false)
-    }
-
-    /// A handle sharing the same underlying label set, for the window-event
-    /// closures that outlive the command's `State` borrow.
-    fn clone_shared(&self) -> SharedDetachedLabels {
-        SharedDetachedLabels {
-            labels: std::sync::Arc::clone(&self.shared),
-        }
     }
 
     pub fn open_labels(&self) -> Vec<String> {
@@ -108,22 +96,6 @@ impl DetachedWindowRegistry {
             .lock()
             .map(|set| set.iter().cloned().collect())
             .unwrap_or_default()
-    }
-}
-
-/// `Arc`-shared view of the registry's label set, so event closures can
-/// unregister their window after the command's `State` borrow has ended.
-#[derive(Clone)]
-struct SharedDetachedLabels {
-    labels: std::sync::Arc<Mutex<HashSet<String>>>,
-}
-
-impl SharedDetachedLabels {
-    fn remove(&self, label: &str) -> bool {
-        self.labels
-            .lock()
-            .map(|mut set| set.remove(label))
-            .unwrap_or(false)
     }
 }
 
@@ -143,23 +115,15 @@ fn command_error(code: &str, message: impl std::fmt::Display) -> CommandErrorVm 
 pub async fn open_detached_window(
     app: AppHandle,
     registry: tauri::State<'_, DetachedWindowRegistry>,
-    terminal_state: tauri::State<'_, TerminalSessionState>,
     kind: DetachedWindowKind,
     session_id: Option<String>,
 ) -> CommandResult<DetachedWindowVm> {
-    open_detached_window_inner(
-        app,
-        registry.inner(),
-        terminal_state.inner(),
-        kind,
-        session_id,
-    )
+    open_detached_window_inner(app, registry.inner(), kind, session_id)
 }
 
 fn open_detached_window_inner(
     app: AppHandle,
     registry: &DetachedWindowRegistry,
-    terminal_state: &TerminalSessionState,
     kind: DetachedWindowKind,
     session_id: Option<String>,
 ) -> CommandResult<DetachedWindowVm> {
@@ -186,82 +150,37 @@ fn open_detached_window_inner(
 
     let close_app = app.clone();
     let close_label = label.clone();
-    // Shared handles for the Destroyed hook below. The registry `remove`
-    // doubles as the "return to main window" marker: `close_detached_window`
-    // removes the label BEFORE closing the window, so a Destroyed for an
-    // already-unregistered label is that keep-alive path and must not end the
-    // session. A native close never unregisters first, so it is registered
-    // here → end the session per the agreed semantic.
-    let close_registry = registry.clone_shared();
-    let close_terminal_state = std::sync::Arc::clone(&terminal_state.0);
+    let close_registry = registry.clone();
     window.on_window_event(move |event| {
-        match event {
-            tauri::WindowEvent::CloseRequested { .. } => {
-                debug!(label = %close_label, "detached window close requested");
-                let _ = close_app.emit_to(
-                    "main",
-                    DETACHED_WINDOW_CLOSED_EVENT,
-                    DetachedWindowVm {
-                        label: close_label.clone(),
-                    },
-                );
-            }
-            // T11: the OS chrome destroyed the window (native close button,
-            // crash, ...). Without this the registry keeps reporting the label
-            // as popped out and the main window hides a tab that has no window
-            // while the session leaks. Unregister here; end the session only
-            // when the Destroyed is NOT the "return to main window" path
-            // (which unregisters first, see `close_detached_window`).
-            tauri::WindowEvent::Destroyed => {
-                debug!(label = %close_label, "detached window destroyed");
-                let was_registered = close_registry.remove(&close_label);
-                if was_registered {
-                    if let Some(session_id) = terminal_session_id_from_label(&close_label) {
-                        debug!(label = %close_label, %session_id, "ending session for natively closed detached terminal");
-                        // Fire-and-forget: closing emits the terminal `Exited`
-                        // event, which removes the tab on the frontend and
-                        // releases the session slot (T09 keeps that consistent).
-                        // Clone the Arc into the inner closure: the outer hook
-                        // is an `Fn` and may run for many events. R3-1: the
-                        // state is a bare `Arc<TerminalSessionManager>` — the
-                        // manager is interior-mutable, so closing here needs no
-                        // outer lock (and none exists anymore).
-                        let close_terminal_state = std::sync::Arc::clone(&close_terminal_state);
-                        std::thread::spawn(move || {
-                            let _ = close_terminal_state.close(&session_id);
-                        });
-                    }
-                }
-            }
-            _ => {}
+        // CloseRequested can be cancelled. Publish only after removal so a
+        // synchronous refresh cannot hide the returned session again.
+        if matches!(event, tauri::WindowEvent::Destroyed) && close_registry.remove(&close_label) {
+            let _ = close_app.emit_to(
+                "main",
+                DETACHED_WINDOW_CLOSED_EVENT,
+                DetachedWindowVm {
+                    label: close_label.clone(),
+                },
+            );
         }
     });
 
     Ok(DetachedWindowVm { label })
 }
 
-/// Extracts the terminal session id from a detached terminal label, or `None`
-/// for the connections window / malformed labels.
-fn terminal_session_id_from_label(label: &str) -> Option<String> {
-    const TERMINAL_PREFIX: &str = "detached-terminal-";
-    label
-        .strip_prefix(TERMINAL_PREFIX)
-        .filter(|rest| !rest.is_empty())
-        .map(str::to_string)
-}
-
-/// Closes a detached window without ending its session (the "return to main
-/// window" action). The session keeps running; the main window refreshes and the
-/// tab reappears.
+/// Native close and explicit return share the same destruction callback.
 #[tauri::command]
 pub fn close_detached_window(
     app: AppHandle,
     registry: tauri::State<'_, DetachedWindowRegistry>,
     label: String,
 ) -> CommandResult<()> {
-    registry.remove(&label);
-    if let Some(window) = app.get_webview_window(&label) {
-        let _ = window.close();
+    if registry.contains(&label)
+        && let Some(window) = app.get_webview_window(&label)
+    {
+        window
+            .close()
+            .map_err(|error| command_error("window.close-failed", error))?;
     }
     Ok(())
 }
@@ -332,7 +251,9 @@ mod tests {
         assert_eq!(registry.open_labels().len(), 2);
         assert!(registry.contains("detached-terminal-a"));
         assert!(!registry.contains("detached-terminal-unregistered"));
-        registry.remove("detached-terminal-a");
+        let window = registry.clone();
+        assert!(window.remove("detached-terminal-a"));
+        assert!(!window.remove("detached-terminal-a"));
         assert!(!registry.contains("detached-terminal-a"));
         assert_eq!(
             registry.open_labels(),

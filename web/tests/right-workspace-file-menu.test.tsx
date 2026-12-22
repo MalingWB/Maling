@@ -5,9 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { RightWorkspaceResource } from '@/components/workspace/right-workspace-context';
 import type { RightWorkspaceFileTargetVm } from '@/types';
 
-const mocks = vi.hoisted(() => ({ resolve: vi.fn(), reveal: vi.fn(), add: vi.fn(), get: vi.fn(), capture: vi.fn(), available: true }));
+const mocks = vi.hoisted(() => ({ resolve: vi.fn(), reveal: vi.fn(), add: vi.fn(), get: vi.fn(), close: vi.fn(), capture: vi.fn(), available: true }));
 vi.mock('@/api', () => ({ resolveRightWorkspaceFileTarget: mocks.resolve, revealRightWorkspaceFile: mocks.reveal }));
-vi.mock('@/components/workspace/right-workspace-context', () => ({ useRightWorkspaceCommands: () => ({ getResource: mocks.get }) }));
+vi.mock('@/components/workspace/right-workspace-context', () => ({ useRightWorkspaceCommands: () => ({ getResource: mocks.get, closeTab: mocks.close }) }));
 vi.mock('@/components/workspace/workspace-file-reference-bridge', () => ({
   useWorkspaceFileReferenceCommands: () => ({ available: mocks.available, captureFileReferenceTarget: mocks.capture }),
   useWorkspaceFileReferencePresentation: () => ({ isDocked: true }),
@@ -16,6 +16,8 @@ import { RightWorkspaceFileMenu } from '@/components/workspace/RightWorkspaceFil
 import { rightWorkspaceFileSource } from '@/lib/file-reference-source';
 import '@/i18n';
 import { TooltipProvider } from '@/components/ui/tooltip';
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 const artifact: RightWorkspaceResource = { kind: 'conversation-asset', key: 'artifact', scopeKey: 'scope',
   assetKind: 'artifact', name: 'review.json', title: 'review', attention: false,
@@ -33,6 +35,15 @@ async function render(tab = artifact) {
 }
 async function open() { await act(async () => { container.querySelector('[data-tab]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2, clientX: 10, clientY: 10 })); }); }
 
+function fileActions() {
+  const items = document.querySelectorAll('[role="menuitem"]:not([data-resource-close])');
+  expect(items).toHaveLength(4);
+  const close = document.querySelectorAll('[role="menuitem"][data-resource-close]');
+  expect(close).toHaveLength(1);
+  expect(close[0].hasAttribute('data-disabled')).toBe(false);
+  return items;
+}
+
 describe('right workspace file actions', () => {
   beforeEach(() => {
     container = document.body.appendChild(document.createElement('div')); root = createRoot(container);
@@ -47,7 +58,7 @@ describe('right workspace file actions', () => {
     const activate = await render(); expect(mocks.resolve).not.toHaveBeenCalled();
     const dom = container.querySelector('[data-tab]'); await open();
     expect(mocks.resolve).toHaveBeenCalledExactlyOnceWith(source);
-    expect(document.querySelectorAll('[role="menuitem"]')).toHaveLength(4);
+    fileActions();
     await render(); expect(container.querySelector('[data-tab]')).toBe(dom);
     expect(document.querySelector('[data-right-workspace-file-menu]')).not.toBeNull();
     await click(1);
@@ -97,7 +108,17 @@ describe('right workspace file actions', () => {
     mocks.resolve.mockRejectedValue({ code: 'conversation.workspace-file-not-found', params: {} });
     await render(); await open();
     expect(document.querySelector('[role="status"]')?.textContent).toBeTruthy();
-    for (const item of document.querySelectorAll('[role="menuitem"]')) expect(item.hasAttribute('data-disabled')).toBe(true);
+    for (const item of fileActions()) expect(item.hasAttribute('data-disabled')).toBe(true);
+    await act(async () => document.querySelector<HTMLElement>('[data-resource-close]')!.click());
+    expect(mocks.close).toHaveBeenCalledExactlyOnceWith(artifact.key);
+  });
+
+  it('closes the background resource without waiting for file metadata', async () => {
+    mocks.resolve.mockReturnValueOnce(new Promise(() => {}));
+    const activate = await render(); await open();
+    await act(async () => document.querySelector<HTMLElement>('[data-resource-close]')!.click());
+    expect(mocks.close).toHaveBeenCalledExactlyOnceWith(artifact.key);
+    expect(activate).not.toHaveBeenCalled();
   });
 
   it('reports an opener failure in a floating alert after the menu closes', async () => {
@@ -168,7 +189,7 @@ describe('right workspace file actions', () => {
     await render(attachment);
     await open();
     expect(mocks.resolve).toHaveBeenCalledExactlyOnceWith(attachmentSource);
-    expect(document.querySelectorAll('[role="menuitem"]')).toHaveLength(4);
+    fileActions();
   });
 
   it('maps both conversation changes and Git comparisons to their own current-file source', () => {

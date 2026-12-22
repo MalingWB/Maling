@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
-import { ExternalLink, FileKey, MoreHorizontal, Pencil, Plug, Plus, RefreshCw, Router, Trash2, X } from 'lucide-react';
+import { WindowAction, WindowHeader } from '@/components/workspace/WorkspaceWindowActions';
+import { FileKey, MoreHorizontal, Pencil, Plug, Plus, RefreshCw, Router, Trash2, X } from 'lucide-react';
 import {
   createServerConnection,
   deleteServerConnection,
@@ -11,7 +12,7 @@ import {
   updateServerConnection,
 } from '@/api';
 import { changeCandidate, refreshCandidates, useConnectionCandidates } from '@/lib/connection-candidates';
-import { parseDetachedRoute } from '@/lib/detached';
+import type { ReactElement } from 'react';
 import { useFeatureAvailability } from '@/lib/feature-availability';
 import { Page, PageHeader } from '@/components/PageScaffold';
 import { ConnectionDialog, actionErrorMessage } from '@/components/connections/ConnectionDialog';
@@ -45,13 +46,20 @@ function authLabel(t: TFunction, method: ConnectionAuthMethod) {
   return t(method === 'publicKey' ? 'connections.management.keyAuth' : 'connections.management.passwordAuth');
 }
 
-export function ConnectionsTerminalPage({ workspaceRoot }: { workspaceRoot?: string | null }) {
+export function ConnectionsTerminalPage({ returnAction }: { workspaceRoot?: string | null; returnAction?: ReactElement }) {
   const { t } = useTranslation();
   const { remoteConnectionsEnabled } = useFeatureAvailability();
   const connections = useConnectionCandidates(remoteConnectionsEnabled, false);
   const [recent, setRecent] = useState<RecentConnectionVm[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(false);
+  const [opening, setOpening] = useState<'idle' | 'busy' | 'failed'>('idle');
+  const detach = async () => {
+    if (opening === 'busy') return;
+    setOpening('busy');
+    try { await openDetachedWindow('connections'); setOpening('idle'); }
+    catch { setOpening('failed'); }
+  };
   // Save/delete errors render inside the still-open dialog (not the page body,
   // which is hidden behind it) and persist until the user dismisses them — they
   // must never auto-clear or be silently replaced ("flashes and disappears").
@@ -148,11 +156,9 @@ export function ConnectionsTerminalPage({ workspaceRoot }: { workspaceRoot?: str
   if (!remoteConnectionsEnabled) {
     return (
       <Page flush>
-        <PageHeader
-          variant="integrated"
-          icon={<Plug />}
-          title={<span className="text-title">{t('terminal.panelTitle')}</span>}
-        />
+        {returnAction ? (
+          <WindowHeader detached title={t('connections.management.title')} icon={<Plug className="size-4" />}>{returnAction}</WindowHeader>
+        ) : <PageHeader variant="integrated" icon={<Plug />} title={<span className="text-title">{t('terminal.panelTitle')}</span>} />}
         <div className="flex min-h-0 flex-1 items-center justify-center px-6">
           <p className="text-sm text-muted-foreground">{t('connections.management.disableNotice')}</p>
         </div>
@@ -160,42 +166,31 @@ export function ConnectionsTerminalPage({ workspaceRoot }: { workspaceRoot?: str
     );
   }
 
+  const title = t('connections.management.title');
+  const count = <span className="text-sm font-normal text-muted-foreground">{connections.length}</span>;
+  const actions = <>
+    <Button size="sm" className="h-8 gap-1.5" onClick={() => setDialog({ editing: null })}>
+      <Plus className="size-3.5" />{t('connections.management.create')}
+    </Button>
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button variant="ghost" size="icon" className="size-8" onClick={() => void load()} disabled={loading} aria-label={t('connections.management.refresh')}>
+          <RefreshCw className="size-3.5" />
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent>{t('connections.management.refresh')}</TooltipContent>
+    </Tooltip>
+    {returnAction ?? <WindowAction action="open" busy={opening === 'busy'} onAction={detach} />}
+  </>;
   return (
     <Page flush className="flex flex-col">
-      <PageHeader
-        variant="integrated"
-        icon={<Plug />}
-        title={<span className="text-title">{t('connections.management.title')}</span>}
-        badges={<span className="text-sm font-normal text-muted-foreground">{connections.length}</span>}
-        actions={(
-          <>
-            {!parseDetachedRoute().isDetached ? (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button size="sm" variant="ghost" className="h-8 gap-1.5" onClick={() => void openDetachedWindow('connections')} aria-label={t('terminal.openInNewWindow')}>
-                    <ExternalLink className="size-3.5" />{t('terminal.openInNewWindow')}
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>{t('terminal.openInNewWindow')}</TooltipContent>
-              </Tooltip>
-            ) : null}
-            <Button size="sm" className="h-8 gap-1.5" onClick={() => setDialog({ editing: null })}>
-              <Plus className="size-3.5" />{t('connections.management.create')}
-            </Button>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button variant="ghost" size="icon" className="size-8" onClick={() => void load()} disabled={loading} aria-label={t('connections.management.refresh')}>
-                  <RefreshCw className="size-3.5" />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>{t('connections.management.refresh')}</TooltipContent>
-            </Tooltip>
-          </>
-        )}
-      />
+      {returnAction ? (
+        <WindowHeader detached title={title} icon={<Plug className="size-4" />}>{count}{actions}</WindowHeader>
+      ) : <PageHeader variant="integrated" icon={<Plug />} title={<span className="text-title">{title}</span>} badges={count} actions={actions} />}
 
       <div className="flex min-h-0 flex-1 flex-col">
         <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-6 pt-4">
+        {opening === 'failed' && <p role="alert" className="mb-3 text-sm text-destructive">{t('workspace.windows.failed')}</p>}
         {loadError ? <p className="mb-3 text-sm text-destructive">{t('connections.management.loadFailed')}</p> : null}
         {loading && connections.length === 0 ? (
           <div className="border-y border-border/60 py-12 text-center text-sm text-muted-foreground">{t('connections.management.loading')}</div>

@@ -4031,13 +4031,17 @@ pub async fn open_local_terminal(
 
 #[tauri::command]
 pub async fn write_terminal_input(
+    webview: tauri::Webview,
+    controllers: State<'_, crate::terminal_control::Controllers>,
     state: State<'_, TerminalSessionState>,
     session_id: String,
     base64: String,
 ) -> CommandResult<()> {
     let manager = Arc::clone(&state.0);
+    let controllers = controllers.inner().clone();
+    let label = webview.label().to_owned();
     spawn_blocking_command(move || {
-        // R3-1: no outer manager lock (see `list_terminal_sessions`).
+        controllers.check(&session_id, &label)?;
         manager.write(&session_id, &base64).map_err(command_error)
     })
     .await
@@ -4045,14 +4049,18 @@ pub async fn write_terminal_input(
 
 #[tauri::command]
 pub async fn resize_terminal(
+    webview: tauri::Webview,
+    controllers: State<'_, crate::terminal_control::Controllers>,
     state: State<'_, TerminalSessionState>,
     session_id: String,
     rows: u16,
     cols: u16,
 ) -> CommandResult<()> {
     let manager = Arc::clone(&state.0);
+    let controllers = controllers.inner().clone();
+    let label = webview.label().to_owned();
     spawn_blocking_command(move || {
-        // R3-1: no outer manager lock (see `list_terminal_sessions`).
+        controllers.check(&session_id, &label)?;
         manager
             .resize(&session_id, rows, cols)
             .map_err(command_error)

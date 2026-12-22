@@ -20,7 +20,7 @@ import {
   type WorkspaceLayoutDiagnosticStage,
 } from '@/lib/workspace-layout-diagnostics';
 import { useThemeWallpaperSurface } from '@/components/theme/ThemeAssetsContext';
-import { PanelEnvironmentContext, type PanelEnvironment } from '@/lib/workspace-detached';
+import { PanelEnvironmentContext, useWorkspaceWindow, type PanelEnvironment } from '@/lib/workspace-detached';
 import { RightWorkspaceDock, RightWorkspaceIconRail, RIGHT_WORKSPACE_ICON_RAIL_WIDTH } from './RightWorkspaceDock';
 import {
   ConversationWorkspaceStore,
@@ -28,6 +28,7 @@ import {
   createConversationWorkspaceScope,
   createDraftConversationWorkspaceScope,
   RightWorkspaceProvider,
+  isFileSurface,
   useRightWorkspace,
   type RightWorkspaceResource,
 } from './right-workspace-context';
@@ -36,6 +37,10 @@ import { revokeAttachmentPreviewUrls } from '@/lib/attachment-service';
 import { fileContentStore } from './files/file-content-store';
 import { fileExplorerStore } from './files/file-explorer-store';
 import { terminalWorkspace } from '@/lib/workspace-root';
+import { useFeatureAvailability } from '@/lib/feature-availability';
+import { isTauriRuntime } from '@/api/shared';
+import { WindowAction } from './WorkspaceWindowActions';
+import type { TerminalWorkspaceResource } from './right-workspace-context';
 import { WorkspaceFileLinkProvider } from './files/WorkspaceFileLinkProvider';
 import { WorkspaceFileReferencePresentationProvider } from './workspace-file-reference-bridge';
 import { TerminalAuthAutoOpen } from '@/components/terminal/TerminalAuthAutoOpen';
@@ -171,6 +176,28 @@ const LazyDraftAttachmentWorkspacePanel = lazy(() => import('./files/DraftAttach
 const LazyConversationDirectoryWorkspacePanel = lazy(() => import('./ConversationDirectoryWorkspacePanel').then((module) => ({ default: module.ConversationDirectoryWorkspacePanel })));
 const LazySourceControlWorkspacePanel = lazy(() => import('./source-control/SourceControlWorkspacePanel').then((module) => ({ default: module.SourceControlWorkspacePanel })));
 const LazyBrowserWorkspacePanel = lazy(() => import('./browser/BrowserWorkspacePanel').then((module) => ({ default: module.BrowserWorkspacePanel })));
+
+function DockTerminal({ resource, scopeKey, activeWorkspacePath, workspaces }: {
+  resource: TerminalWorkspaceResource; scopeKey: string | null; activeWorkspacePath: string | null;
+  workspaces: ConversationSidebarVm['workspaces'];
+}) {
+  const { t } = useTranslation();
+  const panel = useWorkspaceWindow(resource);
+  const { rememberTerminalSelection } = useRightWorkspace();
+  const onSelection = useCallback((id: string | null) => {
+    rememberTerminalSelection(resource, scopeKey, id);
+  }, [rememberTerminalSelection, resource, scopeKey]);
+  const { remoteConnectionsEnabled } = useFeatureAvailability();
+  return <>
+    {panel.error ? <p role="alert">{t('workspace.windows.failed')}</p> : null}
+    <LazyTerminalPanel workspaces={workspaces} scopeKey={scopeKey} activeWorkspacePath={activeWorkspacePath} onSelection={onSelection}
+      initialSessionId={resource.selection?.scopeKey === scopeKey ? resource.selection.sessionId : null}
+      windowAction={(id, blocked) => isTauriRuntime() && <WindowAction action="open" busy={panel.busy} disabled={blocked}
+        onAction={() => void panel.openTerminal({scopeKey, activeWorkspacePath, remoteConnectionsEnabled,
+          workspaces: workspaces.map(({projectId, name}) => ({projectId, name}))}, id)} />} />
+  </>;
+}
+
 const LazyTerminalPanel = lazy(() => import('../terminal/TerminalPanel').then((module) => ({ default: module.TerminalPanel })));
 const workspaceLayoutDiagnosticsEnabled = isWorkspaceLayoutDiagnosticsEnabled();
 
@@ -402,12 +429,16 @@ function WorkspaceShellLayout({
   const terminalProjectId = active.kind === 'conversation-run' ? active.projectId
     : conversationPageHasDraftWorkspaceScope(active) ? activeWorkspaceId : null;
   const terminalPending = active.kind === 'conversation-run' && !workLocation;
-  const { scopeKey: terminalScope, activeWorkspacePath, workspaceName } = terminalWorkspace(
+  const { scopeKey: terminalScope, activeWorkspacePath } = terminalWorkspace(
     vm.workspaces, terminalProjectId, workLocation,
   );
   const openTerminalResource = useCallback(() => {
     const scopeKey = workspace.scopeKey;
     if (!scopeKey) return;
+    if (workspace.tabs.some(tab => tab.kind === 'terminal')) {
+      void workspace.activateTab('terminal');
+      return;
+    }
     void workspace.openResource({
       kind: 'terminal',
       key: 'terminal',
@@ -419,9 +450,9 @@ function WorkspaceShellLayout({
 
   useLayoutEffect(() => workspace.registerResourceRenderer('terminal', (resource) => (
     resource.kind === 'terminal'
-      ? <Suspense fallback={<div className="flex flex-1 items-center justify-center text-xs text-muted-foreground">…</div>}>{terminalPending ? <span className="p-3 text-xs text-muted-foreground" role="status">…</span> : <LazyTerminalPanel workspaces={vm.workspaces} scopeKey={terminalScope} workspaceName={workspaceName} activeWorkspacePath={activeWorkspacePath} />}</Suspense>
+      ? <Suspense fallback={<div className="flex flex-1 items-center justify-center text-xs text-muted-foreground">…</div>}>{terminalPending ? <span className="p-3 text-xs text-muted-foreground" role="status">…</span> : <DockTerminal resource={resource} workspaces={vm.workspaces} scopeKey={terminalScope} activeWorkspacePath={activeWorkspacePath} />}</Suspense>
       : null
-  )), [workspace.registerResourceRenderer, vm.workspaces, terminalScope, workspaceName, activeWorkspacePath, terminalPending]);
+  )), [workspace.registerResourceRenderer, vm.workspaces, terminalScope, activeWorkspacePath, terminalPending]);
 
   // Global Cmd/Ctrl+T opens the terminal dock tab (Q6), unless focus is in a
   // text field where the browser/terminal owns the keystroke.
@@ -961,7 +992,8 @@ function WorkspaceShellLayout({
             collapsible
             groupResizeBehavior={autoCollapse.rightOwnsWindowResize ? 'preserve-relative-size' : 'preserve-pixel-size'}
             className={cn(
-              'relative z-10 overflow-hidden rounded-tr-2xl border-t border-workspace-divider [box-shadow:var(--workspace-main-surface-shadow)]',
+              'relative z-10 overflow-hidden border-t border-workspace-divider [box-shadow:var(--workspace-main-surface-shadow)]',
+              (!activeRightResource || !isFileSurface(activeRightResource)) && 'rounded-tr-2xl',
               !showRightDock && 'pointer-events-none overflow-hidden',
             )}
           >

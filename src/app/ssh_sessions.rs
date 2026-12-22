@@ -234,6 +234,7 @@ struct SshSessionEntry {
     origin: Option<ConnectionRunLocator>,
     writer: Arc<tokio::sync::Mutex<Option<ChannelWriteHalf<Msg>>>>,
     auth_tx: Option<oneshot::Sender<Vec<String>>>,
+    pending_auth: Option<super::terminal_sessions::PendingAuth>,
     reader_task: Option<tokio::task::JoinHandle<()>>,
     handle: Option<Handle<ClientHandler>>,
     /// The gateway session the target's `direct-tcpip` channel rides on. Held
@@ -390,6 +391,7 @@ impl SshSessionManager {
             .map(|entry| TerminalSessionView {
                 session_id: entry.session_id.clone(),
                 kind: TerminalSessionKind::Remote,
+                pending_auth: entry.pending_auth.clone(),
                 scope_key: None,
                 cwd: None,
                 label: Some(remote_label(
@@ -423,6 +425,7 @@ impl SshSessionManager {
             origin: request.origin.clone(),
             writer: Arc::new(tokio::sync::Mutex::new(None)),
             auth_tx: None,
+            pending_auth: None,
             reader_task: None,
             handle: None,
             gateway_handle: None,
@@ -446,6 +449,7 @@ impl SshSessionManager {
         Ok(TerminalSessionView {
             session_id,
             kind: TerminalSessionKind::Remote,
+            pending_auth: None,
             scope_key: None,
             cwd: None,
             label: Some(label),
@@ -476,6 +480,7 @@ impl SshSessionManager {
             origin,
             writer: Arc::new(tokio::sync::Mutex::new(None)),
             auth_tx: None,
+            pending_auth: None,
             reader_task: None,
             handle: None,
             gateway_handle: None,
@@ -495,12 +500,25 @@ impl SshSessionManager {
             let entry = inner
                 .get_mut(session_id)
                 .ok_or_else(|| SshSessionCommandError::SessionNotFound)?;
-            entry
+            if entry
+                .pending_auth
+                .as_ref()
+                .is_some_and(|pending| pending.prompts.len() != answers.len())
+            {
+                return Err(SshSessionCommandError::Io {
+                    reason: "unexpected authentication answer count".into(),
+                }
+                .into());
+            }
+            let tx = entry
                 .auth_tx
                 .take()
                 .ok_or_else(|| SshSessionCommandError::Io {
                     reason: "no pending authentication prompt".into(),
-                })?
+                })?;
+            entry.pending_auth = None;
+            entry.status = TerminalSessionStatus::Connecting;
+            tx
         };
         // If the receiver is gone the connect flow ended; nothing to alert on.
         let _ = tx.send(answers);
@@ -961,6 +979,10 @@ async fn keyboard_interactive(
                     let entry = inner
                         .get_mut(session_id)
                         .ok_or_else(|| SshSessionCommandError::SessionNotFound)?;
+                    entry.pending_auth = Some(super::terminal_sessions::PendingAuth {
+                        message: message.clone(),
+                        prompts: prompt_list.clone(),
+                    });
                     entry.auth_tx = Some(tx);
                     entry.status = TerminalSessionStatus::AwaitingAuth;
                     entry.origin.clone()
@@ -1798,6 +1820,16 @@ mod tests {
                         && !prompts[1].echo
                     {
                         saw_both_prompts = true;
+                        let snapshot = serde_json::to_value(manager.list()).unwrap();
+                        assert_eq!(
+                            snapshot[0]["pendingAuth"]["prompts"],
+                            serde_json::to_value(&prompts).unwrap()
+                        );
+                        assert!(
+                            manager
+                                .provide_auth(&view.session_id, vec![String::new()])
+                                .is_err()
+                        );
                         // Both answers submitted together, in server order.
                         manager
                             .provide_auth(

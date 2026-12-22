@@ -603,6 +603,7 @@
     },
     "rightWorkspace": "右側工作區",
     "openWorkspace": "展開右側工作區",
+    "switchPreview": "按滑鼠右鍵切換已開啟的檔案",
     "closeWorkspace": "收起右側工作區",
     "openNewTab": "開啟新分頁",
     "panelFailed": "此分頁無法顯示",
@@ -3826,7 +3827,8 @@
     }
   },
   "terminal": {
-    "panelTitle": "終端機工作階段",
+    "panelTitle": "終端機與遠端連線",
+    "focusController": "切換到正在使用此終端機的視窗",
     "panelDescription": "開啟本地或遠端終端機",
     "newLocal": "新增本地終端機",
     "close": "關閉工作階段",

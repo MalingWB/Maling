@@ -603,6 +603,7 @@
     },
     "rightWorkspace": "Right workspace",
     "openWorkspace": "Expand right workspace",
+    "switchPreview": "Right-click to switch between open files",
     "closeWorkspace": "Collapse right workspace",
     "openNewTab": "Open new tab",
     "panelFailed": "This tab couldn't be displayed",
@@ -3826,7 +3827,8 @@
     }
   },
   "terminal": {
-    "panelTitle": "Terminal sessions",
+    "panelTitle": "Terminal & Remote Connections",
+    "focusController": "Switch to the window using this terminal",
     "panelDescription": "Open a local or remote terminal",
     "newLocal": "New local terminal",
     "close": "Close session",

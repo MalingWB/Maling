@@ -603,6 +603,7 @@
     },
     "rightWorkspace": "Área de trabajo derecha",
     "openWorkspace": "Expandir área de trabajo derecha",
+    "switchPreview": "Haz clic derecho para alternar entre archivos abiertos",
     "closeWorkspace": "Contraer área de trabajo derecha",
     "openNewTab": "Abrir nueva pestaña",
     "panelFailed": "No se pudo mostrar esta pestaña",
@@ -3826,7 +3827,8 @@
     }
   },
   "terminal": {
-    "panelTitle": "Sesiones de terminal",
+    "panelTitle": "Terminal y conexiones remotas",
+    "focusController": "Cambiar a la ventana que usa este terminal",
     "panelDescription": "Abre un terminal local o remoto",
     "newLocal": "Nuevo terminal local",
     "close": "Cerrar sesión",

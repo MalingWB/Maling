@@ -27,6 +27,26 @@ beforeEach(() => {
 });
 
 describe('workspace window ownership and handoff', () => {
+  it('owns the terminal as a panel, independent of the active PTY', async () => {
+    const { isPanelResource, panelKey } = await import('@/lib/workspace-detached');
+    const terminal = { ...browser, key: 'terminal', kind: 'terminal' } as const;
+    expect(isPanelResource(terminal)).toBe(true);
+    const key = JSON.stringify([scope.key, 'terminal']);
+    expect(panelKey(terminal)).toBe(key);
+    const { openWorkspaceWindow } = await import('@/lib/workspace-detached');
+    const context = { scopeKey: 'p\0/repo', activeWorkspacePath: '/repo', remoteConnectionsEnabled: true, workspaces: [] };
+    const selection = { scopeKey: context.scopeKey, sessionId: 'second' };
+    native.invoke.mockResolvedValueOnce({ revision: 0, owners: [] })
+      .mockResolvedValueOnce({ revision: 1, owners: [{ key, label: 'workspace-panel-terminal' }] });
+    const env = { ...environment, terminal: context };
+    await openWorkspaceWindow({ ...terminal, selection }, env);
+    await openWorkspaceWindow({ ...terminal, selection: { ...selection, sessionId: 'first' } }, env);
+    expect(native.invoke).toHaveBeenCalledWith('workspace_window_open', { transfer: {
+      key, title: terminal.title, data: expect.objectContaining({ resource: { ...terminal, selection }, environment: env }),
+    } });
+    expect(native.invoke.mock.calls.filter(([command]) => command === 'workspace_window_open')).toHaveLength(1);
+    expect(native.invoke).toHaveBeenCalledWith('workspace_window_focus', { key });
+  });
   it('leaves the main directory view intact when a return expires during preparation', async () => {
     const { acceptPanel } = await import('@/lib/workspace-detached');
     const { conversationDirectoryView } = await import('@/components/workspace/conversation-directory-view');

@@ -82,12 +82,20 @@ pub struct AuthPromptField {
     pub echo: bool,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PendingAuth {
+    pub message: String,
+    pub prompts: Vec<AuthPromptField>,
+}
+
 /// A read model of a live session for the frontend tab bar.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalSessionView {
     pub session_id: String,
     pub kind: TerminalSessionKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_auth: Option<PendingAuth>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     /// Immutable local workspace identity, independent of the shell's live cwd.
@@ -260,6 +268,7 @@ impl TerminalSessionManager {
                     .map(|entry| TerminalSessionView {
                         session_id: entry.session_id.clone(),
                         kind: TerminalSessionKind::Local,
+                        pending_auth: None,
                         cwd: entry.cwd.clone(),
                         scope_key: entry.scope_key.clone(),
                         label: None,
@@ -457,6 +466,7 @@ impl TerminalSessionManager {
         Ok(TerminalSessionView {
             session_id,
             kind: TerminalSessionKind::Local,
+            pending_auth: None,
             cwd,
             scope_key,
             label: None,
@@ -838,6 +848,7 @@ mod tests {
         let view = TerminalSessionView {
             session_id: "sess-x".to_string(),
             kind: TerminalSessionKind::Remote,
+            pending_auth: None,
             scope_key: None,
             cwd: None,
             label: None,

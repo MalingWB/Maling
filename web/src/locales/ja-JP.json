@@ -603,6 +603,7 @@
     },
     "rightWorkspace": "右側のワークスペース",
     "openWorkspace": "右側のワークスペースを展開します",
+    "switchPreview": "右クリックで開いているファイルを切り替えます",
     "closeWorkspace": "右側のワークスペースを折りたたむ",
     "openNewTab": "新しいタブを開く",
     "panelFailed": "このタブを表示できません",
@@ -3826,7 +3827,8 @@
     }
   },
   "terminal": {
-    "panelTitle": "ターミナルセッション",
+    "panelTitle": "ターミナルとリモート接続",
+    "focusController": "このターミナルを使用中のウィンドウに切り替える",
     "panelDescription": "ローカルまたはリモートのターミナルを開く",
     "newLocal": "新規ローカルターミナル",
     "close": "セッションを閉じる",
