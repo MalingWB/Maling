@@ -8,6 +8,9 @@ import type { TerminalEventVm } from '@/types';
 import { attachTerminalClipboardKeys, type ClipboardAction } from '@/components/terminal/xterm-keyboard-clipboard';
 import { attachTerminalDragScroll } from '@/components/terminal/xterm-drag-scroll';
 import { TerminalContextMenu } from '@/components/terminal/TerminalContextMenu';
+import { listen } from '@tauri-apps/api/event';
+import { invokeCommand, isTauriRuntime } from '@/api/shared';
+import { Button } from '@/components/ui/button';
 
 const decode = (base64: string) => {
   const binary = atob(base64);
@@ -39,16 +42,79 @@ const encode = (input: string) => {
  * note. The result: history replay and the live stream join with no gap and no
  * duplication, whatever order they resolve in.
  */
-export function TerminalView({
+type ViewProps = { sessionId: string; active?: boolean; onSelectionQuote?: (text: string) => void };
+
+// Browser previews have no native PTY manager. Mirror its first-owner semantics within this document.
+const previewOwners = new Set<string>();
+const previewReleases = new EventTarget();
+
+export function TerminalView(props: ViewProps) {
+  return <ControlledTerminal key={props.sessionId} {...props} />;
+}
+
+function ControlledTerminal(props: ViewProps) {
+  const { sessionId } = props;
+  const { t } = useTranslation();
+  const [state, setState] = useState<'loading' | 'owned' | 'busy' | 'error'>('loading');
+  const [attempt, retry] = useState(0);
+  useEffect(() => {
+    const desktop = isTauriRuntime();
+    const token = crypto.randomUUID();
+    let stopped = false;
+    let held = false;
+    let unlisten: (() => void) | undefined;
+    const release = () => {
+      if (!held) return;
+      held = false;
+      if (desktop) void invokeCommand('release_terminal_control', { sessionId, token }).catch(() => {});
+      else { previewOwners.delete(sessionId); previewReleases.dispatchEvent(new Event(sessionId)); }
+    };
+    const claim = async () => {
+      if (stopped || held) return;
+      try {
+        const granted = desktop ? await invokeCommand<boolean>('claim_terminal_control', { sessionId, token }) : !previewOwners.has(sessionId);
+        if (granted) {
+          held = true;
+          if (!desktop) previewOwners.add(sessionId);
+          if (stopped) release();
+        }
+        if (!stopped && (granted || !held)) setState(granted ? 'owned' : 'busy');
+      } catch { if (!stopped && !held) setState('error'); }
+    };
+    // Listen before claiming so a release during the initial IPC cannot be lost.
+    if (desktop) {
+      void listen<string>('terminal-control-released', event => { if (event.payload === sessionId) void claim(); })
+        .then(stop => { if (stopped) stop(); else { unlisten = stop; void claim(); } })
+        .catch(() => { if (!stopped) setState('error'); });
+    } else {
+      previewReleases.addEventListener(sessionId, claim);
+      unlisten = () => previewReleases.removeEventListener(sessionId, claim);
+      void claim();
+    }
+    const dispose = () => {
+      if (stopped) return;
+      stopped = true;
+      unlisten?.();
+      release();
+    };
+    window.addEventListener('pagehide', dispose);
+    return () => { window.removeEventListener('pagehide', dispose); dispose(); };
+  }, [sessionId, attempt]);
+  if (state === 'owned') return <TerminalSurface {...props} />;
+  if (state === 'loading') return <span role="status">…</span>;
+  return <div className="grid h-full place-items-center">
+    <Button size="sm" variant="outline" onClick={() => {
+      if (state === 'error') retry(value => value + 1);
+      else void invokeCommand('focus_terminal_control', { sessionId }).catch(() => setState('error'));
+    }}>{t(state === 'error' ? 'common.retry' : 'terminal.focusController')}</Button>
+  </div>;
+}
+
+function TerminalSurface({
   sessionId,
   active = true,
   onSelectionQuote,
-}: {
-  sessionId: string;
-  active?: boolean;
-  /** 选区引用（连接→对话）：选中文本回调。缺省则不显示引用按钮。 */
-  onSelectionQuote?: (text: string) => void;
-}) {
+}: ViewProps) {
   const { t } = useTranslation();
   const hostRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -225,7 +291,7 @@ export function TerminalView({
       // Surface an input write failure inline rather than silently dropping it
       // (fire-and-forget would hide a pty-write error behind a rejected promise).
       writeTerminalInput(sessionId, encode(data)).catch(() => {
-        term.write('\r\n\x1b[90m[input failed]\x1b[0m\r\n');
+        if (!disposed) term.write('\r\n\x1b[90m[input failed]\x1b[0m\r\n');
       });
     });
 
@@ -235,7 +301,7 @@ export function TerminalView({
     // component host — stable DOM, independent of xterm's internal open timing.
     const dragScrollDisposable = attachTerminalDragScroll(term, host);
     const resizeDisposable = term.onResize(({ rows, cols }) => {
-      if (rows > 0 && cols > 0) void resizeTerminal(sessionId, rows, cols);
+      if (!disposed && activeRef.current && rows > 0 && cols > 0) void resizeTerminal(sessionId, rows, cols).catch(() => {});
     });
     // 选区引用（连接→对话）：追踪选区有无，供父级浮层按钮引用到对话输入框。
     const selectionDisposable = onSelectionQuote

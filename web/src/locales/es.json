@@ -3828,6 +3828,7 @@
   },
   "terminal": {
     "panelTitle": "Terminal y conexiones remotas",
+    "focusController": "Cambiar a la ventana que usa este terminal",
     "panelDescription": "Abre un terminal local o remoto",
     "newLocal": "Nuevo terminal local",
     "close": "Cerrar sesión",

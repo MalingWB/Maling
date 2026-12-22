@@ -57,7 +57,7 @@ vi.mock('@/api', () => ({
   provideTerminalAuth: () => Promise.resolve(),
   resizeTerminal: () => Promise.resolve(),
   writeTerminalInput: () => Promise.resolve(),
-  getTerminalHistory: () => Promise.resolve(''),
+  getTerminalHistory: vi.fn().mockResolvedValue(''),
 }));
 
 vi.mock('@/lib/feature-availability', () => ({
@@ -130,6 +130,33 @@ const render = async (props: Parameters<typeof TerminalPanel>[0]) => {
     );
   });
 };
+
+it('keeps a single controller across two panels and hands off on release', async () => {
+  const history = vi.mocked((await import('@/api')).getTerminalHistory);
+  history.mockClear();
+  h.setSessionList([{ sessionId: 'one', kind: 'local', status: 'Connected', scopeKey: 'same' }, { sessionId: 'ssh', kind: 'remote', status: 'Connected' }]);
+  await render({ detached: true, scopeKey: 'same' });
+  const second = createRoot(document.body.appendChild(document.createElement('div')));
+  try {
+    await act(async () => second.render(<TooltipProvider><TerminalPanel scopeKey="same" /></TooltipProvider>));
+    expect.soft(history.mock.calls.map(([id]) => id)).toEqual(['one', 'ssh']);
+    await act(async () => root.render(null));
+    expect(history).toHaveBeenCalledTimes(4);
+  } finally { await act(async () => { second.unmount(); root.unmount(); }); }
+});
+
+it('blocks connecting transfers and restores the complete pending challenge', async () => {
+  const action = vi.fn(() => null);
+  h.setSessionList([{ sessionId: 'ssh', kind: 'remote', status: 'Connecting' }]);
+  await render({ windowAction: action });
+  try {
+    expect.soft(action).toHaveBeenLastCalledWith('ssh', true);
+    await act(async () => root.render(null));
+    h.setSessionList([{ sessionId: 'ssh', kind: 'remote', status: 'AwaitingAuth', pendingAuth: { message: 'Login', prompts: [{ text: 'User', echo: true }, { text: 'Code', echo: false }] } }]);
+    await render({ detached: true });
+    expect(Array.from(host.querySelectorAll('input'), input => input.type)).toEqual(['text', 'password']);
+  } finally { await act(async () => root.unmount()); }
+});
 
 it('blocks panel transfer until the session and authentication state is known', async () => {
   const action = vi.fn(() => null);

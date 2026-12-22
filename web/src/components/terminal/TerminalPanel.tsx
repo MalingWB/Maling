@@ -39,6 +39,7 @@ type TerminalPanelProps = {
   onSelection?: (id: string | null) => void;
   windowAction?: (id: string | null, blocked: boolean) => ReactNode;
   detached?: boolean;
+  onTransferBlocked?: (blocked: boolean) => void;
   workspaces?: readonly { projectId: string; name: string }[];
   workspaceRoot?: string | null;
   activeWorkspacePath?: string | null;
@@ -54,7 +55,7 @@ function SessionIcon({ session, className }: { session: TerminalSessionVm; class
   return <Icon className={className} aria-hidden="true" />;
 }
 
-export function TerminalPanel({ scopeKey = null, detached, windowAction, initialSessionId, onSelection, workspaces, workspaceRoot, activeWorkspacePath, activeWorkspaceUnavailable = false }: TerminalPanelProps) {
+export function TerminalPanel({ scopeKey = null, detached, onTransferBlocked, windowAction, initialSessionId, onSelection, workspaces, workspaceRoot, activeWorkspacePath, activeWorkspaceUnavailable = false }: TerminalPanelProps) {
   const { t } = useTranslation();
   const { remoteConnectionsEnabled } = useFeatureAvailability();
   const [sessions, setSessions] = useState<TerminalSessionVm[]>([]);
@@ -127,7 +128,6 @@ export function TerminalPanel({ scopeKey = null, detached, windowAction, initial
     });
   }, [loadSessions]);
 
-  useEffect(() => { void loadSessions(); }, [loadSessions]);
   useLayoutEffect(() => {
     if (currentScope.current === scopeKey) return;
     currentScope.current = scopeKey;
@@ -144,6 +144,7 @@ export function TerminalPanel({ scopeKey = null, detached, windowAction, initial
     let unlisten: (() => void) | null = null;
     void subscribeTerminalEvents((event: TerminalEventVm) => {
       if (disposed) return;
+      if (authSubmittingRef.current[event.sessionId]) superseded.current.add(event.sessionId);
       if (event.event === 'failed' || event.event === 'exited') {
         if (sessionsRef.current.length) listVersion.current++;
       } else {
@@ -206,13 +207,24 @@ export function TerminalPanel({ scopeKey = null, detached, windowAction, initial
       }
     }).then((fn) => {
       if (disposed) fn();
-      else unlisten = fn;
-    });
+      else {
+        unlisten = fn;
+        // Subscribe first so an authentication challenge cannot fall between snapshot and events.
+        void loadSessions();
+      }
+    }).catch(() => { if (!disposed) void loadSessions(); });
     return () => {
       disposed = true;
       unlisten?.();
     };
-  }, [refreshIfUnknownSession, scopeKey]);
+  }, [refreshIfUnknownSession, loadSessions]);
+
+  // A quiet remote shell may connect without emitting any output.
+  useEffect(() => {
+    if (!sessions.some(item => item.kind === 'remote' && item.status === 'Connecting')) return;
+    const timer = window.setTimeout(() => void loadSessions(), 2000);
+    return () => window.clearTimeout(timer);
+  }, [sessions, loadSessions]);
 
   const [invalidPath, setInvalidPath] = useState<string | null>(null);
   const openLocalSession = async () => {
@@ -254,7 +266,7 @@ export function TerminalPanel({ scopeKey = null, detached, windowAction, initial
     setTerminalErrorCode(null);
     try {
       const session = await openRemoteTerminal(connection.id);
-      setSessions((current) => [...current, session]);
+      setSessions(current => current.some(item => item.sessionId === session.sessionId) ? current : [...current, session]);
       setActiveSessionId(session.sessionId);
     } catch (error) {
       const code = (error as { code?: string } | null)?.code ?? 'terminal.connection-lost';
@@ -314,12 +326,17 @@ export function TerminalPanel({ scopeKey = null, detached, windowAction, initial
   // 实现说明：ref Record 是唯一真源（事件闭包需要同步读），tick state 只负责
   // 在 ref 变化时触发重渲染让 UI 跟上——单一真源，不存在两份状态漂移。
   const authSubmittingRef = useRef<Record<string, boolean>>({});
+  // Only track in-flight replies: a new challenge or output supersedes the old completion.
+  const superseded = useRef(new Set<string>());
   const [authSubmittingTick, setAuthSubmittingTick] = useState(0);
   const isAuthSubmitting = (sessionId: string | null | undefined) =>
     Boolean(sessionId && authSubmittingRef.current[sessionId]);
   const markAuthSubmitting = (sessionId: string, submitting: boolean) => {
     if (submitting) authSubmittingRef.current[sessionId] = true;
-    else delete authSubmittingRef.current[sessionId];
+    else {
+      delete authSubmittingRef.current[sessionId];
+      superseded.current.delete(sessionId);
+    }
     setAuthSubmittingTick((tick) => tick + 1);
   };
 
@@ -329,13 +346,10 @@ export function TerminalPanel({ scopeKey = null, detached, windowAction, initial
     markAuthSubmitting(sessionId, true);
     try {
       await provideTerminalAuth(sessionId, scoped.answers);
-      // 成功后清掉该会话作用域的提示（其他会话不受影响），并乐观把会话置为
-      // Connected：C-1 兜底行以 status==='AwaitingAuth' 为条件，不清状态的话
-      // 提示行一消失兜底行就顶上来。真实结果由事件流纠正——认证成功后
-      // output 事件维持 Connected；服务器拒绝时 failed 事件移除会话；新一轮
-      // 提示（InfoRequest）重建 authPrompts 并把 status 置回 AwaitingAuth。
+      // Delivery is not authentication success; a new prompt may already have arrived.
+      if (superseded.current.has(sessionId)) return;
       setSessions((current) => current.map((session) => session.sessionId === sessionId
-        ? { ...session, status: 'Connected' }
+        ? { ...session, status: 'Connecting', pendingAuth: undefined }
         : session));
       setAuthPrompts((current) => {
         if (!(sessionId in current)) return current;
@@ -371,11 +385,9 @@ export function TerminalPanel({ scopeKey = null, detached, windowAction, initial
     markAuthSubmitting(sessionId, true);
     try {
       await provideTerminalAuth(sessionId, [fallbackAuthAnswer]);
-      // 与 submitAuth 同款乐观状态：提示行消失的同时把会话置 Connected，
-      // 否则兜底行（以 AwaitingAuth 为条件）会立刻重新出现。真实结果由
-      // 事件流纠正（output / failed / 新一轮 authPrompt）。
+      if (superseded.current.has(sessionId)) return;
       setSessions((current) => current.map((session) => session.sessionId === sessionId
-        ? { ...session, status: 'Connected' }
+        ? { ...session, status: 'Connecting', pendingAuth: undefined }
         : session));
       setFallbackAuthAnswer('');
       setAuthPrompts((current) => {
@@ -416,7 +428,9 @@ export function TerminalPanel({ scopeKey = null, detached, windowAction, initial
   // AwaitingAuth 且作用域提示缺失时，渲染单条通用提示行（覆盖最常见的
   // 堡垒机单提示 OTP 场景）；提交一条答案，后端按 RFC 4256 校验数量。
   const scopedAuth = effectiveActiveSessionId ? authPrompts[effectiveActiveSessionId] ?? null : null;
-  const request = otpRequests.find(item => item.sessionId === effectiveActiveSessionId);
+  const request = activeSession?.pendingAuth
+    ? { ...activeSession.pendingAuth, sessionId: activeSession.sessionId, label: activeSession.label }
+    : otpRequests.find(item => item.sessionId === effectiveActiveSessionId);
   useLayoutEffect(() => {
     if (scopedAuth || activeSession?.status !== 'AwaitingAuth' || !request?.prompts?.length) return;
     const { sessionId, prompts } = request;
@@ -433,7 +447,9 @@ export function TerminalPanel({ scopeKey = null, detached, windowAction, initial
     // A just-mounted window has not yet resolved its transferred session.
     if (sessionsLoaded || effectiveActiveSessionId) onSelection?.(effectiveActiveSessionId);
   }, [onSelection, sessionsLoaded, effectiveActiveSessionId]);
-  const blockTransfer = !sessionsLoaded || terminalLoading || connectionDialogOpen || visibleSessions.some(s => s.status === 'AwaitingAuth');
+  const blockTransfer = !sessionsLoaded || terminalLoading || connectionDialogOpen
+    || visibleSessions.some(s => s.status === 'Connecting' || s.status === 'AwaitingAuth' || !!authPrompts[s.sessionId]);
+  useLayoutEffect(() => { onTransferBlocked?.(blockTransfer); }, [blockTransfer, onTransferBlocked]);
 
   // TAB OVERFLOW: the tab row gets a fixed per-tab width budget instead of a
   // horizontal scrollbar — hidden sessions move into an overflow dropdown
@@ -740,13 +756,8 @@ export function TerminalPanel({ scopeKey = null, detached, windowAction, initial
             </div>
           </div>
         ) : showFallbackAuth && effectiveActiveSessionId ? (
-          // C-1：作用域提示缺失（面板重挂载 / 错过事件）但会话确实在等待口令。
-          // 单条通用提示行让用户重新获得输入入口；prompt 文案缺失无法逐条渲染，
-          // 就提交单条答案——堡垒机 OTP 是单提示场景。R3F-2（评审 round 3）：
-          // 多提示轮次若经此行提交，后端数量校验（answers.len() != prompt_count）
-          // 会直接 AuthFailed 终结整个 connect flow（会话收到 failed 事件删除，
-          // auth_tx 一次性消费不可重试）——不是"拒绝后可重试"。此行只适合
-          // 单提示场景；多提示请重开会话。
+          // Compatibility for older snapshots without pendingAuth. The backend checks
+          // answer count before consuming a pending challenge.
           <div data-terminal-auth-prompt data-terminal-auth-fallback className="flex shrink-0 flex-col gap-2 border-b border-border/60 px-3 py-2">
             <div className="flex items-center gap-2">
               <span className="min-w-0 truncate text-xs font-medium text-foreground">

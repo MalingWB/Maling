@@ -173,6 +173,7 @@ const h = vi.hoisted(() => {
 
 const MockTerminal = h.MockTerminal;
 
+vi.mock('@tauri-apps/api/event', () => ({ listen: async () => () => {} }));
 vi.mock('@xterm/xterm', () => ({ Terminal: h.MockTerminal }));
 // FitAddon mock mirrors the REAL FitAddon contract that matters for the
 // tab-switch regression: when the host is invisible (display:none →
@@ -425,7 +426,12 @@ describe('terminal clipboard keyboard contract', () => {
 
   it('uses the desktop bridge for menu paste and selected Ctrl+C even when web access is denied', async () => {
     const invoke = vi.fn().mockResolvedValue('桌面\r\ntext');
-    Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: { invoke } });
+    const bridge = vi.fn(async (command: string, args: unknown) => {
+      if (command === 'claim_terminal_control') return true;
+      if (command === 'release_terminal_control') return;
+      return invoke(command, args);
+    });
+    Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: { invoke: bridge } });
     clipboardReadResult = null;
     const { root, term, termHost } = await mountTerminal();
     try {
@@ -439,8 +445,11 @@ describe('terminal clipboard keyboard contract', () => {
       expect(copy.defaultPrevented).toBe(true);
       expect(invoke.mock.calls[1].slice(0, 2)).toEqual(['write_terminal_clipboard', { text: '选区' }]);
     } finally {
-      Reflect.deleteProperty(window, '__TAURI_INTERNALS__');
       await act(async () => root.unmount());
+      Reflect.deleteProperty(window, '__TAURI_INTERNALS__');
+      const claim = bridge.mock.calls.find(([name]) => name === 'claim_terminal_control');
+      expect(claim?.[1]).toMatchObject({ sessionId: 'sess-x', token: expect.any(String) });
+      expect(bridge.mock.calls.find(([name]) => name === 'release_terminal_control')?.[1]).toEqual(claim?.[1]);
     }
   });
 

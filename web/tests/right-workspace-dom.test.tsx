@@ -314,6 +314,34 @@ describe('right workspace DOM lifecycle', () => {
     } finally { await act(async () => root.unmount()); host.remove(); }
   });
 
+  it('keeps previews reachable from a detached tree and offers browser release', async () => {
+    const windows = await import('@/lib/workspace-detached');
+    const owner = vi.spyOn(windows, 'workspaceWindowOwner');
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    let w!: ReturnType<typeof useRightWorkspace>;
+    function Probe() { w = useRightWorkspace(); return <LifecycleRail />; }
+    const icon = (id: string) => host.querySelector<HTMLElement>(`[data-right-workspace-rail-option="${id}"]`)!;
+    const menu = async (id: string) => act(async () => { icon(id).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2 })); });
+    try {
+      await act(async () => root.render(<TooltipProvider><RightWorkspaceProvider><Probe /></RightWorkspaceProvider></TooltipProvider>));
+      await act(async () => w.openResource({ scopeKey: 'draft:default', attention: false, title: 'a', key: 'git', kind: 'file-diff', projectId: 'default', gitSource: { kind: 'workspace', workspacePath: null, path: 'a', area: 'unstaged' } }));
+      await act(async () => host.querySelector<HTMLElement>('[data-document-tree]')!.click());
+      await menu('file-browser');
+      expect.soft(document.querySelector('[data-preview-select="git"]')).not.toBeNull();
+      await act(async () => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+      owner.mockImplementation(tab => tab?.kind === 'file-browser' ? 'detached' : null);
+      await act(async () => icon('terminal').click());
+      expect.soft(icon('file-browser').dataset.fileKey).toBe('git');
+      await act(async () => icon('browser').click());
+      await menu('browser');
+      const close = document.querySelector<HTMLElement>('[data-resource-close]');
+      expect(close).not.toBeNull();
+      await act(async () => close!.click());
+      expect(w.tabs.some(tab => tab.kind === 'browser')).toBe(false);
+    } finally { owner.mockRestore(); await act(async () => root.unmount()); host.remove(); }
+  });
+
   it('shares the folder across conversation files and Git without merging their identities', async () => {
     const host = document.body.appendChild(document.createElement('div'));
     const root = createRoot(host);

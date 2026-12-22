@@ -496,6 +496,7 @@ mod tests {
             Ok(TerminalSessionView {
                 session_id: format!("sess-{connection_id}"),
                 kind: TerminalSessionKind::Remote,
+                pending_auth: None,
                 scope_key: None,
                 cwd: None,
                 label: Some(connection_id.to_string()),

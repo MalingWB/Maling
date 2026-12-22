@@ -100,6 +100,7 @@ function PanelView({ data, resource }: { data: PanelTransfer; resource: PanelRes
   const latest = useRef(resource);
   const selected = useRef(resource.kind === 'terminal' ? resource.selection?.sessionId : null);
   const terminal = data.environment.terminal;
+  const [transferBlocked, setTransferBlocked] = useState(resource.kind === 'terminal');
   const rememberSession = useCallback((sessionId: string | null) => { selected.current = sessionId; }, []);
   latest.current = resource;
   const [busy, setBusy] = useState(false);
@@ -123,7 +124,13 @@ function PanelView({ data, resource }: { data: PanelTransfer; resource: PanelRes
       setFailure(!reason ? null : code === 'source-control.commit-draft-conflict' ? displayAppError(t, reason) : t('workspace.windows.failed'));
     }
   }, [t]);
+  const blockedRef = useRef(transferBlocked);
+  const updateTransferBlocked = useCallback((blocked: boolean) => {
+    blockedRef.current = blocked;
+    setTransferBlocked(blocked);
+  }, []);
   const returnToMain = useCallback(async (reveal: boolean) => {
+    if (reveal && blockedRef.current) return;
     if (pending.current || browserRecovery.current || document.getElementById('root')?.hasAttribute('inert')) return;
     const request = { id: crypto.randomUUID(), snapshot: undefined as PanelTransfer | undefined };
     pending.current = request;
@@ -169,7 +176,7 @@ function PanelView({ data, resource }: { data: PanelTransfer; resource: PanelRes
   return (
     <main className="flex h-screen min-h-0 min-w-0 flex-col bg-background text-foreground">
       <WindowHeader detached title={resource.title} detail={resource.kind === 'terminal' ? terminal?.activeWorkspacePath ?? undefined : undefined}>
-        <WindowAction action={browserRecovery.current ? 'retry' : 'return'} busy={busy}
+        <WindowAction action={browserRecovery.current ? 'retry' : 'return'} busy={busy} disabled={transferBlocked}
           onAction={() => browserRecovery.current ? retryBrowserRecovery() : void returnToMain(true)} />
       </WindowHeader>
       {failure && <p role="alert" className="px-3 text-xs text-destructive">{failure}</p>}
@@ -177,7 +184,7 @@ function PanelView({ data, resource }: { data: PanelTransfer; resource: PanelRes
         {released ? null : resource.kind === 'terminal' && terminal ? (
           <FeatureAvailabilityProvider remoteConnectionsEnabled={terminal.remoteConnectionsEnabled}>
             <Suspense fallback={<span role="status">…</span>}>
-              <TerminalPanel detached scopeKey={terminal.scopeKey} workspaces={terminal.workspaces}
+              <TerminalPanel detached onTransferBlocked={updateTransferBlocked} scopeKey={terminal.scopeKey} workspaces={terminal.workspaces}
                 activeWorkspacePath={terminal.activeWorkspacePath} initialSessionId={selected.current} onSelection={rememberSession} />
             </Suspense>
           </FeatureAvailabilityProvider>

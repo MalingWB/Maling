@@ -8,7 +8,7 @@ import { memo, type ReactNode, useLayoutEffect, useMemo, useRef } from 'react';
 import { PanelRightOpen, X } from 'lucide-react';
 import { WindowAction, WindowHeader } from './WorkspaceWindowActions';
 import { isTauriRuntime } from '@/api/shared';
-import { isPanelResource, useWorkspaceWindow } from '@/lib/workspace-detached';
+import { isPanelResource, useWorkspaceWindow, useWorkspaceOwnerRevision, workspaceWindowOwner } from '@/lib/workspace-detached';
 import { Tooltip, TooltipTrigger, TooltipContent } from '@/components/ui/tooltip';
 import { ErrorBoundary, type FallbackProps } from 'react-error-boundary';
 import { useTranslation } from 'react-i18next';
@@ -220,8 +220,12 @@ export const RightWorkspaceIconRail = memo(function RightWorkspaceIconRail({
   const iconClass = 'workspace-rail-icon relative grid size-9 shrink-0 place-items-center rounded-xl text-muted-foreground hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring';
   const files = tabs.filter(isFileSurface);
   const previews = files.filter(tab => tab.kind !== 'file-browser');
-  const selectedFile = files.find(tab => tab.key === activeTabKey)
-    ?? files.find(tab => tab.key === previewKeys?.[0]) ?? files[0];
+  useWorkspaceOwnerRevision();
+  const localFiles = files.filter(tab => !workspaceWindowOwner(tab));
+  const candidates = localFiles.length ? localFiles : files;
+  const fileRanks = new Map(previewKeys?.map((key, index) => [key, index]));
+  const fileRank = (tab: RightWorkspaceResource) => tab.key === activeTabKey ? -1 : fileRanks.get(tab.key) ?? Infinity;
+  const selectedFile = candidates.length ? candidates.reduce((best, tab) => fileRank(tab) < fileRank(best) ? tab : best) : undefined;
   const groups = new Map<string, RightWorkspaceResource[]>();
   const ranks = new Map(toolKeys?.map((key, index) => [key, index]));
   for (const tab of tabs) {
@@ -264,9 +268,11 @@ export const RightWorkspaceIconRail = memo(function RightWorkspaceIconRail({
         </TooltipTrigger>;
         return (
           <Tooltip key={option.id}>
-            {folder && target && target.kind !== 'file-browser' ? <RightWorkspaceFileMenu tab={target}
-              switchItems={count > 1 ? <PreviewChoices tabs={previews} selected={target.key} /> : null}>{button}</RightWorkspaceFileMenu> : button}
-            <TooltipContent side="left" className="max-w-72 break-words">{option.description}{count > 1 && target?.kind !== 'file-browser' ? ` · ${t('workspace.switchPreview')}` : ''}</TooltipContent>
+            {target && ((folder && count > 0) || (option.id === 'browser' && !workspaceWindowOwner(target))) ? (
+              <RightWorkspaceFileMenu key={JSON.stringify([target.scopeKey, target.key])} tab={target}
+                switchItems={folder && files.length > 1 ? <PreviewChoices tabs={files} selected={target.key} /> : null}>{button}</RightWorkspaceFileMenu>
+            ) : button}
+            <TooltipContent side="left" className="max-w-72 break-words">{option.description}{folder && files.length > 1 ? ` · ${t('workspace.switchPreview')}` : ''}</TooltipContent>
           </Tooltip>
         );
       })}

@@ -82,6 +82,10 @@ function subscribe(listener: () => void) {
   return () => { subscribers.delete(listener); };
 }
 
+export function useWorkspaceOwnerRevision() {
+  return useSyncExternalStore(subscribe, () => revision);
+}
+
 export function workspaceWindowOwns(resource: RightWorkspaceResource) {
   return isTauriRuntime() && isPanelResource(resource) && owners.get(panelKey(resource)) === getCurrentWebview().label;
 }

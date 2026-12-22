@@ -19,9 +19,9 @@ export function RightWorkspaceFileMenu({ tab, children, switchItems }: { tab: Ri
   const commands = useRightWorkspaceCommands();
   const { t } = useTranslation();
   const closeItem = <>
-    <ContextMenuItem data-resource-close={tab.key} onSelect={() => void commands.closeTab(tab.key)}>
+    {tab.kind !== 'file-browser' && <ContextMenuItem data-resource-close={tab.key} onSelect={() => void commands.closeTab(tab.key)}>
       {t('common.close')} <span className="max-w-48 truncate">{tab.title}</span>
-    </ContextMenuItem>
+    </ContextMenuItem>}
     {switchItems}
   </>;
   if (!source) return <ContextMenu>

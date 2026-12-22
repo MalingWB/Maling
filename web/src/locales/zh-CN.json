@@ -3828,6 +3828,7 @@
   },
   "terminal": {
     "panelTitle": "终端&远程连接",
+    "focusController": "切换到正在使用此终端的窗口",
     "panelDescription": "打开本地或远程终端",
     "newLocal": "新建本地终端",
     "close": "关闭会话",

@@ -3828,6 +3828,7 @@
   },
   "terminal": {
     "panelTitle": "ターミナルとリモート接続",
+    "focusController": "このターミナルを使用中のウィンドウに切り替える",
     "panelDescription": "ローカルまたはリモートのターミナルを開く",
     "newLocal": "新規ローカルターミナル",
     "close": "セッションを閉じる",

@@ -435,6 +435,10 @@ function WorkspaceShellLayout({
   const openTerminalResource = useCallback(() => {
     const scopeKey = workspace.scopeKey;
     if (!scopeKey) return;
+    if (workspace.tabs.some(tab => tab.kind === 'terminal')) {
+      void workspace.activateTab('terminal');
+      return;
+    }
     void workspace.openResource({
       kind: 'terminal',
       key: 'terminal',

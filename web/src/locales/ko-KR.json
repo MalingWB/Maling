@@ -3828,6 +3828,7 @@
   },
   "terminal": {
     "panelTitle": "터미널 및 원격 연결",
+    "focusController": "이 터미널을 사용 중인 창으로 전환",
     "panelDescription": "로컬 또는 원격 터미널 열기",
     "newLocal": "새 로컬 터미널",
     "close": "세션 닫기",
