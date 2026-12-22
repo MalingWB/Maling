@@ -72,6 +72,17 @@ pub struct ServerConnection {
     pub updated_at: String,
 }
 
+/// Only the gateway fields that determine the SSH route. Its stable ID is
+/// already held in jump_ref. Never carry credentials or private key paths.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JumpRoute {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub auth_method: ConnectionAuthMethod,
+}
+
 /// Non-secret, agent-visible spec for a server connection. This is what we hand
 /// to the agent when a connection is attached to a conversation: the agent learns
 /// WHAT/WHERE a host is and drives it through app-exposed tools, but never sees
@@ -89,13 +100,15 @@ pub struct ConnectionSpec {
     pub env: ConnectionEnvironment,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jump_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jump_route: Option<JumpRoute>,
 }
 
 impl ServerConnection {
     /// Builds the agent-visible (non-secret) spec for this connection. Excludes
     /// `key_path` and any credential — the connection is referenced by `id` and
     /// the app resolves the secret at open time.
-    pub fn spec(&self) -> ConnectionSpec {
+    fn spec(&self, gateway: Option<&ServerConnection>) -> ConnectionSpec {
         ConnectionSpec {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -105,6 +118,12 @@ impl ServerConnection {
             auth_method: self.auth_method,
             env: self.env,
             jump_ref: self.jump_ref.clone(),
+            jump_route: gateway.map(|jump| JumpRoute {
+                host: jump.host.clone(),
+                port: jump.port,
+                username: jump.username.clone(),
+                auth_method: jump.auth_method,
+            }),
         }
     }
 }
@@ -138,6 +157,37 @@ impl ConnectionSpec {
 pub struct ServerConnectionStore {
     pub version: String,
     pub connections: Vec<ServerConnection>,
+}
+
+impl ServerConnectionStore {
+    fn lookup(&self, id: &str) -> Result<&ServerConnection> {
+        self.connections
+            .iter()
+            .find(|item| item.id == id)
+            .ok_or_else(|| ServerConnectionCommandError::NotFound.into())
+    }
+
+    // Resolve both ends against one store read. The transport supports one hop.
+    fn route(&self, id: &str) -> Result<(&ServerConnection, Option<&ServerConnection>)> {
+        let target = self.lookup(id)?;
+        let Some(jump_id) = target.jump_ref.as_deref() else {
+            return Ok((target, None));
+        };
+        let gateway = self.lookup(jump_id)?;
+        if gateway.id == target.id || gateway.jump_ref.as_deref() == Some(id) {
+            return Err(ServerConnectionCommandError::JumpCycle {
+                reason: "cyclic gateway".into(),
+            }
+            .into());
+        }
+        if gateway.jump_ref.is_some() {
+            return Err(ServerConnectionCommandError::InvalidInput {
+                reason: "multi-level jump chains are not supported (target + one bastion)".into(),
+            }
+            .into());
+        }
+        Ok((target, Some(gateway)))
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -472,47 +522,32 @@ impl App {
 
     /// Returns a single full connection by id.
     pub fn get_server_connection(&self, id: &str) -> Result<ServerConnection> {
+        self.load_server_connection_store()?.lookup(id).cloned()
+    }
+
+    /// Validate a saved route without touching the OS credential store.
+    pub(super) fn server_connection_spec(&self, id: &str) -> Result<ConnectionSpec> {
         let store = self.load_server_connection_store()?;
-        store
-            .connections
-            .iter()
-            .find(|connection| connection.id == id)
-            .cloned()
-            .ok_or_else(|| ServerConnectionCommandError::NotFound.into())
+        let (target, gateway) = store.route(id)?;
+        Ok(target.spec(gateway))
     }
 
-    /// Resolves a connection's auth material into an [`SshOpenRequest`] for opening
-    /// a remote terminal. Secrets are pulled from the OS credential store (never the
-    /// connections config). A stored jump reference is resolved recursively into a
-    /// nested gateway request (阶段 D standard SSH gateway path); the store's
-    /// reference-integrity rules already reject missing / cyclic jump chains.
     pub fn resolve_ssh_request(&self, id: &str) -> Result<SshOpenRequest> {
-        self.resolve_ssh_request_inner(id, &mut Vec::new())
+        Ok(self.resolve_ssh_target(id)?.0)
     }
 
-    fn resolve_ssh_request_inner(
-        &self,
-        id: &str,
-        chain: &mut Vec<String>,
-    ) -> Result<SshOpenRequest> {
-        if chain.iter().any(|visited| visited == id) {
-            return Err(ServerConnectionCommandError::JumpCycle {
-                reason: format!("connection `{id}` appears twice in the jump chain"),
-            }
-            .into());
-        }
-        // The gateway path implements a single hop (target + one bastion), per
-        // the connection→terminal design scope. A stored jump-of-jump would
-        // otherwise silently skip the outer hop, so reject it explicitly.
-        if chain.len() >= 2 {
-            return Err(ServerConnectionCommandError::InvalidInput {
-                reason: "multi-level jump chains are not supported (target + one bastion)"
-                    .to_string(),
-            }
-            .into());
-        }
-        chain.push(id.to_string());
-        let connection = self.get_server_connection(id)?;
+    /// Snapshot the same route that we actually dial, including its gateway.
+    pub fn resolve_ssh_target(&self, id: &str) -> Result<(SshOpenRequest, ConnectionSpec)> {
+        let store = self.load_server_connection_store()?;
+        let (target, gateway) = store.route(id)?;
+        let mut request = self.ssh_request(target)?;
+        request.jump = gateway
+            .map(|jump| self.ssh_request(jump).map(Box::new))
+            .transpose()?;
+        Ok((request, target.spec(gateway)))
+    }
+
+    fn ssh_request(&self, connection: &ServerConnection) -> Result<SshOpenRequest> {
         let auth = match connection.auth_method {
             // No stored secret is a valid state: a dynamic/OTP password (e.g. a
             // rotating bastion policy) cannot be fixed at save time. Proceed with
@@ -535,14 +570,6 @@ impl App {
                 }
             }
         };
-        // Resolve the stored jump reference into a fully-resolved nested gateway
-        // request (credentials included) so the SSH layer never needs connection
-        // identity. The reference-integrity rules on write keep the chain valid;
-        // the visited-set here is a defensive cycle guard for concurrent edits.
-        let jump = match normalized_optional(connection.jump_ref.clone()) {
-            Some(jump_id) => Some(Box::new(self.resolve_ssh_request_inner(&jump_id, chain)?)),
-            None => None,
-        };
         Ok(SshOpenRequest {
             connection_id: connection.id.clone(),
             connection_name: connection.name.clone(),
@@ -550,9 +577,7 @@ impl App {
             port: connection.port,
             username: connection.username.clone(),
             auth,
-            jump,
-            // 手动打开（终端面板 / 连接页）没有对话来源；连接 MCP 工具路径在
-            // 打开前用 `with_origin` 打上 run 定位。
+            jump: None,
             origin: None,
         })
     }
@@ -562,13 +587,23 @@ impl App {
     /// tool scope read from). Secrets never land here — only the spec. Idempotent
     /// by stable connection id: re-binding an already-bound connection refreshes
     /// its spec (a renamed/rehosted connection must not keep a stale spec).
-    pub fn bind_run_connection(
+    pub fn bind_connected_run(
+        &self,
+        manager: &super::TerminalSessionManager,
+        origin: &super::ConnectionRunLocator,
+        connection_id: &str,
+    ) -> Result<ConnectionSpec> {
+        let spec = self.server_connection_spec(connection_id)?;
+        manager.require_conversation_connection(origin, &spec, false)?;
+        self.bind_connection_spec(&origin.task_id, &origin.run_id, spec)
+    }
+
+    fn bind_connection_spec(
         &self,
         task_id: &str,
         run_id: &str,
-        connection_id: &str,
+        spec: ConnectionSpec,
     ) -> Result<ConnectionSpec> {
-        let spec = self.get_server_connection(connection_id)?.spec();
         let path = self.paths.run_file(task_id, run_id);
         let bound = spec.clone();
         crate::storage::with_file_lock(&path, || {
@@ -1037,7 +1072,11 @@ mod tests {
 
         // Bind persists the non-secret spec onto the run.
         let spec = app
-            .bind_run_connection("task-001", "run-001", &connection.id)
+            .bind_connection_spec(
+                "task-001",
+                "run-001",
+                app.server_connection_spec(&connection.id).unwrap(),
+            )
             .unwrap();
         assert_eq!(spec.name, "wb-prod");
         assert_eq!(spec.host, "10.0.0.5");
@@ -1046,8 +1085,12 @@ mod tests {
         assert_eq!(bound[0].id, connection.id);
 
         // Re-binding the same connection refreshes rather than duplicating.
-        app.bind_run_connection("task-001", "run-001", &connection.id)
-            .unwrap();
+        app.bind_connection_spec(
+            "task-001",
+            "run-001",
+            app.server_connection_spec(&connection.id).unwrap(),
+        )
+        .unwrap();
         assert_eq!(
             app.run_connection_specs("task-001", "run-001")
                 .unwrap()
@@ -1073,11 +1116,36 @@ mod tests {
     }
 
     #[test]
-    fn bind_run_connection_rejects_an_unknown_connection() {
-        let (app, _temp) = connection_app();
+    fn binding_rechecks_the_current_configuration_and_live_session_before_writing() {
+        let (app, temp) = connection_app();
         write_binding_test_run(&app);
+        let manager = crate::app::TerminalSessionManager::new(
+            Arc::new(|_| {}),
+            temp.path().join("known_hosts"),
+        );
+        let origin = crate::app::ConnectionRunLocator {
+            project_id: "project".into(),
+            task_id: "task-001".into(),
+            run_id: "run-001".into(),
+        };
+        let connection = app
+            .create_server_connection(input("wb", "127.0.0.1"))
+            .unwrap()
+            .connection;
+        let offline = app
+            .bind_connected_run(&manager, &origin, &connection.id)
+            .unwrap_err();
+        assert!(matches!(
+            offline.downcast_ref::<crate::app::SshSessionCommandError>(),
+            Some(crate::app::SshSessionCommandError::SessionNotFound)
+        ));
+        assert!(
+            app.run_connection_specs("task-001", "run-001")
+                .unwrap()
+                .is_empty()
+        );
         let error = app
-            .bind_run_connection("task-001", "run-001", "conn-missing")
+            .bind_connected_run(&manager, &origin, "conn-missing")
             .unwrap_err();
         assert_eq!(
             error
@@ -1131,7 +1199,11 @@ mod tests {
         let connection = app.create_server_connection(key_input).unwrap().connection;
 
         let spec = app
-            .bind_run_connection("task-001", "run-001", &connection.id)
+            .bind_connection_spec(
+                "task-001",
+                "run-001",
+                app.server_connection_spec(&connection.id).unwrap(),
+            )
             .unwrap();
         let serialized = serde_json::to_string(&spec).unwrap();
         assert!(
@@ -1374,7 +1446,7 @@ mod tests {
             updated_at: "now".to_string(),
         };
 
-        let spec = conn.spec();
+        let spec = conn.spec(None);
         // key_path must not appear on the spec (private-key path never to agent).
         let serialized = serde_json::to_string(&spec).unwrap();
         assert!(

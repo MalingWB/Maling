@@ -224,6 +224,7 @@ impl russh::client::Handler for ClientHandler {
 /// half; the write half lives behind an `AsyncMutex` so `write` / `resize` can be
 /// awaited from the manager's blocking command context.
 struct SshSessionEntry {
+    conversation: Option<super::ConversationTerminalTarget>,
     session_id: String,
     connection_name: String,
     host: String,
@@ -234,7 +235,7 @@ struct SshSessionEntry {
     origin: Option<ConnectionRunLocator>,
     writer: Arc<tokio::sync::Mutex<Option<ChannelWriteHalf<Msg>>>>,
     auth_tx: Option<oneshot::Sender<Vec<String>>>,
-    reader_task: Option<tokio::task::JoinHandle<()>>,
+    session_task: Option<tokio::task::JoinHandle<()>>,
     handle: Option<Handle<ClientHandler>>,
     /// The gateway session the target's `direct-tcpip` channel rides on. Held
     /// for the entry's lifetime so the forwarded channel (and with it the
@@ -242,6 +243,21 @@ struct SshSessionEntry {
     gateway_handle: Option<Handle<ClientHandler>>,
     /// Whether the global session slot is still held by this entry.
     slot_held: bool,
+}
+
+impl SshSessionEntry {
+    fn view(&self) -> TerminalSessionView {
+        TerminalSessionView {
+            session_id: self.session_id.clone(),
+            kind: TerminalSessionKind::Remote,
+            scope_key: None,
+            cwd: None,
+            label: Some(remote_label(&self.connection_name, &self.host, self.port)),
+            status: self.status,
+            origin: self.origin.clone(),
+            conversation: self.conversation.clone(),
+        }
+    }
 }
 
 /// Async SSH session manager. Owns the connect runtime and the live-session map.
@@ -380,6 +396,30 @@ impl SshSessionManager {
         self.len() == 0
     }
 
+    pub(super) fn require_connection(
+        &self,
+        origin: &ConnectionRunLocator,
+        spec: &super::ConnectionSpec,
+        claim_draft: bool,
+    ) -> Result<String> {
+        let mut inner = self.inner.lock().map_err(poisoned)?;
+        let expected = (!claim_draft).then_some(origin);
+        let entry = inner
+            .values_mut()
+            .find(|entry| {
+                entry.status == TerminalSessionStatus::Connected
+                    && entry.origin.as_ref() == expected
+                    && entry.conversation.as_ref().is_some_and(|target| {
+                        target.project_id == origin.project_id && target.connection == *spec
+                    })
+            })
+            .ok_or(SshSessionCommandError::SessionNotFound)?;
+        if claim_draft {
+            entry.origin = Some(origin.clone());
+        }
+        Ok(entry.session_id.clone())
+    }
+
     /// Read-model views for every live remote session.
     pub fn list(&self) -> Vec<TerminalSessionView> {
         let Ok(inner) = self.inner.lock() else {
@@ -387,19 +427,7 @@ impl SshSessionManager {
         };
         let mut views = inner
             .values()
-            .map(|entry| TerminalSessionView {
-                session_id: entry.session_id.clone(),
-                kind: TerminalSessionKind::Remote,
-                scope_key: None,
-                cwd: None,
-                label: Some(remote_label(
-                    &entry.connection_name,
-                    &entry.host,
-                    entry.port,
-                )),
-                status: entry.status,
-                origin: entry.origin.clone(),
-            })
+            .map(SshSessionEntry::view)
             .collect::<Vec<_>>();
         views.sort_by(|left, right| left.session_id.cmp(&right.session_id));
         views
@@ -409,49 +437,59 @@ impl SshSessionManager {
     /// resolved gateway when one is attached. Non-blocking: the connect flow
     /// runs on the runtime. The returned view is in `Connecting` state.
     pub fn open_remote(self: &Arc<Self>, request: SshOpenRequest) -> Result<TerminalSessionView> {
-        if !try_reserve_session_slot(&self.session_count) {
-            return Err(SshSessionCommandError::SessionLimit.into());
-        }
+        self.open_scoped(request, None)
+    }
 
+    pub(super) fn open_scoped(
+        self: &Arc<Self>,
+        request: SshOpenRequest,
+        conversation: Option<super::ConversationTerminalTarget>,
+    ) -> Result<TerminalSessionView> {
         let session_id = format!("{TERMINAL_ID_PREFIX}{}", generate_uuid());
-        let entry = SshSessionEntry {
+        let mut entry = SshSessionEntry {
             session_id: session_id.clone(),
             connection_name: request.connection_name.clone(),
             host: request.host.clone(),
             port: request.port,
             status: TerminalSessionStatus::Connecting,
             origin: request.origin.clone(),
+            conversation,
             writer: Arc::new(tokio::sync::Mutex::new(None)),
             auth_tx: None,
-            reader_task: None,
+            session_task: None,
             handle: None,
             gateway_handle: None,
             slot_held: true,
         };
         {
             let mut inner = self.inner.lock().map_err(poisoned)?;
-            inner.insert(session_id.clone(), entry);
-        }
-
-        // Compute the label + origin before `request` is moved into the connect flow.
-        let label = remote_label(&request.connection_name, &request.host, request.port);
-        let request_origin = request.origin.clone();
-        let manager = Arc::clone(self);
-        let sid = session_id.clone();
-        self.runtime.spawn(async move {
-            if let Err(error) = connect_and_serve(manager.clone(), sid.clone(), request).await {
-                manager.fail_session(&sid, error);
+            // Match the full non-secret target and scope under the same lock as
+            // insertion. Concurrent opens share the handshake and its OTP.
+            if entry.conversation.is_some()
+                && let Some(existing) = inner.values().find(|session| {
+                    session.conversation == entry.conversation
+                        && session.origin == request.origin
+                        && session.status != TerminalSessionStatus::Closed
+                })
+            {
+                return Ok(existing.view());
             }
-        });
-        Ok(TerminalSessionView {
-            session_id,
-            kind: TerminalSessionKind::Remote,
-            scope_key: None,
-            cwd: None,
-            label: Some(label),
-            status: TerminalSessionStatus::Connecting,
-            origin: request_origin,
-        })
+            if !try_reserve_session_slot(&self.session_count) {
+                return Err(SshSessionCommandError::SessionLimit.into());
+            }
+            // Keep one cancellable task from the first handshake through shell exit.
+            // Closing a draft also cancels a pending confirmation or OTP.
+            let view = entry.view();
+            let manager = Arc::clone(self);
+            let sid = session_id.clone();
+            entry.session_task = Some(self.runtime.spawn(async move {
+                if let Err(error) = connect_and_serve(manager.clone(), sid.clone(), request).await {
+                    manager.fail_session(&sid, error);
+                }
+            }));
+            inner.insert(session_id, entry);
+            Ok(view)
+        }
     }
 
     /// Registers a fake remote session entry (no SSH connection behind it) for
@@ -474,9 +512,10 @@ impl SshSessionManager {
             port: 0,
             status: TerminalSessionStatus::Connected,
             origin,
+            conversation: None,
             writer: Arc::new(tokio::sync::Mutex::new(None)),
             auth_tx: None,
-            reader_task: None,
+            session_task: None,
             handle: None,
             gateway_handle: None,
             slot_held: true,
@@ -495,12 +534,14 @@ impl SshSessionManager {
             let entry = inner
                 .get_mut(session_id)
                 .ok_or_else(|| SshSessionCommandError::SessionNotFound)?;
-            entry
+            let tx = entry
                 .auth_tx
                 .take()
                 .ok_or_else(|| SshSessionCommandError::Io {
                     reason: "no pending authentication prompt".into(),
-                })?
+                })?;
+            entry.status = TerminalSessionStatus::Connecting;
+            tx
         };
         // If the receiver is gone the connect flow ended; nothing to alert on.
         let _ = tx.send(answers);
@@ -559,7 +600,7 @@ impl SshSessionManager {
             return Err(SshSessionCommandError::SessionNotFound.into());
         };
         self.record_ended_origin(&entry.session_id, entry.origin.as_ref());
-        if let Some(task) = entry.reader_task.take() {
+        if let Some(task) = entry.session_task.take() {
             task.abort();
         }
         // Dropping auth_tx unblocks a pending auth exchange so it errors out.
@@ -603,7 +644,8 @@ impl SshSessionManager {
                 release_session_slot(&self.session_count);
             }
             entry.handle = None;
-            entry.reader_task = None;
+            entry.gateway_handle = None;
+            entry.session_task = None;
             entry.status = TerminalSessionStatus::Closed;
             Arc::clone(&entry.writer)
         };
@@ -622,13 +664,10 @@ impl SshSessionManager {
             let inner = self.inner.lock().map_err(poisoned).ok();
             inner.and_then(|mut inner| inner.remove(session_id))
         };
-        let Some(mut entry) = entry else {
+        let Some(entry) = entry else {
             return;
         };
         self.record_ended_origin(&entry.session_id, entry.origin.as_ref());
-        if let Some(task) = entry.reader_task.take() {
-            task.abort();
-        }
         if entry.slot_held {
             release_session_slot(&self.session_count);
         }
@@ -762,41 +801,56 @@ async fn connect_and_serve(
 
     authenticate(&manager, &session_id, &mut handle, &request).await?;
 
-    let channel = handle.channel_open_session().await.map_err(|error| {
-        SshSessionCommandError::ChannelFailed {
-            reason: format!("open session: {error}"),
-        }
-    })?;
-    channel
-        .request_pty(
-            true,
-            "xterm-256color",
-            DEFAULT_COLS,
-            DEFAULT_ROWS,
-            0,
-            0,
-            &[],
+    // want_reply only enqueues the request. PTY and shell share a reply
+    // stream, so acknowledge each before issuing the next one. A quiet shell
+    // is ready on success, while an early banner proves nothing.
+    let mut end_offset = 0;
+    let (mut reader, write_half) = tokio::time::timeout(CONNECT_TIMEOUT, async {
+        let channel = handle.channel_open_session().await.map_err(|error| {
+            SshSessionCommandError::ChannelFailed {
+                reason: format!("open session: {error}"),
+            }
+        })?;
+        let (mut reader, writer) = channel.split();
+        writer
+            .request_pty(
+                true,
+                "xterm-256color",
+                DEFAULT_COLS,
+                DEFAULT_ROWS,
+                0,
+                0,
+                &[],
+            )
+            .await
+            .map_err(|error| SshSessionCommandError::ChannelFailed {
+                reason: format!("request pty: {error}"),
+            })?;
+        confirm_request(
+            &mut reader,
+            &manager.sink,
+            &session_id,
+            &mut end_offset,
+            "pty",
         )
-        .await
-        .map_err(|error| SshSessionCommandError::ChannelFailed {
-            reason: format!("request pty: {error}"),
+        .await?;
+        writer.request_shell(true).await.map_err(|error| {
+            SshSessionCommandError::ChannelFailed {
+                reason: format!("request shell: {error}"),
+            }
         })?;
-    channel
-        .request_shell(true)
-        .await
-        .map_err(|error| SshSessionCommandError::ChannelFailed {
-            reason: format!("request shell: {error}"),
-        })?;
-    let (read_half, write_half) = channel.split();
-
-    // Stream remote output; on natural exit the reader finalizes the session. The
-    // read half is owned entirely by the reader task.
-    let reader = spawn_reader(
-        manager.sink.clone(),
-        session_id.clone(),
-        manager.clone(),
-        read_half,
-    );
+        confirm_request(
+            &mut reader,
+            &manager.sink,
+            &session_id,
+            &mut end_offset,
+            "shell",
+        )
+        .await?;
+        Ok::<_, SshSessionCommandError>((reader, writer))
+    })
+    .await
+    .map_err(|_| SshSessionCommandError::ConnectTimeout)??;
 
     // Hand the write half to the entry, then publish the live handle + status.
     let writer = {
@@ -814,9 +868,11 @@ async fn connect_and_serve(
             .ok_or_else(|| SshSessionCommandError::SessionNotFound)?;
         entry.handle = Some(handle);
         entry.gateway_handle = gateway_handle;
-        entry.reader_task = Some(reader);
         entry.status = TerminalSessionStatus::Connected;
     }
+    (manager.sink)(TerminalEvent::Connected {
+        session_id: session_id.clone(),
+    });
     // pty 层保活（连接→对话）：仅对经跳板的堡垒机会话启用（14：按
     // `SshOpenRequest.jump` 判定，Q7 产品决策）。普通直连会话只靠传输层 30s
     // keepalive——对它们注入 space+backspace 是发给前台程序的真实按键（分页器
@@ -824,8 +880,18 @@ async fn connect_and_serve(
     // 计时，只有注入的按键能续期；任务自终止：会话关闭/失败时 writer 消失或
     // 写入出错，循环退出。
     if request.jump.is_some() {
-        spawn_pty_keepalive(manager, session_id);
+        spawn_pty_keepalive(manager.clone(), session_id.clone());
     }
+    while let Some(message) = reader.wait().await {
+        match message {
+            ChannelMsg::Data { data } => {
+                relay_output(&manager.sink, &session_id, &mut end_offset, &data)
+            }
+            ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+    manager.on_shell_exit(&session_id).await;
     Ok(())
 }
 
@@ -1033,42 +1099,46 @@ async fn keyboard_interactive(
     }
 }
 
-fn spawn_reader(
-    sink: TerminalEventSink,
-    session_id: String,
-    manager: Arc<SshSessionManager>,
-    read_half: ChannelReadHalf,
-) -> tokio::task::JoinHandle<()> {
-    let runtime = Arc::clone(&manager.runtime);
-    runtime.spawn(serve_reader(sink, session_id, manager, read_half))
-}
-
-async fn serve_reader(
-    sink: TerminalEventSink,
-    session_id: String,
-    manager: Arc<SshSessionManager>,
-    mut read_half: ChannelReadHalf,
-) {
-    // T14: absolute stream cursor through everything this channel has
-    // produced (single producer task, so local counting is exact).
-    let mut end_offset: u64 = 0;
+async fn confirm_request(
+    reader: &mut ChannelReadHalf,
+    sink: &TerminalEventSink,
+    session_id: &str,
+    end_offset: &mut u64,
+    request: &str,
+) -> Result<(), SshSessionCommandError> {
     loop {
-        match read_half.wait().await {
-            Some(ChannelMsg::Data { data }) => {
-                end_offset += data.len() as u64;
-                let base64 = STANDARD.encode(data.as_ref());
-                (sink)(TerminalEvent::Output {
-                    session_id: session_id.clone(),
-                    base64,
-                    end_offset,
+        match reader.wait().await {
+            Some(ChannelMsg::Success) => return Ok(()),
+            Some(ChannelMsg::Failure) => {
+                return Err(SshSessionCommandError::ChannelFailed {
+                    reason: format!("{request} rejected"),
                 });
             }
-            Some(ChannelMsg::Eof) => continue,
-            Some(ChannelMsg::Close) | None => break,
-            Some(_) => continue,
+            Some(
+                ChannelMsg::Close
+                | ChannelMsg::Eof
+                | ChannelMsg::ExitStatus { .. }
+                | ChannelMsg::ExitSignal { .. },
+            )
+            | None => {
+                return Err(SshSessionCommandError::ChannelFailed {
+                    reason: format!("channel closed before {request} confirmation"),
+                });
+            }
+            Some(ChannelMsg::Data { data }) => relay_output(sink, session_id, end_offset, &data),
+            Some(_) => {}
         }
     }
-    manager.on_shell_exit(&session_id).await;
+}
+
+// One absolute stream cursor spans both handshake banners and shell output.
+fn relay_output(sink: &TerminalEventSink, session_id: &str, end_offset: &mut u64, data: &[u8]) {
+    *end_offset += data.len() as u64;
+    sink(TerminalEvent::Output {
+        session_id: session_id.to_owned(),
+        base64: STANDARD.encode(data),
+        end_offset: *end_offset,
+    });
 }
 
 /// Tab label for a remote session: `连接名 (host:port)`.
@@ -1098,7 +1168,7 @@ fn prompt_message(name: &str, instructions: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::terminal_sessions::{MAX_TERMINAL_SESSIONS, TerminalSessionManager};
     use super::*;
     use russh::keys::{Algorithm, PrivateKey};
@@ -1217,7 +1287,7 @@ mod tests {
                     panic!("session failed before shell output: {code}")
                 }
                 TerminalEvent::Exited { .. } => return acc.contains(needle),
-                TerminalEvent::AuthPrompt { .. } => {}
+                TerminalEvent::AuthPrompt { .. } | TerminalEvent::Connected { .. } => {}
             }
         }
         acc.contains(needle)
@@ -1250,7 +1320,10 @@ mod tests {
     /// every `direct-tcpip` request to the given TCP target address, pumping
     /// bytes bidirectionally between the forwarded channel and the target.
     /// Returns the gateway's loopback port.
-    fn spawn_jump_gateway(target_host: String, target_port: u16) -> std::sync::mpsc::Receiver<u16> {
+    pub(in crate::app) fn spawn_jump_gateway(
+        target_host: String,
+        target_port: u16,
+    ) -> std::sync::mpsc::Receiver<u16> {
         let (port_tx, port_rx) = std::sync::mpsc::channel::<u16>();
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Runtime::new().expect("gateway runtime");
@@ -1296,6 +1369,7 @@ mod tests {
                     ..Default::default()
                 });
                 let mut echo = EchoServer {
+                    reply: ShellReply::Accept,
                     window_changes: Arc::new(Mutex::new(Vec::new())),
                 };
                 echo.run_on_socket(config, &listener)
@@ -1357,6 +1431,7 @@ mod tests {
                 let port = listener.local_addr().expect("local addr").port();
                 let _ = port_tx.send(port);
                 let mut echo = EchoServer {
+                    reply: ShellReply::Accept,
                     window_changes: server_sink,
                 };
                 echo.run_on_socket(config, &listener)
@@ -1499,11 +1574,11 @@ mod tests {
 
     // ---- in-process SSH server end-to-end ----------------------------------
 
-    /// T4-4（评审 round 4）：此前缺少 `#[test]` 属性，这个唯一覆盖"直连
-    /// （非跳板）建立 shell + 输出流 + 输入回显 + close 归零"的端到端用例
-    /// 一直是死代码（编译器报 never used）。
-    #[test]
-    fn opens_remote_session_and_streams_shell_output() {
+    pub(in crate::app) fn spawn_echo_server() -> u16 {
+        spawn_shell_server(ShellReply::Accept)
+    }
+
+    fn spawn_shell_server(reply: ShellReply) -> u16 {
         // An in-process SSH server that accepts a password and echoes back the
         // client's input on a bound loopback channel. It runs on its own OS
         // thread + runtime (run_on_socket borrows the listener, so it cannot be
@@ -1523,6 +1598,7 @@ mod tests {
                 let port = listener.local_addr().expect("local addr").port();
                 let _ = port_tx.send(port);
                 let mut echo = EchoServer {
+                    reply,
                     window_changes: Arc::new(Mutex::new(Vec::new())),
                 };
                 echo.run_on_socket(config, &listener)
@@ -1531,8 +1607,77 @@ mod tests {
             });
         });
         let _ = server_thread;
-        let port = port_rx.recv().expect("server reported a port");
+        port_rx.recv().expect("server reported a port")
+    }
 
+    #[test]
+    #[ignore = "waits for the production SSH handshake timeout"]
+    fn shell_confirmation_timeout_fails_and_releases_session() {
+        let port = spawn_shell_server(ShellReply::NoReply);
+        let (sink, rx) = channel_sink();
+        let manager = terminal_manager(sink);
+        manager
+            .open_remote(request("127.0.0.1", port, None))
+            .unwrap();
+        let event = rx
+            .recv_timeout(CONNECT_TIMEOUT + std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            matches!(event, TerminalEvent::Failed { code, .. } if code == "terminal.connect-timeout")
+        );
+        assert!(manager.list().is_empty());
+    }
+
+    #[test]
+    fn shell_readiness_requires_both_confirmations_even_with_a_banner() {
+        for reply in [
+            ShellReply::RejectShell,
+            ShellReply::RejectPty,
+            ShellReply::Close,
+            ShellReply::Silent,
+        ] {
+            let port = spawn_shell_server(reply);
+            let (sink, rx) = channel_sink();
+            let manager = terminal_manager(sink);
+            let view = manager
+                .open_remote(request("127.0.0.1", port, None))
+                .unwrap();
+            loop {
+                match rx.recv_timeout(std::time::Duration::from_secs(8)).unwrap() {
+                    TerminalEvent::Connected { .. } => {
+                        assert!(
+                            matches!(reply, ShellReply::Silent),
+                            "premature Connected for {reply:?}"
+                        );
+                        manager.close(&view.session_id).unwrap();
+                        break;
+                    }
+                    TerminalEvent::Failed { code, .. } => {
+                        assert!(!matches!(reply, ShellReply::Silent));
+                        assert_eq!(code, "terminal.channel-open-failed");
+                        assert!(manager.list().is_empty());
+                        break;
+                    }
+                    TerminalEvent::Output { .. } => {
+                        assert!(
+                            manager
+                                .list()
+                                .iter()
+                                .all(|v| v.status != TerminalSessionStatus::Connected)
+                        );
+                    }
+                    _ => panic!("unexpected shell lifecycle for {reply:?}"),
+                }
+            }
+        }
+    }
+
+    /// T4-4（评审 round 4）：此前缺少 `#[test]` 属性，这个唯一覆盖"直连
+    /// （非跳板）建立 shell + 输出流 + 输入回显 + close 归零"的端到端用例
+    /// 一直是死代码（编译器报 never used）。
+    #[test]
+    fn opens_remote_session_and_streams_shell_output() {
+        let port = spawn_echo_server();
         let (sink, rx) = channel_sink();
         let mut manager = terminal_manager(sink);
 
@@ -1630,7 +1775,7 @@ mod tests {
                     break;
                 }
                 TerminalEvent::Exited { .. } => break,
-                TerminalEvent::Output { .. } => {}
+                TerminalEvent::Output { .. } | TerminalEvent::Connected { .. } => {}
             }
         }
         assert!(
@@ -1711,6 +1856,7 @@ mod tests {
         let deadline_at = std::time::Instant::now() + deadline;
         while std::time::Instant::now() < deadline_at {
             match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                Ok(TerminalEvent::Connected { .. }) => {}
                 Ok(TerminalEvent::AuthPrompt { .. }) => {
                     panic!("informational round must not allocate a UI responder")
                 }
@@ -1789,6 +1935,7 @@ mod tests {
         let mut output = String::new();
         while std::time::Instant::now() < deadline_at {
             match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                Ok(TerminalEvent::Connected { .. }) => {}
                 Ok(TerminalEvent::AuthPrompt { prompts, .. }) => {
                     // One round, two prompts, server order, echo flags intact.
                     if prompts.len() == 2
@@ -1851,6 +1998,7 @@ mod tests {
                     ..Default::default()
                 });
                 let mut echo = EchoServer {
+                    reply: ShellReply::Accept,
                     window_changes: Arc::new(Mutex::new(Vec::new())),
                 };
                 echo.run_on_socket(config, &listener)
@@ -1930,6 +2078,7 @@ mod tests {
                     ..Default::default()
                 });
                 let mut echo = EchoServer {
+                    reply: ShellReply::Accept,
                     window_changes: Arc::new(Mutex::new(Vec::new())),
                 };
                 echo.run_on_socket(config, &listener)
@@ -2294,8 +2443,19 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum ShellReply {
+        Accept,
+        RejectPty,
+        RejectShell,
+        NoReply,
+        Close,
+        Silent,
+    }
+
     #[derive(Clone)]
     struct EchoServer {
+        reply: ShellReply,
         /// Shared sink that every client handler appends its observed
         /// `window-change` payloads to, so tests can assert the wire order.
         window_changes: Arc<Mutex<Vec<(u32, u32)>>>,
@@ -2306,12 +2466,14 @@ mod tests {
 
         fn new_client(&mut self, _peer: Option<std::net::SocketAddr>) -> Self::Handler {
             EchoHandler {
+                reply: self.reply,
                 window_changes: Arc::clone(&self.window_changes),
             }
         }
     }
 
     struct EchoHandler {
+        reply: ShellReply,
         /// Observed `window-change` payloads as `(cols, rows)` per RFC 4254
         /// (the first u32 on the wire is columns). Shared with the test thread
         /// via the server's sink.
@@ -2372,7 +2534,11 @@ mod tests {
             _modes: &[(Pty, u32)],
             session: &mut Session,
         ) -> Result<(), Self::Error> {
-            session.channel_success(channel)?;
+            if matches!(self.reply, ShellReply::RejectPty) {
+                session.channel_failure(channel)?;
+            } else {
+                session.channel_success(channel)?;
+            }
             Ok(())
         }
 
@@ -2381,8 +2547,19 @@ mod tests {
             channel: ChannelId,
             session: &mut Session,
         ) -> Result<(), Self::Error> {
-            session.channel_success(channel)?;
-            session.data(channel, b"HELLO_SSH\r\n".to_vec())?;
+            match self.reply {
+                ShellReply::RejectShell => {
+                    session.data(channel, b"banner".to_vec())?;
+                    session.channel_failure(channel)?;
+                }
+                ShellReply::NoReply => {}
+                ShellReply::Close => session.close(channel)?,
+                ShellReply::Silent => session.channel_success(channel)?,
+                _ => {
+                    session.channel_success(channel)?;
+                    session.data(channel, b"HELLO_SSH\r\n".to_vec())?;
+                }
+            }
             Ok(())
         }
 

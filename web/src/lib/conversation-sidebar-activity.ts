@@ -304,6 +304,10 @@ export function applyConversationSidebarTerminalResultAcknowledgement(
   }, undefined, taskUuid);
 }
 
+function liveRunChange(task: ConversationTaskRowVm, latest: ConversationTaskRowVm['latestRun']) {
+  return latest === task.latestRun ? {} : { liveRunRevision: (task.liveRunRevision ?? 0) + 1 };
+}
+
 export function applyConversationSidebarRunLifecycle(
   sidebar: ConversationSidebarVm,
   projectId: string,
@@ -338,7 +342,7 @@ export function applyConversationSidebarRunLifecycle(
     const latestRun = task.latestRun ? updateRun(task.latestRun) : task.latestRun;
     const runsChanged = runs.some((run, index) => run !== task.runs[index]);
     if (!runsChanged && latestRun === task.latestRun) return task;
-    return { ...task, runs, latestRun };
+    return { ...task, runs, latestRun, ...liveRunChange(task, latestRun) };
   };
   return projectConversationSidebarRunRows(sidebar, projectId, updateTask);
 }
@@ -380,7 +384,7 @@ export function applyConversationSidebarRunStateUpdate(
       && task.activity?.phase === 'runtime-active';
     const clearActivity = terminal || pausedFallback;
     if (!runsChanged && latestRun === task.latestRun && !clearActivity) return task;
-    return { ...task, runs: runsChanged ? runs : task.runs, latestRun,
+    return { ...task, runs: runsChanged ? runs : task.runs, latestRun, ...liveRunChange(task, latestRun),
       ...(clearActivity ? { activity: null, activityRevision: (task.activityRevision ?? 0) + 1 } : {}) };
   };
 

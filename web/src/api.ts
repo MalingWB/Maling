@@ -1000,8 +1000,8 @@ export function openLocalTerminal(cwd?: string | null, scopeKey?: string | null)
   return getRuntimeApi().openLocalTerminal(cwd, scopeKey);
 }
 
-export function openRemoteTerminal(connectionId: string): Promise<TerminalSessionVm> {
-  return getRuntimeApi().openRemoteTerminal(connectionId);
+export function openRemoteTerminal(connectionId: string, scope?: import('@/types').ComposerTerminalScope): Promise<TerminalSessionVm> {
+  return getRuntimeApi().openRemoteTerminal(connectionId, scope);
 }
 
 export function provideTerminalAuth(sessionId: string, answers: string[]): Promise<void> {

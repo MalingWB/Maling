@@ -370,7 +370,7 @@ ACP UI 不按“第一阶段 / 第二阶段”组织，而按可独立实现的�
 13. `RawFrameViewer` 诊断视图。
 14. 错误、断线、恢复、seq gap 提示。
 15. 快速对话与会话详情共用 `SlashCommandMenu` 和 `useSlashCommandController`。`@` 支持工作空间文件及 Direct 角色。角色独立于正文，选择与队列恢复都使用结构化角色快照。`/` 打开原生命令与 Skill，原生命令保留斜杠前缀，角色变化延迟至普通消息交付。`+` 与 `/` 选择本地 Skill 时保留来源，标签显示图标与名称，悬停查看路径。验证重复选择、同名多来源、复制粘贴、选区、删除和队列还原。
-16. ACP 命令目录由 Rust Core 按 Agent + workspace 持久化；每个 Agent 维护独立 Skill 写列表与读列表，Doctor 将 `available_commands_update` 的原生命令和用户级/workspace 级读目录中的 `SKILL.md` 元数据合并，ACP 原生命令优先，本地 Skill 按实际文件去重，同名的不同来源由用户选择。自动/手动 doctor、live update 与 SKILL 同步后刷新；连接层以有界 TTL early-session buffer 解决 `session/new` 返回前命令通知丢失。
+16. ACP 命令目录由 Rust Core 按 Agent + workspace 持久化；每个 Agent 维护独立 Skill 写列表与读列表，Doctor 将 `available_commands_update` 的原生命令和用户级/workspace 级读目录中的 `SKILL.md` 元数据合并。命令与 Skill 分开标识，本地 Skill 按实际文件去重，同名的不同来源由用户选择。自动/手动 doctor、live update 与 SKILL 同步后刷新；连接层以有界 TTL early-session buffer 解决 `session/new` 返回前命令通知丢失。
 
 详细执行 todo 见：
 
@@ -411,7 +411,14 @@ docs/gold-band/开发计划/acp接入/acp功能模块todo列表.md
 
 ### 斜杠命令验收固化
 
-- Rust：覆盖五类 Agent 的读写目录策略；Codex 同时读取 `.codex / .agents`，Claude 不读取 `.agents`；命令 payload 解析、ACP 优先去重、命名空间与 Unicode Skill 名、Skill 增删重扫和旧持久化目录迁移有单测；通知先于 route 注册时仍能按序送达。
+- 用 Claude ACP 未标明类型的 `agent-browser` 验收。名称、描述和来源一致时，`/` 只出现一个魔杖候选，和「＋」选择同一文件。描述或来源不同时保留独立命令。检查单选请求只有一个行首调用，多选与同名文件按各自策略投递。
+- 首发与续聊均可悬停命令标签或用键盘聚焦左侧图标，点击「×」或按 Enter 只移除命令，保留参数、Skill 来源和引用，焦点回正文且不发送。原有删除键可继续使用，只读与消息历史不提供移除操作。
+
+- 行首按 Agent 命令和 Skill 分组，正文仅选 Skill。对照 `/` 与「＋」的文件来源、魔杖标签、悬停路径和提交结果。Agent 标明的 Skill 与已发现文件合并展示，独立同名命令仍保留。检查不同来源、键鼠选择、连续插入与已有正文光标。全选替换两个同名标签后撤销、重做，确认两个来源和发送校验一致。增加切换项目后同名同路径失效、命令参数后选择 Skill、同项目新 worktree 首轮投递与 CodeBuddy 来源冲突时保留队列项、角色送达状态和健康会话的用例。
+
+- 通过实际 ACP 协议夹具验证仅在新建时上报命令的会话连续发送两次。覆盖独立 `/skill:name`、原生命令追加 Skill、角色延后、普通路径保留角色和附带引用及文件的请求。增加恢复后先于首条内容到达的目录、不同根会话和复用前迟到通知的隔离验证。验证同名 Skill 迟到时保留已选命令标签，首发、追问和排队都将命令放在首块开头，随后附上本轮引用文本。拒绝提交时保留新编辑。
+
+- Rust：覆盖五类 Agent 的读写目录策略；Codex 同时读取 `.codex / .agents`，Claude 不读取 `.agents`；命令 payload 解析、按类型和来源区分同名项、命名空间与 Unicode Skill 名、Skill 增删重扫和旧持久化目录迁移有单测；通知先于 route 注册时仍能按序送达。
 - Frontend：`/`、`/ckm:design` 可匹配，空格、英文逗号、中文逗号会关闭；过滤、插入文本、完整命令标签解析和键盘选中项滚动计算有纯函数单测。标签解析先消费最长合法命令 token，再判断后续分隔符，必须覆盖 `ckm:design-system`、`review.fix` 等包含 `- / . / :` 的命令，禁止回溯成较短标签。标签必须只识别当前 Agent 目录中的完整命令，保留原始大小写和分隔符，并与 textarea 首行使用一致的 `rem` 排版节奏和顶部基线；标签使用主题语义色适配明暗主题，摘要统一使用 shadcn Tooltip，不使用浏览器原生 `title`。删除分隔符或破坏命令后取消标签，再次补充分隔符后恢复。命令行的鼠标与键盘选中态必须统一使用 cmdk `data-selected`，以背景、内描边和左侧强调条保证可辨识；浅色主题采用低透明度 `primary` 蓝色，深色主题采用 `foreground` 叠层。共享菜单还需验证紧凑字号与 hint 标签层级、点击外部关闭、删除后重开，以及切换 Agent 时不展示旧目录快照。
 - 2026-08-25：快速对话的内联覆盖层与会话详情 Popover 统一改用不透明 `popover` 语义表面，移除容器级透明度和 backdrop blur，避免下方输入区、工具栏和正文穿透影响阅读；保留选中行的低透明度状态表达。快速对话同时在菜单打开期间提升输入菜单区域的局部层叠层级，完整覆盖同一 composer 中后绘制的处理模式与 Agent 控件，关闭后撤销。两种入口的 DOM 测试固定 `bg-popover` 且禁止恢复 `bg-popover/*` 与 `backdrop-blur`，内联入口额外固定开合层叠契约。
 - 2026-08-26：permission / elicitation 已收敛为通用 ACP prompt interaction。Rust 统一 durable envelope、kind、owner turn identity、Timeline annotation 与绑定函数；Session VM 以 `pendingInteractions` 判别联合替换两套 pending 数组；前端统一 live reducer、terminal settlement、陈旧快照保护及 `interaction-blocked` composer 模式。协议 payload、响应 API 与现有卡片保持独立。测试代码覆盖两类交互的 owner-turn 竞态和 Direct queue 路由；按用户要求本轮不执行自动化、构建或桌面验证。

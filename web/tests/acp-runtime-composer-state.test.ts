@@ -1,3 +1,4 @@
+import { hasUserPromptPayload } from '@/lib/composer-context';
 import { describe, expect, it } from 'vitest';
 import {
   activityProjectionStatus,
@@ -192,7 +193,7 @@ function baseInput(overrides: Partial<AcpRuntimeComposerStateInput> = {}): AcpRu
     pauseMessage: 'Paused',
     runtimeErrorMessage: null,
     acpStatus: 'completed',
-    prompt: 'hello',
+    hasPayload: true,
     waitingForUserInteraction: false,
     sending: false,
     awaitingResponse: false,
@@ -211,12 +212,10 @@ function baseInput(overrides: Partial<AcpRuntimeComposerStateInput> = {}): AcpRu
 describe('deriveAcpRuntimeComposerState', () => {
   it('allows an attachment-only prompt while keeping a completely empty prompt disabled', () => {
     const attachmentOnly = deriveAcpRuntimeComposerState(baseInput({
-      prompt: '',
-      hasAttachments: true,
+      hasPayload: hasUserPromptPayload('', 1),
     }));
     const empty = deriveAcpRuntimeComposerState(baseInput({
-      prompt: '',
-      hasAttachments: false,
+      hasPayload: hasUserPromptPayload('', 0),
     }));
 
     expect(attachmentOnly.canSubmit).toBe(true);
@@ -301,7 +300,6 @@ describe('deriveAcpRuntimeComposerState', () => {
         composer: { mode: 'normal', submitTarget: 'acp-prompt', lockInput: false },
       }),
       sending: true,
-      prompt: 'next prompt',
     }));
     const runningSending = deriveAcpRuntimeComposerState(baseInput({
       lifecycle: lifecycle({
@@ -312,7 +310,6 @@ describe('deriveAcpRuntimeComposerState', () => {
       }),
       acpStatus: 'running',
       sending: true,
-      prompt: 'next prompt',
     }));
 
     expect(initialSending.inputDisabled).toBe(false);
@@ -795,7 +792,6 @@ describe('deriveAcpRuntimeComposerState', () => {
     const state = deriveAcpRuntimeComposerState(baseInput({
       lifecycle: lifecycle(),
       waitingForUserInteraction: true,
-      prompt: 'allow?',
     }));
 
     expect(state.mode).toBe('interaction-blocked');
@@ -836,7 +832,6 @@ describe('deriveAcpRuntimeComposerState', () => {
       }),
       promptQueueEnabled: true,
       waitingForUserInteraction: true,
-      prompt: '排队发送',
     }));
 
     expect(state.mode).toBe('interaction-blocked');
@@ -1579,7 +1574,6 @@ describe('lifecycle-only terminal composer recovery', () => {
       }),
       promptQueueEnabled: true,
       waitingForUserInteraction: true,
-      prompt: '继续排队',
     }));
 
     expect(state.mode).toBe('interaction-blocked');

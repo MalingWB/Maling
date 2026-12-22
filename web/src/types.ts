@@ -724,6 +724,7 @@ export interface AcpCommandItemVm {
   description: string;
   inputHint?: string | null;
   skillSource?: string;
+  reportedSkill?: 'dollar' | 'namespaced' | 'slash' | 'project' | 'user';
 }
 
 export interface AcpCommandCatalogVm {
@@ -2776,6 +2777,10 @@ export interface ConnectionRunLocatorVm {
   runId: string;
 }
 
+export type ComposerTerminalScope =
+  | { kind: 'draft'; projectId: string }
+  | { kind: 'run'; origin: ConnectionRunLocatorVm };
+
 /** Read model of a live terminal session for the tab bar. */
 export interface TerminalSessionVm {
   sessionId: string;
@@ -2787,6 +2792,7 @@ export interface TerminalSessionVm {
   status: TerminalSessionStatus;
   /** 发起该会话的对话 run；口令输入据此路由回会话内输入框。 */
   origin?: ConnectionRunLocatorVm | null;
+  conversation?: { projectId: string; connection: ConnectionRefVm };
 }
 
 /** 修复11前端：SSH keyboard-interactive 单条提示（RFC 4256）。
@@ -2798,6 +2804,7 @@ export interface TerminalAuthPromptVm {
 
 /** Event payload pushed over the pty output / exit / auth channels. */
 export type TerminalEventVm =
+  | { event: 'connected'; sessionId: string }
   | {
       event: 'output';
       sessionId: string;
@@ -3039,6 +3046,8 @@ export interface ConversationSidebarBootstrapVm {
 export interface ConversationTaskRowVm {
   /** Client-only, scoped to the loaded task instance. Equal phases can span an entire turn. */
   activityRevision?: number;
+  /** Only live changes to the latest run advance this fence, never a page response. */
+  liveRunRevision?: number;
   projectId: string;
   taskId: string;
   taskUuid?: string | null;
@@ -3335,6 +3344,7 @@ export interface ConnectionRefVm {
   authMethod: ConnectionAuthMethod;
   env: ConnectionEnvironment;
   jumpRef?: string | null;
+  jumpRoute?: Pick<ServerConnectionVm, 'host' | 'port' | 'username' | 'authMethod'> | null;
 }
 
 export interface ConversationPromptInput {

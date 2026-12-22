@@ -11,18 +11,21 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import { useSlashCommandController } from '@/hooks/useSlashCommandController';
 import { changeCandidate, useConnectionCandidates } from '@/lib/connection-candidates';
 import { inlineSkill } from '@/lib/inline-skill';
-import { createServerConnection, listServerConnections, listWorkspaceDirectory, searchWorkspaceFiles } from '@/api';
+import { createServerConnection, listTerminalSessions, openRemoteTerminal, subscribeTerminalEvents, listServerConnections, listWorkspaceDirectory, searchWorkspaceFiles } from '@/api';
 import type { ServerConnectionVm } from '@/types';
 import type { SlashCatalogItem } from '@/lib/slash-command';
 
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string, args?: { name?: string }) => args?.name ? `${key}: ${args.name}` : key }) }));
-vi.mock('@/api', () => ({ createServerConnection: vi.fn(), listServerConnections: vi.fn(), listWorkspaceDirectory: vi.fn(), searchWorkspaceFiles: vi.fn() }));
+vi.mock('@/api', () => ({ listTerminalSessions: vi.fn(), openRemoteTerminal: vi.fn(), subscribeTerminalEvents: vi.fn(), createServerConnection: vi.fn(), listServerConnections: vi.fn(), listWorkspaceDirectory: vi.fn(), searchWorkspaceFiles: vi.fn() }));
 let root: Root;
 const textareaRef: { current: HTMLTextAreaElement | null } = { current: null };
 const server = { id: 'connection-a', name: 'Remote', host: 'server', port: 22, username: 'ops', env: 'prod',
   keyPath: 'private-key-path', authMethod: 'publicKey', jumpRef: null } as ServerConnectionVm;
+const origin = { projectId: 'project', taskId: 'task', runId: 'run' };
+const live = { sessionId: 'ssh', status: 'Connected', kind: 'remote',
+  conversation: { projectId: 'project', connection: server } } as const;
 const role: SlashCatalogItem = { id: 'reviewer', name: 'review', kind: 'role', description: '质量审查' };
-const skill: SlashCatalogItem = { id: 'build', name: 'build', kind: 'command', description: 'Build artifacts', skill: true };
+const skill: SlashCatalogItem = { id: 'build', name: 'build', kind: 'skill', description: 'Build artifacts' };
 const onChoose = vi.fn();
 const onFile = vi.fn();
 const onManage = vi.fn();
@@ -32,11 +35,13 @@ beforeEach(() => {
   root = createRoot(document.body.appendChild(document.createElement('div')));
   textareaRef.current = document.body.appendChild(document.createElement('textarea'));
   vi.mocked(listServerConnections).mockResolvedValue([server]);
+  vi.mocked(subscribeTerminalEvents).mockResolvedValue(vi.fn());
+  vi.mocked(listTerminalSessions).mockResolvedValue([live, { ...live, sessionId: 'other', origin }]);
 });
 afterEach(async () => { await act(async () => root.unmount()); document.body.replaceChildren(); vi.useRealTimers(); vi.clearAllMocks(); vi.unstubAllGlobals(); });
-async function render(binding: ComposerConnectionBinding = { kind: 'draft', selected: null, onSelect: vi.fn() }, docked = false) {
+async function render(binding: ComposerConnectionBinding = { kind: 'draft', projectId: 'project', selected: null, onSelect: vi.fn() }, docked = false) {
   await act(async () => root.render(<TooltipProvider><ComposerAddMenu docked={docked} textareaRef={textareaRef} disabled={false} root={{ projectId: 'project', workspacePath: null }}
-    groups={[{ id: 'roles', heading: '', items: [role] }, { id: 'agent', heading: '', items: [skill], skills: [skill] }]}
+    groups={[{ id: 'roles', heading: '', items: [role] }, { id: 'skills', heading: '', items: [skill] }]}
     onChoose={onChoose} onFile={onFile} onManage={onManage} connection={binding} /></TooltipProvider>));
 }
 function find(text: string) { return [...document.querySelectorAll<HTMLElement>('[role^="menuitem"]')].find(el => el.textContent?.includes(text))!; }
@@ -68,7 +73,7 @@ it.each([false, true])('uses the correct space for each submenu (docked=%s)', as
   }
 });
 it('omits the attach action when a run can only remove existing connections', async () => {
-  await render({ kind: 'run', connections: [], onRemove: vi.fn() }, true);
+  await render({ kind: 'run', origin, connections: [], onRemove: vi.fn() }, true);
   await key(document.querySelector('button')!, 'ArrowDown');
   expect(find('acp.addSkill')).toBeDefined();
   expect(find('connections.reference.attach')).toBeUndefined();
@@ -87,7 +92,7 @@ it('updates open connection choices and jump labels after local writes and remot
   try {
     await act(async () => root.render(<TooltipProvider>
       <ComposerAddMenu groups={[]} root={null} disabled={false} textareaRef={textareaRef}
-        onChoose={onChoose} onFile={onFile} connection={{ kind: 'draft', selected: null, onSelect: vi.fn() }} />
+        onChoose={onChoose} onFile={onFile} connection={{ kind: 'draft', projectId: 'project', selected: null, onSelect: vi.fn() }} />
       <JumpLabel />
     </TooltipProvider>));
     await open('connections.reference.attach');
@@ -137,7 +142,7 @@ it('returns keyboard focus to the trigger after Escape', async () => {
 });
 it.each([false, true])('hides unavailable categories even with management links (docked=%s)', async docked => {
   const renderMenu = async (items: SlashCatalogItem[]) => act(async () => root.render(
-    <TooltipProvider><ComposerAddMenu groups={[{ id: 'agent', heading: '', items, skills: items.filter(item => item.skill) }]}
+    <TooltipProvider><ComposerAddMenu groups={[{ id: 'skills', heading: '', items: items.filter(item => item.kind === 'skill') }]}
       docked={docked} disabled={false} root={{ projectId: 'p', workspacePath: null }}
       textareaRef={textareaRef} onChoose={onChoose} onManage={onManage} onFile={onFile} /></TooltipProvider>,
   ));
@@ -146,7 +151,7 @@ it.each([false, true])('hides unavailable categories even with management links 
   expect(find('acp.addWorkspaceFile')).toBeDefined();
   expect(find('acp.mentionRoles')).toBeUndefined();
   expect(find('acp.addSkill')).toBeUndefined();
-  const native = { ...skill, id: 'compact', name: 'compact', skill: false };
+  const native = { ...skill, id: 'compact', name: 'compact', kind: 'command' as const };
   await renderMenu([native]);
   expect(find('acp.addSkill')).toBeUndefined();
   await renderMenu([native, skill]);
@@ -158,13 +163,22 @@ it.each([false, true])('hides unavailable categories even with management links 
   expect(find('acp.addSkill')).toBeUndefined();
   expect(find(skill.name)).toBeUndefined();
 });
-it('shows the wand on the skill entry but keeps search results text-only', async () => {
+it('shows the same wand on the Skill menu and its search results', async () => {
   await render();
   await open('acp.addSkill');
   expect(find('acp.addSkill').querySelector('.lucide-wand-sparkles')).not.toBeNull();
   await search('build');
-  expect(find(skill.name).querySelector('svg, img')).toBeNull();
+  expect(find(skill.name).querySelector('.lucide-wand-sparkles')).not.toBeNull();
   expect(find(skill.name).textContent).toContain(skill.description);
+});
+it('shows the entire role snapshot in the scrollable composer tooltip', async () => {
+  const content = '完整角色正文\n'.repeat(100);
+  await act(async () => root.render(<TooltipProvider>
+    <ComposerRoleChip role={{ profileId: 'test', name: 'Test', content }} onReplace={vi.fn()} onRemove={vi.fn()} />
+  </TooltipProvider>));
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-composer-role] button:not([aria-label])')!.focus());
+  expect(document.querySelector('[role="tooltip"]')?.textContent).toBe(content);
+  expect(document.querySelector('[data-slash-role-tooltip]')?.classList.contains('overflow-y-auto')).toBe(true);
 });
 it('uses the leading role icon for removal and keeps replacement on the name', async () => {
   const onReplace = vi.fn();
@@ -203,7 +217,7 @@ it('opens the role search directly from the existing role chip', async () => {
 });
 it.each([false, true])('inserts one skill immediately per menu opening at the caret (docked=%s)', async docked => {
   const plan = { ...skill, name: 'test-plan', id: 'test-plan' };
-  const groups = [{ id: 'agent' as const, heading: '', items: [skill, plan], skills: [skill, plan] }];
+  const groups = [{ id: 'skills' as const, heading: '', items: [skill, plan] }];
   function Draft() {
     const [input, setInput] = useState('beforeafter');
     const slash = useSlashCommandController({ input, groups, textareaRef, onInputChange: setInput });
@@ -278,7 +292,7 @@ async function fillConnection() {
 }
 it('cancels inline creation without changing the current draft selection', async () => {
   const onSelect = vi.fn();
-  await openCreate({ kind: 'draft', selected: { id: 'previous', name: 'Previous' }, onSelect });
+  await openCreate({ kind: 'draft', projectId: 'project', selected: { id: 'previous', name: 'Previous' }, onSelect });
   expect(dialogButton('connections.dialog.save').disabled).toBe(true);
   await act(async () => dialogButton('connections.dialog.cancel').click());
   expect(document.querySelector('[role="dialog"]')).toBeNull();
@@ -289,7 +303,7 @@ it('keeps failed input and offers the saved draft connection without selecting i
   const onSelect = vi.fn();
   vi.mocked(createServerConnection).mockRejectedValueOnce(new Error()).mockResolvedValueOnce(server);
   const previous = { ...server, id: 'previous', name: 'Existing selection' };
-  await openCreate({ kind: 'draft', selected: previous, onSelect }, [previous]); await fillConnection();
+  await openCreate({ kind: 'draft', projectId: 'project', selected: previous, onSelect }, [previous]); await fillConnection();
   await act(async () => dialogButton('connections.dialog.save').click());
   expect(document.querySelector('[role=alert]')).not.toBeNull();
   expect((document.querySelector('#connection-name') as HTMLInputElement).value).toBe('Example');
@@ -314,7 +328,7 @@ it('blocks duplicate saves and attaches to a run only after explicit selection',
   const attach = vi.fn().mockResolvedValue(undefined);
   let finish!: (value: ServerConnectionVm) => void;
   vi.mocked(createServerConnection).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
-  await openCreate({ kind: 'run', connections: [], onAttach: attach }); await fillConnection();
+  await openCreate({ kind: 'run', origin, connections: [], onAttach: attach }); await fillConnection();
   const save = dialogButton('connections.dialog.save');
   await act(async () => { save.click(); save.click(); });
   expect(save.disabled).toBe(true);
@@ -332,7 +346,7 @@ it('notifies the composer of a saved connection independently of the closed menu
   vi.mocked(createServerConnection).mockResolvedValueOnce(server);
   await act(async () => root.render(<TooltipProvider><ComposerAddMenu textareaRef={textareaRef} groups={[]} root={null}
     disabled={false} onChoose={onChoose} onFile={onFile} onConnectionSaved={onSaved}
-    connection={{ kind: 'draft', selected: null, onSelect }} /></TooltipProvider>));
+    connection={{ kind: 'draft', projectId: 'project', selected: null, onSelect }} /></TooltipProvider>));
   await open('connections.reference.attach');
   await act(async () => find('connections.management.create').click());
   await fillConnection();
@@ -345,7 +359,7 @@ it('notifies the composer of a saved connection independently of the closed menu
 it('replaces the visible save receipt with a removable named chip only after selection', async () => {
   function Draft() {
     const [selected, onSelect] = useState<ConnectionLabel | null>(null);
-    const binding = { kind: 'draft', selected, onSelect } as const;
+    const binding = { kind: 'draft', projectId: 'project', selected, onSelect } as const;
     const context = useComposerConnectionContext('project', binding, false);
     return <><ComposerAddMenu textareaRef={textareaRef} groups={[]} root={null} disabled={false} onChoose={onChoose} onFile={onFile}
       connection={binding} onConnectionSaved={context.onSaved} />
@@ -400,7 +414,7 @@ it.each([['acp.mentionRoles', '审查', role], ['acp.addSkill', 'ARTIFACT', skil
 );
 it('filters connections by account and host without reloading or searching private fields', async () => {
   const onSelect = vi.fn();
-  await render({ kind: 'draft', selected: null, onSelect }); await open('connections.reference.attach');
+  await render({ kind: 'draft', projectId: 'project', selected: null, onSelect }); await open('connections.reference.attach');
   await search('private-key-path'); expect(find('Remote')).toBeUndefined();
   await search('OPS@SERVER'); expect(find('Remote')).toBeDefined();
   await key(await search('server:22'), 'Enter');
@@ -450,16 +464,83 @@ it('references the selected workspace file without invoking the attachment picke
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
   expect(document.activeElement).toBe(textareaRef.current);
 });
+it('requires a new shell after the gateway port changes under the same ID', async () => {
+  const onSelect = vi.fn();
+  const gateway = { ...server, id: 'gw', name: 'Gateway', host: 'bastion', port: 2222 };
+  const target = { ...server, jumpRef: gateway.id };
+  const old = { ...target, jumpRoute: { host: gateway.host, port: 22, username: gateway.username, authMethod: gateway.authMethod } };
+  vi.mocked(listServerConnections).mockResolvedValue([target, gateway]);
+  vi.mocked(listTerminalSessions).mockResolvedValue([{ ...live, conversation: { projectId: 'project', connection: old } }]);
+  vi.mocked(openRemoteTerminal).mockResolvedValue({ ...live, status: 'Connecting' });
+  await render({ kind: 'draft', projectId: 'project', selected: null, onSelect });
+  await open('connections.reference.attach');
+  expect(find('Remote').textContent).not.toContain('connections.reference.connected');
+  await act(async () => find('Remote').click());
+  expect(onSelect).not.toHaveBeenCalled();
+  expect(openRemoteTerminal).toHaveBeenCalledOnce();
+  const fresh = { ...old, jumpRoute: { ...old.jumpRoute, port: gateway.port } };
+  vi.mocked(listTerminalSessions).mockResolvedValue([{ ...live, conversation: { projectId: 'project', connection: fresh } }]);
+  await act(async () => vi.mocked(subscribeTerminalEvents).mock.lastCall![0]({ event: 'connected', sessionId: 'ssh' }));
+  expect(find('Remote').textContent).toContain('connections.reference.connected');
+});
+
+it('does not attach an offline connection until its own authenticated shell is ready', async () => {
+  const onSelect = vi.fn();
+  const sessions = vi.mocked(listTerminalSessions);
+  sessions.mockResolvedValue([{ ...live, origin }, { ...live, conversation: undefined },
+    { ...live, conversation: { ...live.conversation, projectId: 'other' } },
+    { ...live, conversation: { ...live.conversation, connection: { ...server, host: 'changed' } } }]);
+  vi.mocked(openRemoteTerminal).mockResolvedValue({ ...live, status: 'Connecting' });
+  await render({ kind: 'draft', projectId: 'project', selected: null, onSelect }); await open('connections.reference.attach');
+  const emit = vi.mocked(subscribeTerminalEvents).mock.lastCall![0];
+  sessions.mockResolvedValue([{ ...live, status: 'Connecting' }]);
+  await act(async () => { find('Remote').click(); find('Remote').click(); });
+  expect(onSelect).not.toHaveBeenCalled();
+  expect(openRemoteTerminal).toHaveBeenCalledExactlyOnceWith(server.id, { kind: 'draft', projectId: 'project' });
+  expect(find('Remote').getAttribute('aria-disabled')).toBe('true');
+  sessions.mockResolvedValue([{ ...live, status: 'AwaitingAuth' }]);
+  await act(async () => emit({ event: 'authPrompt', sessionId: 'ssh', prompts: [] }));
+  expect(find('Remote').textContent).toContain('terminal.awaitingAuth');
+  sessions.mockResolvedValue([live]);
+  await act(async () => emit({ event: 'connected', sessionId: 'ssh' }));
+  expect(find('Remote').textContent).toContain('connections.reference.connected');
+  expect(onSelect).not.toHaveBeenCalled();
+  await act(async () => find('Remote').click());
+  expect(onSelect).toHaveBeenCalledExactlyOnceWith({ id: server.id, name: server.name });
+});
+it('reconnects a bound shell without rebinding and reports failure before the first snapshot', async () => {
+  const onAttach = vi.fn(), onRemove = vi.fn();
+  await render({ kind: 'run', origin, connections: [server], onAttach, onRemove });
+  await open('connections.reference.attach');
+  const emit = vi.mocked(subscribeTerminalEvents).mock.lastCall![0];
+  vi.mocked(listTerminalSessions).mockResolvedValue([]);
+  await act(async () => emit({ event: 'exited', sessionId: 'other', exitCode: 0, status: 'Closed' }));
+  expect(find('Remote').textContent).toContain('connections.recent.reconnect');
+  vi.mocked(openRemoteTerminal).mockImplementationOnce(async () => {
+    emit({ event: 'failed', sessionId: 'new', code: 'terminal.ssh-auth-failed', params: {} });
+    return { ...live, origin, sessionId: 'new', status: 'Connecting' };
+  });
+  await act(async () => find('Remote').click());
+  expect(find('Remote').textContent).toContain('terminal.failed.authFailed');
+  expect(find('Remote').getAttribute('aria-checked')).toBe('true');
+  vi.mocked(openRemoteTerminal).mockResolvedValueOnce({ ...live, origin });
+  vi.mocked(listTerminalSessions).mockResolvedValue([{ ...live, origin }]);
+  await act(async () => find('Remote').click());
+  expect(find('Remote').textContent).toContain('connections.reference.connected');
+  expect(openRemoteTerminal).toHaveBeenLastCalledWith(server.id, { kind: 'run', origin });
+  expect(onAttach).not.toHaveBeenCalled();
+  expect(onRemove).not.toHaveBeenCalled();
+});
 it.each([false, true])('toggles the pre-first-turn draft selection (bound=%s)', async selected => {
   const onSelect = vi.fn();
-  await render({ kind: 'draft', selected: selected ? server : null, onSelect }); await open('connections.reference.attach');
+  await render({ kind: 'draft', projectId: 'project', selected: selected ? server : null, onSelect }); await open('connections.reference.attach');
   expect(listServerConnections).toHaveBeenCalledTimes(1);
   await act(async () => find('Remote').click());
   expect(onSelect).toHaveBeenCalledExactlyOnceWith(selected ? null : { id: server.id, name: server.name });
 });
 it.each([false, true])('uses the run binding and reports a failed mutation (bound=%s)', async bound => {
   const mutate = vi.fn().mockRejectedValue(new Error());
-  await render({ kind: 'run', connections: bound ? [server] : [], onRemove: mutate, onAttach: mutate }); await open('connections.reference.attach');
+  await render({ kind: 'run', origin, connections: bound ? [server] : [], onRemove: mutate, onAttach: mutate }); await open('connections.reference.attach');
   expect(document.body.textContent).not.toContain('private-key-path');
   expect(find('Remote').getAttribute('aria-checked')).toBe(String(bound));
   await act(async () => find('Remote').click());

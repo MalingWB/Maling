@@ -91,7 +91,7 @@ serde_json = "1"
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
 winx = "0.36"
-windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem", "Win32_System_Threading"] }
 winapi-util = "0.1" # by-handle hard-link count before exporting owned skill files
 
 [target.'cfg(not(windows))'.dependencies]

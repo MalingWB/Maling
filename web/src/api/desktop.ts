@@ -494,8 +494,8 @@ export const desktopApi: RuntimeApi = {
   openLocalTerminal(cwd?: string | null, scopeKey?: string | null) {
     return invokeCommand('open_local_terminal', { cwd: cwd ?? null, scopeKey: scopeKey ?? null });
   },
-  openRemoteTerminal(connectionId: string) {
-    return invokeCommand('open_remote_terminal', { connectionId });
+  openRemoteTerminal(connectionId: string, scope?: import('@/types').ComposerTerminalScope) {
+    return invokeCommand('open_remote_terminal', { connectionId, scope });
   },
   provideTerminalAuth(sessionId: string, answers: string[]) {
     return invokeCommand('provide_terminal_auth', { sessionId, answers });
@@ -527,11 +527,13 @@ export const desktopApi: RuntimeApi = {
       listen<import('../types').TerminalEventVm>(channel, (event) => {
         if (event.payload) listener(event.payload);
       });
+    const unlistenConnected = await listenOn('gold-band://terminal-connected');
     const unlistenOutput = await listenOn('gold-band://terminal-output');
     const unlistenExited = await listenOn('gold-band://terminal-exited');
     const unlistenAuthPrompt = await listenOn('gold-band://terminal-auth-prompt');
     const unlistenFailed = await listenOn('gold-band://terminal-failed');
     return () => {
+      unlistenConnected();
       unlistenOutput();
       unlistenExited();
       unlistenAuthPrompt();

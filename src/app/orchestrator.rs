@@ -14387,11 +14387,7 @@ pub(crate) fn prepare_dynamic_acp_prompt(
     )?;
     invocation.turn_control_mode = TurnControlMode::NonRuntimeControlled;
     invocation.runtime_control_intent = RuntimeControlIntent::ManualFollowUp;
-    invocation.extra_hidden_sections.retain(|section| {
-        section
-            .title
-            .starts_with(crate::acp::commands::INLINE_SKILL_TITLE)
-    });
+    invocation.extra_hidden_sections.clear();
     let prompt = prepare_prompt_bundle(&mut invocation)?;
     Ok(PreparedAcpPrompt {
         prompt,
@@ -14751,15 +14747,17 @@ fn build_dynamic_worker_invocation(
     } else {
         Vec::new()
     };
-    extra_hidden_sections.extend(crate::acp::commands::turn_skill_sections(
+    let turn_skills = crate::acp::commands::resolve_turn_skills(
         user_prompt_render_mode,
         &task_prompt_input,
         prompt_display.as_ref(),
         node.provider.as_deref(),
         &workspace_dir,
+        &ctx.app.paths.project_id,
         &ctx.app.config.agents,
-    )?);
+    )?;
     let invocation = WorkerInvocation {
+        turn_skills,
         invocation_kind: InvocationKind::WorkerGeneric,
         turn_control_mode: TurnControlMode::RuntimeControlled,
         runtime_control_intent: RuntimeControlIntent::Unchanged,
@@ -19674,6 +19672,7 @@ mod tests {
             auth_method: crate::app::ConnectionAuthMethod::PublicKey,
             env: crate::app::ConnectionEnvironment::Prod,
             jump_ref: None,
+            jump_route: None,
         }];
         write_json(&app.paths.run_file(&task_id, &run.id), &run).unwrap();
 
@@ -25436,6 +25435,7 @@ mod tests {
             auth_method: crate::app::ConnectionAuthMethod::PublicKey,
             env: crate::app::ConnectionEnvironment::Prod,
             jump_ref: None,
+            jump_route: None,
         }];
         write_json(&app.paths.run_file("task-006", "run-001"), &run).unwrap();
         let dynamic = test_dynamic();
@@ -25496,6 +25496,7 @@ mod tests {
             auth_method: crate::app::ConnectionAuthMethod::PublicKey,
             env: crate::app::ConnectionEnvironment::Prod,
             jump_ref: None,
+            jump_route: None,
         }];
         write_json(&app.paths.run_file("task-006", "run-001"), &run).unwrap();
         let dynamic = test_dynamic();

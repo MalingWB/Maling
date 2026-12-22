@@ -182,7 +182,6 @@ import { fileReferenceIdentity } from "@/lib/file-reference-source";
 import {
   addComposerQuote,
   addComposerWorkspaceFile,
-  createComposerPromptSubmission,
   userPromptQuotesFromRaw,
   userPromptRoleFromRaw,
   hasUserPromptPayload,
@@ -209,7 +208,7 @@ import { ConversationPromptQueue } from "@/components/conversation/ConversationP
 import { UserMessageMeta } from "@/components/conversation/UserMessageMeta";
 import { UserMessageWorkspaceFiles } from "@/components/conversation/UserMessageWorkspaceFiles";
 import { UserMessageDisclosure } from "@/components/conversation/UserMessageDisclosure";
-import { buildSlashCatalog, leadingNativeCommand, CONNECTION_TOOLS_MISSING_MARKER, parseModelSlashInput } from "@/lib/slash-command";
+import { buildSlashCatalog, CONNECTION_TOOLS_MISSING_MARKER, parseModelSlashInput } from "@/lib/slash-command";
 import { useAgentCommands } from "@/hooks/useAgentCommands";
 import { useSlashCommandController } from "@/hooks/useSlashCommandController";
 import { useMentionMenuLabels } from "@/hooks/useMentionWorkspaceFiles";
@@ -434,6 +433,7 @@ interface PendingPromptDraft {
   content: string;
   timestamp: string;
   draft: AcpComposerDraft;
+  restore: () => void;
 }
 
 /** 程序化提交的结果：已接受；会话回复中（未排队，调用方稍后再试）；未能发出。 */
@@ -1904,7 +1904,6 @@ export function ACPChatDialog(
   const sessionRefreshSeqRef = useRef(0);
   const sessionIdentityRef = useRef(sessionIdentity);
   sessionIdentityRef.current = sessionIdentity;
-  const restoreComposerDraftIfEmpty = composerDraft.restoreIfEmpty;
   const pendingPromptDraftEvents = useCallback(
     () => mergeAcpEvents(
       latestSessionRef.current?.events ?? [],
@@ -1943,12 +1942,11 @@ export function ACPChatDialog(
         continue;
       }
       pendingPromptDraftsRef.current.delete(id);
-      restoreComposerDraftIfEmpty(record.draft);
+      record.restore();
     }
   }, [
     promptDraftHasAdmission,
     releaseAdmittedPromptDrafts,
-    restoreComposerDraftIfEmpty,
   ]);
   const settlePromptDraftAfterSettledTurn = useCallback((
     promptId: string,
@@ -1960,9 +1958,9 @@ export function ACPChatDialog(
     if (delivered || promptDraftHasAdmission(record)) {
       releaseSubmittedAttachments(record.draft.attachments);
     } else {
-      restoreComposerDraftIfEmpty(record.draft);
+      record.restore();
     }
-  }, [promptDraftHasAdmission, restoreComposerDraftIfEmpty]);
+  }, [promptDraftHasAdmission]);
   // Canonical admission releases the composer draft's own preview URL. An open
   // workspace tab keeps a separate object URL until the user closes that tab.
   useEffect(() => {
@@ -2757,6 +2755,7 @@ export function ACPChatDialog(
       roleSelectionEnabled ? roleProfiles : [],
       agentCommands.commands,
       agentCommands.skills,
+      t('acp.addSkill'),
     ),
     [agentCommands.commands, agentCommands.skills, roleSelectionEnabled, roleProfiles, t],
   );
@@ -2777,6 +2776,7 @@ export function ACPChatDialog(
   const slashCommands = useSlashCommandController({
     input: prompt,
     groups: slashCatalog,
+    commands: agentCommands.executableCommands,
     contextKey: JSON.stringify([eventWindowKey, agentCommands.catalogKey]),
     onInputChange: setPrompt,
     onRole: item => composerDraft.setRole(catalogRoleSnapshot(item)),
@@ -2789,14 +2789,7 @@ export function ACPChatDialog(
         : { kind: 'unavailable' },
     },
   });
-  const committedSlashCommand = useMemo(
-    () => leadingNativeCommand(
-      prompt,
-      slashCommands.catalogItems,
-      slashCommands.selectedIdentity,
-    ),
-    [prompt, slashCommands.catalogItems, slashCommands.selectedIdentity],
-  );
+  const { committedSlashCommand } = slashCommands;
   const inheritedRole = roleSelectionEnabled ? effective?.activeRole : null;
   const selectedRole = composerDraft.draft.role !== undefined ? composerDraft.draft.role
     : inheritedRole;
@@ -3069,6 +3062,12 @@ export function ACPChatDialog(
   const composerLatestEvent = timeline.at(-1) ?? null;
   const turnAccepted = Boolean(activeTurnStartedAt);
   const hasTurnResponse = hasResponseAfterActiveTurn;
+  const hasDraftPayload = hasUserPromptPayload(
+    prompt,
+    pendingAttachments.length,
+    composerDraft.draft.roleCarried ? null : composerDraft.draft.role,
+    workspaceFiles.length,
+  );
   const composerState = deriveAcpRuntimeComposerState({
     lifecycle: localLifecycle,
     promptQueueEnabled: runtimeComposerContext?.promptQueueEnabled,
@@ -3077,8 +3076,7 @@ export function ACPChatDialog(
     pauseMessage: runtimeComposerContext?.pauseMessage,
     runtimeErrorMessage: runtimeComposerContext?.runtimeError,
     acpStatus: effective?.status,
-    prompt,
-    hasAttachments: pendingAttachments.length > 0,
+    hasPayload: hasDraftPayload,
     waitingForUserInteraction,
     sending,
     awaitingResponse: activeAwaitingResponse,
@@ -3103,15 +3101,7 @@ export function ACPChatDialog(
     && request.origin.projectId === projectId
     && request.origin.taskId === taskId
     && request.origin.runId === runId) ?? null;
-  // 连接工具失联恢复（连接→对话）：agent 按工具契约以失联标记结束本轮后，应用
-  // 已自动重注册工具（detach → 下一轮 resume/new 携带完整 mcpServers）。恢复态
-  // 从时间线派生：最新一条消息是含标记的 agent 消息（其后无新用户轮次）时给出
-  // 一键重试，消除「需要用户手动重发」的死路（现场事故 d596d1c9）。用户重发后
-  // 最新消息回到 userTextDelta，横幅随之消失。
-  const connectionToolsRecovery = useMemo(
-    () => deriveConnectionToolsRecovery(timeline),
-    [timeline],
-    );
+  const connectionToolsRecovery = useMemo(() => deriveConnectionToolsRecovery(timeline), [timeline]);
   const composerSessionSeconds = useSessionTimingSeconds(
     effective?.timing,
     effective?.sessionElapsedSeconds ?? null,
@@ -3136,32 +3126,14 @@ export function ACPChatDialog(
     return missing ? t(agentCommands.status === 'loading' ? 'acp.mentionLoading' : 'errors.conversation.skill-unavailable', { name: missing }) : null;
   };
   const draftError = promptValidationError(prompt);
-  const canSubmitPrompt = !draftError && composerState.canSubmit
-    && !queueSubmitPending
-    && !queueRestorePending
-    && !composerDraftStoragePending
-    && hasUserPromptPayload(
-      prompt,
-      pendingAttachments.length,
-      composerDraft.draft.roleCarried ? null : composerDraft.draft.role,
-      workspaceFiles.length,
-    );
-  const canSubmitHistory = composerState.canSubmitContent
-    && !queueSubmitPending
-    && !queueRestorePending
-    && !composerDraftStoragePending;
+  const draftReady = !queueSubmitPending && !queueRestorePending && !composerDraftStoragePending;
+  const canSubmitPrompt = draftReady && !draftError && composerState.canSubmit;
+  const canSubmitContent = draftReady && composerState.canSubmitContent;
   const promptQueue = localRuntimeLifecycle?.promptQueue
     ?? runtimeComposerContext?.lifecycle?.promptQueue
     ?? null;
   // Saving a draft only needs a payload; it never depends on the session being idle.
-  const composerDraftSavable = !queueSubmitPending
-    && !queueRestorePending
-    && hasUserPromptPayload(
-      prompt,
-      pendingAttachments.length,
-      composerDraft.draft.roleCarried ? null : composerDraft.draft.role,
-      workspaceFiles.length,
-    );
+  const composerDraftSavable = !queueSubmitPending && !queueRestorePending && hasDraftPayload;
   // The queue surface hides entirely when nothing is pending; the durable
   // mode and suspension resurface with the panel once items exist again.
   const promptQueueVisible = Boolean(promptQueue?.items.length);
@@ -6162,6 +6134,11 @@ export function ACPChatDialog(
     requestedPromptId?: string,
   ) => {
     const { displayText: draftContent, quotes: submittedQuotes, role: submittedRole } = submission;
+    const detach = () => draftSnapshot && composerDraft.clearIfUnchanged(draftSnapshot, true) ? draftSnapshot : null;
+    const restore = () => {
+      if (draftSnapshot) composerDraft.restoreIfEmpty(draftSnapshot);
+    };
+    const submittedAttachments = draftSnapshot?.attachments ?? [];
     if (!composerState.canSubmitContent || composerState.stopInProgress) return false;
     const validationError = promptValidationError(draftContent, submittedRole ?? null);
     if (validationError) {
@@ -6177,10 +6154,8 @@ export function ACPChatDialog(
       let detachedDraft: AcpComposerDraft | null = null;
       let submissionAccepted = false;
       try {
-        const attachmentPaths = await resolveAttachmentPaths(draftSnapshot?.attachments);
-        detachedDraft = draftSnapshot && composerDraft.clearIfUnchanged(draftSnapshot, true)
-          ? draftSnapshot
-          : null;
+        const attachmentPaths = await resolveAttachmentPaths(submittedAttachments);
+        detachedDraft = detach();
         if (draftSnapshot && !detachedDraft) return;
         if (detachedDraft) setComposerContextError(null);
         const result = await submitConversationPrompt(
@@ -6214,7 +6189,7 @@ export function ACPChatDialog(
         setSendError(displayAppError(t, error));
       } finally {
         if (detachedDraft && !submissionAccepted) {
-          composerDraft.restoreIfEmpty(detachedDraft);
+          restore();
         }
         setQueueSubmitPending(false);
       }
@@ -6226,7 +6201,7 @@ export function ACPChatDialog(
     setSendError(null);
     let attPaths: string[];
     try {
-      attPaths = await resolveAttachmentPaths(draftSnapshot?.attachments);
+      attPaths = await resolveAttachmentPaths(submittedAttachments);
     } catch {
       setSending(false);
       setPromptCommandPending(false);
@@ -6234,7 +6209,7 @@ export function ACPChatDialog(
     }
     const effectivePrompt = submission.displayText;
     const optimisticAttachments = optimisticAttachmentPreviews(
-      draftSnapshot?.attachments ?? [],
+      submittedAttachments,
       attPaths,
     );
     const optimisticEvent = optimisticUserEvent(
@@ -6247,9 +6222,7 @@ export function ACPChatDialog(
       draftSnapshot?.workspaceFiles ?? [],
     );
     const promptId = promptIdFromEvent(optimisticEvent);
-    const detachedDraft = draftSnapshot && composerDraft.clearIfUnchanged(draftSnapshot, true)
-      ? draftSnapshot
-      : null;
+    const detachedDraft = detach();
     if (draftSnapshot && !detachedDraft) {
       setSending(false);
       setPromptCommandPending(false);
@@ -6261,6 +6234,7 @@ export function ACPChatDialog(
         content: draftContent,
         timestamp: optimisticEvent.timestamp,
         draft: detachedDraft,
+        restore,
       });
       setComposerContextError(null);
     }
@@ -6413,7 +6387,7 @@ export function ACPChatDialog(
           releaseSubmittedAttachments(detachedDraft.attachments);
         } else if (promptId && pendingDraft && !submissionAccepted) {
           pendingPromptDraftsRef.current.delete(promptId);
-          composerDraft.restoreIfEmpty(detachedDraft);
+          restore();
         }
         // Accepted but not yet admitted: keep the snapshot so a stop or a
         // failure before admission can still return the complete draft.
@@ -6730,7 +6704,7 @@ export function ACPChatDialog(
 
   const send = async (historyText?: string) => {
     if (composerDraftStoragePendingRef.current) return;
-    if (historyText !== undefined ? !canSubmitHistory || !historyText.trim() : !canSubmitPrompt) return;
+    if (historyText !== undefined ? !canSubmitContent || !historyText.trim() : !canSubmitPrompt) return;
     const draftSnapshot = historyText !== undefined ? adoptHistoryText(historyText) : composerDraft.draft;
     if (!draftSnapshot) return;
     // CC 内建 /model（会话内切换模型）会重建 agent 侧工具集，导致 ACP 注入的
@@ -6930,7 +6904,7 @@ export function ACPChatDialog(
     try {
       if (
         localLifecycle?.continueKind === 'continue-current-attempt'
-        && (historyText !== undefined ? canSubmitHistory && Boolean(historyText.trim()) : canSubmitPrompt)
+        && (historyText !== undefined ? canSubmitContent && Boolean(historyText.trim()) : canSubmitPrompt)
       ) {
         const draftSnapshot = historyText !== undefined ? adoptHistoryText(historyText) : composerDraft.draft;
         if (!draftSnapshot) { setRuntimeContinueSubmitting(false); return; }
@@ -7642,7 +7616,7 @@ export function ACPChatDialog(
                 onStorageRetry={retryQueuedPromptStorage}
               />
             ) : null}
-            {readOnly ? null : connectionToolsRecovery.markerDetected ? (
+            {readOnly ? null : connectionToolsRecovery ? (
               <div
                 data-connection-tools-recovery="true"
                 className="mx-2 mb-2 flex items-center gap-2 rounded-lg border border-amber-500/40 px-3 py-2"
@@ -7651,21 +7625,6 @@ export function ACPChatDialog(
                 <p className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
                   {t('acp.connectionToolsRecoveryNotice')}
                 </p>
-                {connectionToolsRecovery.retryText ? (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="h-7 shrink-0"
-                    disabled={!composerState.canSubmit || sending}
-                    onClick={() => {
-                      void submitPrompt(
-                        createComposerPromptSubmission(connectionToolsRecovery.retryText, [], null),
-                      );
-                    }}
-                  >
-                    {t('acp.connectionToolsRecoveryRetry')}
-                  </Button>
-                ) : null}
               </div>
             ) : null}
             {readOnly ? null : conversationOtpRequest ? (
@@ -7740,6 +7699,7 @@ export function ACPChatDialog(
                 textareaRef={composerTextareaRef}
                 committedSlashCommand={committedSlashCommand ? {
                   prefix: committedSlashCommand.prefix,
+                  onRemove: slashCommands.removeCommand,
                   description: committedSlashCommand.item.description,
                   content: committedSlashCommand.item.content,
                   kind: committedSlashCommand.item.kind,
@@ -7761,7 +7721,7 @@ export function ACPChatDialog(
                 stopCommandInFlight={stopCommandInFlight || backgroundCancelPending}
                 onStop={stopSession}
                 canSubmit={canSubmitPrompt}
-                canSubmitHistory={canSubmitHistory}
+                canSubmitHistory={canSubmitContent}
                 sendButtonBusy={composerState.submitTarget === "queue-prompt" ? queueSubmitPending : sendButtonBusy}
                 showRuntimeContinue={showRuntimeContinueAction}
                 runtimeContinueKind={localLifecycle?.continueKind ?? null}
@@ -11301,30 +11261,14 @@ export function promptRetryFooterKind(event: AcpUiEventVm) {
   return "retrying";
 }
 
-/**
- * 连接工具失联恢复态（纯派生，便于回归测试）：扫描时间线消息，仅当**最新一条
- * 消息**是含失联标记的 agent 消息时判定恢复待重试，并带出最近一条用户消息文本
- * 作为重试内容。工具调用、活动批、agent 链接等非消息项不参与判定。
- */
-export function deriveConnectionToolsRecovery(
-  items: readonly { kind: string; content?: string | null }[],
-): { markerDetected: boolean; retryText: string } {
-  let lastMessage: { kind: string; content?: string | null } | null = null;
-  let lastUserText: string | null = null;
-  for (const item of items) {
-    if (item.kind === 'userTextDelta') {
-      lastMessage = item;
-      lastUserText = item.content ?? null;
-    } else if (item.kind === 'textDelta') {
-      lastMessage = item;
-    }
+/** Tool registration is recovered by the session runtime. Never replay a user turn. */
+export function deriveConnectionToolsRecovery(items: readonly { kind: string; content?: string | null }[]) {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item.kind === 'userTextDelta') return false;
+    if (item.kind === 'textDelta') return Boolean(item.content?.includes(CONNECTION_TOOLS_MISSING_MARKER));
   }
-  const markerDetected = lastMessage?.kind === 'textDelta'
-    && (lastMessage.content ?? '').includes(CONNECTION_TOOLS_MISSING_MARKER);
-  return {
-    markerDetected,
-    retryText: markerDetected ? (lastUserText ?? '').trim() : '',
-  };
+  return false;
 }
 
 function isGoldBandUserPrompt(event: AcpUiEventVm) {

@@ -770,7 +770,8 @@ describe('ACP composer render isolation', () => {
       const menu = document.querySelector('[data-slot="slash-command-menu"]');
       expect(menu).not.toBeNull();
       expect(menu?.textContent).toContain('/native-status');
-      expect(menu?.textContent).toContain('/worktree-skill');
+      expect(menu?.querySelector('[data-slash-item-kind="skill"]')?.textContent).toContain('worktree-skill');
+      expect(menu?.querySelector('[data-slash-item-kind="skill"] .lucide-wand-sparkles')).not.toBeNull();
       expect(menu?.textContent).not.toContain('/stale-native');
       expect(menu?.classList.contains('bg-popover')).toBe(true);
       expect(menu?.className).not.toMatch(/bg-popover\/[0-9]/);
@@ -788,7 +789,7 @@ describe('ACP composer render isolation', () => {
     vi.mocked(getAcpSession).mockResolvedValue(null);
     try {
       await act(async () => root.render(<TestProviders><ACPChatDialog session={null} projectId="project-render" taskId="task-render" runId="run-render" roundId="round-render" nodeId="node-render" attemptId="attempt-render"
-        connectionBinding={{ kind: 'run', connections: [], onAttach: vi.fn() }} runtimeComposerContext={{ isOrchestrated: true, lifecycle, runtimeStatus: 'paused', workflowValid: true }} /></TestProviders>));
+        connectionBinding={{ kind: 'run', origin: { projectId: 'project-render', taskId: 'task-render', runId: 'run-render' }, connections: [], onAttach: vi.fn() }} runtimeComposerContext={{ isOrchestrated: true, lifecycle, runtimeStatus: 'paused', workflowValid: true }} /></TestProviders>));
       expect(container.textContent).toContain('会话发起中断');
       expect([...container.querySelectorAll('button')]
         .filter(button => button.getAttribute('aria-label') === i18n.t('connections.reference.attach'))).toHaveLength(1);
@@ -806,7 +807,7 @@ describe('ACP composer render isolation', () => {
     const view = (active: boolean) => (
       <TestProviders>
           <ACPChatDialog
-            connectionBinding={{ kind: 'run', connections: [], onAttach: vi.fn() }}
+            connectionBinding={{ kind: 'run', origin: { projectId: 'project-render', taskId: 'task-render', runId: 'run-render' }, connections: [], onAttach: vi.fn() }}
             session={null}
             projectId="project-render"
             taskId="task-render"

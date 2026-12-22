@@ -2734,8 +2734,7 @@
     "hiddenRemoteTaskContext": "非表示のリモートタスクコンテキスト",
     "slashModelMissingValue": "/model の後にモデルを指定するか、セッション設定バーから選択してください。",
     "slashModelUnknown": "モデル「{{requested}}」が見つかりません — セッション設定バーから選択してください。",
-    "connectionToolsRecoveryNotice": "接続ツールが一時的に利用できなくなっていましたが、再登録されました。最後のメッセージを再試行すると続行できます。",
-    "connectionToolsRecoveryRetry": "最後のメッセージを再試行",
+    "connectionToolsRecoveryNotice": "接続ツールを利用できません。次のターンで再登録を試みます。前のメッセージは自動送信されません。",
     "userQuoteLabel": "引用 {{index}}",
     "subAgentRunning": "サブ Agent 実行中",
     "preparingAgent": "Agent を準備中"
@@ -3822,6 +3821,8 @@
       "removeFailed": "削除に失敗しました。もう一度やり直してください。",
       "spec": "接続の詳細",
       "attach": "接続を添付",
+      "connect": "接続",
+      "connected": "接続済み",
       "attachFailed": "添付に失敗しました。もう一度やり直してください。"
     }
   },

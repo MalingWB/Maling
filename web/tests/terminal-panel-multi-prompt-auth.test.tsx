@@ -559,10 +559,28 @@ describe('TerminalPanel scoped multi-prompt auth (fix 02 + 11FE)', () => {
     expect(submitAfter.disabled).toBe(false);
   });
 
-  // R3F-4（评审 round 3）：submitAuth 成功后乐观置 Connected（避免兜底行顶上来），
-  // 但服务器可能在 InfoRequest 轮次再发 authPrompt。第二轮提示到达时状态机必须
-  // 把会话翻回 AwaitingAuth 并重建提示行——否则 tab 状态与实际等待状态脱节。
-  it('flips an optimistically Connected session back to AwaitingAuth on the next authPrompt (R3F-4)', async () => {
+  it('keeps a newer authentication round when the previous IPC response arrives late', async () => {
+    let finish!: () => void;
+    h.setProvideTerminalAuthImpl(() => new Promise<void>(resolve => { finish = resolve; }));
+    await render();
+    await flush();
+    const sessionId = 'sess-fast';
+    h.setSessionList([{ sessionId, kind: 'remote', status: 'AwaitingAuth', cwd: null, label: 'gateway' }]);
+    const prompt = (text: string) => h.emit({
+      event: 'authPrompt', sessionId, name: 'gateway', instructions: '', prompts: [{ text, echo: false }],
+    });
+    await act(async () => prompt('Gateway OTP'));
+    await flush();
+    typeInto(inputsInPromptRow()[0], 'first');
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="terminal-auth-submit"]')!.click());
+    await act(async () => prompt('Target OTP'));
+    await act(async () => finish());
+    await flush();
+    expect(host.querySelector('[data-terminal-auth-prompt]')?.textContent).toContain('Target OTP');
+    expect(host.querySelector('[data-testid="terminal-tab-status"]')?.getAttribute('data-status')).toBe('AwaitingAuth');
+  });
+
+  it('waits for shell confirmation after an OTP and accepts a subsequent prompt', async () => {
     await render();
     await flush();
     h.setSessionList([
@@ -581,10 +599,11 @@ describe('TerminalPanel scoped multi-prompt auth (fix 02 + 11FE)', () => {
     const submit = host.querySelector('[data-testid="terminal-auth-submit"]') as HTMLButtonElement;
     await act(async () => { submit.click(); });
     await flush();
-    // 乐观 Connected：提示行消失、兜底行不出现（C-1 幽灵输入框回归点）、
-    // tab 不再显示等待状态。
     expect(host.querySelector('[data-terminal-auth-prompt]')).toBeNull();
-    expect(host.querySelector('[data-testid="terminal-tab-status"]')).toBeNull();
+    const status = () => host.querySelector('[data-testid="terminal-tab-status"]')?.getAttribute('data-status');
+    expect(status()).toBe('Connecting');
+    await act(async () => h.emit({ event: 'output', sessionId: 'sess-round2', base64: btoa('banner'), endOffset: 6 }));
+    expect(status()).toBe('Connecting');
 
     // 第二轮提示（服务器 RFC 4256 InfoRequest）：状态翻回 AwaitingAuth，
     // 提示行按新负载重建，且不叠加兜底行（避免双输入入口）。
@@ -600,5 +619,8 @@ describe('TerminalPanel scoped multi-prompt auth (fix 02 + 11FE)', () => {
     expect(row).not.toBeNull();
     expect(row?.textContent).toContain('Second OTP:');
     expect(host.querySelector('[data-terminal-auth-fallback]')).toBeNull();
+    await act(async () => h.emit({ event: 'connected', sessionId: 'sess-round2' }));
+    expect(host.querySelector('[data-terminal-auth-prompt]')).toBeNull();
+    expect(status()).toBeUndefined();
   });
 });

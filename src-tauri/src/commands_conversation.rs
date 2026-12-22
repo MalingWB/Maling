@@ -1225,6 +1225,7 @@ pub async fn get_conversation_run(
 /// intranet-only capability), matching the other remote commands.
 #[tauri::command]
 pub async fn bind_conversation_connection(
+    terminal_state: State<'_, crate::state::TerminalSessionState>,
     state: State<'_, DesktopState>,
     project_id: String,
     task_id: String,
@@ -1235,12 +1236,21 @@ pub async fn bind_conversation_connection(
     let context = state.context().map_err(command_error)?;
     let global_app = context.app();
     let app_state = global_app.load_state().map_err(command_error)?;
-    let (workspace_path, _resolved_project_id) =
+    let (workspace_path, project_id) =
         runtime_workspace_entry_for_project(&app_state, &project_id).await?;
+    let manager = terminal_state.0.clone();
     spawn_blocking_command(move || {
         let workspace_app = app_for_workspace(&context, &workspace_path).map_err(command_error)?;
         workspace_app
-            .bind_run_connection(&task_id, &run_id, &connection_id)
+            .bind_connected_run(
+                &manager,
+                &gold_band::app::ConnectionRunLocator {
+                    project_id,
+                    task_id,
+                    run_id,
+                },
+                &connection_id,
+            )
             .map_err(command_error)
     })
     .await
@@ -1378,9 +1388,25 @@ async fn create_conversation_run_inner(
         app_handle.clone(),
         Some(project_id_for_emit),
     );
+    use tauri::Manager;
+    let manager = if input.connection_id.is_some() {
+        crate::commands::ensure_remote_connections_enabled()?;
+        Some(
+            app_handle
+                .state::<crate::state::TerminalSessionState>()
+                .0
+                .clone(),
+        )
+    } else {
+        None
+    };
     let run = tauri::async_runtime::spawn_blocking(move || {
-        crate::view_models_conversation::create_conversation_run_vm(&app, &input)
-            .map_err(command_error)
+        crate::view_models_conversation::create_conversation_run_vm(
+            &app,
+            &input,
+            manager.as_deref(),
+        )
+        .map_err(command_error)
     })
     .await
     .map_err(|_| CommandErrorVm::new("app.task-join-failed", serde_json::json!({})))??;

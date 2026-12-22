@@ -2734,8 +2734,7 @@
     "hiddenRemoteTaskContext": "숨겨진 원격 작업 컨텍스트",
     "slashModelMissingValue": "/model 뒤에 모델을 지정하거나, 세션 설정 바에서 선택하세요.",
     "slashModelUnknown": "모델 \"{{requested}}\"을(를) 찾을 수 없습니다 — 세션 설정 바에서 선택하세요.",
-    "connectionToolsRecoveryNotice": "연결 도구가 잠시 사용 불가 상태였다가 다시 등록되었습니다. 마지막 메시지를 다시 시도하면 계속할 수 있습니다.",
-    "connectionToolsRecoveryRetry": "마지막 메시지 다시 시도",
+    "connectionToolsRecoveryNotice": "연결 도구를 사용할 수 없습니다. 다음 턴에 다시 등록을 시도합니다. 이전 메시지는 자동으로 다시 보내지 않습니다.",
     "userQuoteLabel": "인용 {{index}}",
     "subAgentRunning": "하위 Agent 실행 중",
     "preparingAgent": "Agent 준비 중"
@@ -3822,6 +3821,8 @@
       "removeFailed": "제거에 실패했습니다. 다시 시도하세요.",
       "spec": "연결 세부 정보",
       "attach": "연결 첨부",
+      "connect": "연결",
+      "connected": "연결됨",
       "attachFailed": "첨부에 실패했습니다. 다시 시도하세요."
     }
   },

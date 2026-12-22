@@ -242,20 +242,21 @@ Gold Band 是 EXE 桌面产品，主路径保持任务编排 / 会话心智，�
 - 落地：渠道级布尔 `remoteConnectionsEnabled`（`configs/channels/*.json` → `build.rs` 发 `GOLD_BAND_REMOTE_CONNECTIONS_ENABLED` → `channel.rs` → `AppInfoVm.remoteConnectionsEnabled` → `FeatureAvailabilityProvider`/`useFeatureAvailability`）。
 - 门控面：后端 7 个远程命令 `ensure_remote_connections_enabled()` 守卫（`connection.channel-not-supported`）；前端 `TerminalPanel` 远程下拉+连接加载、侧栏「连接」入口、`ConnectionsTerminalPage`（外网显示 disableNotice）。
 
-### 连接→对话（附连接给 agent，agent 自己连接操控）——设计定稿
+### 在对话中附加连接
 
 仅在渠道允许附加连接时显示「+ → 附连接」。仅支持移除的已有会话保留已绑定连接标签和移除操作，不读取候选列表。首发同时引用角色或技能时，连接审计区段仍可查看，按 ↑ 调回的正文不包含该区段。
 
-当前交互（2026-12-14）取代下文阶段记录中的顶部引用行和独立附连接按钮：统一从输入框「+ → 附连接」查看、附加或取消。打开该子菜单才读取候选。首轮前只修改草稿选择，已创建会话按连接 ID 绑定或解绑，显示的勾选状态以 run 快照为准。没有独立顶部栏。
+从输入框「+ → 附连接」读取候选和终端摘要。点击离线项仅连接该目标，连接中或等待认证时不可选。服务器依次确认 PTY 和 shell 请求、终端可写后显示绿点，再次点击才附加。提交动态口令后继续等待，提前收到欢迎信息也不亮灯。跳板与目标连续请求口令时，上一轮提交的迟到回执不能清除下一轮提示。无输出的 shell 在确认成功后即可使用。已绑定的连接断开后保留勾选，点击可重连，移除标签可解除绑定。SSH 重连不发送对话消息。
 
 「新建连接」只保存到连接列表；成功后回到候选，新项不自动选中。保存回执显示在输入框引用区，关闭菜单后仍可见；仅手动选中的连接显示为可移除的具名标签，移除标签不删除连接配置。管理页和对话内表单共享同一个保存动作，短窗口仅滚动字段区，保存与取消始终留在弹窗内。
 - **核心**：只给 agent 一个**非密钥连接 spec**（标识 + 目标），由**应用暴露的工具（MCP）**驱动 agent 连接操控；密钥永不出应用，agent 不重造 SSH。
 - **工具承载**：作为附加 MCP server 注入该 run（复用 `WorkerInvocation.mcp_servers` 槽）：`list_connections`/`open_connection`/`send_input`/`read_output`/`close_connection`。
-- **会话级默认上下文**：连接绑定为该对话的持久上下文，每轮经 `WorkerInvocation.extra_hidden_sections` 注入隐藏上下文；会话顶部显示常驻「连接参考」卡（Popover 悬浮看完整 spec），可移除（移除=从上下文剔除）。
-- **新/已有对话**：新=创建时绑定；已有=立即绑定为该对话默认。
-- **agent 打开的会话与应用共享**（同一 `TerminalSessionManager`，用户可审阅/接管）。
+- **会话级默认上下文**：连接绑定持久化到 run，普通轮次经 `WorkerInvocation.extra_hidden_sections` 注入。输入框显示可移除的连接标签。解除绑定撤销 Agent 的访问权限，终端仍可由用户管理。
+- **归属与复核**：首发前终端属于工作空间草稿，启动 run 前按项目、完整非密钥配置和已连接状态原子移交一次。已有对话绑定前再次校验项目、任务、run、目标和连接状态。连接已断开或配置变化时拒绝绑定。
+- 跳板连接除核对 `jumpRef` 外，还要核对 `jumpRoute` 中的主机、端口、用户名和认证方式。菜单通过同一批连接数据解析跳板，不逐项读取详情。跳板配置变更或快照缺失后，原终端不能用于新绑定，用户可保留该终端。按新配置重新绑定后，Agent 不能通过旧会话 ID 操作仍在运行的终端。
+- **复用**：同一作用域和目标的并发连接共享一次握手和认证。MCP 仍须校验绑定并登记权限，可复用当前 run 的对话终端。手动终端、其他项目草稿及其他 run 的终端不参与复用。沿用终端总数上限，菜单只在打开时订阅状态变化，不轮询。
 - **OTP/动态口令**：agent 驱动需口令时，应用向主窗口弹 `AuthPrompt`，agent 的 open 挂起+超时；超时未响应 → 结构化 `terminal.auth-required`。
-- **已落地地基（2026-09-03 连接→对话 阶段 1–2）**：`ConnectionSpec`（非密钥子集 `{id,name,host,port,username,authMethod,env,jumpRef}`，绝不含 `key_path`/秘密）+ `describe()` 渲染；回归 `connection_spec_is_non_secret_and_describes_conn_target`。`ConversationPromptInput.context_connections` 与 `RunState.connection_specs`（`#[serde(default, skip_serializing_if=Vec::is_empty)]`）字段已就位，run 级持久绑定地基已加。
+- **已落地地基（2026-09-03 连接→对话 阶段 1–2）**：`ConnectionSpec`（非密钥子集 `{id,name,host,port,username,authMethod,env,jumpRef,jumpRoute?}`，绝不含 `key_path`/秘密）+ `describe()` 渲染；回归 `connection_spec_is_non_secret_and_describes_conn_target`。`ConversationPromptInput.context_connections` 与 `RunState.connection_specs`（`#[serde(default, skip_serializing_if=Vec::is_empty)]`）字段已就位，run 级持久绑定地基已加。
 - **已推进（2026-09-09 连接→对话 阶段 3）**：注入点已接通——`build_worker_invocation` 读 `RunState.connection_specs` 经 `provider::connection_hidden_sections` 写入 `WorkerInvocation.extra_hidden_sections`（空 spec → 空节，无行为回归）；`prepare_acp_prompt_for_attempt` 在 `.clear()` 后从 `run.connection_specs` 重注入，跟随连保持连接上下文。回归：`node_executor::tests`（`worker_invocation_injects_bound_connection_sections` / `worker_invocation_emits_no_connection_sections_when_none_bound`）、`orchestrator` 跟随连重注入断言。注：`context_connections → run.connection_specs` 的绑定写入随 composer / MCP 工具（阶段 6/7）落地，当前注入从 run 读取、暂无写方，属占位分支。
 
 #### 阶段4：连接 MCP 工具 server（设计定稿，2026-09-09）
@@ -263,7 +264,7 @@ Gold Band 是 EXE 桌面产品，主路径保持任务编排 / 会话心智，�
 - 应用内的 streamable-HTTP MCP server 复用 `WorkerInvocation.mcp_servers` 槽位向 ACP 注入 `gold-band-connections`。工具回调在桌面进程内访问 `ServerConnectionStore`、`TerminalSessionManager`、`SshSessionManager` 和 OTP 事件总线。
 - **协议**：MCP JSON-RPC 2.0（`initialize` → `notifications/initialized` → `tools/list` → `tools/call`），复用 `mcp/mod.rs` 既有请求/响应结构（`build_initialize_request`/`build_tools_list_request`/`parse_tools_list_response` 等）与 `McpTransportConfig::Http` 传输面。客户端为 ACP 适配器（claude-code），须对齐其 streamable-HTTP 握手（`MCP-Protocol-Version` 头、`mcp-session-id`）。
 - **工具 schema（5）**：
-  - `list_connections` → 返回非密钥 `ConnectionSpec[]`（复用 `describe()`）。
+  - `list_connections` 返回绑定的非密钥连接列表。`list_connections` 和 `open_connection` 只向 Agent 提供跳板 ID，省略本地校验用的 `jumpRoute`。
   - `open_connection`：入参 `{ connectionId, cols?, rows? }` → `ServerConnectionStore::resolve_ssh_request(id)` → `SshSessionManager::open_remote(request)` → 返回 `sessionId` + `view`。
   - `send_input`：入参 `{ sessionId, input }` → `write(sessionId, base64)`。
   - `read_output`：入参 `{ sessionId, fromOffset? }` → 返回自 `fromOffset` 起的有界输出块（复用 `TerminalHistoryStore` 视角，不无界）；未实现缓冲时返回最近 `Output` 分块。
@@ -324,7 +325,8 @@ Gold Band 是 EXE 桌面产品，主路径保持任务编排 / 会话心智，�
 
 #### 阶段 D：经跳板网关会话（2026-09-09 晚，已落地——标准 SSH 网关路径）
 
-- **实现**：`SshOpenRequest.jump` 从 `Option<String>`（跳板连接 id）改为 `Option<Box<SshOpenRequest>>`（**完全解析的嵌套网关请求**，含凭据材料）——连接身份解析留在命令层，SSH 层不再需要连接实体。`App::resolve_ssh_request` 递归解析存储的 `jumpRef`（visited 集合防并发编辑下的环；**多级链（跳板的跳板）显式拒绝** `connection.invalid-input`，避免静默跳过外层跳板）。`connect_and_serve` 标准嵌套：连网关认证 → `channel_open_direct_tcpip(目标, 22)` → `Channel::into_stream()` → `russh::client::connect_stream` 嵌套第二 SSH 会话 → 目标认证 → pty/shell。`SshSessionEntry.gateway_handle` 持有网关连接至会话生命周期（drop 即断转发通道）。移除阶段 C 的 `terminal.jump-not-supported` 拒绝路径（连带前端死映射/死文案删除，破坏式更新），新增 `terminal.jump-forward-failed`（网关认证成功但 direct-tcpip 转发/嵌套握手失败）与 `terminal.auth-required` 的前端文案（zh/en）。
+- `App::resolve_ssh_target` 从同一份配置中解析目标和跳板，生成非密钥快照与拨号请求。凭据仅用于拨号。禁止循环和多级跳板。跳板认证成功后，通过 `direct-tcpip` 转发至目标主机及其配置端口，使用 `russh::client::connect_stream` 建立内层 SSH。转发或内层握手失败时返回 `terminal.jump-forward-failed`。
+- 目标认证后，开启会话通道、申请 PTY 和申请 shell 共用 15 秒时限。每次请求均等待独立的成功应答。拒绝或提前关闭返回 `terminal.channel-open-failed`，超时返回 `terminal.connect-timeout`，均释放会话名额。握手输出与后续终端输出共用连续的字节位置。用户关闭终端时取消等待，shell 结束时释放目标和网关连接。
 - **跳板认证**：网关与目标分别走各自的 auth 材料（口令/密钥/键盘交互 OTP 均可用）；任一跳需要动态口令都会经同一 `AuthPrompt` 事件弹给用户。
 - **测试（进程内端到端，无需真实网关账号）**：`spawn_jump_gateway` 起一个进程内 SSH 网关（接受口令认证 + 把每个 direct-tcpip 请求桥接到指定 TCP 目标，双向 pump），目标机复用既有 EchoServer：`opens_remote_session_through_a_jump_gateway`（嵌套登录 → 目标 shell 输出穿透网关到达 sink → 输入回显 → 关闭清理）、`jump_forward_to_an_unreachable_target_fails_structured`（网关活着但目标不可达 → 结构化 `terminal.jump-forward-failed`）、`resolve_ssh_request_rejects_a_multi_level_jump_chain`（多级链拒绝）。
 - **真机待验（阶段 F）**：WindTerm 二次开发网关是否为标准 SSH 协议（spike 结论待补）；内部真实网关账号下 direct-tcpip 是否放行。若网关非标，按既定风险对冲改接公司 CLI 适配器（传输适配器抽象位置在 `connect_and_serve` 的嵌套分支）。
@@ -342,21 +344,21 @@ Gold Band 是 EXE 桌面产品，主路径保持任务编排 / 会话心智，�
 
 **工具保真与失联自愈（修事故二）**：
 - **防触发**：composer 提交 `/model`（`isSessionMutatingLocalSlashCommand`）不再转发原始 prompt——带值时按会话配置的可用模型解析并走 `setAcpSessionModel`（`session/set_config_option`，同一会话内安全，不重建工具集），未匹配给出结构化提示；无值提示用法。
-- **失联检测**：连接工具契约（`src/prompts/{zh-CN,en}/connections/tool-usage.md`，从 provider/mod.rs 硬编码迁入并双语维护）要求 agent 在工具不在可用列表时**禁止改调其他工具/编造调用**，输出稳定标记 `[gold-band:connection-tools-missing]` 结束回合。
-- **自动重注册**：`run_prompt` 回合末扫描可见文本命中标记（`plan_connection_tools_reload`：仅正常完成且无终态失败）→ 结构化诊断（`connection_tools_missing`）→ `AcpSessionRuntimeRegistry::detach_for_reload` 使 attached session 失效 → 下一轮走 resume/new 并带完整 mcpServers，工具自动回来。误报代价仅为一次会话重建，可接受。
+- **失联检测**：七种语言的连接工具契约要求 Agent 在工具不可用时停止操作，禁止改调其他工具或编造调用，并以单独一行 `[gold-band:connection-tools-missing]` 结束回合。
+- **重注册**：正常完成的回合命中标记时记录 `connection_tools_missing` 诊断，递增当前 attempt 的重注册版本。下一轮通过连接 MCP URL 变化触发会话重载，实际可用性以 Agent 返回的工具列表为准。
 - **可观测性**：`session/resume`/`session/load` 补 perf 日志（含 `mcp_server_count`）——此前只有 `session/new` 有，resume 路径的注入完全不可审计。
-- **回归**：Rust——`connection_tools_reload_requires_completed_turn_with_marker`（判定契约）、`connection_tool_usage_instructions_cover_bastion_and_execution_semantics`（双语契约含标记）、ssh origin 事件断言、connection_mcp factory origin 断言；Web——`terminal-otp-bus.test`（错过事件 reconcile 恢复 / 关闭后不弹 / 新事件重出 / 终结消失）、`conversation-otp-card.test`（卡片 DOM 验收：可见/提交/失败保留/取消）、`slash-command-local-model.test`（/model 识别与解析）。
+- **回归**：Rust——`connection_tools_reload_requires_completed_turn_with_marker`（判定契约）、`connection_tool_usage_instructions_cover_bastion_and_execution_semantics`（七语契约含标记）、ssh origin 事件断言、connection_mcp factory origin 断言；Web——`terminal-otp-bus.test`（错过事件 reconcile 恢复 / 关闭后不弹 / 新事件重出 / 终结消失）、`conversation-otp-card.test`（卡片 DOM 验收：可见/提交/失败保留/取消）、`slash-command-local-model.test`（/model 识别与解析）。
 - **真机待验**：wb 渠道 + webank 连接走一遍会话驱动连接（agent `open_connection` → 会话内卡片输 OTP → connected → 驱动堡垒机看日志）；在会话中 `/model <id>` 确认不再转发且模型实际切换。
 
 #### 工具失联恢复闭环补全（2026-10-12，现场事故 d596d1c9 复盘）
 
 - **事故**：用户发错指令（`wessh aide-core`）后在会话中执行 `/model sonnet`（CC 内建 local 命令），随后纠正指令时 agent 工具列表里 `gold-band-connections` 已消失（误触 context7 两次被拒），agent 按契约输出失联标记停止——**恢复闭环断在最后一步**：runtime 已检测标记并 detach（日志 `connection tools missing detected; detaching`），但"重发请求"留给了用户，且用户未重发，连接操作终止。
 - **根因一（拦截穿透）**：`/model` 拦截此前依赖动态 agent 命令目录（`parseCommittedSlashCommand` 需在 catalog 中命中 `model`），目录未加载/未收录时 `/model sonnet` 原样转发。修复：`parseModelSlashInput` 固定模式 `/^\/model(?:\s|$)/i` 直接匹配原始输入（CC 内建命令是固定知识，不依赖运行时目录），参数路由到产品模型切换，未匹配给结构化提示。
-- **根因二（恢复死路）**：恢复态未呈现、重试无入口。修复：`deriveConnectionToolsRecovery` 从时间线纯派生——最新一条消息是含 `[gold-band:connection-tools-missing]` 的 agent 消息（其后无新用户轮次）时，composer 上方显示恢复横幅 + **「重试上一条消息」**按钮（重发最近一条用户消息，走既有 submitPrompt）；用户重发后横幅自动消失。后端无需改动（标记本就在可见消息流中）。
-- **验证**：Web——`slash-command-local-model.test`（固定模式：带参/裸命令/前置空白/大小写/lookalike 不误伤）、`connection-tools-recovery.test`（标记检测、非消息项不干扰、重发后清除、历史陈旧标记不触发、无用户消息时重试文本为空）。
+- **恢复提示**：`deriveConnectionToolsRecovery` 仅检查最新一条用户或 Agent 消息。Agent 回复带 `[gold-band:connection-tools-missing]` 时显示提醒。用户发送下一条消息后提醒消失。工具恢复不依赖历史用户消息，无重发按钮，也不自动重放先前操作。
+- **验证**：`slash-command-local-model.test` 覆盖模型切换拦截。`connection-tools-recovery.test` 和输入框交互测试覆盖最新回复、非消息事件、后续用户轮次、没有历史用户消息以及不重发。
 - **恢复死循环根因补全（2026-10-12 下午，事故 cb3ff6e1）**：重试按钮触发了、runtime 检测/detach 也生效了，但工具仍未回来——根因在适配器：`getOrCreateSession` 对 resume 有**活会话快速路径**，会话定义指纹（含 mcpServers）一致时直接复用现有 Query 进程、不重建；`/model` 在进程内销毁工具集后，参数不变的任何重发都命中快速路径，工具永远回不来（日志实证：重试轮 `outcome=reused`、无重建、再次失联标记；`mcp_server_count=1` 只是发送侧计数）。修复：失联标记改为**递增重注册 epoch**（attempt 目录 `connection-tools-reload.json`，原子写），下一轮 setup_session 把 `?reload=<epoch>` 追加进连接 MCP URL——适配器侧指纹必然变化 → teardown 活会话并带 resume 重建 → 工具重新注册且对话历史保留；epoch 稳定期内参数不变，不产生多余重建。同时修正上一轮的 detach 时机缺陷：`release_managed_session` 会在回合末把会话原样插回注册表，回合内的 detach 被回插抵消（现场日志证实重试轮复用了同一活会话），故检测点不再 detach、只 bump epoch，由下一轮的指纹失配走正常 reload 路径。回归：epoch 往返/递增、URL 参数插入/替换/保序、仅改连接 server、指纹随 reload 参数变化（acp::client 135 项）。
 - **回合结算边界**：只有当前回合成功提交 ACP 终态、且正常完成并输出失联标记时，才递增重注册 epoch。若已接受的停止先占有终态，迟到回合不得触发重注册；失败保留原结构化错误，不触发重注册。
-- **待真机验证（更新）**：重试后 runtime 日志应出现 `ACP session restore completed ... mcp_server_count≥1`，且 agent 工具恢复（可直接 `read_output` 原 sessionId 继续）；注意 `/model` 拦截依赖前端 bundle 生效，若 dev webview 未热更新请重启 dev 实例后再验证。
+- **待真机验证**：触发工具失联后确认没有重发。下一轮正常提交时检查 `ACP session restore completed` 日志和 Agent 实际工具列表，验证可继续使用绑定且仍在线的终端。单独核验断线时的手动重连和动态口令流程。
 
 #### 终端与跳板分支代码审查修复 T01–T15（2026-11-23，已落地）
 

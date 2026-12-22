@@ -448,6 +448,7 @@ export function ConversationRunPage({
   const sessionReadOnly = readOnly || run.sealed === true || selectedLeaf?.inherited === true;
   const runConnectionBinding = {
     kind: 'run',
+    origin: { projectId: run.projectId, taskId: run.taskId, runId: run.runId },
     connections: run.connections ?? [],
     onAttach: sessionReadOnly ? undefined : onAttachConnection,
     onRemove: sessionReadOnly ? undefined : onRemoveConnection,

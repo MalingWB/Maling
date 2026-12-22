@@ -68,6 +68,7 @@ export interface AcpConversationComposerProps {
   textareaRef: Ref<HTMLTextAreaElement>;
   committedSlashCommand?: {
     prefix: string;
+    onRemove?: () => void;
     description: string;
     content?: string;
     kind: SlashCatalogItemKind;
@@ -357,10 +358,12 @@ function AcpConversationComposerContent({
             <PromptInputTextarea
               ref={textareaRef}
               className={ACP_SESSION_COMPOSER_LAYOUT.textareaClassName}
+              skillHistoryScope={historyScope}
               valuePrefix={history.browsing ? undefined : committedSlashCommand?.prefix}
               leadingAdornment={committedSlashCommand && !history.browsing ? (
                 <SlashCommandInputTag
                   prefix={committedSlashCommand.prefix}
+                  onRemove={inputDisabled ? undefined : committedSlashCommand.onRemove}
                   description={committedSlashCommand.description}
                   content={committedSlashCommand.content}
                   kind={committedSlashCommand.kind}

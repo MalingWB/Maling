@@ -24,15 +24,16 @@ function DraftProbe({ draftKey }: { draftKey: string }) {
         attach
       </button>
       <span data-testid="attachment-count">{draft.attachments.length}</span>
-      <button type="button" onClick={() => setQuotes([{ id: 'quote', sourceKey: 'message', text: '引用' }])}>quote</button>
+      <button type="button" onClick={() => setQuotes([{ id: 'quote', source: { kind: 'agentMessage', messageKey: 'message' }, text: '引用' }])}>quote</button>
       <span data-testid="quote-count">{draft.quotes.length}</span>
       <button type="button" onClick={() => controller.clearIfUnchanged(draft)}>detach</button>
       <button
         type="button"
         onClick={() => controller.restoreIfEmpty({
           content: '发送失败后恢复',
+          workspaceFiles: [],
           attachments: [{ id: 'restored', name: 'restored.png', size: 1, mime: 'image/png', source: 'dialog' }],
-          quotes: [{ id: 'restored-quote', sourceKey: 'message', text: '恢复引用' }],
+          quotes: [{ id: 'restored-quote', source: { kind: 'agentMessage', messageKey: 'message' }, text: '恢复引用' }],
         })}
       >
         restore

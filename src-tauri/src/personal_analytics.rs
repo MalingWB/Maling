@@ -1266,6 +1266,7 @@ fn invoke_agent(
     })?;
     let turn_id = Uuid::new_v4().to_string();
     let prompt = PromptBundle {
+        turn_skills: Vec::new(),
         system_prompt: system_prompt.map_err(prompt_error)?,
         user_prompt: user_prompt.map_err(prompt_error)?,
         display_text: None,

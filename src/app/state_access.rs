@@ -332,6 +332,7 @@ mod tests {
             auth_method: ConnectionAuthMethod::Password,
             env: crate::app::ConnectionEnvironment::Prod,
             jump_ref: None,
+            jump_route: None,
         }
     }
 

@@ -11,7 +11,7 @@ import { cn } from "@/lib/utils"
 import { COMPOSER_LEADING_ADORNMENT_SLOT_CLASS_NAME } from "@/lib/conversation-composer-layout"
 import { useLeadingAdornmentTextIndent } from "@/hooks/useLeadingAdornmentTextIndent"
 import { InlineSkillText } from "@/components/conversation/InlineSkillText"
-import { skillEditorValue } from "@/lib/inline-skill"
+import { createSkillEditHistory, skillEditorValue } from "@/lib/inline-skill"
 import React, {
   useCallback,
   createContext,
@@ -170,6 +170,7 @@ export type PromptInputTextareaProps = {
   disableAutosize?: boolean
   textareaDisabled?: boolean
   valuePrefix?: string
+  skillHistoryScope?: string
   leadingAdornment?: React.ReactNode
   containerClassName?: string
 } & React.ComponentProps<typeof Textarea>
@@ -199,6 +200,7 @@ function PromptInputTextarea({
   disableAutosize = false,
   textareaDisabled,
   valuePrefix = "",
+  skillHistoryScope,
   leadingAdornment,
   containerClassName,
   style,
@@ -211,6 +213,13 @@ function PromptInputTextarea({
   const body = effectiveValuePrefix ? value.slice(effectiveValuePrefix.length) : value
   const editor = React.useMemo(() => skillEditorValue(body), [body])
   const { text: textareaValue, ranges: skills } = editor
+  const skillHistory = React.useMemo(createSkillEditHistory, [skillHistoryScope, effectiveValuePrefix])
+  const pendingEdit = useRef<string | null>(null)
+  useLayoutEffect(() => {
+    // An external draft replacement, recall or submission starts a new edit history.
+    if (body !== pendingEdit.current) skillHistory.reset()
+    pendingEdit.current = null
+  }, [body, skillHistory])
   const [hoveredSkill, setHoveredSkill] = useState<number | null>(null)
   const mirrorRef = useRef<HTMLDivElement>(null)
   const removalCaretRef = useRef<number | null>(null)
@@ -412,6 +421,7 @@ function PromptInputTextarea({
       ) : null}
       <Textarea
         ref={handleRef}
+        data-value-prefix={effectiveValuePrefix || undefined}
         value={textareaValue}
         style={{
           ...style,
@@ -420,8 +430,9 @@ function PromptInputTextarea({
         }}
         onChange={(event) => {
           const { value, selectionStart } = event.target
-          const next = editor.edit(value, selectionStart)
+          const next = skillHistory.edit(editor, value, selectionStart, (event.nativeEvent as InputEvent).inputType)
           if (next.input === body) return
+          pendingEdit.current = next.input
           if (next.caret !== selectionStart) removalCaretRef.current = next.caret
           changeBody(next.input)
         }}

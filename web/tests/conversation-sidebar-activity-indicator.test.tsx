@@ -14,8 +14,9 @@ vi.mock('@/components/ui/scroll-area', () => ({
 
 import { ConversationSidebar } from '@/components/conversation/ConversationSidebar';
 import { applyConversationTaskSnapshot } from '@/lib/conversation-task-state';
-import { applyConversationTaskPage } from '@/lib/conversation-sidebar-loading';
+import { applyConversationRecentTaskPage, applyConversationTaskPage } from '@/lib/conversation-sidebar-loading';
 import {
+  applyConversationSidebarRunStateUpdate,
   conversationTaskActivityFromLifecycle,
   conversationTaskActivityFromUpdate,
 } from '@/lib/conversation-sidebar-activity';
@@ -85,6 +86,41 @@ afterEach(() => {
 });
 
 describe('conversation sidebar activity indicator', () => {
+  it.each([false, true])('compares live changes within the new run across delayed pages (pause=%s)', async pause => {
+    const vm = sidebarVm(null);
+    const task = vm.tasksByWorkspace['workspace-a'][0];
+    const { projectId, taskId, taskUuid } = task;
+    task.runMode = 'workflow';
+    task.agentIdentity = undefined;
+    task.latestRun = { runId: 'old', status: 'running', startedAt: '80Z', updatedAt: '90Z', resumable: false };
+    vm.pinRefs = [{ projectId, taskId }];
+    vm.pinnedTasks = [{ ...task, pinned: true }];
+    vm.recentTasks = [{ ...task, workspaceName: 'Workspace A' }];
+    const event = { projectId, taskId, taskUuid, roundId: 'round', nodeId: 'node', attemptId: 'attempt' };
+    const baseline = applyConversationSidebarRunStateUpdate(vm, {
+      ...event, runId: 'old', status: 'completed', eventKind: 'run-completed',
+    });
+    const run = { runId: 'new', startedAt: '200Z', updatedAt: '210Z', status: pause ? 'running' : 'paused', resumable: false };
+    let current = applyConversationTaskPage(baseline, { projectId, tasks: [{ ...task, latestRun: run }], errors: [] }, false, baseline);
+    if (pause) current = applyConversationSidebarRunStateUpdate(current, {
+      ...event, runId: run.runId, status: 'paused', eventKind: 'run-paused',
+    });
+    const next = applyConversationRecentTaskPage(current, {
+      tasks: [{ ...task, workspaceName: 'Workspace A', latestRun: { ...run, status: 'running', updatedAt: '230Z' } }], errors: [],
+    }, false, baseline);
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(<ConversationSidebar {...callbacks} vm={next} active={{ kind: 'conversation-home' }} />));
+      const dots = [...container.querySelectorAll('[data-task-status-project]')];
+      expect(dots.length).toBeGreaterThan(0);
+      for (const dot of dots) expect(dot.classList.contains('animate-pulse')).toBe(!pause);
+      for (const row of [next.tasksByWorkspace[projectId][0], next.pinnedTasks[0], next.recentTasks[0]]) {
+        expect(row.latestRun).toMatchObject({ runId: 'new', status: pause ? 'paused' : 'running', updatedAt: '230Z' });
+      }
+    } finally { await act(async () => root.unmount()); }
+  });
+
   it.each(['task snapshot', 'workspace page'] as const)('settles both visible copies on a paused %s', async source => {
     const vm = sidebarVm({ phase: 'running', stopping: false });
     const task = vm.tasksByWorkspace['workspace-a'][0];

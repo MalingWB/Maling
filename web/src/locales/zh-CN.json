@@ -2734,8 +2734,7 @@
     "hiddenRemoteTaskContext": "隐藏远程任务上下文",
     "slashModelMissingValue": "请在 /model 后指定要切换的模型，或使用会话配置栏选择。",
     "slashModelUnknown": "未找到模型「{{requested}}」，请使用会话配置栏从可用模型中选择。",
-    "connectionToolsRecoveryNotice": "连接工具一度失联，已自动重新注册。可重试上一条消息继续。",
-    "connectionToolsRecoveryRetry": "重试上一条消息",
+    "connectionToolsRecoveryNotice": "连接工具暂时不可用。下一轮会尝试重新注册，上一条消息不会自动重发。",
     "userQuoteLabel": "引用 {{index}}",
     "subAgentRunning": "子 Agent 运行中",
     "preparingAgent": "正在准备 Agent"
@@ -3822,6 +3821,8 @@
       "removeFailed": "移除失败，请重试",
       "spec": "连接详情",
       "attach": "附连接",
+      "connect": "连接",
+      "connected": "已连接",
       "attachFailed": "附加失败，请重试"
     }
   },

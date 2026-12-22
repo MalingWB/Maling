@@ -8,8 +8,7 @@ import type {
   ConversationTaskPageVm,
   ConversationTaskRowVm,
 } from '@/types';
-import { parseTimestamp } from '@/lib/datetime';
-import { reconcileSidebarPageRuntime } from './conversation-sidebar-page-runtime';
+import { activityTime, orderTaskRows, reconcileSidebarPageRuntime } from './conversation-sidebar-page-runtime';
 
 export const CONVERSATION_TASK_PAGE_SIZE = 7;
 export const CONVERSATION_RUN_PAGE_SIZE = 7;
@@ -17,12 +16,6 @@ export const CONVERSATION_RUN_PAGE_SIZE = 7;
 export const CONVERSATION_PINNED_TASK_PAGE_SIZE = 7;
 export const CONVERSATION_SIDEBAR_TASK_WINDOW = 120;
 export const CONVERSATION_SIDEBAR_RUN_WINDOW = 100;
-
-function orderTaskRows(tasks: ConversationTaskRowVm[]) {
-  return tasks.sort((left, right) =>
-    (parseTimestamp(right.lastActivityAt)?.getTime() ?? 0) - (parseTimestamp(left.lastActivityAt)?.getTime() ?? 0)
-    || right.taskId.localeCompare(left.taskId));
-}
 
 export function clearConversationLocatedTask(
   sidebar: ConversationSidebarVm,
@@ -88,13 +81,13 @@ export function promoteConversationLocatedTask(
   };
 }
 
-function mergeTasks(
-  first: ConversationTaskRowVm[],
-  second: ConversationTaskRowVm[],
+function mergeTasks<T extends ConversationTaskRowVm>(
+  first: T[],
+  second: T[],
   limit = CONVERSATION_SIDEBAR_TASK_WINDOW,
 ) {
   const seen = new Set<string>();
-  const merged: ConversationTaskRowVm[] = [];
+  const merged: T[] = [];
   for (const task of [...first, ...second]) {
     const key = taskKey(task);
     if (seen.has(key)) continue;
@@ -103,6 +96,19 @@ function mergeTasks(
     if (merged.length >= limit) break;
   }
   return merged;
+}
+
+function mergeActivityPage<T extends ConversationTaskRowVm>(
+  current: T[], incoming: T[], append: boolean, limit = CONVERSATION_SIDEBAR_TASK_WINDOW,
+) {
+  if (append) return mergeTasks(current, incoming, limit);
+  const merged = mergeTasks(incoming, current, limit);
+  // The two ordered lists can overlap when a live update promoted a row
+  // outside the requested page. Only the join can be out of order.
+  const last = merged[incoming.length - 1];
+  const retained = merged[incoming.length];
+  return last?.lastActivityAt && retained?.lastActivityAt && activityTime(retained) > activityTime(last)
+    ? orderTaskRows(merged) : merged;
 }
 
 function normalizeTask(task: ConversationTaskRowVm): ConversationTaskRowVm {
@@ -236,7 +242,7 @@ export function applyConversationTaskPage(
   const target = sidebar.locatedTask?.projectId === page.projectId ? sidebar.locatedTask : null;
   const extraRow = target ? incoming.find((task) => sameTask(task, target)) ?? current.find((task) => sameTask(task, target)) : null;
   const ordinary = target ? current.filter((task) => !sameTask(task, target)) : current;
-  const tasks = append ? mergeTasks(ordinary, incoming) : mergeTasks(incoming, ordinary);
+  const tasks = mergeActivityPage(ordinary, incoming, append);
   const targetInPage = target && tasks.some((task) => sameTask(task, target));
   const visibleTasks = extraRow && !targetInPage ? orderTaskRows([...tasks, extraRow]) : tasks;
   const next: ConversationSidebarVm = {
@@ -283,22 +289,6 @@ export function applyConversationPinnedTaskPage(
 /** Merged recent rows stay ordered by the backend page order (activity desc). */
 export const CONVERSATION_SIDEBAR_RECENT_WINDOW = 100;
 
-function mergeRecentTasks(
-  first: ConversationRecentTaskRowVm[],
-  second: ConversationRecentTaskRowVm[],
-) {
-  const seen = new Set<string>();
-  const merged: ConversationRecentTaskRowVm[] = [];
-  for (const task of [...first, ...second]) {
-    const key = taskKey(task);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    merged.push(task);
-    if (merged.length >= CONVERSATION_SIDEBAR_RECENT_WINDOW) break;
-  }
-  return merged;
-}
-
 export function beginConversationRecentTaskLoad(sidebar: ConversationSidebarVm): ConversationSidebarVm {
   return { ...sidebar, recentTaskPage: { ...sidebar.recentTaskPage, status: 'loading' } };
 }
@@ -313,9 +303,7 @@ export function applyConversationRecentTaskPage(
   append: boolean,
   atRequest?: ConversationSidebarVm,
 ): ConversationSidebarVm {
-  const recentTasks = append
-    ? mergeRecentTasks(sidebar.recentTasks, page.tasks)
-    : mergeRecentTasks(page.tasks, sidebar.recentTasks);
+  const recentTasks = mergeActivityPage(sidebar.recentTasks, page.tasks, append, CONVERSATION_SIDEBAR_RECENT_WINDOW);
   return reconcileSidebarPageRuntime(sidebar, {
     ...sidebar,
     recentTasks,

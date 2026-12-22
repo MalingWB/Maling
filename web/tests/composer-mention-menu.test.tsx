@@ -8,10 +8,10 @@ import { useSlashCommandController } from '@/hooks/useSlashCommandController';
 import { MENTION_FILE_SEARCH_DEBOUNCE_MS } from '@/hooks/useMentionWorkspaceFiles';
 import {
   buildMentionGroups,
-  leadingNativeCommand,
   mentionFilesRequest,
   parentMentionView,
   roleSlashItems,
+  buildSlashCatalog,
   type SlashCatalogGroup,
 } from '@/lib/slash-command';
 import type { WorkspaceDirectoryEntryVm, WorkspaceRootRef } from '@/types';
@@ -118,7 +118,7 @@ function Harness({ roles, initial = '', workspace, contextKey }: {
     textareaRef,
     mention: { root: workspace, labels, onSelectWorkspaceFile: selected },
   });
-  const command = leadingNativeCommand(input, slash.catalogItems, slash.selectedIdentity);
+  const command = slash.committedSlashCommand;
   return (
     <div>
       <PromptInput value={input} onValueChange={setInput}>
@@ -128,6 +128,7 @@ function Harness({ roles, initial = '', workspace, contextKey }: {
       </PromptInput>
       <output>{input}</output>
       <button onClick={() => slash.selectCatalogItem(roleItems[0], input)}>pick role</button>
+      {command && <button data-remove-command onClick={slash.removeCommand}>remove command</button>}
       <ul data-open={slash.isOpen}>
         {slash.filteredGroups.map((group) => (
           <li key={group.id} data-heading={group.heading} data-status={group.status}>
@@ -180,6 +181,47 @@ async function mount(roles: SlashCatalogGroup[] = roleGroup, initial = '') {
   }));
   return { host, textarea, type, press, groups, rerender };
 }
+
+describe('removing a leading command', () => {
+  it.each([
+    ['/review ', ''],
+    ['/review   args', '  args'],
+    ['/review\nnext line', '\nnext line'],
+    ['/review，正文', '，正文'],
+  ])('preserves the body of %j and returns focus to its start', async (initial, expected) => {
+    const { host, textarea } = await mount([commandGroup], initial);
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-remove-command]')!.click());
+    expect(host.querySelector('output')!.textContent).toBe(expected);
+    expect(host.querySelector('[data-remove-command]')).toBeNull();
+    expect(document.activeElement).toBe(textarea);
+    expect(textarea.selectionStart).toBe(0);
+    expect(submit).not.toHaveBeenCalled();
+  });
+});
+
+describe('inline Skill picker', () => {
+  const groups = buildSlashCatalog('Agent', [], [{ name: 'review', description: 'command' }], [
+    { name: 'review', description: 'skill', skillSource: './.codebuddy/skills/review' },
+  ]);
+  it('keeps the chosen Skill distinct from the identically named command', async () => {
+    const h = await mount(groups);
+    await h.type('/rev');
+    expect(h.groups().map(group => group.items)).toEqual(['review', 'review']);
+    await h.press('ArrowDown');
+    await h.press('Enter');
+    expect(h.textarea.value).toBe('〔✦review〕');
+    expect(h.host.querySelector('output')!.textContent).toBe('〔✦review@./.codebuddy/skills/review〕');
+  });
+
+  it('offers only skills inside prose and preserves both sides of the caret', async () => {
+    const h = await mount(groups);
+    await h.type('先 /rev 后', 6);
+    expect(h.groups().map(group => group.items)).toEqual(['review']);
+    await h.press('Enter');
+    expect(h.textarea.value).toBe('先 〔✦review〕 后');
+    expect(h.host.querySelector('output')!.textContent).toBe('先 〔✦review@./.codebuddy/skills/review〕 后');
+  });
+});
 
 describe('@ mention navigation', () => {
   it('prepends a toolbar choice without dropping the existing body or requiring a typed query', async () => {

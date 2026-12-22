@@ -500,6 +500,7 @@ mod tests {
                 cwd: None,
                 label: Some(connection_id.to_string()),
                 status: TerminalSessionStatus::Connected,
+                conversation: None,
                 origin: None,
             })
         }
@@ -746,6 +747,7 @@ mod tests {
             auth_method: ConnectionAuthMethod::PublicKey,
             env: ConnectionEnvironment::Prod,
             jump_ref: None,
+            jump_route: None,
         }];
         let resp = respond(&mut rt, &request(
             "POST",
@@ -1189,6 +1191,7 @@ mod tests {
                 auth_method: AppConnectionAuthMethod::PublicKey,
                 env: AppConnectionEnvironment::Prod,
                 jump_ref: None,
+                jump_route: None,
             }],
         };
         crate::storage::write_json(&app.paths.run_file("task-001", "run-001"), &run).unwrap();

@@ -26,8 +26,11 @@ function baseProps(overrides: Partial<ComposerProps> = {}): ComposerProps {
     sending: false,
     attachments: [],
     quotes: [],
+    workspaceFiles: [],
     contextError: null,
     onRemoveQuote: vi.fn(),
+    onRemoveWorkspaceFile: vi.fn(),
+    onOpenWorkspaceFile: vi.fn(),
     onRemoveAttachment: vi.fn(),
     onPreviewAttachment: vi.fn(),
     onClearAttachments: vi.fn(),
@@ -125,7 +128,7 @@ describe('AcpConversationComposer', () => {
     function Draft() {
       const [prompt, setPrompt] = React.useState('/review' + before + '〔✦build〕' + after);
       return <AcpConversationComposer {...baseProps({ prompt, onSubmit,
-        committedSlashCommand: { prefix: '/review', description: 'Review' },
+        committedSlashCommand: { kind: 'command', prefix: '/review', description: 'Review' },
         onPromptChange: next => { update(next); setPrompt(next); },
       })} />;
     }
@@ -150,7 +153,7 @@ describe('AcpConversationComposer', () => {
     const text = ' 前〔✦build〕 and 〔✦test〕尾';
     await renderComposer({
       prompt: '/review' + text, onPromptChange: update,
-      committedSlashCommand: { prefix: '/review', description: 'Review' },
+      committedSlashCommand: { kind: 'command', prefix: '/review', description: 'Review' },
     });
     const input = host.querySelector<HTMLTextAreaElement>('textarea:not([aria-hidden])')!;
     input.setSelectionRange(text.indexOf('build'), text.indexOf('test') + 1);
@@ -163,6 +166,42 @@ describe('AcpConversationComposer', () => {
     expect(update).not.toHaveBeenCalled();
     expect(await press(false)).toBe(true);
     expect(update).toHaveBeenCalledExactlyOnceWith('/review 前尾');
+  });
+
+  it('restores the exact ordered sources on native undo and redo without borrowing from another draft', async () => {
+    const original = '〔✦review@./skills/one〕 + 〔✦review@~/skills/two〕';
+    const compact = '〔✦review〕 + 〔✦review〕';
+    const update = vi.fn();
+    let replaceDraft!: (prompt: string) => void;
+    function Draft() {
+      const [prompt, setPrompt] = React.useState('/verify ' + original);
+      replaceDraft = setPrompt;
+      return <AcpConversationComposer {...baseProps({
+        prompt, committedSlashCommand: { kind: 'command', prefix: '/verify', description: 'Verify' },
+        onPromptChange: next => { update(next); setPrompt(next); },
+      })} />;
+    }
+    await act(async () => root.render(<Draft />));
+    const input = host.querySelector<HTMLTextAreaElement>('textarea:not([aria-hidden])')!;
+    const edit = async (value: string, inputType: string) => {
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, value);
+        input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType }));
+      });
+    };
+    await edit(' t', 'insertText');
+    await edit(' temporary', 'insertText');
+    await edit(' ' + compact, 'historyUndo');
+    expect(update).toHaveBeenLastCalledWith('/verify ' + original);
+    expect(input.value).toBe(' ' + compact);
+    await edit(' temporary', 'historyRedo');
+    expect(update).toHaveBeenLastCalledWith('/verify temporary');
+    await edit(' ' + compact, 'historyUndo');
+    expect(update).toHaveBeenLastCalledWith('/verify ' + original);
+    await edit('other', 'insertText');
+    await act(async () => replaceDraft('/verify new draft'));
+    await edit(' ' + compact, 'historyUndo');
+    expect(update.mock.lastCall?.[0]).not.toContain('@');
   });
 
   it('keeps prose while deduplicating pasted skills by source', async () => {
@@ -261,8 +300,13 @@ describe('AcpConversationComposer', () => {
     }
   });
 
-  it('omits skill removal buttons while the composer is disabled', async () => {
-    await renderComposer({ prompt: '〔✦build〕', inputDisabled: true });
+  it('omits command and skill removal buttons while the composer is disabled', async () => {
+    await renderComposer({
+      prompt: '/review 〔✦build〕', inputDisabled: true,
+      committedSlashCommand: { kind: 'command', prefix: '/review', description: 'Review', onRemove: vi.fn() },
+    });
+    expect(host.querySelector('[data-slash-tag-kind="command"]')?.textContent).toContain('review');
+    expect(host.querySelector('[data-slash-tag-kind="command"] .lucide-x')).toBeNull();
     expect(host.querySelector('[data-inline-skill] .lucide-wand-sparkles')).not.toBeNull();
     expect(host.querySelector('[data-inline-skill] button')).toBeNull();
   });
@@ -283,7 +327,7 @@ describe('AcpConversationComposer', () => {
       };
       const renderState = async (stopping: boolean, localTurnId = 'turn-1') => {
         const state = deriveAcpRuntimeComposerState({
-          lifecycle, workflowValid: true, prompt: 'try again', waitingForUserInteraction: false,
+          lifecycle, workflowValid: true, hasPayload: true, waitingForUserInteraction: false,
           sending: true, awaitingResponse: true, waitingForOptimisticPrompt: false,
           localTurnId, cancelling: stopping, stopCommandPending: stopping,
           turnAccepted: true, hasResponseAfterTurn: false, hasTimelineItems: true,
@@ -346,7 +390,7 @@ describe('AcpConversationComposer', () => {
     };
     const renderState = async (localStopPending: boolean) => {
       const state = deriveAcpRuntimeComposerState({
-        lifecycle, workflowValid: true, prompt: '', waitingForUserInteraction: false,
+        lifecycle, workflowValid: true, hasPayload: false, waitingForUserInteraction: false,
         sending: false, awaitingResponse: false, waitingForOptimisticPrompt: false,
         localTurnId: null, cancelling: localStopPending, stopCommandPending: localStopPending,
         turnAccepted: false, hasResponseAfterTurn: false, hasTimelineItems: true,
@@ -464,7 +508,7 @@ describe('AcpConversationComposer', () => {
   it('keeps command adornment horizontal-only while the textarea owns vertical inset', async () => {
     await renderComposer({
       prompt: '/review continue',
-      committedSlashCommand: { prefix: '/review', description: 'Review' },
+      committedSlashCommand: { kind: 'command', prefix: '/review', description: 'Review' },
     });
 
     const wrapper = host.querySelector('[data-slot="prompt-input-textarea-field"][data-leading-adornment="true"]');

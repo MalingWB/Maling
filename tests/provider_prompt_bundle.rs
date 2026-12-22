@@ -90,6 +90,7 @@ fn invocation() -> WorkerInvocation {
         }],
         new_round_trigger: None,
         extra_system_sections: Vec::new(),
+        turn_skills: Vec::new(),
         extra_hidden_sections: Vec::new(),
         task_instruction: Some("Implement the requested change".to_string()),
         user_tips_instruction: None,

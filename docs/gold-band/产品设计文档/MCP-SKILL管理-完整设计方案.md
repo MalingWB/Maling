@@ -128,7 +128,7 @@ src/
 | `skill_catalog_block.md` | `system_prompt.hbs` `<available_skills>` | ✅ 模板对齐 |
 | ContextManagementPage | Agent Panel Settings | ✅ |
 | SkillTool (工具调用) | `SkillTool` (AgentTool trait) | ❌ 架构约束（路径 A 嵌入替代） |
-| 斜杠命令 SKILL | Slash Commands | ✅ 仅索引元数据并发送普通文本，不注入正文 |
+| 斜杠命令 SKILL | Slash Commands | ✅ 命令与 Skill 分组，Skill 按接收 Agent 能力投递 |
 | Worktree Trust | `TrustedWorktrees` | 🔜 后续 PR |
 
 ---
@@ -450,9 +450,9 @@ You have access to the following Skills — modular capabilities...
 
 SKILL 写入、删除或同步链接 reconcile 成功后，Tauri command 需要异步触发当前 workspace 的命令目录刷新。每个 `ManagedAgentConfig` 直接保存主 Agent 目录与兼容 Agent 目录，并由此生成 `AgentSkillDirectoryPolicy`：写列表只包含主 Agent 目录，是 SKILL 管理同步目标；读列表包含主目录和去重后的兼容目录，是 Agent 实际发现来源。所有路径解析统一在 Agent 目录后追加 `skills`，不允许调用方分散硬编码。Claude preset 默认主目录 `.claude`、无兼容目录；Codex/Cursor/Gemini/OpenCode 分别使用自己的主目录，并配置 `.agents` 为只读兼容目录。
 
-刷新通过 Doctor 捕获 Agent 的 ACP `available_commands_update`，并扫描读列表下用户级与 workspace 级 `skills/*/SKILL.md` 的元数据。ACP 原生命令以普通 `/${name} ` 文本发送。`/` 中原生命令优先，`+` 中保留所有可选的本地 SKILL。刷新失败保留上一次成功目录，不阻塞 SKILL 管理操作返回。
+刷新通过 Doctor 捕获 Agent 的 ACP `available_commands_update`，并扫描读列表下用户级与 workspace 级 `skills/*/SKILL.md` 的元数据。ACP 原生命令以普通 `/${name} ` 文本发送。`/` 中命令与 Skill 分组，正文中只显示 Skill，和「＋」共用相同文件选择与魔杖标签。送达策略见 [对话运行时](interaction/app/conversational-runtime.md)，仅在需要时附加所选文件正文。刷新失败保留上一次成功目录，不阻塞 SKILL 管理操作返回。
 
-同一文件与指向它的授权链接共用一个候选。不同文件即使同名也分别展示来源，供用户选择。同一条消息每份文件只引入一次。标签只显示名称和图标，悬停查看路径。草稿与队列保留名称和来源，发送时按接收 Agent 的实际目录和链接授权重新核验，读取该文件的最新正文。文件缺失或同名来源不明时提示用户重新选择。
+同一文件与指向它的授权链接共用一个候选。不同文件即使同名也分别展示来源，供用户选择。同一条消息每份文件只引入一次。标签只显示名称和图标，悬停查看路径。草稿与队列保留名称和来源，发送时按接收 Agent 的实际目录和链接授权重新核验，读取该文件的最新正文。同级文档改名或容器内新增同名文件后，已有的明确选择仍指向原文件，按文件正文投递。文件缺失或同名来源不明时提示用户重新选择。
 
 ### 3.8 UI 特性
 
@@ -474,7 +474,7 @@ SKILL 写入、删除或同步链接 reconcile 成功后，Tauri command 需要�
 | 50KB Token 预算 | ✅ | `select_catalog_skills()` |
 | 项目隔离 | ✅ | `catalog_skills_for_agent_workspace()` |
 | SkillTool (Agent 工具) | ❌ | 路径 A 内嵌替代 |
-| 斜杠命令 | ✅ | ACP 原生命令 + Agent 读目录 SKILL 元数据；普通文本发送 |
+| 斜杠命令 | ✅ | ACP 命令发送原文，Skill 按接收 Agent 能力投递 |
 | SKILL Mention | ❌ | ACP 架构不支持 |
 | File Watch 自动刷新 | 🔜 | 手动刷新 |
 | 信任门控 | 🔜 | C+1 方案 |
@@ -672,7 +672,7 @@ settings.json
 | | Token 预算 | ✅ (50KB) | ✅ (50KB) | — |
 | | 项目隔离 | ✅ (ProjectState) | ✅ (workspace filter) | — |
 | **SKILL — 调用** | SkillTool (Agent 工具) | ✅ | ❌ | 路径 A 替代 |
-| | 斜杠命令 | ✅ | ✅ | 只索引元数据并发送普通文本，不做正文注入 |
+| | 斜杠命令 | ✅ | ✅ | 索引元数据，发送时解析所选 Skill 来源并按 Agent 能力投递 |
 | | Mention 附件 | ✅ | ❌ | ACP 约束 |
 | | Body 懒加载 | ✅ | ❌ | eager 替代 |
 | **SKILL — 安全** | 项目信任门控 | ✅ | 🔜 | 待实施 |

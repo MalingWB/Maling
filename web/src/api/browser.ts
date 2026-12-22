@@ -1,3 +1,4 @@
+import { connectionRef, matchesConversationTerminal } from '@/components/terminal/sessionModel';
 import type { AcpRawFramePageVm, AcpRawFrameQueryInput, AcpSessionQueryInput, AcpSessionVm, AgentInsightOperationVm, AgentRegistryVm, AppBootstrapVm, AppearancePreference, AutoTemplate, ConnectionRefVm, ContentVm, ConversationAttemptLifecycleVm, ConversationAutoConfigVm, ConversationComposerDraftBoxVm, ConversationCreateInput, ConversationQueuedPromptDraftVm, ConversationRunModeVm, ConversationRunVm, ConversationSearchResultVm, ConversationSidebarVm, ConversationTaskRowVm, ConversationTerminalResultVm, ConversationTurnIndexEntryVm, ConversationValidationResultVm, ConversationWorkspaceVm, CreateTaskInput, DesktopLanguage, FileRevisionVm, GitStateChangedEventVm, ImChannelKind, ImChannelSnapshotVm, ImNotificationPreferencesVm, ImSettingsVm, LocalClaudeStatusVm, LogPageVm, LogQueryInput, ManagedAgentInput, McpServerVm, PersonalAnalyticsSnapshotVm, PersonalizationPreference, PreferencesVm, ProfileInput, ProfileVm, PromptQueueSettingsVm, RecentConnectionVm, RoundDetailVm, RoundSelection, RunDetailVm, RunScheduledTaskResultVm, RunSummaryVm, ScheduledOccurrenceVm, ScheduledTaskDiagnosticsVm, ScheduledTaskEditVm, ScheduledTaskVm, ServerConnectionInput, ServerConnectionVm, TaskDetailVm, TaskListVm, TerminalEventVm, TerminalSessionVm, UpdateBadgeStateVm, UpdateScheduledTaskInput, UpdateStatusVm, UpdaterSettingsVm, WorkflowDsl, WorkflowModelBindings, WorkflowTemplateStore, WorkflowVm, WorkspaceFileChangedEventVm } from '../types';
 import { mockAgentRegistry, mockBootstrap, mockContent, mockErrorBlockedConversationRun, mockErrorBlockedConversationSession, mockLogPage, mockRoundDetail, mockRunDetail, mockTaskDetail, mockTaskList, mockWorkflow, mockWorkflowTemplates } from '../mockData';
 import type { AcpSessionUpdatedEventVm, ImageActionInput, RuntimeApi, ScheduledOccurrenceUpdatedEventVm, ScheduledTaskUpdatedEventVm } from './client';
@@ -1443,8 +1444,7 @@ function getBrowserConnections() {
 function browserConnectionRef(connectionId: string): ConnectionRefVm {
   const row = getBrowserConnections().find(connection => connection.id === connectionId);
   if (!row) throw new Error(`connection.not-found: ${connectionId}`);
-  const { id, name, host, port, username, authMethod, env, jumpRef } = row;
-  return { id, name, host, port, username, authMethod, env, jumpRef };
+  return connectionRef(row, row.jumpRef ? getBrowserConnections().find(item => item.id === row.jumpRef) : undefined);
 }
 function setBrowserConnections(next: ServerConnectionVm[]) {
   browserServerConnections = next;
@@ -2106,6 +2106,8 @@ export const browserApi: RuntimeApi = {
     return Promise.resolve(() => {});
   },
   getAgentCommandCatalog(agentType: string, workspacePath: string) {
+    const projectId = previewWorkspaces.find(workspace => workspace.workspacePath === workspacePath)?.projectId
+      ?? encodeURIComponent(workspacePath);
     const commands = agentType === 'codex-acp'
       ? [
         { name: 'review', description: 'Review my current changes and find issues' },
@@ -2130,10 +2132,10 @@ export const browserApi: RuntimeApi = {
     const skillCommands = (agentType === 'codex-acp'
       ? [{ name: 'code-review', description: 'Review code changes' }, { name: 'test-plan', description: 'Plan regression tests' }]
       : commands.filter(command => ['pretext', 'deep-research', 'code-review', 'design-sync'].includes(command.name)))
-      .map(item => ({ ...item, skillSource: `./.${agentType === 'codex-acp' ? 'codex' : 'claude'}/skills/${item.name}` }));
+      .map(item => ({ ...item, skillSource: `project:${projectId}/.${agentType === 'codex-acp' ? 'codex' : 'claude'}/skills/${item.name}` }));
     return Promise.resolve({
       agentType,
-      projectId: workspacePath === '/default' ? 'default' : 'browser-preview',
+      projectId,
       updatedAt: localTimestamp(),
       acpCommands: commands.filter(command => !skillCommands.some(skill => skill.name === command.name)),
       skillCommands,
@@ -2464,7 +2466,7 @@ export const browserApi: RuntimeApi = {
     return Promise.resolve(browserRecentConnections);
   },
   listTerminalSessions() {
-    return Promise.resolve(browserTerminalSessions);
+    return Promise.resolve([...browserTerminalSessions]);
   },
   pickDirectory() {
     // Browser preview has no OS directory picker; the page falls back to home.
@@ -2494,20 +2496,28 @@ export const browserApi: RuntimeApi = {
     });
     return Promise.resolve(session);
   },
-  openRemoteTerminal(connectionId: string) {
+  async openRemoteTerminal(connectionId: string, scope?: import('@/types').ComposerTerminalScope) {
     const sessionId = `sess-${crypto.randomUUID().replaceAll('-', '')}`;
     const connection = browserServerConnections.find((entry) => entry.id === connectionId);
     const label = connection
       ? `${connection.name} (${connection.host}:${connection.port})`
       : `connection ${connectionId}`;
     const session: TerminalSessionVm = { sessionId, kind: 'remote', label, status: 'Connected' };
+    if (scope) {
+      const spec = browserConnectionRef(connectionId);
+      const existing = browserTerminalSessions.find(item => matchesConversationTerminal(item, scope, spec));
+      if (existing) return existing;
+      session.origin = scope.kind === 'run' ? scope.origin : null;
+      session.conversation = { projectId: scope.kind === 'draft' ? scope.projectId : scope.origin.projectId, connection: spec };
+    }
     browserTerminalSessions.push(session);
     browserTerminalSessionMap.set(sessionId, session);
-    const banner = `${label}\r\nConnected (browser preview)\r\n$ `;
+    const banner = new TextEncoder().encode(`${label}\r\nConnected (browser preview)\r\n$ `);
+    emitBrowserTerminalEvent({ event: 'connected', sessionId });
     emitBrowserTerminalEvent({
       event: 'output',
       sessionId,
-      base64: btoa(banner),
+      base64: btoa(String.fromCharCode(...banner)),
       endOffset: banner.length,
     });
     return Promise.resolve(session);
@@ -4042,6 +4052,11 @@ export const browserApi: RuntimeApi = {
   },
   async bindConversationConnection(projectId, taskId, runId, connectionId) {
     const spec = browserConnectionRef(connectionId);
+    const origin = { projectId, taskId, runId };
+    if (!browserTerminalSessions.some(item => item.status === 'Connected'
+      && matchesConversationTerminal(item, { kind: 'run', origin }, spec))) {
+      throw { code: 'terminal.session-not-found', params: {} };
+    }
     const key = previewConversationKey(projectId, taskId, runId);
     const run = await this.getConversationRun(projectId, taskId, runId);
     const bound = browserRunConnections.get(key) ?? run.connections ?? [];
@@ -4143,6 +4158,13 @@ export const browserApi: RuntimeApi = {
       pinned: false,
       pinnedOrder: null,
     };
+    if (input.connectionId) {
+      const { projectId, taskId, runId } = run;
+      const draft = browserTerminalSessions.find(item => item.status === 'Connected'
+        && matchesConversationTerminal(item, { kind: 'draft', projectId }, run.connections![0]));
+      if (!draft) throw { code: 'terminal.session-not-found', params: {} };
+      draft.origin = { projectId, taskId, runId };
+    }
     if (sidebarPreview && input.runMode === 'direct' && task.latestRun) {
       task.latestRun.status = 'completed';
       task.latestRun.outcome = 'success';

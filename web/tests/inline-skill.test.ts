@@ -1,7 +1,24 @@
 import { expect, it } from 'vitest';
-import { inlineSkill, insertSkill, skillDocumentPath, skillEditorValue, skillRanges, unavailableSkill } from '@/lib/inline-skill';
+import { createSkillEditHistory, inlineSkill, insertSkill, skillDocumentPath, skillEditorValue, skillRanges, unavailableSkill } from '@/lib/inline-skill';
 import { buildSlashCatalog, composerShortcutKey, flattenSlashCatalog, leadingNativeCommand, matchComposerMenuQueryAt } from '@/lib/slash-command';
 import { acpComposerDraftToPromptSubmission, queuedPromptToAcpComposerDraft } from '@/lib/acp-composer-draft';
+
+it('keeps project identity through undo and queue restore while showing only the document path', () => {
+  const a = { name: 'review', skillSource: 'project:a/.claude/skills/review' };
+  const b = { ...a, skillSource: 'project:b/.claude/skills/review' };
+  const original = inlineSkill(a.name, a.skillSource) + ' trailing';
+  const history = createSkillEditHistory();
+  const editor = skillEditorValue(original);
+  const overwritten = history.edit(editor, 'x', 1, 'insertText');
+  const restored = history.edit(skillEditorValue(overwritten.input), editor.text, editor.text.length, 'historyUndo');
+  expect(restored.input).toBe(original);
+  const draft = queuedPromptToAcpComposerDraft({ content: restored.input, quotes: [], workspaceFiles: [], attachmentPaths: [] });
+  const text = acpComposerDraftToPromptSubmission(draft, null).displayText;
+  expect(unavailableSkill(text, [a])).toBeUndefined();
+  expect(unavailableSkill(text, [b])).toBe('review');
+  expect(skillDocumentPath(a.skillSource)).toBe('./.claude/skills/review/SKILL.md');
+  expect(skillDocumentPath(b.skillSource)).toBe(skillDocumentPath(a.skillSource));
+});
 
 it('allows a skill only once per message without replacing selected prose', () => {
   const text = 'keep ' + inlineSkill('review');
@@ -64,7 +81,7 @@ it('keeps a native slash command when a local skill has the same name', () => {
   const local = { name: 'review', description: 'Local review' };
   const items = flattenSlashCatalog(buildSlashCatalog('', [], [native], [local]));
   expect(leadingNativeCommand('/review foo', items, null)?.item.description).toBe('Agent review');
-  expect(items).toHaveLength(1);
+  expect(items.map(item => item.kind)).toEqual(['command', 'skill']);
 });
 
 it('does not advertise unsupported skills or roles in the input hint', () => {

@@ -151,7 +151,7 @@ describe('TerminalPanel worktree-unavailable fallback guard (fix 06)', () => {
     await act(async () => root.render(
       <TooltipProvider>
         <TerminalPanel />
-        <ComposerRunConnections scope="run-1" binding={{ kind: 'run', connections: [], onAttach: vi.fn() }} />
+        <ComposerRunConnections scope="run-1" binding={{ kind: 'run', origin: { projectId: 'project', taskId: 'task', runId: 'run-1' }, connections: [], onAttach: vi.fn() }} />
       </TooltipProvider>,
     ));
     await act(async () => { host.querySelector('[aria-label="terminal.connect"]')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });

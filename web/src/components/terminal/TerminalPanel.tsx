@@ -77,6 +77,43 @@ export function TerminalPanel({ scopeKey = null, workspaceName, workspaces, work
     answers: string[];
   }>>({});
 
+  // A gateway and its target may prompt in quick succession. Only the
+  // submission for the current round can clear its input or change status.
+  const authSubmittingRef = useRef<Record<string, symbol>>({});
+  const [, setAuthSubmittingTick] = useState(0);
+  const isAuthSubmitting = (id: string | null | undefined) => Boolean(id && authSubmittingRef.current[id]);
+  const submitAnswers = useCallback(async (sessionId: string, answers: string[]) => {
+    const pending = authSubmittingRef.current;
+    if (pending[sessionId]) return false;
+    const round = Symbol();
+    pending[sessionId] = round;
+    setAuthSubmittingTick(tick => tick + 1);
+    try {
+      await provideTerminalAuth(sessionId, answers);
+      if (pending[sessionId] !== round) return false;
+      // Only the SSH manager can confirm shell readiness. Its connected
+      // event can also arrive before this IPC response.
+      setSessions(current => current.map(session =>
+        session.sessionId === sessionId && session.status === 'AwaitingAuth'
+          ? { ...session, status: 'Connecting' } : session));
+      setAuthPrompts(current => {
+        if (!(sessionId in current)) return current;
+        const next = { ...current };
+        delete next[sessionId];
+        return next;
+      });
+      return true;
+    } catch {
+      // Keep the prompt and answers available for retry.
+      return false;
+    } finally {
+      if (pending[sessionId] === round) {
+        delete pending[sessionId];
+        setAuthSubmittingTick(tick => tick + 1);
+      }
+    }
+  }, []);
+
   // Keep the latest path inputs readable from async handlers without re-arming effects.
   const pathRef = useRef({ workspaceRoot, activeWorkspacePath, activeWorkspaceUnavailable });
   pathRef.current = { workspaceRoot, activeWorkspacePath, activeWorkspaceUnavailable };
@@ -158,12 +195,10 @@ export function TerminalPanel({ scopeKey = null, workspaceName, workspaces, work
       } else {
         refreshIfUnknownSession(event.sessionId);
       }
-      if (event.event === 'output') {
-        if (sessionsRef.current.some(item => item.sessionId === event.sessionId && item.kind === 'local' && item.status === 'Connected')) return;
+      if (event.event === 'connected') {
         setSessions((current) => current.map((session) => session.sessionId === event.sessionId
           ? { ...session, status: session.status === 'Connected' || session.status === 'Closed' ? session.status : 'Connected' }
           : session));
-        // 输出到达意味着认证已被接受：清掉该会话作用域的提示（只清它自己的）。
         setAuthPrompts((current) => {
           if (!(event.sessionId in current)) return current;
           const next = { ...current };
@@ -177,10 +212,8 @@ export function TerminalPanel({ scopeKey = null, workspaceName, workspaces, work
         setSessions((current) => current.map((session) => session.sessionId === event.sessionId
           ? { ...session, status: 'AwaitingAuth' }
           : session));
-        // 修复11前端 / C-2：负载归一抽到共享 lib（terminal-auth-prompt.ts），
-        // 与 App 壳层订阅点共用同一解释——旧负载 {message}、新契约、prompts
-        // 缺失（C-7）都在一处归一，防御不再不对称。
-
+        // A new challenge supersedes any pending response from the previous round.
+        delete authSubmittingRef.current[event.sessionId];
         setAuthPrompts((current) => ({
           ...current,
           [event.sessionId]: {
@@ -336,49 +369,9 @@ export function TerminalPanel({ scopeKey = null, workspaceName, workspaces, work
     });
   };
 
-  // 修复02：提交严格绑定到该提示行所属的会话；answers 与 prompts 按序对应。
-  // C-4（评审 round 2）：互斥从全局布尔 ref 改为 per-session Record。旧实现的
-  // 两个缺陷：(a) 单布尔无法驱动 UI，提交飞行中按钮/输入框不禁用，重复点击
-  // 全部静默 no-op；(b) 全局互斥使 A 会话提交在途时 B 会话的提交被静默吞掉
-  // （用户以为已提交，实际 B 仍在等待）。后端按会话状态机处理提交，跨会话
-  // 本就无需互斥；同一会话的并发提交才会造成 answers 顺序错乱。
-  // 实现说明：ref Record 是唯一真源（事件闭包需要同步读），tick state 只负责
-  // 在 ref 变化时触发重渲染让 UI 跟上——单一真源，不存在两份状态漂移。
-  const authSubmittingRef = useRef<Record<string, boolean>>({});
-  const [authSubmittingTick, setAuthSubmittingTick] = useState(0);
-  const isAuthSubmitting = (sessionId: string | null | undefined) =>
-    Boolean(sessionId && authSubmittingRef.current[sessionId]);
-  const markAuthSubmitting = (sessionId: string, submitting: boolean) => {
-    if (submitting) authSubmittingRef.current[sessionId] = true;
-    else delete authSubmittingRef.current[sessionId];
-    setAuthSubmittingTick((tick) => tick + 1);
-  };
-
-  const submitAuth = async (sessionId: string) => {
+  const submitAuth = (sessionId: string) => {
     const scoped = authPrompts[sessionId];
-    if (!scoped || isAuthSubmitting(sessionId)) return;
-    markAuthSubmitting(sessionId, true);
-    try {
-      await provideTerminalAuth(sessionId, scoped.answers);
-      // 成功后清掉该会话作用域的提示（其他会话不受影响），并乐观把会话置为
-      // Connected：C-1 兜底行以 status==='AwaitingAuth' 为条件，不清状态的话
-      // 提示行一消失兜底行就顶上来。真实结果由事件流纠正——认证成功后
-      // output 事件维持 Connected；服务器拒绝时 failed 事件移除会话；新一轮
-      // 提示（InfoRequest）重建 authPrompts 并把 status 置回 AwaitingAuth。
-      setSessions((current) => current.map((session) => session.sessionId === sessionId
-        ? { ...session, status: 'Connected' }
-        : session));
-      setAuthPrompts((current) => {
-        if (!(sessionId in current)) return current;
-        const next = { ...current };
-        delete next[sessionId];
-        return next;
-      });
-    } catch {
-      // The answer was rejected; keep the prompt so the user can retry.
-    } finally {
-      markAuthSubmitting(sessionId, false);
-    }
+    if (scoped) return submitAnswers(sessionId, scoped.answers);
   };
 
   const setScopedAnswer = (sessionId: string, index: number, value: string) => {
@@ -391,35 +384,10 @@ export function TerminalPanel({ scopeKey = null, workspaceName, workspaces, work
     });
   };
 
-  // C-1：兜底提示行的答案与提交。草稿存本组件 state（重挂载即丢，可接受——
-  // 兜底行本来就在会话恢复的第一现场）；提交一条答案给该会话，真实提示数由
-  // 后端按 RFC 4256 校验。成功提交后把该会话的作用域提示清掉，防止兜底行与
-  // 迟到的 authPrompt 状态互相覆盖。
   const [fallbackAuthAnswer, setFallbackAuthAnswer] = useState('');
   const submitFallbackAuth = async () => {
-    const sessionId = effectiveActiveSessionId;
-    if (!sessionId || isAuthSubmitting(sessionId)) return;
-    markAuthSubmitting(sessionId, true);
-    try {
-      await provideTerminalAuth(sessionId, [fallbackAuthAnswer]);
-      // 与 submitAuth 同款乐观状态：提示行消失的同时把会话置 Connected，
-      // 否则兜底行（以 AwaitingAuth 为条件）会立刻重新出现。真实结果由
-      // 事件流纠正（output / failed / 新一轮 authPrompt）。
-      setSessions((current) => current.map((session) => session.sessionId === sessionId
-        ? { ...session, status: 'Connected' }
-        : session));
-      setFallbackAuthAnswer('');
-      setAuthPrompts((current) => {
-        if (!(sessionId in current)) return current;
-        const next = { ...current };
-        delete next[sessionId];
-        return next;
-      });
-    } catch {
-      // The answer was rejected; keep the input so the user can retry.
-    } finally {
-      markAuthSubmitting(sessionId, false);
-    }
+    const id = effectiveActiveSessionId;
+    if (id && await submitAnswers(id, [fallbackAuthAnswer])) setFallbackAuthAnswer('');
   };
 
   // Sessions currently popped out to their own window are hidden here; they are

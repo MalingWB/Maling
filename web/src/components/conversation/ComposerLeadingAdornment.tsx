@@ -21,6 +21,7 @@ import type { CommittedSlashItem } from '@/lib/slash-command';
 interface ComposerLeadingAdornmentProps {
   /// 已提交的 slash/role 项（正文开头的 `@role `/`/cmd ` token），null = 未提交。
   committedSlashCommand: CommittedSlashItem | null;
+  onRemoveCommand?: () => void;
   /// 远程任务绑定（需求管理「点击执行」prefill 的 draft.remote），null = 未绑定。
   remoteBinding: ConversationComposerRemoteBinding | null;
   disableRemoteUnbind?: boolean;
@@ -38,6 +39,7 @@ interface ComposerLeadingAdornmentProps {
 
 export function ComposerLeadingAdornment({
   committedSlashCommand,
+  onRemoveCommand,
   remoteBinding,
   disableRemoteUnbind,
   forgeBinding,
@@ -62,6 +64,7 @@ export function ComposerLeadingAdornment({
           description={committedSlashCommand.item.description}
           content={committedSlashCommand.item.content}
           kind={committedSlashCommand.item.kind}
+          onRemove={onRemoveCommand}
           iconSrc={committedSlashCommand.item.kind === 'role'
             ? '/logo.svg'
             : slashAgentIconKey

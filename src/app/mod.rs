@@ -203,15 +203,15 @@ pub use self::profiles::{
     ProfileList, ProfileScope, multica_exchange_to_profile_input, profile_to_multica_exchange,
 };
 pub use self::server_connections::{
-    ConnectionAuthMethod, ConnectionEnvironment, ConnectionSpec, RecentConnectionSummary,
+    ConnectionAuthMethod, ConnectionEnvironment, ConnectionSpec, JumpRoute, RecentConnectionSummary,
     ServerConnection, ServerConnectionCommandError, ServerConnectionInput, ServerConnectionStore,
     ServerConnectionSummary,
 };
 pub use self::ssh_sessions::{SshAuth, SshOpenRequest, SshSessionCommandError};
 pub use self::terminal_history::{BoundedTerminalHistory, MAX_TERMINAL_HISTORY_BYTES};
 pub use self::terminal_sessions::{
-    ConnectionRunLocator, MAX_TERMINAL_SESSIONS, TerminalEvent, TerminalEventSink,
-    TerminalSessionCommandError, TerminalSessionKind, TerminalSessionManager,
+    ConnectionRunLocator, ConversationTerminalTarget, MAX_TERMINAL_SESSIONS, TerminalEvent,
+    TerminalEventSink, TerminalSessionCommandError, TerminalSessionKind, TerminalSessionManager,
     TerminalSessionStatus, TerminalSessionView,
 };
 pub use self::workflow_install::MulticaWorkflowInstall;
@@ -6577,12 +6577,9 @@ impl App {
         invocation.runtime_control_intent = crate::provider::RuntimeControlIntent::ManualFollowUp;
         // 追问不重放任务级隐藏上下文（首条 prompt 的区段已在会话历史里）。例外是 Forge
         // 会话的基线 Spec：它逐轮变化、必须随每条消息携带，不能跟着一起清掉。
-        invocation.extra_hidden_sections.retain(|section| {
-            section.title == forge_service::FORGE_BASELINE_SECTION_TITLE
-                || section
-                    .title
-                    .starts_with(crate::acp::commands::INLINE_SKILL_TITLE)
-        });
+        invocation
+            .extra_hidden_sections
+            .retain(|section| section.title == forge_service::FORGE_BASELINE_SECTION_TITLE);
         invocation
             .extra_hidden_sections
             .extend(crate::provider::connection_hidden_sections(

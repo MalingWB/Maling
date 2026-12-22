@@ -82,6 +82,15 @@ pub struct AuthPromptField {
     pub echo: bool,
 }
 
+/// Only sessions explicitly opened for a composer or a bound MCP tool have a
+/// target. A missing origin on such a session means an unclaimed project draft.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationTerminalTarget {
+    pub project_id: String,
+    pub connection: super::ConnectionSpec,
+}
+
 /// A read model of a live session for the frontend tab bar.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -102,6 +111,8 @@ pub struct TerminalSessionView {
     /// 手动连接走壳层弹窗。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<ConnectionRunLocator>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<ConversationTerminalTarget>,
 }
 
 /// Every event pushed to the sink for a session. Internally tagged so the
@@ -113,6 +124,8 @@ pub struct TerminalSessionView {
     rename_all_fields = "camelCase"
 )]
 pub enum TerminalEvent {
+    /// Authentication succeeded and the shell writer is ready, even on silent hosts.
+    Connected { session_id: String },
     /// Base64-encoded pty output chunk for `session_id`. `end_offset` is the
     /// ABSOLUTE stream cursor through this chunk (total bytes ever produced,
     /// counting front-trimmed history), so every window — and the history
@@ -264,6 +277,7 @@ impl TerminalSessionManager {
                         scope_key: entry.scope_key.clone(),
                         label: None,
                         status: entry.status,
+                        conversation: None,
                         origin: None,
                     })
                     .collect::<Vec<_>>()
@@ -461,6 +475,7 @@ impl TerminalSessionManager {
             scope_key,
             label: None,
             status: TerminalSessionStatus::Connected,
+            conversation: None,
             origin: None,
         })
     }
@@ -610,6 +625,31 @@ impl TerminalSessionManager {
     /// `Failed` / `Exited` events.
     pub fn open_remote(&self, request: SshOpenRequest) -> Result<TerminalSessionView> {
         self.remote.open_remote(request)
+    }
+
+    pub fn open_conversation_remote(
+        &self,
+        request: SshOpenRequest,
+        project_id: String,
+        connection: super::ConnectionSpec,
+    ) -> Result<TerminalSessionView> {
+        self.remote.open_scoped(
+            request,
+            Some(ConversationTerminalTarget {
+                project_id,
+                connection,
+            }),
+        )
+    }
+
+    /// Verify a run-scoped session, or claim the draft immediately before launch.
+    pub fn require_conversation_connection(
+        &self,
+        origin: &ConnectionRunLocator,
+        spec: &super::ConnectionSpec,
+        claim_draft: bool,
+    ) -> Result<String> {
+        self.remote.require_connection(origin, spec, claim_draft)
     }
 
     /// Hands the keyboard-interactive / OTP answers back to a connecting remote
@@ -842,6 +882,7 @@ mod tests {
             cwd: None,
             label: None,
             status: TerminalSessionStatus::AwaitingAuth,
+            conversation: None,
             origin: None,
         };
         let json = serde_json::to_value(&view).unwrap();

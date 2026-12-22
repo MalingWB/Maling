@@ -43,8 +43,7 @@ export interface AcpRuntimeComposerStateInput {
   pauseMessage?: string | null;
   runtimeErrorMessage?: string | null;
   acpStatus?: string | null;
-  prompt: string;
-  hasAttachments?: boolean;
+  hasPayload: boolean;
   waitingForUserInteraction: boolean;
   sending: boolean;
   awaitingResponse: boolean;
@@ -195,7 +194,7 @@ export function deriveAcpRuntimeComposerState(
     && !queueAtCapacity
     && !(sending && submitTarget !== 'queue-prompt')
     && !inputDisabled;
-  const canSubmit = canSubmitContent && (Boolean(input.prompt.trim()) || Boolean(input.hasAttachments));
+  const canSubmit = canSubmitContent && input.hasPayload;
   const processingKind = processingKindForInput(
     { ...input, sending },
     stopInProgress,
