@@ -9,6 +9,7 @@ pub mod forge_service;
 mod ids;
 pub mod intervention;
 mod known_hosts;
+pub mod multica_task;
 mod node_executor;
 mod notification;
 pub mod observability;

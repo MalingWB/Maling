@@ -69,7 +69,9 @@ fn workflow_command(
     command
 }
 
-fn single_worker_command(output: Option<serde_json::Value>) -> CreateConversationTaskCommand {
+pub(super) fn single_worker_command(
+    output: Option<serde_json::Value>,
+) -> CreateConversationTaskCommand {
     workflow_command(
         serde_json::json!([worker("dev", output)]),
         serde_json::json!([{ "from": "dev", "to": "$end", "on": "success" }]),

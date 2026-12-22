@@ -56,7 +56,7 @@ fn fixture_app(temp: &tempfile::TempDir, case: Case) -> App {
     }
 }
 
-fn direct_command() -> CreateConversationTaskCommand {
+pub(super) fn direct_command() -> CreateConversationTaskCommand {
     let mut command = CreateConversationTaskCommand::new(
         CONVERSATION_SOURCE_DESKTOP,
         REQUEST.into(),

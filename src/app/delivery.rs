@@ -72,13 +72,36 @@ pub(super) struct Binding {
 
 struct Candidate {
     version: DeliveryVersion,
-    frozen: Option<FrozenDelivery>,
+    frozen: Option<AuthorOutput>,
     control: Option<ControlTurn>,
+}
+
+// Keep the exact return of this binding's publication, not a later version
+// observed by reading the task after the foreground driver returns.
+enum AuthorOutput {
+    Frozen(FrozenDelivery),
+    Published(DeliverySource, DeliveryVersion),
 }
 
 impl Candidate {
     fn frozen_revision(&self, locator: &PromptFileAttemptLocator) -> Option<u64> {
-        (&self.frozen.as_ref()?.source().locator == locator).then_some(self.version.revision)
+        let AuthorOutput::Frozen(frozen) = self.frozen.as_ref()? else {
+            return None;
+        };
+        (&frozen.source().locator == locator).then_some(self.version.revision)
+    }
+
+    fn take_author(
+        &mut self,
+        matches: impl FnOnce(&DeliverySource) -> bool,
+    ) -> Option<FrozenDelivery> {
+        if let Some(AuthorOutput::Frozen(frozen)) = &self.frozen
+            && matches(frozen.source())
+            && let Some(AuthorOutput::Frozen(frozen)) = self.frozen.take()
+        {
+            return Some(frozen);
+        }
+        None
     }
 }
 
@@ -374,6 +397,21 @@ impl App {
             .is_some_and(|binding| binding.mode == ConversationRunMode::Direct)
     }
 
+    /// A foreground caller can only submit the return of this exact binding.
+    /// A later manual save or retry in the Store cannot supply this receipt.
+    pub(super) fn published_delivery(
+        &self,
+        run: &RunState,
+    ) -> Option<(DeliverySource, DeliveryVersion)> {
+        let binding = self.delivery.as_ref()?;
+        let candidate = binding.candidate.lock().ok()?;
+        let AuthorOutput::Published(source, version) = candidate.frozen.as_ref()? else {
+            return None;
+        };
+        (run.uuid.as_ref() == Some(&source.run_uuid) && matches_locator(run, &source.locator))
+            .then(|| (source.clone(), *version))
+    }
+
     /// Manual UserMessage preparation never grants authority on its own. Only an
     /// explicit follow-up binding may produce a handle, for exactly this attempt.
     pub(super) fn direct_follow_up_handle(
@@ -444,15 +482,9 @@ impl App {
         // Identity precedes outcome: only the event of the frozen author's attempt
         // may consume the candidate.
         let frozen = binding.candidate.lock().ok().and_then(|mut candidate| {
-            candidate
-                .frozen
-                .as_ref()
-                .is_some_and(|frozen| {
-                    let source = frozen.source();
-                    direct_event_matches(&source.locator, &source.prompt_id, event)
-                })
-                .then(|| candidate.frozen.take())
-                .flatten()
+            candidate.take_author(|source| {
+                direct_event_matches(&source.locator, &source.prompt_id, event)
+            })
         });
         let Some(frozen) = frozen else {
             return;
@@ -578,14 +610,12 @@ impl App {
         // Only the author's own successful Run and terminal attempt may consume
         // the candidate and its control. An unrelated completion leaves both intact.
         let taken = binding.candidate.lock().ok().and_then(|mut candidate| {
-            let source = candidate.frozen.as_ref()?.source();
-            if source.locator.project_id != self.paths.project_id
-                || run.uuid.as_ref() != Some(&source.run_uuid)
-                || !matches_locator(run, &source.locator)
-            {
-                return None;
-            }
-            Some((candidate.frozen.take()?, candidate.control.take()))
+            let frozen = candidate.take_author(|source| {
+                source.locator.project_id == self.paths.project_id
+                    && run.uuid.as_ref() == Some(&source.run_uuid)
+                    && matches_locator(run, &source.locator)
+            })?;
+            Some((frozen, candidate.control.take()))
         });
         if let Some((frozen, control)) = taken
             && let Err(error) = binding.publish(frozen, control)
@@ -799,32 +829,51 @@ impl Binding {
         {
             return Ok(());
         }
-        let locator = frozen.source().locator.clone();
-        let attempt_dir = self.attempt_dir(&locator);
+        let business = frozen.source().clone();
+        let locator = &business.locator;
+        let attempt_dir = self.attempt_dir(locator);
         // SQLite writer → queue → session. Never delay turn admission behind a
         // busy DB. Re-read every live fact after obtaining the write reservation.
-        self.store.with_publication(frozen, |pending| {
+        let revision = self.store.with_publication(frozen, |pending| {
             with_prompt_queue_snapshot(&attempt_dir, |queue| {
                 if !queue.items.is_empty() {
-                    return Ok(());
+                    return Ok(None);
                 }
                 with_prompt_snapshot(&snapshot(&attempt_dir), |prompt, header| {
                     ensure_no_pending(&attempt_dir)?;
-                    let run = self.owned_run(&locator)?;
+                    let run = self.owned_run(locator)?;
                     if let Some(owner) = &self.follow_up {
                         check_acp_owner(owner, &header, AcpLiveTurnActivity::Idle)?;
                     }
                     let finish = DeliveryFinish {
-                        current: self.call(&run, &locator, &prompt),
+                        current: self.call(&run, locator, &prompt),
                         lifecycle: &header,
                         pending_interaction: None,
                         completion: DeliveryCompletion::Direct { event, queue },
                     };
-                    pending.commit_direct(&finish)?;
-                    Ok(())
+                    Ok(Some(pending.commit_direct(&finish)?))
                 })
             })
-        })
+        })?;
+        if let Some(revision) = revision {
+            self.published(business, revision);
+        }
+        Ok(())
+    }
+
+    fn published(&self, source: DeliverySource, revision: u64) {
+        // The writer is released before taking the candidate lock. A newer
+        // invocation may have won in between; never replace its candidate.
+        if let Ok(mut candidate) = self.candidate.lock()
+            && candidate.version.revision.checked_add(1) == Some(revision)
+        {
+            // Do not advance the begin watermark: the old binding cannot retry
+            // against a publication that needs a newly admitted business turn.
+            candidate.frozen = Some(AuthorOutput::Published(
+                source,
+                DeliveryVersion::unedited(revision),
+            ));
+        }
     }
 
     /// Re-read every completion fact. Graph-level validation inspects whole
@@ -861,20 +910,21 @@ impl Binding {
         });
         let attempt_dir = self.attempt_dir(locator);
         // SQLite writer → session. Both waits precede the live checks.
-        self.store.with_publication(frozen, |pending| {
+        let revision = self.store.with_publication(frozen, |pending| {
             with_prompt_snapshot(&snapshot(&attempt_dir), |prompt, header| {
                 ensure_no_pending(&attempt_dir)?;
                 let run = self.owned_run(locator)?;
-                pending.commit_run_end(
+                Ok(pending.commit_run_end(
                     end,
                     &self.call(&run, locator, &prompt),
                     &header,
                     None,
                     proof.as_ref(),
-                )?;
-                Ok(())
+                )?)
             })
-        })
+        })?;
+        self.published(business, revision);
+        Ok(())
     }
 }
 
@@ -1106,7 +1156,7 @@ impl DeliveryHandle {
             candidate.version == DeliveryVersion::unedited(revision),
             StoreError::Conflict
         );
-        candidate.frozen = Some(frozen);
+        candidate.frozen = Some(AuthorOutput::Frozen(frozen));
         Ok(revision)
     }
 }

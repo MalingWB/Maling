@@ -1,10 +1,10 @@
 //! Backend-only delivery candidates. Call from a blocking worker. No claim credentials,
 //! remote writes or inference of execution success from the presence of a file.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use rusqlite::{Connection, OptionalExtension, params, types::ValueRef};
 use serde::{Deserialize, Serialize};
@@ -131,7 +131,7 @@ fn schema_bytes(raw: Option<&[u8]>) -> &[u8] {
     raw.unwrap_or(b"[]")
 }
 
-fn checked_schema(raw: Option<&[u8]>) -> Result<OutputSchema, StoreError> {
+pub(crate) fn checked_schema(raw: Option<&[u8]>) -> Result<OutputSchema, StoreError> {
     let bytes = schema_bytes(raw);
     if bytes.len() > MAX_SCHEMA_BYTES {
         return Err(StoreError::InvalidSchema);
@@ -319,6 +319,19 @@ impl DeliveryRecord {
     pub fn is_editing(&self) -> bool {
         self.edit_generation % 2 == 1
     }
+
+    /// A URL is just a value. A local file or a remote attachment UUID
+    /// requires a separate upload or ownership-verification capability.
+    pub(crate) fn is_simple_pass(&self, schema: &OutputSchema) -> bool {
+        let Some(draft @ Delivery::Pass { .. }) = self.draft.as_ref() else {
+            return false;
+        };
+        let mut has_attachment = false;
+        schema
+            .validate_with_attachments(draft, |_| has_attachment = true)
+            .is_ok()
+            && !has_attachment
+    }
 }
 
 // Anchor both lookups to the requested key. An orphan, a wrong projection or a
@@ -372,7 +385,58 @@ pub struct DeliveryStore {
     fail_materials_dir: std::sync::atomic::AtomicBool,
 }
 
+// Claim admission precedes the first durable delivery row. Share that gap
+// across all worker Apps, projects, Store opens and registration generations.
+static IN_FLIGHT: Mutex<BTreeSet<Vec<u8>>> = Mutex::new(BTreeSet::new());
+
+pub(crate) struct QueuedAdmission(Vec<u8>);
+
+impl Drop for QueuedAdmission {
+    fn drop(&mut self) {
+        if let Ok(mut active) = IN_FLIGHT.lock() {
+            active.remove(&self.0);
+        }
+    }
+}
+
 impl DeliveryStore {
+    pub(crate) fn reserve_queued(
+        &self,
+        scope: &PendingScope,
+        remote_task_id: &str,
+    ) -> Result<QueuedAdmission, StoreError> {
+        validate_scope(&scope.origin, &scope.workspace_id, &scope.runtime_id)?;
+        if !valid_key(remote_task_id) {
+            return Err(StoreError::InvalidClaim);
+        }
+        let key = store::scoped_task_key(
+            &scope.origin,
+            &scope.workspace_id,
+            &scope.runtime_id,
+            remote_task_id,
+        )?;
+        if !IN_FLIGHT
+            .lock()
+            .map_err(|_| StoreError::Unavailable)?
+            .insert(key.clone())
+        {
+            return Err(StoreError::Conflict);
+        }
+        let guard = QueuedAdmission(key);
+        // Do not use load(owner): UUIDs do not exist yet, and an unmatched
+        // owner must not turn an earlier execution into a fresh queued task.
+        let exists: bool = self.connection()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM deliveries WHERE task_key=?1)
+                 OR EXISTS(SELECT 1 FROM delivery_operations WHERE task_key=?1)",
+            [&guard.0],
+            |row| row.get(0),
+        )?;
+        if exists {
+            return Err(StoreError::Conflict);
+        }
+        Ok(guard)
+    }
+
     pub fn open(paths: &GoldBandPaths) -> Result<Self, StoreError> {
         let root = store::private_root(paths.user_gold_band_dir().as_std_path())?;
         let registry = resources::Registry::open(&root)?;

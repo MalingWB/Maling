@@ -171,6 +171,18 @@ impl AcceptedRun {
     pub fn run(&self) -> &RunState {
         &self.data.run
     }
+
+    /// Admission committed, but initialization failed before the driver took ownership.
+    pub(super) fn fail_before_drive(self, app: &App, error: &anyhow::Error) {
+        terminalize_background_drive_error(
+            app,
+            &self.data.run.task_id,
+            &self.data.run,
+            &self.data.round,
+            &self.data.node,
+            error,
+        );
+    }
 }
 
 struct NextExecution {
@@ -18258,6 +18270,7 @@ fn drive_from_node_with_initial_session(
 mod tests {
     mod delivery_support;
     mod direct_delivery;
+    mod multica_task;
     mod workflow_auto_delivery;
 
     use super::*;
