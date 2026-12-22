@@ -784,14 +784,19 @@ mod tests {
     }
 
     fn assert_published_attachment_survives(kind: &str, resource_task: Option<&str>) {
-        use super::super::{DeliveryStore, source::DirectFixture, tests::setup};
+        use super::super::{DeliveryStore, DeliveryVersion, source::DirectFixture, tests::setup};
 
         let (_tmp, paths, task) = setup();
         let store = DeliveryStore::open(&paths).unwrap();
         let fixture = DirectFixture::new(&task.owner, "prompt-1", 0);
         let schema = br#"[{"key":"report","type":"file","required":true}]"#;
         let turn = store
-            .begin(&task, Some(schema), fixture.source.clone(), 0)
+            .begin(
+                &task,
+                Some(schema),
+                fixture.source.clone(),
+                DeliveryVersion::unedited(0),
+            )
             .unwrap();
         fs::write(
             turn.path().join("result.json"),

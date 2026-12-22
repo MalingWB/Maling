@@ -35,7 +35,12 @@ pub(super) fn publish_mixed(
 ) -> (SubmissionAuthority, u64) {
     let f = DirectFixture::new(&task.owner, "prompt-1", attempt);
     let turn = store
-        .begin(task, Some(MIXED_SCHEMA), f.source.clone(), previous)
+        .begin(
+            task,
+            Some(MIXED_SCHEMA),
+            f.source.clone(),
+            unedited(previous),
+        )
         .unwrap();
     fs::write(turn.path().join("files/report.bin"), REPORT).unwrap();
     let mut body: serde_json::Value = serde_json::from_slice(PAIR).unwrap();
@@ -73,7 +78,7 @@ pub(super) fn approved<'a>(
 ) -> SubmissionCommand<'a> {
     SubmissionCommand {
         confirmation: Some(ticket),
-        ..command(task, ticket.revision(), Explicit)
+        ..command(task, ticket.version(), Explicit)
     }
 }
 
@@ -182,7 +187,7 @@ fn only_an_explicit_current_confirmation_can_start_even_the_read_only_preflight(
             .submit(
                 SubmissionCommand {
                     confirmation,
-                    ..command(&task, revision, mode)
+                    ..command(&task, unedited(revision), mode)
                 },
                 claim,
                 never_verify,
@@ -511,7 +516,7 @@ fn mixed_fail_verifies_then_uploads_then_creates_by_ordinal_and_sends_one_resolv
                 assert_eq!(Some(request.operation_id), operation.get());
                 assert_eq!(request.ordinal, count);
                 assert_eq!(request.defect, &defects[count]);
-                let intent = observe(&peer, &live, revision);
+                let intent = observe(&peer, &live, unedited(revision));
                 assert_eq!(intent.operation_id, request.operation_id);
                 assert_eq!(
                     (intent.mode, intent.state, intent.step),
@@ -541,7 +546,7 @@ fn mixed_fail_verifies_then_uploads_then_creates_by_ordinal_and_sends_one_resolv
                 assert_eq!(Some(request.operation_id), operation.get());
                 assert_eq!(request.delivery, &mixed_conclusion(report, &ids));
                 assert_receipts(&peer, &task, revision, &ids);
-                let intent = observe(&peer, &live, revision);
+                let intent = observe(&peer, &live, unedited(revision));
                 assert_eq!((intent.state, intent.step), (Intent, Conclusion));
                 sent = Some(request.operation_id);
                 SubmissionReply::Accepted
@@ -617,7 +622,7 @@ fn snapshotless_creation_at_shared_slot_capacity_is_not_sent_or_replayed_and_can
 
     let retry = DirectFixture::new(&task.owner, "prompt-1", 1);
     let turn = store
-        .begin(&task, None, retry.source.clone(), revision)
+        .begin(&task, None, retry.source.clone(), unedited(revision))
         .unwrap();
     write_result(&turn, PASS);
     let next = store.promote(turn, &retry.finish()).unwrap();

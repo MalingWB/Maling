@@ -7,7 +7,10 @@ use rusqlite::{
 };
 use uuid::Uuid;
 
-use super::{Delivery, DeliverySource, DeliveryTask, RemoteRetryOwner, StoreError, valid_key};
+use super::{
+    Delivery, DeliverySource, DeliveryTask, DeliveryVersion, RemoteRetryOwner, StoreError,
+    valid_key,
+};
 use crate::multica_delivery::MAX_NEW_DEFECTS;
 
 mod confirmation;
@@ -21,8 +24,8 @@ pub use references::*;
 mod revision;
 pub(super) use revision::RevisionBasis;
 pub use revision::{
-    RevisionChanges, RevisionCommand, RevisionNote, RevisionProposal, RevisionReview,
-    RevisionTicket,
+    EditCommand, EditReview, EditTicket, RevisionChanges, RevisionCommand, RevisionNote,
+    RevisionProposal, RevisionReview, RevisionTicket,
 };
 mod steps;
 mod uploads;
@@ -30,7 +33,7 @@ pub use uploads::*;
 
 pub struct SubmissionCommand<'a> {
     pub task: &'a DeliveryTask,
-    pub expected_revision: u64,
+    pub expected: DeliveryVersion,
     pub mode: SubmissionMode,
     pub confirmation: Option<&'a DefectReviewTicket>,
 }

@@ -8,7 +8,9 @@ use std::time::Duration;
 
 mod confirmation;
 mod creation;
+mod edit;
 mod legacy;
+mod preview;
 pub(super) use legacy::{MIGRATED_VERSION, reopen_upgraded, restore as restore_legacy};
 mod references;
 mod revision;
@@ -33,7 +35,9 @@ fn publish(
     result: &[u8],
 ) -> (SubmissionAuthority, u64) {
     let f = DirectFixture::new(&task.owner, "prompt-1", 0);
-    let turn = store.begin(task, schema, f.source.clone(), 0).unwrap();
+    let turn = store
+        .begin(task, schema, f.source.clone(), unedited(0))
+        .unwrap();
     write_result(&turn, result);
     let revision = store.promote(turn, &f.finish()).unwrap();
     (authority(task, &f, schema), revision)
@@ -41,12 +45,12 @@ fn publish(
 
 fn command(
     task: &DeliveryTask,
-    expected_revision: u64,
+    expected: DeliveryVersion,
     mode: SubmissionMode,
 ) -> SubmissionCommand<'_> {
     SubmissionCommand {
         task,
-        expected_revision,
+        expected,
         mode,
         confirmation: None,
     }
@@ -85,11 +89,11 @@ fn has_operation(store: &DeliveryStore) -> bool {
 fn assert_denied(
     store: &DeliveryStore,
     task: &DeliveryTask,
-    revision: u64,
+    expected: DeliveryVersion,
     live: Option<&SubmissionAuthority>,
 ) -> StoreError {
     let result = store.submit(
-        command(task, revision, Automatic),
+        command(task, expected, Automatic),
         || live.cloned(),
         never_verify,
         never_upload,
@@ -103,7 +107,7 @@ fn assert_denied(
 
 #[track_caller]
 fn assert_confirmation_required(store: &DeliveryStore, live: &SubmissionAuthority, revision: u64) {
-    let error = assert_denied(store, &live.task, revision, Some(live));
+    let error = assert_denied(store, &live.task, unedited(revision), Some(live));
     assert!(
         matches!(error, StoreError::ConfirmationRequired),
         "{error:?}"
@@ -111,10 +115,14 @@ fn assert_confirmation_required(store: &DeliveryStore, live: &SubmissionAuthorit
 }
 
 #[track_caller]
-fn observe(store: &DeliveryStore, live: &SubmissionAuthority, revision: u64) -> Submission {
+fn observe(
+    store: &DeliveryStore,
+    live: &SubmissionAuthority,
+    expected: DeliveryVersion,
+) -> Submission {
     store
         .submit(
-            command(&live.task, revision, Explicit),
+            command(&live.task, expected, Explicit),
             || Some(live.clone()),
             never_verify,
             never_upload,
@@ -130,7 +138,7 @@ fn v2_upgrade_preserves_the_published_file_and_quota_without_creating_an_intent(
     let store = DeliveryStore::open(&paths).unwrap();
     let f = DirectFixture::new(&task.owner, "prompt-1", 0);
     let turn = store
-        .begin(&task, Some(REPORT_SCHEMA), f.source.clone(), 0)
+        .begin(&task, Some(REPORT_SCHEMA), f.source.clone(), unedited(0))
         .unwrap();
     let contents = b"published report";
     fs::write(turn.path().join("files/report.html"), contents).unwrap();
@@ -169,23 +177,23 @@ fn admission_requires_confirmed_start_exact_schema_and_current_finished_source()
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
     let (live, revision) = publish(&store, &task, Some(b"[ ]"), PASS);
-    assert_denied(&store, &task, revision, None);
+    assert_denied(&store, &task, unedited(revision), None);
     let mut unconfirmed = live.clone();
     unconfirmed.start_confirmed = false;
-    assert_denied(&store, &task, revision, Some(&unconfirmed));
+    assert_denied(&store, &task, unedited(revision), Some(&unconfirmed));
     for schema in [None, Some(b"[]".to_vec())] {
         let mut changed = live.clone();
         changed.output_schema = schema;
-        assert_denied(&store, &task, revision, Some(&changed));
+        assert_denied(&store, &task, unedited(revision), Some(&changed));
     }
     for (prompt, attempt) in [("prompt-1", 1), ("prompt-2", 0)] {
         let other = DirectFixture::new(&task.owner, prompt, attempt);
         let changed = authority(&task, &other, Some(b"[ ]"));
-        assert_denied(&store, &task, revision, Some(&changed));
+        assert_denied(&store, &task, unedited(revision), Some(&changed));
     }
     let op = store
         .submit(
-            command(&task, revision, Automatic),
+            command(&task, unedited(revision), Automatic),
             || Some(live.clone()),
             never_verify,
             never_upload,
@@ -219,11 +227,11 @@ fn both_live_and_requested_task_must_match_the_full_published_binding() {
     for change in changes {
         let mut other = live.clone();
         change(&mut other.task);
-        assert_denied(&store, &task, revision, Some(&other));
-        assert_denied(&store, &other.task, revision, Some(&live));
+        assert_denied(&store, &task, unedited(revision), Some(&other));
+        assert_denied(&store, &other.task, unedited(revision), Some(&live));
         // Caller and authority agree, but the same lookup key may still name a different binding.
         other.source = DirectFixture::new(&other.task.owner, "prompt-1", 0).source;
-        assert_denied(&store, &other.task, revision, Some(&other));
+        assert_denied(&store, &other.task, unedited(revision), Some(&other));
     }
 }
 
@@ -233,15 +241,17 @@ fn neither_a_result_on_disk_nor_a_stale_revision_is_a_published_pass() {
     let store = DeliveryStore::open(&paths).unwrap();
     let f = DirectFixture::new(&task.owner, "prompt-1", 0);
     let live = authority(&task, &f, None);
-    assert_denied(&store, &task, 0, Some(&live));
-    let turn = store.begin(&task, None, f.source.clone(), 0).unwrap();
+    assert_denied(&store, &task, unedited(0), Some(&live));
+    let turn = store
+        .begin(&task, None, f.source.clone(), unedited(0))
+        .unwrap();
     let pending = turn.revision();
     write_result(&turn, PASS);
-    assert_denied(&store, &task, pending, Some(&live));
+    assert_denied(&store, &task, unedited(pending), Some(&live));
     let revision = store.promote(turn, &f.finish()).unwrap();
     assert!(revision > pending);
     assert!(matches!(
-        assert_denied(&store, &task, pending, Some(&live)),
+        assert_denied(&store, &task, unedited(pending), Some(&live)),
         StoreError::Conflict
     ));
 }
@@ -269,11 +279,14 @@ fn assert_accepted_after_reopen(
             task,
             live.output_schema.as_deref(),
             retry.source,
-            accepted.revision
+            unedited(accepted.revision)
         ),
         Err(StoreError::Conflict)
     ));
-    assert_eq!(observe(&reopened, live, accepted.revision), *accepted);
+    assert_eq!(
+        observe(&reopened, live, unedited(accepted.revision)),
+        *accepted
+    );
 }
 
 #[test]
@@ -294,7 +307,7 @@ fn file_links_and_an_ordinary_text_uuid_are_sent_verbatim_as_values() {
     let mut sent = None;
     let op = store
         .submit(
-            command(&task, revision, Explicit),
+            command(&task, unedited(revision), Explicit),
             || Some(live.clone()),
             never_verify,
             never_upload,
@@ -368,7 +381,7 @@ fn fail_and_blocked_reports_keep_their_exact_conclusion_and_payload_after_accept
         let mut sent = None;
         let op = store
             .submit(
-                command(&task, revision, Automatic),
+                command(&task, unedited(revision), Automatic),
                 || Some(live.clone()),
                 never_verify,
                 never_upload,
@@ -416,7 +429,7 @@ fn a_published_material_uploads_from_its_own_snapshot_after_reopening() {
         "report":{"material_id":set.files.attachments[0].field}
     }});
     let turn = store
-        .begin(&task, Some(REPORT_SCHEMA), f.source.clone(), 0)
+        .begin(&task, Some(REPORT_SCHEMA), f.source.clone(), unedited(0))
         .unwrap()
         .with_materials(set)
         .unwrap();
@@ -453,7 +466,7 @@ fn damaged_published_result_is_reparsed_and_revalidated_against_the_claim() {
                 .execute("UPDATE deliveries SET result=?1", [result])
                 .unwrap();
             assert_eq!(changed, 1);
-            assert_denied(&store, &task, revision, Some(&live))
+            assert_denied(&store, &task, unedited(revision), Some(&live))
         };
         let missing = damaged(no_fields.as_bytes());
         assert!(
@@ -484,7 +497,7 @@ fn a_damaged_operation_is_not_absent_and_only_its_owner_sees_the_error() {
         let (live, revision) = publish(&store, &task, None, PASS);
         let op = store
             .submit(
-                command(&task, revision, Automatic),
+                command(&task, unedited(revision), Automatic),
                 || Some(live.clone()),
                 never_verify,
                 never_upload,
@@ -517,7 +530,7 @@ fn a_damaged_operation_is_not_absent_and_only_its_owner_sees_the_error() {
         assert!(
             matches!(
                 store.submit(
-                    command(&task, revision, Explicit),
+                    command(&task, unedited(revision), Explicit),
                     || Some(live.clone()),
                     never_verify,
                     never_upload,
@@ -588,7 +601,7 @@ fn detail_load_uses_one_read_only_statement_with_two_primary_key_lookups() {
     let (live, revision) = publish(&store, &task, None, PASS);
     let op = store
         .submit(
-            command(&task, revision, Automatic),
+            command(&task, unedited(revision), Automatic),
             || Some(live.clone()),
             never_verify,
             never_upload,
@@ -729,7 +742,7 @@ fn automatic_and_explicit_racing_after_preflight_share_one_operation() {
         || {
             store
                 .submit(
-                    command(&task, revision, Automatic),
+                    command(&task, unedited(revision), Automatic),
                     || Some(live.clone()),
                     never_verify,
                     never_upload,
@@ -741,7 +754,7 @@ fn automatic_and_explicit_racing_after_preflight_share_one_operation() {
                 )
                 .unwrap()
         },
-        || observe(&peer, &live, revision),
+        || observe(&peer, &live, unedited(revision)),
     );
     assert_eq!(sent, Some(winner.operation_id));
     assert_eq!(winner.mode, Automatic);
@@ -761,14 +774,14 @@ fn replacement_winning_the_writer_fences_a_previously_read_pass() {
         &store,
         || {
             let turn = peer
-                .begin(&task, None, retry.source.clone(), revision)
+                .begin(&task, None, retry.source.clone(), unedited(revision))
                 .unwrap();
             write_result(&turn, PASS);
             peer.promote(turn, &retry.finish()).unwrap()
         },
         || {
             store.submit(
-                command(&task, revision, Automatic),
+                command(&task, unedited(revision), Automatic),
                 || Some(live.clone()),
                 never_verify,
                 never_upload,
@@ -799,7 +812,7 @@ fn losing_authority_while_waiting_for_the_writer_leaves_no_intent() {
         || valid.store(false, Ordering::SeqCst),
         || {
             store.submit(
-                command(&task, revision, Automatic),
+                command(&task, unedited(revision), Automatic),
                 || {
                     if valid.load(Ordering::SeqCst) {
                         Some(live.clone())
@@ -835,7 +848,7 @@ fn transport_releases_the_connection_and_writer_but_the_intent_fences_replacemen
         let store = &store;
         let task = &task;
         store.submit(
-            command(task, revision, Automatic),
+            command(task, unedited(revision), Automatic),
             || Some(live.clone()),
             never_verify,
             never_upload,
@@ -854,7 +867,7 @@ fn transport_releases_the_connection_and_writer_but_the_intent_fences_replacemen
                 let reopened = DeliveryStore::open(&paths).unwrap();
                 let detail = record(&reopened, task);
                 assert_eq!(detail.draft.as_ref(), Some(request.delivery));
-                let intent = observe(&reopened, &live, revision);
+                let intent = observe(&reopened, &live, unedited(revision));
                 assert_eq!(detail.submission.as_ref(), Some(&intent));
                 assert_eq!(intent.operation_id, request.operation_id);
                 assert_eq!(intent.revision, revision);
@@ -862,10 +875,10 @@ fn transport_releases_the_connection_and_writer_but_the_intent_fences_replacemen
                 assert_eq!(intent.state, SubmissionState::Intent);
                 assert!(
                     reopened
-                        .begin(task, None, retry.source.clone(), revision)
+                        .begin(task, None, retry.source.clone(), unedited(revision))
                         .is_err()
                 );
-                assert_eq!(observe(&reopened, &live, revision), intent);
+                assert_eq!(observe(&reopened, &live, unedited(revision)), intent);
                 SubmissionReply::Accepted
             },
         )
@@ -883,26 +896,30 @@ fn assert_replaceable(store: &DeliveryStore, live: &SubmissionAuthority, previou
     assert_eq!(original.revision, revision);
     assert!(original.draft.is_some());
     assert_eq!(original.submission.as_ref(), Some(&previous));
-    assert_eq!(observe(store, live, revision), previous);
+    assert_eq!(observe(store, live, unedited(revision)), previous);
     assert!(
         store
-            .begin(task, None, retry.source.clone(), revision - 1)
+            .begin(task, None, retry.source.clone(), unedited(revision - 1))
             .is_err()
     );
     // Abort after staging, when both the draft change and the operation deletion must roll back.
-    let aborted = store.begin_checked(task, None, retry.source.clone(), revision, |_staged| {
-        Err(StoreError::Unavailable)
-    });
+    let aborted = store.begin_checked(
+        task,
+        None,
+        retry.source.clone(),
+        unedited(revision),
+        |_staged| Err(StoreError::Unavailable),
+    );
     assert!(matches!(aborted, Err(StoreError::Unavailable)));
     let restored = record(store, task);
     assert_eq!(restored.revision, revision);
     assert_eq!(restored.source, original.source);
     assert_eq!(restored.draft, original.draft);
     assert_eq!(restored.submission, original.submission);
-    assert_eq!(observe(store, live, revision), previous);
+    assert_eq!(observe(store, live, unedited(revision)), previous);
 
     let next = store
-        .begin(task, None, retry.source.clone(), revision)
+        .begin(task, None, retry.source.clone(), unedited(revision))
         .unwrap();
     assert!(!has_operation(store));
     let pending = record(store, task);
@@ -915,11 +932,11 @@ fn assert_replaceable(store: &DeliveryStore, live: &SubmissionAuthority, previou
     let replacement = record(store, task);
     assert_eq!(replacement.revision, latest);
     assert_eq!(replacement.submission, None);
-    assert_denied(store, task, revision, Some(live));
+    assert_denied(store, task, unedited(revision), Some(live));
     let mut sent = None;
     let fresh = store
         .submit(
-            command(task, latest, Explicit),
+            command(task, unedited(latest), Explicit),
             || Some(authority(task, &retry, None)),
             never_verify,
             never_upload,
@@ -948,7 +965,7 @@ fn authority_lost_after_durable_intent_is_not_sent_and_only_a_new_revision_can_s
     let (live, revision) = publish(&store, &task, None, PASS);
     let op = store
         .submit(
-            command(&task, revision, Automatic),
+            command(&task, unedited(revision), Automatic),
             || (!has_operation(&peer)).then(|| live.clone()),
             never_verify,
             never_upload,
@@ -969,7 +986,7 @@ fn confirmed_rejection_survives_reopen_and_allows_only_atomic_replacement() {
     let mut sent = None;
     let op = store
         .submit(
-            command(&task, revision, Automatic),
+            command(&task, unedited(revision), Automatic),
             || Some(live.clone()),
             never_verify,
             never_upload,
@@ -999,7 +1016,7 @@ fn accepted_and_unknown_remain_bound_after_loss_of_authority_in_transport() {
         let sent = Cell::new(None);
         let op = store
             .submit(
-                command(&task, revision, Automatic),
+                command(&task, unedited(revision), Automatic),
                 || sent.get().is_none().then(|| live.clone()),
                 never_verify,
                 never_upload,
@@ -1019,9 +1036,13 @@ fn accepted_and_unknown_remain_bound_after_loss_of_authority_in_transport() {
         assert_eq!(detail.revision, revision);
         assert!(matches!(detail.draft, Some(Delivery::Pass { .. })));
         let retry = DirectFixture::new(&task.owner, "prompt-1", 1);
-        assert!(reopened.begin(&task, None, retry.source, revision).is_err());
+        assert!(
+            reopened
+                .begin(&task, None, retry.source, unedited(revision))
+                .is_err()
+        );
         assert_eq!(record(&reopened, &task).revision, revision);
-        assert_eq!(observe(&reopened, &live, revision), op);
+        assert_eq!(observe(&reopened, &live, unedited(revision)), op);
     }
 }
 
@@ -1043,7 +1064,7 @@ fn failed_intent_commit_never_reaches_transport() {
     let (live, revision) = publish(&store, &task, None, PASS);
     let veto = veto_next_commit(&store, true);
     let result = store.submit(
-        command(&task, revision, Automatic),
+        command(&task, unedited(revision), Automatic),
         || Some(live.clone()),
         never_verify,
         never_upload,
@@ -1068,7 +1089,7 @@ fn assert_unresolved(
 ) {
     let reopened = DeliveryStore::open(paths).unwrap();
     let detail = record(&reopened, &live.task);
-    let op = observe(&reopened, live, revision);
+    let op = observe(&reopened, live, unedited(revision));
     assert_eq!(detail.submission.as_ref(), Some(&op));
     assert_eq!(op.operation_id, sent);
     assert_eq!(op.revision, revision);
@@ -1077,10 +1098,10 @@ fn assert_unresolved(
     let retry = DirectFixture::new(&live.task.owner, "prompt-1", 1);
     assert!(
         reopened
-            .begin(&live.task, None, retry.source, revision)
+            .begin(&live.task, None, retry.source, unedited(revision))
             .is_err()
     );
-    assert_eq!(observe(&reopened, live, revision), op);
+    assert_eq!(observe(&reopened, live, unedited(revision)), op);
 }
 
 #[test]
@@ -1091,7 +1112,7 @@ fn failed_receipt_commit_cannot_report_acceptance_or_replay_on_reopen() {
     let veto = veto_next_commit(&store, false);
     let mut sent = None;
     let result = store.submit(
-        command(&task, revision, Automatic),
+        command(&task, unedited(revision), Automatic),
         || Some(live.clone()),
         never_verify,
         never_upload,
@@ -1115,7 +1136,7 @@ fn interruption_inside_transport_leaves_only_the_original_intent_on_restart() {
     let (live, revision) = publish(&store, &task, None, PASS);
     let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         store.submit(
-            command(&task, revision, Automatic),
+            command(&task, unedited(revision), Automatic),
             || Some(live.clone()),
             never_verify,
             never_upload,
@@ -1140,7 +1161,7 @@ fn publish_with_reply(
     let (live, revision) = publish(store, task, None, PASS);
     let op = store
         .submit(
-            command(task, revision, Automatic),
+            command(task, unedited(revision), Automatic),
             || Some(live.clone()),
             never_verify,
             never_upload,
@@ -1157,7 +1178,7 @@ fn assert_corrupt_binding(store: &DeliveryStore, live: &SubmissionAuthority, rev
     let task = &live.task;
     let detail = store.load(&task.owner, &task.remote_task_id);
     let repeated = store.submit(
-        command(task, revision, Explicit),
+        command(task, unedited(revision), Explicit),
         || Some(live.clone()),
         never_verify,
         never_upload,
@@ -1253,7 +1274,7 @@ fn inconsistent_projection_after_preflight_is_rechecked_by_the_writer() {
         || inject_fault(&peer, WRONG_REMOTE_ID),
         || {
             store.submit(
-                command(&task, op.revision, Explicit),
+                command(&task, unedited(op.revision), Explicit),
                 || Some(live.clone()),
                 never_verify,
                 never_upload,
@@ -1272,7 +1293,9 @@ fn assert_replacement_preserves_operation(
     op: &Submission,
 ) {
     let retry = DirectFixture::new(&task.owner, "prompt-1", 1);
-    let error = store.begin(task, None, retry.source, op.revision).err();
+    let error = store
+        .begin(task, None, retry.source, unedited(op.revision))
+        .err();
     let retained: bool = store.connection().unwrap().query_row(
         "SELECT EXISTS(SELECT 1 FROM delivery_operations WHERE operation_id=?1 AND revision=?2)",
         params![op.operation_id.to_string(), op.revision], |row| row.get(0),
@@ -1301,7 +1324,7 @@ fn inconsistent_unsent_operation_cannot_be_erased_by_replacement() {
     let (live, revision) = publish(&store, &task, None, PASS);
     let op = store
         .submit(
-            command(&task, revision, Automatic),
+            command(&task, unedited(revision), Automatic),
             || (!has_operation(&peer)).then(|| live.clone()),
             never_verify,
             never_upload,

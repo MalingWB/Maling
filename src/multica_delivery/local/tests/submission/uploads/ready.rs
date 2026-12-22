@@ -44,7 +44,7 @@ fn pause_pair(
     let mut operation = None;
     let op = store
         .submit(
-            command(task, revision, mode),
+            command(task, unedited(revision), mode),
             || valid.get().then(|| live.clone()),
             |_| Ok(evidence(task, revision, &required(&[]))),
             |request| {
@@ -102,10 +102,10 @@ fn reopening_after_first_or_last_confirmation_only_sends_the_missing_steps() {
         let store = DeliveryStore::open(&paths).unwrap();
         assert_eq!(record(&store, &task).submission.as_ref(), Some(&ready));
         assert_eq!(receipts(&store), done);
-        assert_eq!(observe(&store, &live, ready.revision), ready);
+        assert_eq!(observe(&store, &live, unedited(ready.revision)), ready);
         let observed = store
             .submit(
-                command(&task, ready.revision, Automatic),
+                command(&task, unedited(ready.revision), Automatic),
                 || Some(live.clone()),
                 never_verify,
                 never_upload,
@@ -330,7 +330,7 @@ fn only_a_new_ready_checkpoint_can_continue_after_an_interrupted_successor() {
         drop((peer, store));
         let store = DeliveryStore::open(&paths).unwrap();
         assert_eq!(record(&store, &task).submission.as_ref(), Some(&next));
-        assert_eq!(observe(&store, &live, first.revision), next);
+        assert_eq!(observe(&store, &live, unedited(first.revision)), next);
         assert!(matches!(
             denied(&store, resume(&task, &first), Some(&live)),
             StoreError::Conflict

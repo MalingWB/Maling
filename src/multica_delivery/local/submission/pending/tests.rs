@@ -11,8 +11,8 @@ use super::*;
 use crate::config::RemoteRetryOwner;
 use crate::multica_delivery::MAX_NEW_DEFECTS;
 use crate::multica_delivery::local::{
-    SubmissionAuthority, SubmissionCommand, SubmissionMode, SubmissionReply, SubmissionState,
-    SubmissionStep, source::DirectFixture, tests::setup,
+    DeliveryVersion, SubmissionAuthority, SubmissionCommand, SubmissionMode, SubmissionReply,
+    SubmissionState, SubmissionStep, source::DirectFixture, tests::setup,
 };
 use PendingCategory::{Continue, Revise, Verify};
 
@@ -31,7 +31,12 @@ fn unknown_submission_reopens_as_the_same_operation_for_verification() {
     let fixture = DirectFixture::new(&task.owner, "prompt-1", 0);
     let schema = br#"[{"key":"pr","type":"link","required":true}]"#;
     let turn = store
-        .begin(&task, Some(schema), fixture.source.clone(), 0)
+        .begin(
+            &task,
+            Some(schema),
+            fixture.source.clone(),
+            DeliveryVersion::unedited(0),
+        )
         .unwrap();
     std::fs::write(
         turn.path().join("result.json"),
@@ -49,7 +54,7 @@ fn unknown_submission_reopens_as_the_same_operation_for_verification() {
         .submit(
             SubmissionCommand {
                 task: &task,
-                expected_revision: revision,
+                expected: DeliveryVersion::unedited(revision),
                 mode: SubmissionMode::Automatic,
                 confirmation: None,
             },

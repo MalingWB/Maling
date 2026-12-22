@@ -326,7 +326,7 @@ fn provably_unsent_creation_can_be_revised_without_an_execution_slot() {
 
 // Pause *preparation* of the first BEGIN after the event, not a transaction
 // holding SQLite's writer. The test action only ever uses another connection.
-pub(super) fn gate_next_begin(
+pub(in super::super) fn gate_next_begin(
     store: &DeliveryStore,
     armed: Arc<AtomicBool>,
 ) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {

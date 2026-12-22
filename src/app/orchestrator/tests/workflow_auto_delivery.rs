@@ -9,7 +9,7 @@ use crate::app::{CONVERSATION_SOURCE_DESKTOP, CreateConversationTaskCommand};
 use crate::config::ConversationRunMode;
 use crate::multica_delivery::{
     Delivery,
-    local::{DeliveryRecord, DeliveryStore, DeliveryTask},
+    local::{DeliveryRecord, DeliveryStore, DeliveryTask, DeliveryVersion},
 };
 use crate::storage::GoldBandPaths;
 use crate::workflow_model_binding::TaskAuthoringWorkflow;
@@ -88,9 +88,13 @@ fn auto_command() -> CreateConversationTaskCommand {
 }
 
 fn bind(app: App, run: &RunState, claim: DeliveryTask) -> App {
-    app.with_delivery(run, claim.clone(), None, 0, move |live| {
-        (live.uuid.as_ref() == Some(&claim.owner.run_uuid)).then(|| claim.clone())
-    })
+    app.with_delivery(
+        run,
+        claim.clone(),
+        None,
+        DeliveryVersion::unedited(0),
+        move |live| (live.uuid.as_ref() == Some(&claim.owner.run_uuid)).then(|| claim.clone()),
+    )
     .unwrap()
 }
 
@@ -444,9 +448,13 @@ fn workflow_claim_revoked_before_acp_session_lock_prevents_publication() {
         *current.lock().unwrap() = Some(claim.clone());
         let live = current.clone();
         let app = app
-            .with_delivery(parent, claim, None, 0, move |_| {
-                live.lock().unwrap().clone()
-            })
+            .with_delivery(
+                parent,
+                claim,
+                None,
+                DeliveryVersion::unedited(0),
+                move |_| live.lock().unwrap().clone(),
+            )
             .unwrap();
         let revoke = current.clone();
         let parent_id = parent.id.clone();
@@ -681,10 +689,16 @@ fn staged_fixture_with_claim(
     run_fixture_with(temp, script, &command, |app, run, claim| {
         let schema = br#"[{"key":"report","name":"Report","type":"file","required":true}]"#;
         let app = app
-            .with_delivery(run, claim.clone(), Some(schema.to_vec()), 0, move |live| {
-                (live.uuid.as_ref() == Some(&claim.owner.run_uuid) && current())
-                    .then(|| claim.clone())
-            })
+            .with_delivery(
+                run,
+                claim.clone(),
+                Some(schema.to_vec()),
+                DeliveryVersion::unedited(0),
+                move |live| {
+                    (live.uuid.as_ref() == Some(&claim.owner.run_uuid) && current())
+                        .then(|| claim.clone())
+                },
+            )
             .unwrap();
         if script == "delivery-workflow-materials-direrror" {
             app.delivery.as_ref().unwrap().fail_next_materials_dir();
@@ -1200,11 +1214,17 @@ fn fanout_materials(temp: &tempfile::TempDir, script: &str) -> Finished {
                           {"key":"other","name":"Other","type":"file"}]"#;
         let current = revoked.clone();
         let app = app
-            .with_delivery(run, claim.clone(), Some(schema.to_vec()), 0, move |live| {
-                (live.uuid.as_ref() == Some(&claim.owner.run_uuid)
-                    && !current.load(Ordering::SeqCst))
-                .then(|| claim.clone())
-            })
+            .with_delivery(
+                run,
+                claim.clone(),
+                Some(schema.to_vec()),
+                DeliveryVersion::unedited(0),
+                move |live| {
+                    (live.uuid.as_ref() == Some(&claim.owner.run_uuid)
+                        && !current.load(Ordering::SeqCst))
+                    .then(|| claim.clone())
+                },
+            )
             .unwrap();
         if !revoke {
             return app;

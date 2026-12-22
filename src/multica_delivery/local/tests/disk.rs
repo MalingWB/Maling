@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 fn candidate(store: &DeliveryStore, task: &DeliveryTask, size: u64) -> FrozenDelivery {
     let f = DirectFixture::new(&task.owner, "prompt-1", 0);
     let turn = store
-        .begin(task, Some(REPORT_SCHEMA), f.source.clone(), 0)
+        .begin(task, Some(REPORT_SCHEMA), f.source.clone(), unedited(0))
         .unwrap();
     write_result(
         &turn,
@@ -96,7 +96,12 @@ fn directory_limit_is_shared_and_rejected_begin_preserves_the_published_draft() 
     for _ in 0..2 {
         assert!(
             matches!(
-                peer.begin(&task, Some(REPORT_SCHEMA), retry.source.clone(), revision),
+                peer.begin(
+                    &task,
+                    Some(REPORT_SCHEMA),
+                    retry.source.clone(),
+                    unedited(revision)
+                ),
                 Err(StoreError::File(FileError::DirectoryCapacity))
             ),
             "a 129th directory revoked the draft"
@@ -108,7 +113,7 @@ fn directory_limit_is_shared_and_rejected_begin_preserves_the_published_draft() 
         drop(turns.pop().unwrap());
     }
     let next = peer
-        .begin(&task, Some(REPORT_SCHEMA), retry.source, revision)
+        .begin(&task, Some(REPORT_SCHEMA), retry.source, unedited(revision))
         .unwrap();
     assert_eq!(next.revision(), revision + 1);
     await_cleanup(|| committed_bytes(&peer) == 0);
@@ -224,7 +229,9 @@ fn fileless_replacement_publishes_in_the_last_directory_slot() {
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
     let first = DirectFixture::new(&task.owner, "prompt-1", 0);
-    let turn = store.begin(&task, None, first.source.clone(), 0).unwrap();
+    let turn = store
+        .begin(&task, None, first.source.clone(), unedited(0))
+        .unwrap();
     write_result(&turn, PASS);
     let revision = store.promote(turn, &first.finish()).unwrap();
     let held: Vec<_> = (0..127)
@@ -232,7 +239,7 @@ fn fileless_replacement_publishes_in_the_last_directory_slot() {
         .collect();
     let retry = DirectFixture::new(&task.owner, "prompt-1", 1);
     let turn = store
-        .begin(&task, None, retry.source.clone(), revision)
+        .begin(&task, None, retry.source.clone(), unedited(revision))
         .unwrap();
     assert!(matches!(
         store.begin_materials(&task),
@@ -262,7 +269,9 @@ fn zero_length_report_transfers_a_snapshot_but_a_fileless_draft_does_not() {
     let revision = store.publish(empty, &f.finish(), None).unwrap();
     let mut other = task.clone();
     other.remote_task_id = "fileless".into();
-    let turn = store.begin(&other, None, f.source.clone(), 0).unwrap();
+    let turn = store
+        .begin(&other, None, f.source.clone(), unedited(0))
+        .unwrap();
     write_result(&turn, PASS);
     store.promote(turn, &f.finish()).unwrap();
     let peer = DeliveryStore::open(&paths).unwrap();
@@ -286,7 +295,7 @@ fn zero_length_report_transfers_a_snapshot_but_a_fileless_draft_does_not() {
     drop(report);
     let retry = DirectFixture::new(&task.owner, "prompt-1", 1);
     let _turn = peer
-        .begin(&task, Some(REPORT_SCHEMA), retry.source, revision)
+        .begin(&task, Some(REPORT_SCHEMA), retry.source, unedited(revision))
         .unwrap();
     await_retirement(&peer, path);
 }
@@ -301,7 +310,7 @@ fn failed_retirement_is_retried_without_replaying_begin() {
     fs::write(&snapshot, b"not a directory").unwrap();
     let retry = DirectFixture::new(&task.owner, "prompt-1", 1);
     let next = store
-        .begin(&task, Some(REPORT_SCHEMA), retry.source, revision)
+        .begin(&task, Some(REPORT_SCHEMA), retry.source, unedited(revision))
         .unwrap();
     assert_eq!(next.revision(), revision + 1);
     assert!(
@@ -331,7 +340,8 @@ fn upgrading_v1_keeps_the_published_revision_bytes_and_unknown_directories() {
     drop(store);
     let reopened = super::submission::reopen_upgraded(&paths, 7);
     let detail = record(&reopened, &task);
-    assert!(!detail.manual_only);
+    assert!(!detail.manual_only && !detail.is_editing());
+    assert_eq!(detail.edit_generation, 0);
     assert_eq!(detail.revision, revision);
     let report = reopened
         .open_attachment(&task.owner, &task.remote_task_id, revision, "report")
@@ -343,8 +353,8 @@ fn upgrading_v1_keeps_the_published_revision_bytes_and_unknown_directories() {
 }
 
 #[test]
-fn v2_through_v7_keep_the_live_snapshot_slot_until_publication() {
-    for version in 2..=7 {
+fn v2_through_v8_keep_the_live_snapshot_slot_until_publication() {
+    for version in 2..=8 {
         let (_tmp, paths, task) = setup();
         let store = DeliveryStore::open(&paths).unwrap();
         let frozen = candidate(&store, &task, 7);
@@ -402,7 +412,7 @@ fn deleted_before_accounting_is_reconciled_once_without_double_debit() {
     }));
     let retry = DirectFixture::new(&task.owner, "prompt-1", 1);
     let turn = store
-        .begin(&task, Some(REPORT_SCHEMA), retry.source, revision)
+        .begin(&task, Some(REPORT_SCHEMA), retry.source, unedited(revision))
         .unwrap();
     rx.recv_timeout(Duration::from_secs(5))
         .expect("no accounting rollback");

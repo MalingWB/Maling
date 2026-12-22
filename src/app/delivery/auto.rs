@@ -239,7 +239,7 @@ mod tests {
             current_claim: Box::new(move |_| Some(task.clone())),
             staged: Default::default(),
             candidate: Mutex::new(Candidate {
-                revision: 0,
+                version: DeliveryVersion::unedited(0),
                 frozen: None,
                 control: None,
             }),

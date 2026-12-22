@@ -1,4 +1,6 @@
-use super::super::{DeliveryStore, DeliveryTask, DeliveryTurn, StoreError, tests::setup};
+use super::super::{
+    DeliveryStore, DeliveryTask, DeliveryTurn, DeliveryVersion, StoreError, tests::setup,
+};
 use super::*;
 use crate::{
     acp::{
@@ -400,7 +402,9 @@ fn only_an_explicit_direct_business_follow_up_can_finish_without_another_run_eve
 }
 
 fn begin_pass(store: &DeliveryStore, task: &DeliveryTask, source: &DeliverySource) -> DeliveryTurn {
-    let turn = store.begin(task, None, source.clone(), 0).unwrap();
+    let turn = store
+        .begin(task, None, source.clone(), DeliveryVersion::unedited(0))
+        .unwrap();
     std::fs::write(turn.path().join("result.json"), br#"{"conclusion":"pass"}"#).unwrap();
     turn
 }

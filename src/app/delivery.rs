@@ -39,8 +39,8 @@ use crate::{
     multica_delivery::{
         local::{
             AutoBranch, DeliveryCompletion, DeliveryControl, DeliveryFinish, DeliveryInvocation,
-            DeliverySource, DeliveryStore, DeliveryTask, DeliveryTurn, DirectDeliveryTurn,
-            FrozenDelivery, StoreError, direct_event_matches, outer_candidate,
+            DeliverySource, DeliveryStore, DeliveryTask, DeliveryTurn, DeliveryVersion,
+            DirectDeliveryTurn, FrozenDelivery, StoreError, direct_event_matches, outer_candidate,
         },
         safe_file_name,
     },
@@ -71,14 +71,14 @@ pub(super) struct Binding {
 }
 
 struct Candidate {
-    revision: u64,
+    version: DeliveryVersion,
     frozen: Option<FrozenDelivery>,
     control: Option<ControlTurn>,
 }
 
 impl Candidate {
     fn frozen_revision(&self, locator: &PromptFileAttemptLocator) -> Option<u64> {
-        (&self.frozen.as_ref()?.source().locator == locator).then_some(self.revision)
+        (&self.frozen.as_ref()?.source().locator == locator).then_some(self.version.revision)
     }
 }
 
@@ -199,17 +199,10 @@ impl App {
         run: &RunState,
         task: DeliveryTask,
         output_schema: Option<Vec<u8>>,
-        expected_revision: u64,
+        expected: DeliveryVersion,
         current_claim: impl Fn(&RunState) -> Option<DeliveryTask> + Send + Sync + 'static,
     ) -> Result<Self> {
-        self.bind_delivery(
-            run,
-            task,
-            output_schema,
-            expected_revision,
-            current_claim,
-            None,
-        )
+        self.bind_delivery(run, task, output_schema, expected, current_claim, None)
     }
 
     /// Backend-only intent. Bind *after* ACP execution admission, on an ordinary
@@ -220,14 +213,14 @@ impl App {
         owner: AcpLifecycleOwner,
         task: DeliveryTask,
         output_schema: Option<Vec<u8>>,
-        expected_revision: u64,
+        expected: DeliveryVersion,
         current_claim: impl Fn(&RunState) -> Option<DeliveryTask> + Send + Sync + 'static,
     ) -> Result<Self> {
         self.bind_delivery(
             run,
             task,
             output_schema,
-            expected_revision,
+            expected,
             current_claim,
             Some(owner),
         )
@@ -238,7 +231,7 @@ impl App {
         run: &RunState,
         task: DeliveryTask,
         output_schema: Option<Vec<u8>>,
-        expected_revision: u64,
+        expected: DeliveryVersion,
         current_claim: impl Fn(&RunState) -> Option<DeliveryTask> + Send + Sync + 'static,
         follow_up: Option<AcpLifecycleOwner>,
     ) -> Result<Self> {
@@ -365,7 +358,7 @@ impl App {
             store: DeliveryStore::open(&self.paths)?,
             staged: Mutex::new(None),
             candidate: Mutex::new(Candidate {
-                revision: expected_revision,
+                version: expected,
                 frozen: None,
                 control: None,
             }),
@@ -1033,13 +1026,13 @@ impl DeliveryHandle {
                 &binding.task,
                 binding.output_schema.as_deref(),
                 source,
-                candidate.revision,
+                candidate.version,
                 |pending| {
                     // Writer → session, without reloading the dynamic graph.
                     self.with_admitted_send(attempt_dir, prompt, &run, || Ok(pending.commit()?))
                 },
             )?;
-            candidate.revision = turn.revision();
+            candidate.version = DeliveryVersion::unedited(turn.revision());
             candidate.control = None;
             (turn, candidate.frozen.take())
         };
@@ -1109,7 +1102,10 @@ impl DeliveryHandle {
             .candidate
             .lock()
             .map_err(|_| StoreError::Unavailable)?;
-        ensure!(candidate.revision == revision, StoreError::Conflict);
+        ensure!(
+            candidate.version == DeliveryVersion::unedited(revision),
+            StoreError::Conflict
+        );
         candidate.frozen = Some(frozen);
         Ok(revision)
     }

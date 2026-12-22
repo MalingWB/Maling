@@ -7,13 +7,19 @@ use std::{fmt, path::PathBuf};
 use rusqlite::{Row, TransactionBehavior, params, types::ValueRef};
 
 use super::super::{
-    DEFECT_REVIEW_SQL, DeliveryRecord, DeliverySource, DeliveryStore, DeliveryTask, StoreError,
-    store,
+    DEFECT_REVIEW_SQL, DeliveryRecord, DeliverySource, DeliveryStore, DeliveryTask,
+    DeliveryVersion, StoreError, store,
 };
 use super::{
     ResourceRef, SubmissionAuthority, SubmissionMode, SubmissionStep, defects, references,
     uploads::Manifest,
 };
+
+#[derive(Debug)]
+pub struct DraftReview {
+    pub record: DeliveryRecord,
+    pub attachments: Vec<ReviewAttachment>,
+}
 
 #[derive(Debug)]
 pub struct DefectReview {
@@ -41,6 +47,7 @@ pub struct DefectReviewTicket {
     source: DeliverySource,
     output_schema: Option<Vec<u8>>,
     revision: u64,
+    edit_generation: u64,
     generation: u64,
     confirmed: bool,
 }
@@ -58,6 +65,13 @@ impl fmt::Debug for DefectReviewTicket {
 impl DefectReviewTicket {
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub fn version(&self) -> DeliveryVersion {
+        DeliveryVersion {
+            revision: self.revision,
+            edit_generation: self.edit_generation,
+        }
     }
 
     pub fn generation(&self) -> u64 {
@@ -80,6 +94,7 @@ impl DefectReviewTicket {
             && self.source == record.source
             && self.output_schema == record.output_schema
             && self.revision == record.revision
+            && self.edit_generation == record.edit_generation
             && self.generation == generation
     }
 
@@ -108,6 +123,13 @@ pub(super) fn read_state(row: &Row<'_>) -> Result<(u64, bool), StoreError> {
     Ok((generation, confirmed == 1))
 }
 
+pub(super) fn next_generation(current: u64) -> Result<u64, StoreError> {
+    if current >= i64::MAX as u64 {
+        return Err(StoreError::Conflict);
+    }
+    Ok(current + 1)
+}
+
 pub(super) fn validate_submission(
     record: &DeliveryRecord,
     generation: u64,
@@ -118,7 +140,9 @@ pub(super) fn validate_submission(
         || record.submission.as_ref().is_some_and(|op| {
             (count > 0 && !confirmed)
                 || ((count > 0 || record.manual_only) && op.mode != SubmissionMode::Explicit)
-                || (record.manual_only && matches!(op.step, SubmissionStep::Upload { .. }))
+                || (record.manual_only
+                    && record.edit_generation == 0
+                    && matches!(op.step, SubmissionStep::Upload { .. }))
                 || op.step.ordinal().is_some_and(|ordinal| ordinal >= count)
         })
     {
@@ -127,9 +151,42 @@ pub(super) fn validate_submission(
     Ok(())
 }
 
+fn read_preview(
+    row: &Row<'_>,
+    published: bool,
+) -> Result<(u64, bool, Option<Manifest>), StoreError> {
+    let (generation, confirmed) = read_state(row)?;
+    let manifest = if published {
+        Manifest::read(row)?
+    } else {
+        None
+    };
+    Ok((generation, confirmed, manifest))
+}
+
+fn review_attachments(
+    record: &DeliveryRecord,
+    local: bool,
+    manifest: Option<Manifest>,
+) -> Result<Vec<ReviewAttachment>, StoreError> {
+    match (local, manifest) {
+        (false, None) => Ok(Vec::new()),
+        (true, Some(manifest)) => Ok(manifest
+            .entries(record)?
+            .into_iter()
+            .map(|entry| ReviewAttachment {
+                field: entry.field,
+                name: entry.name,
+                bytes: entry.bytes,
+            })
+            .collect()),
+        _ => Err(StoreError::Corrupt),
+    }
+}
+
 impl DeliveryStore {
-    // Both kinds of review bind the same raw task, source, schema and revision
-    // before accessing the extra metadata specific to their tickets.
+    // All reviews bind the same raw task, source, schema and revision before
+    // accessing the extra metadata specific to each review.
     pub(super) fn load_review<T>(
         &self,
         task: &DeliveryTask,
@@ -176,6 +233,34 @@ impl DeliveryStore {
         Ok((claim, record, metadata))
     }
 
+    /// Inspect the published draft and frozen attachment metadata, even during
+    /// an edit. This neither acquires an edit nor changes submission eligibility.
+    pub fn review_draft(
+        &self,
+        task: &DeliveryTask,
+        expected_revision: u64,
+        mut live: impl FnMut() -> Option<SubmissionAuthority>,
+    ) -> Result<DraftReview, StoreError> {
+        let (_, record, (generation, confirmed, manifest)) =
+            self.load_review(task, expected_revision, &mut live, read_preview)?;
+        validate_submission(&record, generation, confirmed)?;
+        let (local, _) = references::checked_draft(&record, references::DraftUse::Observe)?;
+        let attachments = review_attachments(&record, local, manifest)?;
+        if !live().is_some_and(|a| {
+            a.matches(
+                &record.task,
+                &record.source,
+                record.output_schema.as_deref(),
+            )
+        }) {
+            return Err(StoreError::InvalidClaim);
+        }
+        Ok(DraftReview {
+            record,
+            attachments,
+        })
+    }
+
     /// One read snapshot. Inspect the frozen manifest, never the files or the
     /// mutable producer output. Both live checks run outside the connection.
     pub fn review_defects(
@@ -185,36 +270,20 @@ impl DeliveryStore {
         mut live: impl FnMut() -> Option<SubmissionAuthority>,
     ) -> Result<DefectReview, StoreError> {
         let (claim, record, (generation, confirmed, manifest)) =
-            self.load_review(task, expected_revision, &mut live, |row, published| {
-                let (generation, confirmed) = read_state(row)?;
-                let manifest = if published {
-                    Manifest::read(row)?
-                } else {
-                    None
-                };
-                Ok((generation, confirmed, manifest))
-            })?;
+            self.load_review(task, expected_revision, &mut live, read_preview)?;
+        if record.is_editing() {
+            return Err(StoreError::Conflict);
+        }
         let (local, references) =
             references::checked_draft(&record, references::DraftUse::ReviewDefects)?;
-        let attachments = match (local, manifest) {
-            (false, None) => Vec::new(),
-            (true, Some(manifest)) => manifest
-                .entries(&record)?
-                .into_iter()
-                .map(|entry| ReviewAttachment {
-                    field: entry.field,
-                    name: entry.name,
-                    bytes: entry.bytes,
-                })
-                .collect(),
-            _ => return Err(StoreError::Corrupt),
-        };
+        let attachments = review_attachments(&record, local, manifest)?;
         let ticket = DefectReviewTicket {
             root: self.root.clone(),
             task: claim.task,
             source: claim.source,
             output_schema: claim.output_schema,
             revision: record.revision,
+            edit_generation: record.edit_generation,
             generation,
             confirmed,
         };
@@ -259,14 +328,14 @@ impl DeliveryStore {
             return Err(StoreError::InvalidSource);
         }
         ticket.authorize(live())?;
-        if ticket.confirmed == confirmed || ticket.generation >= i64::MAX as u64 {
+        if ticket.confirmed == confirmed {
             return Err(StoreError::Conflict);
         }
+        let generation = next_generation(ticket.generation)?;
         store::check_root(&self.root)?;
         let key = store::key(&ticket.task.owner, &ticket.task.remote_task_id)?;
         let binding = store::encode(&ticket.task)?;
         let source = store::encode(&ticket.source)?;
-        let generation = ticket.generation + 1;
         {
             let mut db = self.connection()?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -277,7 +346,7 @@ impl DeliveryStore {
                 "UPDATE deliveries SET confirmation_generation=?8, defects_confirmed=?9
                  WHERE task_key=?1 AND revision=?2 AND task=?3 AND source=?4
                    AND output_schema IS ?5 AND result IS NOT NULL
-                   AND confirmation_generation=?6 AND defects_confirmed=?7
+                   AND confirmation_generation=?6 AND defects_confirmed=?7 AND edit_generation=?10
                    AND NOT EXISTS (SELECT 1 FROM delivery_operations WHERE task_key=?1)",
                 params![
                     key,
@@ -288,7 +357,8 @@ impl DeliveryStore {
                     ticket.generation,
                     ticket.confirmed,
                     generation,
-                    confirmed
+                    confirmed,
+                    ticket.edit_generation,
                 ],
             )? != 1
             {

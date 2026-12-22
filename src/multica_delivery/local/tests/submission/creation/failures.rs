@@ -11,7 +11,7 @@ fn assert_no_replay(
     let store = DeliveryStore::open(paths).unwrap();
     let task = &live.task;
     assert_eq!(record(&store, task).submission.as_ref(), Some(operation));
-    assert_eq!(observe(&store, live, operation.revision), *operation);
+    assert_eq!(observe(&store, live, ticket.version()), *operation);
     let repeated = store
         .submit(
             approved(task, ticket),
@@ -206,7 +206,7 @@ fn rejecting_the_first_creation_allows_new_review_but_never_a_second_upload() {
     let stale = store.submit(
         SubmissionCommand {
             confirmation: Some(&ticket),
-            ..command(&task, latest, Explicit)
+            ..command(&task, unedited(latest), Explicit)
         },
         || Some(next.clone()),
         never_verify,

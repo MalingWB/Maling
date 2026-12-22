@@ -25,7 +25,12 @@ fn publish_report(
 ) -> (SubmissionAuthority, u64) {
     let f = DirectFixture::new(&task.owner, "prompt-1", attempt);
     let turn = store
-        .begin(task, Some(REPORT_SCHEMA), f.source.clone(), previous)
+        .begin(
+            task,
+            Some(REPORT_SCHEMA),
+            f.source.clone(),
+            unedited(previous),
+        )
         .unwrap();
     fs::write(turn.path().join("files/report.html"), bytes).unwrap();
     write_result(&turn, REPORT);
@@ -48,7 +53,7 @@ fn publish_pair(
         result["bug_ids"] = json!([ID]);
     }
     let turn = store
-        .begin(task, Some(PAIR_SCHEMA), f.source.clone(), 0)
+        .begin(task, Some(PAIR_SCHEMA), f.source.clone(), unedited(0))
         .unwrap()
         .with_materials(set)
         .unwrap();
@@ -121,7 +126,7 @@ pub(super) fn assert_report_uploaded(
     let mut sent = None;
     let op = store
         .submit(
-            command(task, revision, Automatic),
+            command(task, unedited(revision), Automatic),
             || Some(live.clone()),
             never_verify,
             |request| {
@@ -151,7 +156,7 @@ pub(super) fn assert_report_uploaded(
     assert_eq!(op.state, SubmissionState::Accepted);
     assert_eq!(receipts(store), 1);
     assert_eq!(record(store, task).draft, Some(original));
-    assert_eq!(observe(store, live, revision), op);
+    assert_eq!(observe(store, live, unedited(revision)), op);
 }
 
 #[test]
@@ -164,7 +169,7 @@ fn mixed_fail_verifies_once_then_uploads_in_field_order_before_one_conclusion() 
     let id = Uuid::parse_str(ID).unwrap();
     let required = [ResourceRef::Attachment(id), ResourceRef::Defect(id)];
     let failed = store.submit(
-        command(&task, revision, Automatic),
+        command(&task, unedited(revision), Automatic),
         || Some(live.clone()),
         |_| Ok(evidence(&task, revision, &required[..1])),
         never_upload,
@@ -192,7 +197,7 @@ fn mixed_fail_verifies_once_then_uploads_in_field_order_before_one_conclusion() 
     let mut sent = None;
     let op = store
         .submit(
-            command(&task, revision, Automatic),
+            command(&task, unedited(revision), Automatic),
             || Some(live.clone()),
             |request| {
                 assert_eq!(
@@ -216,14 +221,14 @@ fn mixed_fail_verifies_once_then_uploads_in_field_order_before_one_conclusion() 
                 if uploaded != 0 {
                     assert_eq!(prior, Some(request.operation_id));
                 }
-                let intent = observe(&peer, &live, revision);
+                let intent = observe(&peer, &live, unedited(revision));
                 assert_eq!(intent.operation_id, request.operation_id);
                 assert_eq!(intent.mode, Automatic);
                 assert_eq!(intent.state, SubmissionState::Intent);
                 assert_eq!(intent.step, upload_step(field));
                 let retry = DirectFixture::new(&task.owner, "prompt-1", 1);
                 assert!(matches!(
-                    peer.begin(&task, Some(PAIR_SCHEMA), retry.source, revision),
+                    peer.begin(&task, Some(PAIR_SCHEMA), retry.source, unedited(revision)),
                     Err(StoreError::Conflict)
                 ));
                 let id = ids[uploaded];
@@ -281,7 +286,7 @@ fn every_manifest_entry_and_the_last_blob_are_preflighted_before_the_first_uploa
         );
     };
     let denied = || {
-        let error = assert_denied(&store, &task, revision, Some(&live));
+        let error = assert_denied(&store, &task, unedited(revision), Some(&live));
         assert!(
             matches!(error, StoreError::Corrupt | StoreError::File(_)),
             "{error:?}"
@@ -329,7 +334,7 @@ fn pre_send_stamp_change_is_not_sent_without_entering_transport() {
     let link = tmp.path().join("additional-link");
     let (mut linked, mut uploaded, mut sent) = (None, None, None);
     let result = store.submit(
-        command(&task, revision, Automatic),
+        command(&task, unedited(revision), Automatic),
         || {
             // Change the pinned file only after the first intent is visible to a peer.
             if linked.is_none()
@@ -358,7 +363,7 @@ fn pre_send_stamp_change_is_not_sent_without_entering_transport() {
     drop((store, peer));
     let reopened = DeliveryStore::open(&paths).unwrap();
     let persisted = record(&reopened, &task).submission;
-    let observed = observe(&reopened, &live, revision);
+    let observed = observe(&reopened, &live, unedited(revision));
     let expected = Submission {
         operation_id,
         revision,
@@ -413,7 +418,7 @@ fn ten_streams_at_the_aggregate_limit_allow_an_unrelated_writer_during_transfer(
     )
     .unwrap();
     let turn = store
-        .begin(&task, Some(&schema), f.source.clone(), 0)
+        .begin(&task, Some(&schema), f.source.clone(), unedited(0))
         .unwrap();
     let size = files::MAX_ATTACHMENT_BYTES / fields.len() as u64;
     let mut body = json!({"conclusion":"pass", "fields":{}});
@@ -439,7 +444,7 @@ fn ten_streams_at_the_aggregate_limit_allow_an_unrelated_writer_during_transfer(
         let store = &store;
         let task = &task;
         store.submit(
-            command(task, revision, Automatic),
+            command(task, unedited(revision), Automatic),
             || Some(live.clone()),
             never_verify,
             |request| {

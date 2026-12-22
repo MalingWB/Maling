@@ -88,7 +88,7 @@ fn a_later_reused_field_cannot_become_pending_if_its_old_receipt_disappears() {
     let z = Uuid::new_v4();
     let rejected = store
         .submit(
-            command(&task, revision, Automatic),
+            command(&task, unedited(revision), Automatic),
             || Some(first.clone()),
             never_verify,
             |request| match request.field {
@@ -108,7 +108,12 @@ fn a_later_reused_field_cannot_become_pending_if_its_old_receipt_disappears() {
     // Only a changes. z sorts after the next checkpoint, but was already accounted for at preflight.
     let retry = DirectFixture::new(&task.owner, "prompt-1", 1);
     let turn = store
-        .begin(&task, Some(PAIR_SCHEMA), retry.source.clone(), revision)
+        .begin(
+            &task,
+            Some(PAIR_SCHEMA),
+            retry.source.clone(),
+            unedited(revision),
+        )
         .unwrap();
     fs::write(turn.path().join("files/new.bin"), b"new").unwrap();
     fs::write(turn.path().join("files/last.bin"), b"last\0file").unwrap();
@@ -122,7 +127,7 @@ fn a_later_reused_field_cannot_become_pending_if_its_old_receipt_disappears() {
     let a = Uuid::new_v4();
     let ready = store
         .submit(
-            command(&task, latest, Explicit),
+            command(&task, unedited(latest), Explicit),
             || valid.get().then(|| live.clone()),
             |request| {
                 let refs = [ResourceRef::Attachment(z)];

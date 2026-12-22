@@ -53,6 +53,11 @@ fn v7_upgrade_keeps_all_conclusion_states_pending_evidence_and_the_published_sna
     check_conclusion_upgrade(7);
 }
 
+#[test]
+fn v8_upgrade_keeps_all_conclusion_states_pending_evidence_and_the_published_snapshot() {
+    check_conclusion_upgrade(8);
+}
+
 fn check_conclusion_upgrade(from: u32) {
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
@@ -74,7 +79,7 @@ fn check_conclusion_upgrade(from: u32) {
         let veto = veto_next_commit(&store, false);
         let mut sent = None;
         let result = store.submit(
-            command(&other, revision, mode),
+            command(&other, unedited(revision), mode),
             || {
                 (state != NotSent || record(&peer, &other).submission.is_none())
                     .then(|| live.clone())
@@ -117,7 +122,8 @@ fn check_conclusion_upgrade(from: u32) {
     assert_no_creation(&reopened);
     assert_eq!(receipts(&reopened), 0);
     let detail = record(&reopened, &task);
-    assert!(!detail.manual_only);
+    assert!(!detail.manual_only && !detail.is_editing());
+    assert_eq!(detail.edit_generation, 0);
     assert_eq!(detail.revision, version);
     assert_eq!(detail.source, report.source);
     assert_eq!(detail.draft, original.draft);
@@ -131,7 +137,7 @@ fn check_conclusion_upgrade(from: u32) {
         assert_eq!(detail.draft, Some(parse_delivery_v1(PASS).unwrap()));
         assert_eq!(detail.submission.as_ref(), Some(op));
         assert_eq!(updated_at(&reopened, &live.task), *timestamp);
-        assert_eq!(observe(&reopened, live, op.revision), *op);
+        assert_eq!(observe(&reopened, live, detail.version()), *op);
     }
     let scope = PendingScope {
         origin: task.owner.origin.clone(),
@@ -170,7 +176,7 @@ fn pause_report(
     let valid = Cell::new(true);
     let ready = store
         .submit(
-            command(task, revision, Automatic),
+            command(task, unedited(revision), Automatic),
             || valid.get().then(|| live.clone()),
             never_verify,
             |request| {
@@ -276,7 +282,7 @@ fn v4_ready_preserves_the_receipt_for_verification_without_reconstructing_author
         assert_ready_pending(&reopened, &task, &ready, timestamp, Verify);
     };
     assert_preserved();
-    assert_eq!(observe(&reopened, &live, revision), ready);
+    assert_eq!(observe(&reopened, &live, unedited(revision)), ready);
     let assert_denied = || {
         let result = reopened.resume_ready(
             ResumeReadyCommand {
@@ -390,6 +396,11 @@ fn v7_ready_preserves_the_original_proof_and_can_finish_without_another_upload()
     check_proven_ready_upgrade(7);
 }
 
+#[test]
+fn v8_ready_preserves_the_original_proof_and_can_finish_without_another_upload() {
+    check_proven_ready_upgrade(8);
+}
+
 fn check_proven_ready_upgrade(from: u32) {
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
@@ -414,7 +425,7 @@ fn check_proven_ready_upgrade(from: u32) {
         (MIGRATED_VERSION, proof, attachment)
     );
     assert_ready_pending(&reopened, &task, &ready, timestamp, Continue);
-    assert_eq!(observe(&reopened, &live, revision), ready);
+    assert_eq!(observe(&reopened, &live, unedited(revision)), ready);
     let verified = Cell::new(false);
     let mut sent = None;
     let completed = reopened
@@ -459,6 +470,67 @@ fn check_proven_ready_upgrade(from: u32) {
 
 #[test]
 fn v7_creation_ready_keeps_the_original_execution_owner_and_only_creates_the_suffix() {
+    check_creation_ready_upgrade(7);
+}
+
+#[test]
+fn v8_creation_ready_keeps_the_original_execution_owner_and_only_creates_the_suffix() {
+    check_creation_ready_upgrade(8);
+}
+
+// 7a56f2ff6 kept v7's exact mixed Ready encoding. Only the platform-specific
+// lock identity is obtained from the existing object; never issue a new proof.
+fn mixed_ready_proof_v8(
+    store: &DeliveryStore,
+    review: &DefectReview,
+    snapshot: &str,
+    manifest: &[u8],
+    report: Uuid,
+    created: Uuid,
+) -> [u8; blake3::OUT_LEN] {
+    let record = &review.record;
+    let ready = record.submission.as_ref().unwrap();
+    let Some(Delivery::Fail {
+        defects, bug_ids, ..
+    }) = &record.draft
+    else {
+        panic!("expected the original mixed draft");
+    };
+    let proposals = serde_json::to_vec(&(
+        &record.task,
+        &record.source,
+        Some(blake3::hash(creation::MIXED_SCHEMA).as_bytes()),
+        review.ticket.generation(),
+        defects,
+        bug_ids.iter().map(Uuid::as_bytes).collect::<Vec<_>>(),
+    ))
+    .unwrap();
+    let binding = blake3::Hasher::new()
+        .update(&serde_json::to_vec(&record.task).unwrap())
+        .update(snapshot.as_bytes())
+        .update(manifest)
+        .finalize();
+    let identity = files::ExecutionLock::acquire(&store.root, snapshot, false)
+        .unwrap()
+        .identity;
+    let encoded = serde_json::to_vec(&(
+        "delivery.defects.v7",
+        blake3::hash(&proposals).as_bytes(),
+        Some(binding.as_bytes()),
+        identity.as_bytes(),
+        ready.revision,
+        ready.operation_id.as_bytes(),
+        "explicit",
+        None::<&str>,
+        Some(0usize),
+        [("report", ready.revision, report.as_bytes())],
+        [created.as_bytes()],
+    ))
+    .unwrap();
+    *blake3::hash(&encoded).as_bytes()
+}
+
+fn check_creation_ready_upgrade(from: u32) {
     for report in [None, Some(Uuid::new_v4())] {
         let (_tmp, paths, task) = setup();
         let store = DeliveryStore::open(&paths).unwrap();
@@ -475,7 +547,7 @@ fn v7_creation_ready_keeps_the_original_execution_owner_and_only_creates_the_suf
             db.connection()
                 .unwrap()
                 .query_row(
-                    "SELECT o.ready_proof, d.snapshot_id, r.slot, u.attachment_id
+                    "SELECT o.ready_proof, d.snapshot_id, r.slot, u.attachment_id, d.attachments
                  FROM delivery_operations o JOIN deliveries d
                    ON d.task_key=o.task_key AND d.revision=o.revision
                  LEFT JOIN delivery_resources r ON r.task_key=o.task_key
@@ -490,17 +562,25 @@ fn v7_creation_ready_keeps_the_original_execution_owner_and_only_creates_the_suf
                             row.get::<_, Option<String>>(1)?,
                             row.get::<_, Option<usize>>(2)?,
                             row.get::<_, Option<String>>(3)?,
+                            row.get::<_, Vec<u8>>(4)?,
                         ))
                     },
                 )
                 .unwrap()
         };
-        restore_legacy(&store, 7);
+        restore_legacy(&store, from);
         let before = checkpoint(&store);
-        let (_, snapshot, slot, attachment) = &before;
+        let (proof, snapshot, slot, attachment, manifest) = &before;
         assert_eq!(snapshot.is_some(), report.is_some());
         assert_eq!(slot.is_some(), report.is_none());
         assert_eq!(*attachment, report.map(|id| id.to_string()));
+        if let (Some(snapshot), Some(report)) = (snapshot, report) {
+            assert_eq!(
+                *proof,
+                mixed_ready_proof_v8(&store, &original, snapshot, manifest, report, ids[0]),
+                "v{from} mixed Ready"
+            );
+        }
         drop(store);
 
         let reopened = reopen_upgraded(&paths, report.map_or(0, |_| creation::REPORT.len()));
@@ -511,7 +591,7 @@ fn v7_creation_ready_keeps_the_original_execution_owner_and_only_creates_the_suf
         assert_eq!(current.record.draft, original.record.draft);
         assert_eq!(current.record.submission.as_ref(), Some(&ready));
         assert_ready_pending(&reopened, &task, &ready, timestamp, Continue);
-        assert_eq!(observe(&reopened, &live, revision), ready);
+        assert_eq!(observe(&reopened, &live, unedited(revision)), ready);
 
         let refs = match report {
             Some(_) => creation::mixed_refs(report, &ids[..1]),
@@ -565,5 +645,150 @@ fn v7_creation_ready_keeps_the_original_execution_owner_and_only_creates_the_suf
             }
         );
         creation::assert_receipts(&reopened, &task, revision, &ids);
+    }
+}
+
+#[test]
+fn v8_manual_proof_and_locked_resources_survive_upgrade_with_or_without_takeover() {
+    for take_over in [false, true] {
+        let (_tmp, paths, task) = setup();
+        let store = DeliveryStore::open(&paths).unwrap();
+        let report = Uuid::new_v4();
+        let (live, ready, ids) = creation::ready::pause(&store, &task, Some(report), 2);
+        let claim = || Some(live.clone());
+        let origin = ready.revision;
+        let refs = creation::mixed_refs(Some(report), &ids);
+        let rejected = store
+            .resume_ready(
+                creation::resume(&task, &ready),
+                claim,
+                |_| Ok(evidence(&task, origin, &refs)),
+                never_upload,
+                never_create,
+                |_| SubmissionReply::Rejected,
+            )
+            .unwrap();
+        assert_eq!(
+            (rejected.state, rejected.step),
+            (Rejected, SubmissionStep::Conclusion)
+        );
+        let review = store
+            .review_revision(
+                RevisionCommand {
+                    task: &task,
+                    expected_revision: origin,
+                    operation_id: rejected.operation_id,
+                },
+                claim,
+            )
+            .unwrap();
+        // Locking the two created proposals is itself a change under v8.
+        let revision = store
+            .save_revision(&review.ticket, RevisionChanges::default(), claim)
+            .unwrap();
+        assert_eq!(revision, origin + 1);
+        restore_legacy(&store, 8);
+        let checkpoint = |db: &DeliveryStore| {
+            creation::assert_receipts(db, &task, origin, &ids);
+            assert_eq!(receipts(db), 1);
+            db.connection()
+                .unwrap()
+                .query_row(
+                    "SELECT d.result, d.attachments, d.snapshot_id, d.revision_proof
+                 FROM deliveries d JOIN delivery_uploads u USING(task_key)
+                 WHERE d.manual_only=1 AND d.revision=?1 AND u.revision=?2 AND u.attachment_id=?3
+                   AND u.field='report' AND u.name='report.bin' AND u.bytes=?4 AND u.digest=?5",
+                    params![
+                        revision,
+                        origin,
+                        report.to_string(),
+                        creation::REPORT.len(),
+                        blake3::hash(creation::REPORT).as_bytes()
+                    ],
+                    |row| {
+                        Ok((
+                            row.get::<_, Vec<u8>>(0)?,
+                            row.get::<_, Vec<u8>>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, [u8; blake3::OUT_LEN]>(3)?,
+                        ))
+                    },
+                )
+                .unwrap()
+        };
+        let before = checkpoint(&store);
+        drop(store);
+
+        // 7a56f2ff6 RevisionBasis::digest, independent of the current writer and verifier.
+        let (body, manifest, _, proof) = &before;
+        let encoded = serde_json::to_vec(&(
+            "delivery.revision.v8",
+            &task,
+            revision,
+            blake3::hash(body).as_bytes(),
+            blake3::hash(manifest).as_bytes(),
+            [("report", origin, report.as_bytes())],
+            [
+                (origin, 0, ids[0].as_bytes()),
+                (origin, 1, ids[1].as_bytes()),
+            ],
+        ))
+        .unwrap();
+        assert_eq!(proof, blake3::hash(&encoded).as_bytes());
+
+        let reopened = legacy::reopen_unedited(&paths, creation::REPORT.len());
+        assert_eq!(checkpoint(&reopened), before);
+        let detail = record(&reopened, &task);
+        assert!(detail.manual_only && !detail.is_editing());
+        assert_eq!((detail.revision, detail.edit_generation), (revision, 0));
+        assert_eq!(detail.source, live.source);
+        assert_eq!(detail.output_schema, live.output_schema);
+        assert!(matches!(
+            assert_denied(&reopened, &task, detail.version(), Some(&live)),
+            StoreError::ManualSubmissionRequired
+        ));
+        let mut expected = detail.version();
+        if take_over {
+            let edit = reopened
+                .take_over_edit(
+                    EditCommand {
+                        task: &task,
+                        expected_revision: revision,
+                        expected_edit_generation: 0,
+                    },
+                    claim,
+                )
+                .unwrap();
+            assert!(edit.record.manual_only && edit.record.is_editing());
+            assert_eq!(edit.record.edit_generation, 1);
+            assert_eq!(edit.record.draft, detail.draft);
+            assert_eq!(edit.attachments, review.attachments);
+            expected.edit_generation = reopened.discard_edit(&edit.ticket, claim).unwrap();
+            assert_eq!(expected.edit_generation, 2);
+        }
+        let verified = Cell::new(false);
+        let accepted = reopened
+            .submit(
+                command(&task, expected, Explicit),
+                claim,
+                |request| {
+                    assert_eq!(
+                        request.references,
+                        &std::collections::BTreeSet::from_iter(refs.iter().copied())
+                    );
+                    verified.set(true);
+                    Ok(evidence(&task, revision, &refs))
+                },
+                never_upload,
+                never_create,
+                |request| {
+                    assert!(verified.get());
+                    assert_eq!(request.delivery, &creation::mixed_conclusion(report, &ids));
+                    SubmissionReply::Accepted
+                },
+            )
+            .unwrap();
+        assert_eq!(accepted.state, Accepted);
+        creation::assert_receipts(&reopened, &task, origin, &ids);
     }
 }

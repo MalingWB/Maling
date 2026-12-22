@@ -94,7 +94,8 @@ pub(super) fn checked_draft(
         return Err(StoreError::UnsupportedSubmission);
     }
     if observe_only {
-        return Ok((false, required));
+        // A read-only preview still needs to check whether a manifest is required.
+        return Ok((local, required));
     }
     match draft {
         Delivery::Fail { bug_ids, .. } => {

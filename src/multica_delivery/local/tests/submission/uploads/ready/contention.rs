@@ -84,7 +84,7 @@ fn original_submit_excludes_continuation_until_its_process_dies_at_ready() {
         let source = DirectFixture::new(&task.owner, "prompt-1", 0);
         let live = authority(&task, &source, Some(REPORT_SCHEMA));
         let result = store.submit(
-            command(&task, revision, Automatic),
+            command(&task, unedited(revision), Automatic),
             || {
                 if let Some(op) = record(&observer, &task).submission
                     && op.state == Ready

@@ -7,7 +7,8 @@ use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
 use super::super::{
-    DeliveryRecord, DeliveryStore, DeliveryTask, SUBMISSION_DETAIL_SQL, StoreError, store,
+    DeliveryRecord, DeliveryStore, DeliveryTask, DeliveryVersion, SUBMISSION_DETAIL_SQL,
+    StoreError, store,
 };
 use super::uploads::{self, Batch, PreparedUpload, Receipt, UploadOutcome};
 use super::{
@@ -33,8 +34,12 @@ impl DeliveryStore {
         create: impl FnMut(CreateDefectRequest<'_>) -> CreateDefectReply,
         send: impl FnOnce(SubmissionRequest<'_>) -> SubmissionReply,
     ) -> Result<Submission, StoreError> {
-        let mut published =
-            Published::load(self, command.task, command.expected_revision, &mut live)?;
+        let mut published = Published::load(
+            self,
+            command.task,
+            |version| version == command.expected,
+            &mut live,
+        )?;
         let record = &published.record;
         let observing = record.submission.is_some();
         if !observing && record.manual_only && command.mode != SubmissionMode::Explicit {
@@ -73,7 +78,7 @@ impl DeliveryStore {
                     &published.record,
                     required,
                     batch.confirmed.values().map(|r| r.id),
-                    || published.before_verification(&batch.created, &mut live),
+                    || published.before_verification(&mut live),
                     verify,
                 )?;
             }
@@ -118,8 +123,13 @@ impl DeliveryStore {
         create: impl FnMut(CreateDefectRequest<'_>) -> CreateDefectReply,
         send: impl FnOnce(SubmissionRequest<'_>) -> SubmissionReply,
     ) -> Result<Submission, StoreError> {
-        let mut published =
-            Published::load(self, command.task, command.expected_revision, &mut live)?;
+        // A continuation is pinned to the operation and step below, not a new intent.
+        let mut published = Published::load(
+            self,
+            command.task,
+            |version| version.revision == command.expected_revision,
+            &mut live,
+        )?;
         let record = &published.record;
         let ready = record
             .submission
@@ -149,7 +159,7 @@ impl DeliveryStore {
             record,
             required,
             batch.confirmed.values().map(|r| r.id),
-            || published.before_verification(&batch.created, &mut live),
+            || published.before_verification(&mut live),
             verify,
         )?;
         batch.check_lock(self)?;
@@ -303,7 +313,7 @@ impl<'a> Published<'a> {
     fn load(
         store: &'a DeliveryStore,
         task: &DeliveryTask,
-        expected_revision: u64,
+        matches_version: impl FnOnce(DeliveryVersion) -> bool,
         live: impl FnOnce() -> Option<SubmissionAuthority>,
     ) -> Result<Self, StoreError> {
         task.validate()?;
@@ -329,7 +339,7 @@ impl<'a> Published<'a> {
         if record.task != *task {
             return Err(StoreError::InvalidClaim);
         }
-        if record.revision != expected_revision {
+        if !matches_version(record.version()) {
             return Err(StoreError::Conflict);
         }
         if !record.source.validate(owner) {
@@ -351,6 +361,9 @@ impl<'a> Published<'a> {
         };
         if !published.authorized(live()) {
             return Err(StoreError::InvalidClaim);
+        }
+        if published.record.is_editing() {
+            return Err(StoreError::Conflict);
         }
         Ok(published)
     }
@@ -386,7 +399,6 @@ impl<'a> Published<'a> {
     /// the admission writer can return an operation won by another submitter.
     fn before_verification(
         &self,
-        created: &[Uuid],
         live: impl FnOnce() -> Option<SubmissionAuthority>,
     ) -> Result<(), StoreError> {
         let mut db = self.store.connection()?;
@@ -395,7 +407,7 @@ impl<'a> Published<'a> {
             return Err(StoreError::Conflict);
         }
         if let Some(basis) = &self.basis {
-            basis.recheck(&tx, &self.key, self.record.revision, created)?;
+            basis.recheck(&tx, &self.key, self.record.revision)?;
         }
         tx.commit()?;
         Ok(())
@@ -412,7 +424,7 @@ impl<'a> Published<'a> {
         let proof = tx.query_row(
             "SELECT manual_only, revision_proof FROM deliveries WHERE task_key=?1 AND revision=?2
              AND task=?3 AND source=?4 AND output_schema IS ?5 AND result IS NOT NULL
-             AND confirmation_generation=?6 AND defects_confirmed=?7",
+             AND confirmation_generation=?6 AND defects_confirmed=?7 AND edit_generation=?8",
             params![
                 self.key,
                 record.revision,
@@ -421,6 +433,7 @@ impl<'a> Published<'a> {
                 record.output_schema,
                 self.generation,
                 self.confirmed,
+                record.edit_generation,
             ],
             |row| Ok(super::super::revision_proof(row)),
         ).optional()?.ok_or(StoreError::Conflict)??;
@@ -465,7 +478,6 @@ impl<'a> Published<'a> {
                 tx,
                 &self.key,
                 self.record.revision,
-                &[],
             )?;
         } else if defects::has_created(tx, &self.key)? {
             return Err(StoreError::Corrupt);
@@ -506,12 +518,10 @@ impl<'a> Published<'a> {
             return Err(StoreError::Conflict);
         }
         if self.record.manual_only {
-            self.basis.as_ref().ok_or(StoreError::Corrupt)?.recheck(
-                &tx,
-                &self.key,
-                ready.revision,
-                &batch.created,
-            )?;
+            self.basis
+                .as_ref()
+                .ok_or(StoreError::Corrupt)?
+                .recheck_batch(&tx, &self.key, ready.revision, batch)?;
         } else if self.record.submission.as_ref() == Some(ready) {
             // The original resumed boundary still owns the full prepared file set.
             batch.recheck(&tx, &self.key, ready.revision)?;

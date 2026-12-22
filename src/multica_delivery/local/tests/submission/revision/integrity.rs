@@ -60,7 +60,7 @@ fn only_the_reviewed_operation_in_its_original_root_with_a_current_claim_can_be_
         "{result:?}"
     );
     assert_eq!(
-        observe(&peer, &refused.live, refused.op.revision),
+        observe(&peer, &refused.live, unedited(refused.op.revision)),
         refused.op
     );
     refused.save(&peer, &local.ticket, correction("local"));
@@ -161,7 +161,7 @@ fn assert_retry_requires_upload(
             &task,
             live.output_schema.as_deref(),
             retry.source.clone(),
-            op.revision,
+            unedited(op.revision),
         );
         if missing {
             let Err(error) = turn else {
@@ -236,7 +236,7 @@ fn revision_boundary_begin_rechecks_upload_receipt_after_turn_registration_befor
                     &task,
                     original.output_schema.as_deref(),
                     retry.source,
-                    original.revision,
+                    original.version(),
                 )
                 .err()
         });
@@ -293,7 +293,7 @@ fn publish_file_fail(
 ) -> (SubmissionAuthority, u64) {
     let f = DirectFixture::new(&task.owner, "prompt-1", 0);
     let turn = store
-        .begin(task, Some(schema), f.source.clone(), 0)
+        .begin(task, Some(schema), f.source.clone(), unedited(0))
         .unwrap();
     let mut body = json!({"conclusion":"fail", "reason":"x", "fields":{}});
     for &field in fields {
@@ -312,7 +312,7 @@ fn revision_boundary_conclusion_rejection_without_creations_requires_upload_rece
         let (live, revision) = publish_file_fail(store, task, REPORT_SCHEMA, &["report"]);
         let op = store
             .submit(
-                command(task, revision, Explicit),
+                command(task, unedited(revision), Explicit),
                 || Some(live.clone()),
                 never_verify,
                 |request| upload_report(request, Uuid::new_v4()),
@@ -335,7 +335,7 @@ fn revision_boundary_second_upload_rejection_requires_only_the_confirmed_prefix_
             let mut attempts = Vec::new();
             let op = store
                 .submit(
-                    command(task, revision, Explicit),
+                    command(task, unedited(revision), Explicit),
                     || Some(live.clone()),
                     never_verify,
                     |request| {
@@ -468,7 +468,7 @@ fn a_manual_report_without_proposals_rechecks_both_receipts_before_and_after_ver
             }
             let mut verified = false;
             let result = store.submit(
-                command(&task, next, Explicit),
+                command(&task, unedited(next), Explicit),
                 || Some(refused.live.clone()),
                 |request| {
                     verified = true;
@@ -491,7 +491,12 @@ fn a_manual_report_without_proposals_rechecks_both_receipts_before_and_after_ver
                 // Deleting the only historical creation is not proof that none was made.
                 let retry = DirectFixture::new(&task.owner, "prompt-1", 1);
                 assert!(matches!(
-                    peer.begin(&task, original.output_schema.as_deref(), retry.source, next),
+                    peer.begin(
+                        &task,
+                        original.output_schema.as_deref(),
+                        retry.source,
+                        unedited(next)
+                    ),
                     Err(StoreError::Corrupt | StoreError::Conflict)
                 ));
                 let preserved = record(&peer, &task);
@@ -521,7 +526,9 @@ fn revision_boundary_begin_checks_issue_and_schema_before_diagnosing_a_missing_m
 
     let begin = |requested: &DeliveryTask, schema: Option<&[u8]>| {
         let retry = DirectFixture::new(&requested.owner, "prompt-1", 1);
-        store.begin(requested, schema, retry.source, next).err()
+        store
+            .begin(requested, schema, retry.source, unedited(next))
+            .err()
     };
     let wrong_issue = begin(&other, None);
     let wrong_schema = begin(&task, Some(br#"[{"key":"extra","type":"text"}]"#));
@@ -544,7 +551,7 @@ fn revision_boundary_begin_with_max_revision_is_conflict_without_persisting_a_tu
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
     let f = DirectFixture::new(&task.owner, "prompt-1", 0);
-    let error = store.begin(&task, None, f.source, u64::MAX).err();
+    let error = store.begin(&task, None, f.source, unedited(u64::MAX)).err();
     assert!(
         store
             .load(&task.owner, &task.remote_task_id)
@@ -586,7 +593,7 @@ fn manual_only_and_the_saved_proof_must_agree_even_without_local_files_or_propos
             published
         };
         let result = store.submit(
-            command(&task, revision, Explicit),
+            command(&task, unedited(revision), Explicit),
             || Some(live.clone()),
             never_verify,
             never_upload,

@@ -11,7 +11,7 @@ use serde_json::json;
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
-mod atomic;
+pub(super) mod atomic;
 mod integrity;
 mod streaming;
 
@@ -157,7 +157,7 @@ fn verify_mixed(
 
 fn assert_manual(store: &DeliveryStore, live: &SubmissionAuthority, revision: u64) {
     assert!(record(store, &live.task).manual_only);
-    let error = assert_denied(store, &live.task, revision, Some(live));
+    let error = assert_denied(store, &live.task, unedited(revision), Some(live));
     assert!(
         matches!(error, StoreError::ManualSubmissionRequired),
         "{error:?}"
@@ -265,7 +265,7 @@ fn two_revisions_lock_same_title_creations_by_origin_and_require_fresh_manual_ap
     assert_eq!(bug_ids, locked);
     assert!(matches!(
         store.submit(
-            command(&task, next, Explicit),
+            command(&task, unedited(next), Explicit),
             claim,
             never_verify,
             never_upload,
@@ -280,7 +280,7 @@ fn two_revisions_lock_same_title_creations_by_origin_and_require_fresh_manual_ap
         store.submit(
             SubmissionCommand {
                 confirmation: Some(&refused.approval),
-                ..command(&task, next, Explicit)
+                ..command(&task, unedited(next), Explicit)
             },
             claim,
             never_verify,
@@ -331,7 +331,7 @@ fn two_revisions_lock_same_title_creations_by_origin_and_require_fresh_manual_ap
     let draft = record(&store, &task).draft.unwrap();
     let accepted = store
         .submit(
-            command(&task, final_revision, Explicit),
+            command(&task, unedited(final_revision), Explicit),
             claim,
             |request| {
                 verified.set(Some(request.revision));
@@ -349,7 +349,7 @@ fn two_revisions_lock_same_title_creations_by_origin_and_require_fresh_manual_ap
     assert_eq!(accepted.state, Accepted);
     let observed = store
         .submit(
-            command(&task, final_revision, Automatic),
+            command(&task, unedited(final_revision), Automatic),
             claim,
             never_verify,
             never_upload,
@@ -372,7 +372,7 @@ fn scalar_patch_revalidates_the_schema_and_never_edits_file_typed_text() {
         {"key":"grade","type":"enum","options":["A","B"]}]"#;
     let f = DirectFixture::new(&task.owner, "prompt-1", 0);
     let turn = store
-        .begin(&task, Some(schema), f.source.clone(), 0)
+        .begin(&task, Some(schema), f.source.clone(), unedited(0))
         .unwrap();
     fs::write(turn.path().join("files/report.bin"), REPORT).unwrap();
     let mut body: serde_json::Value = serde_json::from_slice(PAIR).unwrap();
@@ -420,7 +420,10 @@ fn scalar_patch_revalidates_the_schema_and_never_edits_file_typed_text() {
             "{key}: {result:?}"
         );
     }
-    assert_eq!(observe(&store, &refused.live, revision), refused.op);
+    assert_eq!(
+        observe(&store, &refused.live, unedited(revision)),
+        refused.op
+    );
     let changes = RevisionChanges {
         fields: [
             ("summary".into(), text("new")),
@@ -439,7 +442,7 @@ fn scalar_patch_revalidates_the_schema_and_never_edits_file_typed_text() {
     let verified = Cell::new(false);
     let accepted = store
         .submit(
-            command(&task, next, Explicit),
+            command(&task, unedited(next), Explicit),
             claim,
             |request| {
                 verified.set(true);
@@ -504,7 +507,7 @@ fn revision_boundary_reason_only_edit_preserves_7000_simple_bug_ids_in_order() {
     let refs: Vec<_> = ids.iter().copied().map(ResourceRef::Defect).collect();
     let op = store
         .submit(
-            command(&task, revision, Explicit),
+            command(&task, unedited(revision), Explicit),
             claim,
             |request| {
                 assert_eq!(request.references.len(), ids.len());
@@ -554,7 +557,7 @@ fn revision_boundary_reason_only_edit_preserves_the_reviewed_number_after_reopen
     let claim = || Some(live.clone());
     let op = store
         .submit(
-            command(&task, revision, Explicit),
+            command(&task, unedited(revision), Explicit),
             claim,
             never_verify,
             never_upload,
@@ -621,7 +624,7 @@ fn unchanged_or_malformed_edits_do_not_consume_the_ticket() {
         );
     }
     assert_eq!(
-        observe(&store, &refused.live, refused.op.revision),
+        observe(&store, &refused.live, unedited(refused.op.revision)),
         refused.op
     );
     let next = refused.save(
@@ -639,14 +642,14 @@ fn unchanged_or_malformed_edits_do_not_consume_the_ticket() {
     // This intact history really has no creations. A normal new turn is still legal.
     let retry = DirectFixture::new(&task.owner, "prompt-1", 1);
     let turn = store
-        .begin(&task, None, retry.source.clone(), next)
+        .begin(&task, None, retry.source.clone(), unedited(next))
         .unwrap();
     write_result(&turn, PASS);
     let latest = store.promote(turn, &retry.finish()).unwrap();
     assert!(!record(&store, &task).manual_only);
     let accepted = store
         .submit(
-            command(&task, latest, Automatic),
+            command(&task, unedited(latest), Automatic),
             || Some(authority(&task, &retry, None)),
             never_verify,
             never_upload,

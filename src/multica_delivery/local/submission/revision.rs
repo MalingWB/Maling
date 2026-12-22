@@ -1,5 +1,5 @@
-//! A refusal can be corrected, not replayed. Only the backend can turn the
-//! already-created prefix into locked IDs and carry confirmed files forward.
+//! Manual revisions share one path from the authoritative draft to a new snapshot.
+//! Only a refusal correction may release an operation and lock its created prefix.
 
 use std::{collections::BTreeMap, fmt, path::PathBuf};
 
@@ -7,8 +7,8 @@ use rusqlite::{TransactionBehavior, params};
 use uuid::Uuid;
 
 use super::super::{
-    DeliverySource, DeliveryStore, DeliveryTask, StoreError, checked_schema, files, resources,
-    revision_proof, store,
+    DeliveryRecord, DeliverySource, DeliveryStore, DeliveryTask, StoreError, checked_schema, files,
+    resources, revision_proof, store,
 };
 use super::{
     ReviewAttachment, Submission, SubmissionAuthority, SubmissionState, SubmissionStep,
@@ -17,6 +17,8 @@ use super::{
 use crate::multica_delivery::{Delivery, DeliveryFields, FieldValue, NewDefect, OutputSchema};
 
 mod changes;
+mod edit;
+pub use edit::{EditCommand, EditReview, EditTicket};
 mod evidence;
 pub(super) use evidence::Anchor;
 pub(in crate::multica_delivery::local) use evidence::RevisionBasis;
@@ -68,15 +70,44 @@ pub enum RevisionNote {
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct RevisionTicket {
+    binding: ReviewBinding,
+    operation: Submission,
+    evidence: [u8; blake3::OUT_LEN],
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ReviewBinding {
     root: PathBuf,
     task: DeliveryTask,
     source: DeliverySource,
     output_schema: Option<Vec<u8>>,
-    operation: Submission,
-    generation: u64,
-    confirmed: bool,
+    revision: u64,
+    edit_generation: u64,
+    confirmation_generation: u64,
     anchor: Anchor,
-    evidence: [u8; blake3::OUT_LEN],
+}
+
+enum ReviewTarget {
+    Refusal(Uuid),
+    Unoccupied { edit_generation: u64 },
+}
+
+struct ManualReview {
+    record: DeliveryRecord,
+    binding: ReviewBinding,
+    basis: RevisionBasis,
+    schema: OutputSchema,
+}
+
+fn attachments(entries: Vec<files::Attachment>) -> Vec<ReviewAttachment> {
+    entries
+        .into_iter()
+        .map(|a| ReviewAttachment {
+            field: a.field,
+            name: a.name,
+            bytes: a.bytes,
+        })
+        .collect()
 }
 
 impl fmt::Debug for RevisionTicket {
@@ -87,7 +118,25 @@ impl fmt::Debug for RevisionTicket {
     }
 }
 
-impl RevisionTicket {
+impl ReviewBinding {
+    // A ticket names the exact source to read again. The caller's mutable display
+    // projection is never an input to a transition or to the new draft.
+    fn reread(
+        &self,
+        store: &DeliveryStore,
+        target: ReviewTarget,
+        live: impl FnOnce() -> Option<SubmissionAuthority>,
+    ) -> Result<ManualReview, StoreError> {
+        if self.root != store.root {
+            return Err(StoreError::InvalidSource);
+        }
+        let review = store.read_manual(&self.task, self.revision, target, live)?;
+        if &review.binding != self {
+            return Err(StoreError::Conflict);
+        }
+        Ok(review)
+    }
+
     fn authorize(&self, live: Option<SubmissionAuthority>) -> Result<(), StoreError> {
         if live.is_some_and(|a| a.matches(&self.task, &self.source, self.output_schema.as_deref()))
         {
@@ -99,25 +148,15 @@ impl RevisionTicket {
 }
 
 impl DeliveryStore {
-    /// Metadata only. Both live checks are local and outside the delivery connection.
-    pub fn review_revision(
+    fn read_manual(
         &self,
-        command: RevisionCommand<'_>,
-        mut live: impl FnMut() -> Option<SubmissionAuthority>,
-    ) -> Result<RevisionReview, StoreError> {
-        let (review, _, _) = self.read_revision(command, &mut live)?;
-        review.ticket.authorize(live())?;
-        Ok(review)
-    }
-
-    fn read_revision(
-        &self,
-        command: RevisionCommand<'_>,
+        task: &DeliveryTask,
+        revision: u64,
+        target: ReviewTarget,
         live: impl FnOnce() -> Option<SubmissionAuthority>,
-    ) -> Result<(RevisionReview, RevisionBasis, OutputSchema), StoreError> {
-        let task = command.task;
+    ) -> Result<ManualReview, StoreError> {
         let (claim, record, metadata) =
-            self.load_review(task, command.expected_revision, live, |row, published| {
+            self.load_review(task, revision, live, |row, published| {
                 if !published {
                     return Ok(None);
                 }
@@ -127,11 +166,16 @@ impl DeliveryStore {
                     Manifest::read(row)?,
                 )))
             })?;
-        let operation = record
-            .submission
-            .as_ref()
-            .filter(|op| {
-                op.operation_id == command.operation_id
+        let draft = record.draft.as_ref().ok_or(StoreError::Conflict)?;
+        let prefix = match (target, &record.submission) {
+            (ReviewTarget::Unoccupied { edit_generation }, None)
+                if edit_generation == record.edit_generation =>
+            {
+                0
+            }
+            (ReviewTarget::Refusal(id), Some(op))
+                if op.operation_id == id
+                    && matches!(draft, Delivery::Fail { .. })
                     && matches!(
                         op.state,
                         SubmissionState::Rejected | SubmissionState::NotSent
@@ -139,12 +183,13 @@ impl DeliveryStore {
                     && matches!(
                         op.step,
                         SubmissionStep::CreateDefect { .. } | SubmissionStep::Conclusion
-                    )
-            })
-            .ok_or(StoreError::Conflict)?;
-        let draft @ Delivery::Fail { .. } = record.draft.as_ref().ok_or(StoreError::Corrupt)?
-        else {
-            return Err(StoreError::Conflict);
+                    ) =>
+            {
+                op.step
+                    .ordinal()
+                    .unwrap_or_else(|| defects::proposals(&record).len())
+            }
+            _ => return Err(StoreError::Conflict),
         };
         let ((generation, confirmed), anchor, manifest) = metadata.ok_or(StoreError::Corrupt)?;
         confirmation::validate_submission(&record, generation, confirmed)?;
@@ -153,22 +198,47 @@ impl DeliveryStore {
         schema.validate(draft).map_err(|_| StoreError::Corrupt)?;
         let key = store::key(&task.owner, &task.remote_task_id)?;
         let basis = RevisionBasis::review(self, &key, &record, generation, anchor, manifest)?;
-        let prefix = operation
-            .step
-            .ordinal()
-            .unwrap_or_else(|| defects::proposals(&record).len());
         if basis.ledger.current.len() != prefix {
             return Err(StoreError::Corrupt);
         }
-        let ticket = RevisionTicket {
+        let binding = ReviewBinding {
             root: self.root.clone(),
             task: claim.task,
             source: claim.source,
             output_schema: claim.output_schema,
-            operation: operation.clone(),
-            generation,
-            confirmed,
+            revision,
+            edit_generation: record.edit_generation,
+            confirmation_generation: generation,
             anchor: basis.anchor.clone(),
+        };
+        Ok(ManualReview {
+            record,
+            binding,
+            basis,
+            schema,
+        })
+    }
+
+    /// Metadata only. Both live checks are local and outside the delivery connection.
+    pub fn review_revision(
+        &self,
+        command: RevisionCommand<'_>,
+        mut live: impl FnMut() -> Option<SubmissionAuthority>,
+    ) -> Result<RevisionReview, StoreError> {
+        let ManualReview {
+            record,
+            binding,
+            basis,
+            ..
+        } = self.read_manual(
+            command.task,
+            command.expected_revision,
+            ReviewTarget::Refusal(command.operation_id),
+            &mut live,
+        )?;
+        let ticket = RevisionTicket {
+            binding,
+            operation: record.submission.clone().ok_or(StoreError::Corrupt)?,
             evidence: basis.ticket_evidence(&record)?,
         };
         let Some(Delivery::Fail {
@@ -185,29 +255,22 @@ impl DeliveryStore {
         let review = RevisionReview {
             task: record.task,
             revision: record.revision,
-            operation: operation.clone(),
+            operation: record.submission.ok_or(StoreError::Corrupt)?,
             fields,
             reason,
             note,
-            attachments: basis
-                .entries
-                .iter()
-                .map(|a| ReviewAttachment {
-                    field: a.field.clone(),
-                    name: a.name.clone(),
-                    bytes: a.bytes,
-                })
-                .collect(),
+            attachments: attachments(basis.entries),
             locked_bug_ids: bug_ids,
             remaining: defects
                 .into_iter()
                 .enumerate()
-                .skip(prefix)
+                .skip(basis.ledger.current.len())
                 .map(|(ordinal, defect)| RevisionProposal { ordinal, defect })
                 .collect(),
             ticket,
         };
-        Ok((review, basis, schema))
+        review.ticket.binding.authorize(live())?;
+        Ok(review)
     }
 
     /// Publish a new explicitly submitted revision, never send it. The final `live`
@@ -218,28 +281,47 @@ impl DeliveryStore {
         changes: RevisionChanges,
         mut live: impl FnMut() -> Option<SubmissionAuthority>,
     ) -> Result<u64, StoreError> {
-        if ticket.root != self.root {
-            return Err(StoreError::InvalidSource);
-        }
-        let task = &ticket.task;
-        let old = ticket.operation.revision;
-        let command = RevisionCommand {
-            task,
-            expected_revision: old,
-            operation_id: ticket.operation.operation_id,
-        };
-        // The caller's mutable display projection is never an input to the new body.
-        let (review, basis, schema) = self.read_revision(command, &mut live)?;
-        if &review.ticket != ticket {
+        let review = ticket.binding.reread(
+            self,
+            ReviewTarget::Refusal(ticket.operation.operation_id),
+            &mut live,
+        )?;
+        if review.record.submission.as_ref() != Some(&ticket.operation)
+            || review.basis.ticket_evidence(&review.record)? != ticket.evidence
+        {
             return Err(StoreError::Conflict);
         }
+        self.save_manual(review, changes, live)
+    }
+
+    fn save_manual(
+        &self,
+        review: ManualReview,
+        changes: RevisionChanges,
+        live: impl FnOnce() -> Option<SubmissionAuthority>,
+    ) -> Result<u64, StoreError> {
+        let ManualReview {
+            record,
+            binding,
+            basis,
+            schema,
+        } = review;
+        let task = &binding.task;
+        let old = binding.revision;
         let revision = store::next_revision(old)?;
-        let body = changes::apply(review, changes, &schema, !basis.ledger.current.is_empty())?;
+        let edit_generation = if record.submission.is_some() {
+            // A refusal correction is not an edit occupation. Keep the proof domain.
+            record.edit_generation
+        } else {
+            edit::Transition::Exit.next(record.edit_generation)?
+        };
+        let draft = record.draft.ok_or(StoreError::Corrupt)?;
+        let body = changes::apply(draft, changes, &schema, &basis.ledger.current)?;
         let proof = basis.next_proof(task, revision, &body)?;
         let key = store::key(&task.owner, &task.remote_task_id)?;
         let scope = operation_scope(&task.owner)?;
-        let binding = store::encode(task)?;
-        let source = store::encode(&ticket.source)?;
+        let raw_task = store::encode(task)?;
+        let source = store::encode(&binding.source)?;
         let candidate = match files::freeze_revision(
             &self.registry,
             &self.root,
@@ -255,14 +337,16 @@ impl DeliveryStore {
                 let same: bool = self.connection()?.query_row(
                     "SELECT EXISTS(SELECT 1 FROM deliveries
                      WHERE task_key=?1 AND revision=?2 AND task=?3 AND source=?4
-                       AND output_schema IS ?5 AND snapshot_id IS ?6 AND result IS NOT NULL)",
+                       AND output_schema IS ?5 AND snapshot_id IS ?6 AND result IS NOT NULL
+                       AND edit_generation=?7)",
                     params![
                         key,
                         old,
-                        binding,
+                        raw_task,
                         source,
-                        ticket.output_schema,
-                        basis.anchor.snapshot
+                        binding.output_schema,
+                        basis.anchor.snapshot,
+                        binding.edit_generation,
                     ],
                     |row| row.get(0),
                 )?;
@@ -277,20 +361,21 @@ impl DeliveryStore {
         let retired = {
             let mut db = self.connection()?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            ticket.authorize(live())?;
-            basis.recheck(&tx, &key, old, &basis.ledger.current)?;
-            if current(&tx, &key, &scope, &task.remote_task_id, Some(old))?.as_ref()
-                != Some(&ticket.operation)
-            {
+            binding.authorize(live())?;
+            basis.recheck(&tx, &key, old)?;
+            if current(&tx, &key, &scope, &task.remote_task_id, Some(old))? != record.submission {
                 return Err(StoreError::Conflict);
             }
-            release_operation(&tx, &key, &ticket.operation)?;
+            if let Some(operation) = &record.submission {
+                release_operation(&tx, &key, operation)?;
+            }
             // The manifest and byte count are unchanged and were compared by recheck.
             if tx.execute(
                 "UPDATE deliveries SET revision=?6, result=?7, snapshot_id=?8,
-                    confirmation_generation=0, defects_confirmed=0, manual_only=1, revision_proof=?9
+                    confirmation_generation=0, defects_confirmed=0, manual_only=1, revision_proof=?9,
+                    edit_generation=?10
                  WHERE task_key=?1 AND revision=?2 AND task=?3 AND source=?4 AND output_schema IS ?5",
-                params![key, old, binding, source, ticket.output_schema, revision, candidate.result, candidate.id(), proof],
+                params![key, old, raw_task, source, binding.output_schema, revision, candidate.result, candidate.id(), proof, edit_generation],
             )? != 1 {
                 return Err(StoreError::Conflict);
             }

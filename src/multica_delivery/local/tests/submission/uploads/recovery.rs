@@ -12,11 +12,11 @@ fn assert_frozen(store: &DeliveryStore, live: &SubmissionAuthority, op: &Submiss
             task,
             live.output_schema.as_deref(),
             retry.source,
-            op.revision
+            unedited(op.revision)
         ),
         Err(StoreError::Conflict)
     ));
-    assert_eq!(observe(store, live, op.revision), *op);
+    assert_eq!(observe(store, live, unedited(op.revision)), *op);
     assert_eq!(record(store, task).draft, detail.draft);
 }
 
@@ -39,7 +39,7 @@ fn an_unproven_upload_never_becomes_a_receipt_or_a_replaceable_rejection() {
         let mut sent = None;
         let op = store
             .submit(
-                command(&task, revision, Automatic),
+                command(&task, unedited(revision), Automatic),
                 || Some(live.clone()),
                 never_verify,
                 |request| {
@@ -94,7 +94,7 @@ fn losing_the_upload_confirmation_transaction_preserves_only_the_original_intent
         .unwrap();
     let mut sent = None;
     let result = store.submit(
-        command(&task, revision, Automatic),
+        command(&task, unedited(revision), Automatic),
         || Some(live.clone()),
         never_verify,
         |request| {
@@ -130,7 +130,7 @@ fn revocation_after_a_confirmed_upload_stops_at_ready_without_transferring_owner
     let mut sent = None;
     let ready = store
         .submit(
-            command(&task, revision, Automatic),
+            command(&task, unedited(revision), Automatic),
             || valid.get().then(|| live.clone()),
             never_verify,
             |request| {
@@ -166,7 +166,7 @@ fn revocation_after_a_confirmed_upload_stops_at_ready_without_transferring_owner
     assert_eq!(
         reopened
             .submit(
-                command(&task, revision, Automatic),
+                command(&task, unedited(revision), Automatic),
                 || Some(live.clone()),
                 never_verify,
                 never_upload,
@@ -179,7 +179,7 @@ fn revocation_after_a_confirmed_upload_stops_at_ready_without_transferring_owner
     let mut other = live.clone();
     other.task.flow_round += 1; // same lookup key, different claim
     let invalid = reopened.submit(
-        command(&other.task, revision, Explicit),
+        command(&other.task, unedited(revision), Explicit),
         || Some(other.clone()),
         never_verify,
         never_upload,
@@ -205,7 +205,7 @@ fn revocation_after_each_durable_intent_marks_only_that_unsent_step() {
         let mut sent = 0;
         let op = store
             .submit(
-                command(&task, revision, Automatic),
+                command(&task, unedited(revision), Automatic),
                 || {
                     let current = record(&peer, &task).submission;
                     (!current.is_some_and(|op| op.state == Intent && op.step == step))
@@ -225,10 +225,10 @@ fn revocation_after_each_durable_intent_marks_only_that_unsent_step() {
         assert_eq!(op.step, step);
         assert_eq!(op.state, NotSent);
         assert_eq!((sent, receipts(&peer)), (count, count));
-        assert_eq!(observe(&peer, &live, revision), op);
+        assert_eq!(observe(&peer, &live, unedited(revision)), op);
         let retry = DirectFixture::new(&task.owner, "prompt-1", 1);
         let turn = peer
-            .begin(&task, Some(PAIR_SCHEMA), retry.source, revision)
+            .begin(&task, Some(PAIR_SCHEMA), retry.source, unedited(revision))
             .unwrap();
         assert_eq!(turn.revision(), revision + 1);
         assert_eq!(record(&peer, &task).submission, None);
@@ -249,7 +249,7 @@ fn two_preflighted_stores_cannot_repeat_a_lost_second_upload_or_its_confirmed_pr
         || {
             leader
                 .submit(
-                    command(&task, revision, Explicit),
+                    command(&task, unedited(revision), Explicit),
                     || Some(live.clone()),
                     never_verify,
                     |request| {
@@ -274,7 +274,7 @@ fn two_preflighted_stores_cannot_repeat_a_lost_second_upload_or_its_confirmed_pr
         || {
             waiter
                 .submit(
-                    command(&task, revision, Automatic),
+                    command(&task, unedited(revision), Automatic),
                     || Some(live.clone()),
                     never_verify,
                     never_upload,
@@ -307,7 +307,7 @@ fn a_rejected_upload_is_not_retried_until_replacement_and_has_no_reusable_receip
     let (live, revision) = publish_report(&store, &task, 0, 0, b"same");
     let rejected = store
         .submit(
-            command(&task, revision, Automatic),
+            command(&task, unedited(revision), Automatic),
             || Some(live.clone()),
             never_verify,
             |_| UploadReply::Rejected,
@@ -317,7 +317,7 @@ fn a_rejected_upload_is_not_retried_until_replacement_and_has_no_reusable_receip
         .unwrap();
     assert_eq!(rejected.state, Rejected);
     assert_eq!(rejected.step, upload_step("report"));
-    assert_eq!(observe(&store, &live, revision), rejected);
+    assert_eq!(observe(&store, &live, unedited(revision)), rejected);
     assert_eq!(receipts(&store), 0);
     let (next, latest) = publish_report(&store, &task, revision, 1, b"same");
     assert_report_uploaded(&store, &next, latest, b"same");
@@ -335,7 +335,7 @@ fn replacement_reverifies_identical_content_but_never_reuses_by_name_or_across_t
     let id = Uuid::new_v4();
     let first = store
         .submit(
-            command(&task, revision, Automatic),
+            command(&task, unedited(revision), Automatic),
             || Some(live.clone()),
             never_verify,
             |request| consume(request, b"same", id),
@@ -351,10 +351,15 @@ fn replacement_reverifies_identical_content_but_never_reuses_by_name_or_across_t
         .unwrap();
     assert_eq!(first.state, Rejected);
     assert_eq!(first.step, SubmissionStep::Conclusion);
-    assert_eq!(observe(&store, &live, revision), first);
+    assert_eq!(observe(&store, &live, unedited(revision)), first);
     let retry = DirectFixture::new(&task.owner, "prompt-1", 1);
     let turn = store
-        .begin(&task, Some(REPORT_SCHEMA), retry.source.clone(), revision)
+        .begin(
+            &task,
+            Some(REPORT_SCHEMA),
+            retry.source.clone(),
+            unedited(revision),
+        )
         .unwrap();
     fs::write(turn.path().join("files/report.html"), b"same").unwrap();
     let result = json!({"conclusion":"fail", "reason":"second", "bug_ids":[ID], "fields":{"report":{"file":"report.html"}}});
@@ -368,7 +373,7 @@ fn replacement_reverifies_identical_content_but_never_reuses_by_name_or_across_t
     let bug = ResourceRef::Defect(Uuid::parse_str(ID).unwrap());
     let required = [ResourceRef::Attachment(id), bug];
     let denied = store.submit(
-        command(&task, latest, Automatic),
+        command(&task, unedited(latest), Automatic),
         || Some(next.clone()),
         |request| {
             assert_eq!(
@@ -389,7 +394,7 @@ fn replacement_reverifies_identical_content_but_never_reuses_by_name_or_across_t
     let mut verified = false;
     let second = store
         .submit(
-            command(&task, latest, Explicit),
+            command(&task, unedited(latest), Explicit),
             || Some(next.clone()),
             |request| {
                 assert_eq!((request.task, request.revision), (&task, latest));
@@ -429,7 +434,7 @@ fn replacement_reverifies_identical_content_but_never_reuses_by_name_or_across_t
         let mut sent = None;
         let op = store
             .submit(
-                command(&live.task, version, Automatic),
+                command(&live.task, unedited(version), Automatic),
                 || Some(live.clone()),
                 never_verify,
                 |request| {

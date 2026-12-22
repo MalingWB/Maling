@@ -17,7 +17,7 @@ fn publish_limit(store: &DeliveryStore, task: &DeliveryTask) -> (SubmissionAutho
     }});
     let f = DirectFixture::new(&task.owner, "prompt-1", 0);
     let turn = store
-        .begin(task, Some(SCHEMA), f.source.clone(), 0)
+        .begin(task, Some(SCHEMA), f.source.clone(), unedited(0))
         .unwrap()
         .with_materials(set)
         .unwrap();
@@ -31,7 +31,7 @@ fn publish_limit(store: &DeliveryStore, task: &DeliveryTask) -> (SubmissionAutho
     let mut uploads = Vec::new();
     let op = store
         .submit(
-            command(task, revision, Explicit),
+            command(task, unedited(revision), Explicit),
             || Some(live.clone()),
             never_verify,
             |request| {

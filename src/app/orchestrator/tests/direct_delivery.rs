@@ -20,8 +20,8 @@ use crate::config::{ConversationDirectConfig, ConversationRunMode};
 use crate::multica_delivery::{
     Delivery,
     local::{
-        DeliveryStore, DeliveryTask, StoreError, SubmissionAuthority, SubmissionCommand,
-        SubmissionMode, SubmissionReply, SubmissionState, SubmissionStep,
+        DeliveryStore, DeliveryTask, DeliveryVersion, EditCommand, StoreError, SubmissionAuthority,
+        SubmissionCommand, SubmissionMode, SubmissionReply, SubmissionState, SubmissionStep,
     },
 };
 
@@ -41,6 +41,7 @@ enum Case {
     AutoRetry,
     FollowUp,
     FollowUpClaimLostBeforeBegin,
+    FollowUpDiscardAfterBinding,
 }
 
 fn fixture_app(temp: &tempfile::TempDir, case: Case) -> App {
@@ -48,7 +49,7 @@ fn fixture_app(temp: &tempfile::TempDir, case: Case) -> App {
         Case::Local => start_fixture(temp, "role-command", false),
         Case::UnboundRemote | Case::MissingResult => start_fixture(temp, "role-command", true),
         Case::AutoRetry => start_fixture(temp, "direct-delivery-retry", true),
-        Case::FollowUp | Case::FollowUpClaimLostBeforeBegin => {
+        Case::FollowUp | Case::FollowUpClaimLostBeforeBegin | Case::FollowUpDiscardAfterBinding => {
             start_fixture(temp, "direct-delivery-follow-up", true)
         }
         _ => start_fixture(temp, "direct-delivery", true),
@@ -120,12 +121,17 @@ fn direct_first_turn_rejects_substituted_remote_owner_on_the_same_run() {
     let bind = |candidate| {
         // The authoritative claim is independent of the task submitted for binding.
         let current = claim.clone();
-        app.clone_for_background()
-            .with_delivery(run, candidate, None, 0, move |live| {
+        app.clone_for_background().with_delivery(
+            run,
+            candidate,
+            None,
+            DeliveryVersion::unedited(0),
+            move |live| {
                 (live.task_uuid.as_ref() == Some(&current.owner.task_uuid)
                     && live.uuid.as_ref() == Some(&current.owner.run_uuid))
                 .then(|| current.clone())
-            })
+            },
+        )
     };
     drop(bind(claim.clone()).expect("the actual owner can bind this prepared run"));
     let mut accepted = Vec::new();
@@ -184,6 +190,11 @@ fn direct_follow_up_losing_claim_before_writer_admission_preserves_the_draft() {
     run_direct_first_turn(Case::FollowUpClaimLostBeforeBegin);
 }
 
+#[test]
+fn direct_follow_up_bound_before_same_revision_discard_requires_a_fresh_binding() {
+    run_direct_first_turn(Case::FollowUpDiscardAfterBinding);
+}
+
 fn run_direct_follow_ups(
     app: &App,
     run: &RunState,
@@ -233,8 +244,11 @@ fn run_direct_follow_ups(
     // Same request, session, Attempt and successful Run. The manual path has no
     // automatic scheduler: explicitly exercise its real retry-claim boundary.
     let mut failed = None;
+    let mut edit_generation = first.edit_generation;
     let operations: &[(&str, u64)] = if case == Case::FollowUpClaimLostBeforeBegin {
         &[("lost-before-begin", 2)]
+    } else if case == Case::FollowUpDiscardAfterBinding {
+        &[("discard-after-bind", 2), ("work", 2)]
     } else {
         &[
             ("chat", 2),
@@ -280,12 +294,16 @@ fn run_direct_follow_ups(
         };
         let live = Arc::new(Mutex::new(Some(claim.clone())));
         let writer = Arc::new(Mutex::new(None::<rusqlite::Connection>));
+        let expected = DeliveryVersion {
+            revision,
+            edit_generation,
+        };
         let bind = |owner, task| {
             let live = live.clone();
             let writer = writer.clone();
             app.clone_for_background()
                 .as_turn()
-                .with_direct_follow_up_delivery(run, owner, task, None, revision, move |_| {
+                .with_direct_follow_up_delivery(run, owner, task, None, expected, move |_| {
                     let mut live = live.lock().unwrap();
                     let observed = live.clone();
                     let mut writer = writer.lock().unwrap();
@@ -355,6 +373,27 @@ fn run_direct_follow_ups(
             conn.busy_timeout(std::time::Duration::ZERO)?;
             conn.execute_batch("BEGIN IMMEDIATE")?;
             *writer.lock().unwrap() = Some(conn);
+        } else if operation == "discard-after-bind" {
+            std::fs::remove_file(&wire_file)?;
+            assert_eq!(expected, first.version());
+            let authority = || {
+                Some(SubmissionAuthority {
+                    task: claim.clone(),
+                    source: first.source.clone(),
+                    output_schema: first.output_schema.clone(),
+                    start_confirmed: true,
+                })
+            };
+            let view = store.take_over_edit(
+                EditCommand {
+                    task: claim,
+                    expected_revision: expected.revision,
+                    expected_edit_generation: expected.edit_generation,
+                },
+                authority,
+            )?;
+            edit_generation = store.discard_edit(&view.ticket, authority)?;
+            assert_eq!(edit_generation, 2);
         } else if operation == "missing" {
             std::fs::write(paths.repo_root.join("wire-skip-result"), "")?;
         } else if operation == "transient" {
@@ -436,7 +475,7 @@ fn run_direct_follow_ups(
             finish(turn, AcpTurnOutcome::Failed);
             continue;
         }
-        if turn == "stale" {
+        if matches!(turn, "stale" | "discard-after-bind") {
             let error = sent.unwrap_err();
             assert!(
                 matches!(
@@ -447,8 +486,18 @@ fn run_direct_follow_ups(
             );
             finish(turn, AcpTurnOutcome::Failed);
             let record = load();
-            assert_eq!(record.revision, 4);
-            assert_eq!(record.source.prompt_id, "work");
+            if turn == "discard-after-bind" {
+                assert!(!wire_file.try_exists()?);
+                assert_eq!(record.revision, first.revision);
+                assert_eq!(record.edit_generation, edit_generation);
+                assert!(record.manual_only && !record.is_editing());
+                assert_eq!(record.source, first.source);
+                assert_eq!(record.draft, first.draft);
+                assert_eq!(record.submission, None);
+            } else {
+                assert_eq!(record.revision, 4);
+                assert_eq!(record.source.prompt_id, "work");
+            }
             assert!(record.draft.is_some());
             continue;
         }
@@ -497,6 +546,8 @@ fn run_direct_follow_ups(
         finish(INITIAL_DIRECT_TURN_ID, AcpTurnOutcome::Completed);
         let pending = load();
         assert_eq!(pending.revision, revision + 1);
+        assert_eq!(pending.edit_generation, 0);
+        assert!(!pending.manual_only);
         assert_eq!(pending.source.locator, *l);
         assert_eq!(pending.source.run_uuid, first.source.run_uuid);
         assert_eq!(pending.source.prompt_id, turn);
@@ -544,9 +595,13 @@ fn run_direct_first_turn(case: Case) {
     if bound {
         let live = current_claim.clone();
         app = app
-            .with_delivery(prepared.run(), claim.clone(), None, 0, move |_| {
-                live.lock().unwrap().clone()
-            })
+            .with_delivery(
+                prepared.run(),
+                claim.clone(),
+                None,
+                DeliveryVersion::unedited(0),
+                move |_| live.lock().unwrap().clone(),
+            )
             .unwrap();
     }
     let finished = Arc::new(Mutex::new(Vec::new()));
@@ -661,7 +716,10 @@ fn run_direct_first_turn(case: Case) {
             }
         }
     }
-    if matches!(case, Case::FollowUp | Case::FollowUpClaimLostBeforeBegin) {
+    if matches!(
+        case,
+        Case::FollowUp | Case::FollowUpClaimLostBeforeBegin | Case::FollowUpDiscardAfterBinding
+    ) {
         let run = result.unwrap();
         let follow_ups = run_direct_follow_ups(&app, &run, &claim, case);
         let cleanup = close_fixture(&paths, &task_id);
@@ -779,7 +837,7 @@ fn run_direct_first_turn(case: Case) {
         };
         let command = |mode| SubmissionCommand {
             task: &claim,
-            expected_revision: record.revision,
+            expected: record.version(),
             mode,
             confirmation: None,
         };

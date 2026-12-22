@@ -37,7 +37,7 @@ fn assert_verification_error(
 ) {
     let mut called = false;
     let result = store.submit(
-        command(&live.task, revision, Automatic),
+        command(&live.task, unedited(revision), Automatic),
         || Some(live.clone()),
         |request| {
             called = true;
@@ -118,7 +118,7 @@ fn every_conclusion_requires_exact_issue_evidence_before_sending_the_original_dr
         let mut sent = None;
         let accepted = store
             .submit(
-                command(&task, revision, Automatic),
+                command(&task, unedited(revision), Automatic),
                 || Some(live.clone()),
                 |request| {
                     assert_eq!(request.task, &task);
@@ -213,12 +213,12 @@ fn invalid_claim_or_schema_fails_before_verifying_even_a_valid_bug_id() {
         Some(&wrong_schema),
     ] {
         assert!(matches!(
-            assert_denied(&store, &task, revision, invalid),
+            assert_denied(&store, &task, unedited(revision), invalid),
             StoreError::InvalidClaim
         ));
     }
     assert!(matches!(
-        assert_denied(&store, &task, revision - 1, Some(&live)),
+        assert_denied(&store, &task, unedited(revision - 1), Some(&live)),
         StoreError::Conflict
     ));
     // Fault injection after promotion: a real defect ID must not trigger a lookup on bad fields.
@@ -233,7 +233,7 @@ fn invalid_claim_or_schema_fails_before_verifying_even_a_valid_bug_id() {
         .unwrap();
     assert_eq!(changed, 1);
     assert!(
-        matches!(assert_denied(&store, &task, revision, Some(&live)),
+        matches!(assert_denied(&store, &task, unedited(revision), Some(&live)),
         StoreError::File(FileError::Schema(SchemaError::InvalidField { key })) if key == "report")
     );
 }
@@ -245,7 +245,7 @@ fn unconfirmed_new_defects_stop_mixed_drafts_before_any_resource_lookup_or_uploa
         let store = DeliveryStore::open(&paths).unwrap();
         let f = DirectFixture::new(&task.owner, "prompt-1", 0);
         let mut turn = store
-            .begin(&task, Some(REPORT_SCHEMA), f.source.clone(), 0)
+            .begin(&task, Some(REPORT_SCHEMA), f.source.clone(), unedited(0))
             .unwrap();
         let mut result = json!({"conclusion":"fail", "reason":"mismatch", "fields":{"report":ID}, "bug_ids":[ID]});
         match kind {
@@ -293,7 +293,7 @@ fn a_near_limit_bug_list_is_verified_in_one_batch_and_sent_in_original_order() {
     let start = Instant::now();
     let accepted = store
         .submit(
-            command(&task, revision, Automatic),
+            command(&task, unedited(revision), Automatic),
             || Some(live.clone()),
             |request| {
                 batches += 1;
@@ -346,7 +346,7 @@ fn verification_releases_the_connection_and_writer_and_cannot_submit_a_supersede
         let store = &store;
         let task = &task;
         store.submit(
-            command(task, revision, Automatic),
+            command(task, unedited(revision), Automatic),
             || Some(live.clone()),
             |_| {
                 // Use the same connection with a bounded wait, then replace using another writer.
@@ -360,7 +360,12 @@ fn verification_releases_the_connection_and_writer_and_cannot_submit_a_supersede
                     None
                 );
                 let turn = peer
-                    .begin(task, Some(REPORT_SCHEMA), retry.source.clone(), revision)
+                    .begin(
+                        task,
+                        Some(REPORT_SCHEMA),
+                        retry.source.clone(),
+                        unedited(revision),
+                    )
                     .unwrap();
                 write_result(
                     &turn,
@@ -388,7 +393,7 @@ fn verification_cannot_outlive_revocation_or_be_reused_after_reopening() {
     let (live, revision) = publish_attachment(&store, &task);
     let valid = Cell::new(true);
     let result = store.submit(
-        command(&task, revision, Automatic),
+        command(&task, unedited(revision), Automatic),
         || valid.get().then(|| live.clone()),
         |_| {
             valid.set(false);
@@ -419,12 +424,12 @@ fn two_read_only_preflights_share_the_winners_operation_and_never_replay() {
     let mut sent = None;
     let observed = store
         .submit(
-            command(&task, revision, Automatic),
+            command(&task, unedited(revision), Automatic),
             || Some(live.clone()),
             |_| {
                 let winner = peer
                     .submit(
-                        command(&task, revision, Explicit),
+                        command(&task, unedited(revision), Explicit),
                         || Some(live.clone()),
                         |_| Ok(attachment_evidence(&task, revision)),
                         never_upload,
@@ -446,7 +451,7 @@ fn two_read_only_preflights_share_the_winners_operation_and_never_replay() {
     assert_eq!(sent, Some(observed.operation_id));
     assert_eq!(observed.mode, Explicit);
     assert_eq!(observed.state, SubmissionState::Unknown);
-    assert_eq!(observe(&peer, &live, revision), observed);
+    assert_eq!(observe(&peer, &live, unedited(revision)), observed);
 }
 
 #[test]
@@ -457,7 +462,7 @@ fn losing_an_observed_operation_under_the_writer_never_bypasses_verification() {
     let (live, revision) = publish_attachment(&store, &task);
     let op = store
         .submit(
-            command(&task, revision, Automatic),
+            command(&task, unedited(revision), Automatic),
             || (!has_operation(&peer)).then(|| live.clone()),
             |_| Ok(attachment_evidence(&task, revision)),
             never_upload,
@@ -466,7 +471,7 @@ fn losing_an_observed_operation_under_the_writer_never_bypasses_verification() {
         )
         .unwrap();
     assert_eq!(op.state, SubmissionState::NotSent);
-    assert_eq!(observe(&peer, &live, revision), op);
+    assert_eq!(observe(&peer, &live, unedited(revision)), op);
     // Fault injection: the initial read saw an occupied revision, but the writer no longer does.
     let (_, result) = race_for_writer(
         &peer,
@@ -474,7 +479,7 @@ fn losing_an_observed_operation_under_the_writer_never_bypasses_verification() {
         || inject_fault(&peer, "DELETE FROM delivery_operations"),
         || {
             store.submit(
-                command(&task, revision, Explicit),
+                command(&task, unedited(revision), Explicit),
                 || Some(live.clone()),
                 never_verify,
                 never_upload,
@@ -511,7 +516,7 @@ fn assert_late_verification(
     let mut winner = None;
     let mut outer_send = None;
     let result = store.submit(
-        command(&task, revision, Automatic),
+        command(&task, unedited(revision), Automatic),
         || valid.get().then(|| live.clone()),
         |request| {
             assert_eq!(request.revision, revision);
@@ -520,7 +525,12 @@ fn assert_late_verification(
             let (claim, version) = if matches!(observer, LateObserver::Superseded) {
                 let retry = DirectFixture::new(&task.owner, "prompt-1", 1);
                 let turn = peer
-                    .begin(&task, Some(REPORT_SCHEMA), retry.source.clone(), revision)
+                    .begin(
+                        &task,
+                        Some(REPORT_SCHEMA),
+                        retry.source.clone(),
+                        unedited(revision),
+                    )
                     .unwrap();
                 let body = json!({"conclusion":"pass", "note":"new", "fields":{"report":ID}});
                 write_result(&turn, body.to_string().as_bytes());
@@ -533,7 +543,7 @@ fn assert_late_verification(
             let mut sent = None;
             let op = peer
                 .submit(
-                    command(&task, version, Explicit),
+                    command(&task, unedited(version), Explicit),
                     || Some(claim.clone()),
                     |_| Ok(attachment_evidence(&task, version)),
                     never_upload,
@@ -632,7 +642,7 @@ fn assert_self_block_denied(issue: &str, blocker: &str) {
     let (live, revision) = publish(&store, &task, None, body.to_string().as_bytes());
     let mut sent = None;
     let result = store.submit(
-        command(&task, revision, Automatic),
+        command(&task, unedited(revision), Automatic),
         || Some(live.clone()),
         |_| Ok(evidence(&task, revision, &[BlockingIssue(id)])),
         never_upload,

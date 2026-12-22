@@ -1,5 +1,5 @@
-//! A manual revision fixes the previously confirmed resources, not subsequent
-//! creations on this revision. Those still use the operation's v7 Ready proof.
+//! Manual proof fixes the initial resources. New uploads and creations on this
+//! revision are bound to the operation's Ready proof, not added to that baseline.
 
 use std::collections::BTreeMap;
 
@@ -7,8 +7,8 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, 
 use uuid::Uuid;
 
 use super::super::super::{
-    DEFECT_REVIEW_SQL, DeliveryRecord, DeliveryStore, DeliveryTask, StoreError, files,
-    revision_proof, store,
+    DEFECT_REVIEW_SQL, DeliveryRecord, DeliveryStore, DeliveryTask, DeliveryVersion, StoreError,
+    files, revision_proof, store,
 };
 use super::super::{
     Replacement, SubmissionState, confirmation, defects,
@@ -57,6 +57,7 @@ pub(in crate::multica_delivery::local) struct RevisionBasis {
     pub(super) manifest: Vec<u8>,
     pub(super) total: u64,
     pub(super) generation: u64,
+    edit_generation: u64,
     pub(super) ledger: defects::Ledger,
     uploads: BTreeMap<String, Receipt>,
 }
@@ -94,8 +95,17 @@ impl RevisionBasis {
             let mut db = store.connection()?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Deferred)?;
             let same: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM deliveries WHERE task_key=?1 AND revision=?2 AND confirmation_generation=?3)",
-                params![key, record.revision, generation], |row| row.get(0),
+                "SELECT EXISTS(SELECT 1 FROM deliveries WHERE task_key=?1 AND revision=?2
+                 AND confirmation_generation=?3 AND edit_generation=?4
+                 AND EXISTS(SELECT 1 FROM delivery_operations WHERE task_key=?1)=?5)",
+                params![
+                    key,
+                    record.revision,
+                    generation,
+                    record.edit_generation,
+                    record.submission.is_some()
+                ],
+                |row| row.get(0),
             )?;
             if !same {
                 return Err(StoreError::Conflict);
@@ -139,15 +149,32 @@ impl RevisionBasis {
         uploads: BTreeMap<String, Receipt>,
         ledger: defects::Ledger,
     ) -> Result<Self, StoreError> {
-        // A refused upload was the first unmatched field, not necessarily the last
-        // field: later entries may already have reusable receipts. All other steps
-        // (and every manual revision) require a completely confirmed manifest.
-        let upload = record.submission.as_ref().and_then(|op| op.step.field());
         let pending = entries.iter().find(|a| !uploads.contains_key(&a.field));
-        if entries.is_empty() != anchor.snapshot.is_none()
-            || pending.map(|a| a.field.as_str()) != upload
-            || (upload.is_none() && entries.len() != uploads.len())
-            || (record.manual_only && upload.is_some())
+        let latest = uploads
+            .iter()
+            .rev()
+            .find_map(|(field, r)| (r.revision == record.revision).then_some(field.as_str()));
+        // Before any intent only earlier uploads can match. A refused upload is
+        // the first missing field; a Ready upload is the last newly confirmed
+        // field. Later fields can have reusable receipts in either case.
+        let valid_step = match record.submission.as_ref() {
+            None => ledger.current.is_empty() && latest.is_none(),
+            Some(op) => match op.step.field() {
+                None => pending.is_none(),
+                Some(field) if op.state == SubmissionState::Ready => {
+                    latest == Some(field) && pending.is_none_or(|a| a.field.as_str() > field)
+                }
+                Some(field) => {
+                    pending.is_some_and(|a| a.field == field)
+                        && latest.is_none_or(|last| last < field)
+                }
+            },
+        };
+        if !valid_step
+            || entries.is_empty() != anchor.snapshot.is_none()
+            || (record.manual_only
+                && record.edit_generation == 0
+                && (pending.is_some() || latest.is_some()))
         {
             return Err(StoreError::Corrupt);
         }
@@ -173,6 +200,7 @@ impl RevisionBasis {
             uploads,
             ledger,
             generation,
+            edit_generation: record.edit_generation,
         };
         if let Some(expected) = basis.anchor.proof
             && basis.digest(
@@ -180,6 +208,7 @@ impl RevisionBasis {
                 record.revision,
                 basis.anchor.body,
                 &basis.ledger.history,
+                record.edit_generation != 0,
             )? != expected
         {
             return Err(StoreError::Corrupt);
@@ -195,14 +224,23 @@ impl RevisionBasis {
         revision: u64,
         body: blake3::Hash,
         history: &[(u64, usize, [u8; 16])],
+        edited: bool,
     ) -> Result<Proof, StoreError> {
+        // In v9 the difference between the complete manifest and the inherited
+        // receipts is exactly the set that still had to be uploaded on entry.
         let uploads: Vec<_> = self
             .uploads
             .iter()
+            .filter(|(_, receipt)| !edited || receipt.revision < revision)
             .map(|(field, receipt)| (field, receipt.revision, receipt.id.as_bytes()))
             .collect();
+        let domain = if edited {
+            "delivery.revision.v9"
+        } else {
+            "delivery.revision.v8"
+        };
         Ok(*blake3::hash(&store::encode(&(
-            "delivery.revision.v8",
+            domain,
             task,
             revision,
             body.as_bytes(),
@@ -227,11 +265,30 @@ impl RevisionBasis {
                 .enumerate()
                 .map(|(ordinal, id)| (revision - 1, ordinal, *id.as_bytes())),
         );
-        self.digest(task, revision, blake3::hash(body), &history)
+        self.digest(
+            task,
+            revision,
+            blake3::hash(body),
+            &history,
+            self.edit_generation != 0,
+        )
+    }
+
+    pub(super) fn edit_proof(
+        &self,
+        task: &DeliveryTask,
+        revision: u64,
+    ) -> Result<Proof, StoreError> {
+        // Only the first takeover changes the proof domain, after prepare has
+        // checked any existing v8 proof. Retaking or exiting never rebases it.
+        if self.edit_generation != 0 {
+            return self.anchor.proof.ok_or(StoreError::Corrupt);
+        }
+        self.digest(task, revision, self.anchor.body, &self.ledger.history, true)
     }
 
     pub(super) fn ticket_evidence(&self, record: &DeliveryRecord) -> Result<Proof, StoreError> {
-        let current: Vec<_> = self.ledger.current.iter().map(Uuid::as_bytes).collect();
+        // A correction ticket also pins uploads made since the manual baseline.
         let prior = match self.anchor.proof {
             Some(verified) => verified,
             None => self.digest(
@@ -239,27 +296,61 @@ impl RevisionBasis {
                 record.revision,
                 self.anchor.body,
                 &self.ledger.history,
+                false,
             )?,
         };
-        Ok(*blake3::hash(&store::encode(&(prior, current))?).as_bytes())
+        let uploads: Vec<_> = self
+            .uploads
+            .iter()
+            .filter(|(_, r)| r.revision == record.revision)
+            .map(|(field, r)| (field, r.id.as_bytes()))
+            .collect();
+        let current: Vec<_> = self.ledger.current.iter().map(Uuid::as_bytes).collect();
+        Ok(*blake3::hash(&store::encode(&(prior, uploads, current))?).as_bytes())
     }
 
-    /// Compare the same raw row and the same two bounded receipt sets. A later
-    /// successful creation can only extend the caller's own in-memory prefix.
     pub(in crate::multica_delivery::local) fn recheck(
         &self,
         db: &Connection,
         key: &[u8],
         revision: u64,
+    ) -> Result<(), StoreError> {
+        self.recheck_with(db, key, revision, &self.uploads, &self.ledger.current)
+    }
+
+    // take_pending consumes batch.files. Keep the complete original manifest
+    // here and compare against the receipts extended only by this execution.
+    pub(in crate::multica_delivery::local::submission) fn recheck_batch(
+        &self,
+        db: &Connection,
+        key: &[u8],
+        revision: u64,
+        batch: &Batch,
+    ) -> Result<(), StoreError> {
+        self.recheck_with(db, key, revision, &batch.confirmed, &batch.created)
+    }
+
+    fn recheck_with(
+        &self,
+        db: &Connection,
+        key: &[u8],
+        revision: u64,
+        confirmed: &BTreeMap<String, Receipt>,
         current: &[Uuid],
     ) -> Result<(), StoreError> {
         {
             let mut stmt = db.prepare(
                 "SELECT result, snapshot_id, manual_only, revision_proof, confirmation_generation, defects_confirmed,
                  attachments IS ?3 AND attachment_bytes=?4 AS same_manifest
-                 FROM deliveries WHERE task_key=?1 AND revision=?2",
+                 FROM deliveries WHERE task_key=?1 AND revision=?2 AND edit_generation=?5",
             )?;
-            let mut rows = stmt.query(params![key, revision, self.manifest, self.total])?;
+            let mut rows = stmt.query(params![
+                key,
+                revision,
+                self.manifest,
+                self.total,
+                self.edit_generation
+            ])?;
             let row = rows.next()?.ok_or(StoreError::Conflict)?;
             if confirmation::read_state(row)?.0 != self.generation {
                 return Err(StoreError::Conflict);
@@ -273,7 +364,7 @@ impl RevisionBasis {
         let ledger = defects::ledger(db, key, revision)?;
         if ledger.history != self.ledger.history
             || ledger.current != current
-            || uploads::matched_receipts(db, key, revision, &self.entries)? != self.uploads
+            || uploads::matched_receipts(db, key, revision, &self.entries)? != *confirmed
         {
             return Err(StoreError::Corrupt);
         }
@@ -290,25 +381,33 @@ impl Replacement {
         task: &DeliveryTask,
         key: &[u8],
         schema: Option<&[u8]>,
-        expected: u64,
+        expected: DeliveryVersion,
     ) -> Result<Option<Self>, StoreError> {
-        if expected == 0 {
-            return Ok(None);
+        if expected.revision == 0 {
+            return if expected.edit_generation == 0 {
+                Ok(None)
+            } else {
+                Err(StoreError::Conflict)
+            };
         }
         let binding = store::encode(task)?;
-        let needs_evidence = store
+        let (needs_evidence, edit_generation) = store
             .connection()?
             .query_row(
-                "SELECT d.manual_only != 0 OR o.task_key IS NOT NULL
+                "SELECT d.manual_only != 0 OR o.task_key IS NOT NULL, d.edit_generation
              FROM deliveries d LEFT JOIN delivery_operations o ON o.task_key=d.task_key
              WHERE d.task_key=?1 AND d.revision=?2 AND d.task=?3 AND d.output_schema IS ?4
                AND (o.task_key IS NULL OR o.state IN ('not_sent','rejected'))",
-                params![key, expected, binding, schema],
-                |row| row.get::<_, bool>(0),
+                params![key, expected.revision, binding, schema],
+                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, u64>(1))),
             )
             .optional()?
             .ok_or(StoreError::Conflict)?;
-        if !needs_evidence {
+        let edit_generation = edit_generation.map_err(|_| StoreError::Corrupt)?;
+        if edit_generation != expected.edit_generation || edit_generation % 2 == 1 {
+            return Err(StoreError::Conflict);
+        }
+        if !needs_evidence && edit_generation == 0 {
             return Ok(None);
         }
         if defects::has_created(&*store.connection()?, key)? {
@@ -320,10 +419,14 @@ impl Replacement {
                 &task.remote_task_id,
                 DEFECT_REVIEW_SQL,
                 |row, _| {
-                    if row.get::<_, u64>("delivery_revision")? != expected
+                    if row.get::<_, u64>("delivery_revision")? != expected.revision
                         || row.get_ref("task")? != ValueRef::Blob(&binding)
                         || row.get_ref("output_schema")?
                             != schema.map_or(ValueRef::Null, ValueRef::Blob)
+                        || row
+                            .get::<_, u64>("edit_generation")
+                            .map_err(|_| StoreError::Corrupt)?
+                            != expected.edit_generation
                     {
                         return Err(StoreError::Conflict);
                     }

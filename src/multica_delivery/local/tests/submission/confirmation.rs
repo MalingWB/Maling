@@ -106,7 +106,7 @@ fn review_preserves_the_complete_batch_and_only_needs_frozen_metadata() {
                    {"title":"total","severity":"blocker","found_stage":"dev"}]
     }).to_string();
     let turn = store
-        .begin(&task, Some(schema), f.source.clone(), 0)
+        .begin(&task, Some(schema), f.source.clone(), unedited(0))
         .unwrap()
         .with_materials(set)
         .unwrap();
@@ -177,7 +177,7 @@ fn review_preserves_the_complete_batch_and_only_needs_frozen_metadata() {
     assert_ticket(&confirmed, revision, 1, true);
     assert_confirmation_required(&store, &live, revision);
     let explicit = store.submit(
-        command(&task, revision, Explicit),
+        command(&task, unedited(revision), Explicit),
         || Some(live.clone()),
         never_verify,
         never_upload,
@@ -248,7 +248,9 @@ fn twenty_proposals_need_no_snapshot_and_an_oversized_batch_never_publishes() {
     let mut other = task.clone();
     other.remote_task_id.push('2');
     let f = DirectFixture::new(&other.owner, "prompt-1", 0);
-    let turn = store.begin(&other, None, f.source.clone(), 0).unwrap();
+    let turn = store
+        .begin(&other, None, f.source.clone(), unedited(0))
+        .unwrap();
     write_result(&turn, batch(MAX_NEW_DEFECTS + 1).as_bytes());
     let err = store.promote(turn, &f.finish()).unwrap_err();
     assert!(
@@ -269,7 +271,9 @@ fn only_a_current_published_fail_with_proposals_can_be_reviewed() {
     let live = authority(&task, &f, None);
     let attempt = |revision| store.review_defects(&task, revision, || Some(live.clone()));
     assert!(matches!(attempt(0), Err(StoreError::NotFound)));
-    let turn = store.begin(&task, None, f.source.clone(), 0).unwrap();
+    let turn = store
+        .begin(&task, None, f.source.clone(), unedited(0))
+        .unwrap();
     write_result(&turn, PROPOSAL);
     let pending = turn.revision();
     assert!(matches!(attempt(pending), Err(StoreError::NotFound)));
@@ -515,10 +519,16 @@ fn replacement_resets_approval_atomically_and_fences_a_queued_revocation() {
     let retry = DirectFixture::new(&task.owner, "prompt-1", 1);
     // Abort after the replacement has been staged, not during turn directory registration.
     let mut staged = false;
-    let aborted = store.begin_checked(&task, None, retry.source.clone(), revision, |_| {
-        staged = true;
-        Err(StoreError::Unavailable)
-    });
+    let aborted = store.begin_checked(
+        &task,
+        None,
+        retry.source.clone(),
+        unedited(revision),
+        |_| {
+            staged = true;
+            Err(StoreError::Unavailable)
+        },
+    );
     assert!(staged && matches!(aborted, Err(StoreError::Unavailable)));
     let restored = review(&peer, &live, revision);
     assert_eq!(restored.ticket, approved);
@@ -530,7 +540,7 @@ fn replacement_resets_approval_atomically_and_fences_a_queued_revocation() {
         &peer,
         || {
             let next = store
-                .begin(&task, None, retry.source.clone(), revision)
+                .begin(&task, None, retry.source.clone(), unedited(revision))
                 .unwrap();
             write_result(&next, OTHER);
             let latest = store.promote(next, &retry.finish()).unwrap();

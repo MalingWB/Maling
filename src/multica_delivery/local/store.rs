@@ -8,8 +8,8 @@ use serde::{Serialize, de::DeserializeOwned};
 use super::{
     AcpLifecycleHeader, AcpPromptInteractionIdentity, DeliveryCompletion, DeliveryControl,
     DeliveryFinish, DeliveryInvocation, DeliverySource, DeliveryStore, DeliveryTask, DeliveryTurn,
-    FrozenDelivery, MAX_COMMITTED_BYTES, RemoteRetryOwner, StoreError, VerifiedRunEnd, files,
-    resources, submission,
+    DeliveryVersion, FrozenDelivery, MAX_COMMITTED_BYTES, RemoteRetryOwner, StoreError,
+    VerifiedRunEnd, files, resources, submission,
 };
 
 const DB_NAME: &str = "delivery.db";
@@ -84,7 +84,7 @@ pub(super) fn open(root: &Path) -> Result<Connection, StoreError> {
     )?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
-    if !(0..=8).contains(&version) {
+    if !(0..=9).contains(&version) {
         return Err(StoreError::Unavailable);
     }
     if version == 0 {
@@ -139,7 +139,12 @@ pub(super) fn open(root: &Path) -> Result<Connection, StoreError> {
             "ALTER TABLE deliveries ADD COLUMN manual_only INTEGER NOT NULL DEFAULT 0;
              ALTER TABLE deliveries ADD COLUMN revision_proof BLOB;",
         )?;
-        tx.pragma_update(None, "user_version", 8)?;
+    }
+    if version < 9 {
+        tx.execute_batch(
+            "ALTER TABLE deliveries ADD COLUMN edit_generation INTEGER NOT NULL DEFAULT 0;",
+        )?;
+        tx.pragma_update(None, "user_version", 9)?;
     }
     tx.commit()?;
     Ok(conn)
@@ -199,6 +204,7 @@ impl<'a> PendingTurn<'a> {
         task: &DeliveryTask,
         schema: Option<&[u8]>,
         next: &DeliverySource,
+        expected: DeliveryVersion,
         revision: u64,
         replacement: Option<&submission::Replacement>,
     ) -> Result<Self, StoreError> {
@@ -206,12 +212,11 @@ impl<'a> PendingTurn<'a> {
         let binding = encode(task)?;
         let scope = submission::operation_scope(&task.owner)?;
         let source = encode(next)?;
-        let expected = revision - 1;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = tx
             .query_row(
                 "SELECT revision, task=?2 AND output_schema IS ?3, source, snapshot_id,
-                    attachment_bytes, result IS NOT NULL, manual_only, revision_proof
+                    attachment_bytes, result IS NOT NULL, manual_only, revision_proof, edit_generation
              FROM deliveries WHERE task_key=?1",
                 params![key, binding, schema],
                 |row| {
@@ -223,14 +228,21 @@ impl<'a> PendingTurn<'a> {
                         row.get::<_, u64>(4)?,
                         row.get::<_, bool>(5)?,
                         super::revision_proof(row),
+                        row.get::<_, u64>("edit_generation").map_err(|_| StoreError::Corrupt),
                     ))
                 },
             )
             .optional()?;
         // Check the full binding before inspecting or releasing any operation.
         let published_revision = match &current {
-            None => None,
-            Some((actual, true, _, _, _, published, _)) if *actual == expected => {
+            None if expected == DeliveryVersion::unedited(0) => None,
+            Some((actual, true, _, _, _, published, _, generation))
+                if *actual != 0 && *actual == expected.revision =>
+            {
+                let generation = generation.as_ref().map_err(|_| StoreError::Corrupt)?;
+                if *generation % 2 == 1 || *generation != expected.edit_generation {
+                    return Err(StoreError::Conflict);
+                }
                 published.then_some(*actual)
             }
             _ => return Err(StoreError::Conflict),
@@ -248,18 +260,18 @@ impl<'a> PendingTurn<'a> {
             return Err(StoreError::Conflict);
         }
         let retired = match current {
-            None if expected == 0 => {
+            None => {
                 tx.execute("INSERT INTO deliveries (task_key, task, output_schema, revision, source) VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![key, binding, schema, revision, source])?;
                 None
             }
-            Some((_, _, prior, id, bytes, _, proof)) => {
+            Some((_, _, prior, id, bytes, _, proof, _)) => {
                 let prior: DeliverySource = decode(&prior)?;
                 if let Some(checked) = replacement {
                     if checked.source != prior {
                         return Err(StoreError::Conflict);
                     }
-                    checked.basis.recheck(&tx, &key, expected, &[])?;
+                    checked.basis.recheck(&tx, &key, expected.revision)?;
                 } else if proof?.is_some() {
                     return Err(StoreError::Corrupt);
                 }
@@ -275,9 +287,15 @@ impl<'a> PendingTurn<'a> {
                     "UPDATE deliveries SET revision=?2, source=?3, result=NULL, snapshot_id=NULL,
                             attachments=NULL, attachment_bytes=0,
                             confirmation_generation=0, defects_confirmed=0,
-                            manual_only=0, revision_proof=NULL
-                     WHERE task_key=?1 AND revision=?4",
-                    params![key, revision, source, expected],
+                            manual_only=0, revision_proof=NULL, edit_generation=0
+                     WHERE task_key=?1 AND revision=?4 AND edit_generation=?5",
+                    params![
+                        key,
+                        revision,
+                        source,
+                        expected.revision,
+                        expected.edit_generation
+                    ],
                 )? != 1
                 {
                     return Err(StoreError::Conflict);
@@ -287,7 +305,6 @@ impl<'a> PendingTurn<'a> {
                 id.map(|id| resources::Resource::retire(&tx, id, bytes, key))
                     .transpose()?
             }
-            _ => return Err(StoreError::Conflict),
         };
         Ok(Self {
             tx,

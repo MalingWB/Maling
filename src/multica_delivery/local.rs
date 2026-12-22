@@ -239,6 +239,23 @@ impl FrozenDelivery {
     }
 }
 
+/// Capture both counters when forming a request: discarding an edit keeps the revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeliveryVersion {
+    pub revision: u64,
+    pub edit_generation: u64,
+}
+
+impl DeliveryVersion {
+    /// For first use (revision zero) or a newly authored, unedited turn.
+    pub const fn unedited(revision: u64) -> Self {
+        Self {
+            revision,
+            edit_generation: 0,
+        }
+    }
+}
+
 /// Point-in-time detail for one task, not a projection of the local Run's lifecycle.
 #[derive(Debug)]
 pub struct DeliveryRecord {
@@ -246,12 +263,27 @@ pub struct DeliveryRecord {
     pub output_schema: Option<Vec<u8>>,
     pub revision: u64,
     pub source: DeliverySource,
-    /// A saved human revision can only start an explicit submission.
+    /// Takeover persists even after discarding the edit; only explicit submission remains.
     pub manual_only: bool,
+    /// Changes on every edit transition, including those that keep the same revision.
+    pub edit_generation: u64,
     /// None until the current invocation publishes a draft.
     pub draft: Option<Delivery>,
     /// None until a submission intent exists for this draft. Never authorizes a send.
     pub submission: Option<Submission>,
+}
+
+impl DeliveryRecord {
+    pub fn version(&self) -> DeliveryVersion {
+        DeliveryVersion {
+            revision: self.revision,
+            edit_generation: self.edit_generation,
+        }
+    }
+
+    pub fn is_editing(&self) -> bool {
+        self.edit_generation % 2 == 1
+    }
 }
 
 // Anchor both lookups to the requested key. An orphan, a wrong projection or a
@@ -261,7 +293,7 @@ macro_rules! delivery_detail_sql {
         concat!(
             "SELECT deliveries.task_key IS NOT NULL AS has_delivery,
                     task, output_schema, deliveries.revision AS delivery_revision, source, result,
-                    manual_only, revision_proof,
+                    manual_only, revision_proof, edit_generation,
                     delivery_operations.task_key IS NOT NULL AS has_operation,
                     scope, remote_task_id, operation_id, delivery_operations.revision AS revision, mode, state, step_field, step_ordinal",
             $extra,
@@ -272,7 +304,7 @@ macro_rules! delivery_detail_sql {
     };
 }
 
-const DELIVERY_DETAIL_SQL: &str = delivery_detail_sql!("");
+const DELIVERY_DETAIL_SQL: &str = delivery_detail_sql!(", defects_confirmed");
 const SUBMISSION_DETAIL_SQL: &str =
     delivery_detail_sql!(", confirmation_generation, defects_confirmed, snapshot_id");
 
@@ -354,17 +386,17 @@ impl DeliveryStore {
         })
     }
 
-    /// First use expects 0. Every successful begin or promotion advances the revision.
-    /// For the current prompt and execution locator, only a strictly newer retry may
-    /// replace the turn. An invalid claim/schema or failed CAS never revokes the draft.
+    /// First use expects `DeliveryVersion::unedited(0)`. Every successful begin or
+    /// promotion advances the revision. For the current prompt and execution locator,
+    /// only a strictly newer retry may replace the turn. A failed CAS preserves the draft.
     pub fn begin(
         &self,
         task: &DeliveryTask,
         output_schema: Option<&[u8]>,
         source: DeliverySource,
-        expected_revision: u64,
+        expected: DeliveryVersion,
     ) -> Result<DeliveryTurn, StoreError> {
-        self.begin_checked(task, output_schema, source, expected_revision, |pending| {
+        self.begin_checked(task, output_schema, source, expected, |pending| {
             pending.commit()
         })
     }
@@ -376,7 +408,7 @@ impl DeliveryStore {
         task: &DeliveryTask,
         output_schema: Option<&[u8]>,
         source: DeliverySource,
-        expected_revision: u64,
+        expected: DeliveryVersion,
         admit: impl FnOnce(store::PendingTurn<'_>) -> Result<store::ReplacedTurn, E>,
     ) -> Result<DeliveryTurn, E> {
         task.validate()?;
@@ -384,11 +416,11 @@ impl DeliveryStore {
             return Err(StoreError::InvalidSource.into());
         }
         let (schema, schema_json) = checked_schema(output_schema)?;
-        let revision = store::next_revision(expected_revision)?;
+        let revision = store::next_revision(expected.revision)?;
         store::check_root(&self.root)?;
         let key = store::key(&task.owner, &task.remote_task_id)?;
         let replacement =
-            submission::Replacement::prepare(self, task, &key, output_schema, expected_revision)?;
+            submission::Replacement::prepare(self, task, &key, output_schema, expected)?;
         let output = files::OutputDir::create(&self.registry, Some(key))?;
         let store::ReplacedTurn { revision, retired } = {
             let mut conn = self.connection()?;
@@ -397,6 +429,7 @@ impl DeliveryStore {
                 task,
                 output_schema,
                 &source,
+                expected,
                 revision,
                 replacement.as_ref(),
             )?;
@@ -521,11 +554,25 @@ impl DeliveryStore {
                 row.get::<_, Vec<u8>>("source")?,
                 read_blob(result, super::MAX_DELIVERY_BYTES),
                 revision_proof(row),
+                row.get::<_, u64>("edit_generation")
+                    .map_err(|_| StoreError::Corrupt),
+                row.get_ref("defects_confirmed")? == ValueRef::Integer(0),
                 operation,
                 extra,
             )))
         })?;
-        let Some((task, output_schema, revision, source, result, proof, operation, extra)) = row
+        let Some((
+            task,
+            output_schema,
+            revision,
+            source,
+            result,
+            proof,
+            edit_generation,
+            unconfirmed,
+            operation,
+            extra,
+        )) = row
         else {
             return Ok(None);
         };
@@ -541,21 +588,26 @@ impl DeliveryStore {
             .map(parse_delivery_v1)
             .transpose()
             .map_err(|_| StoreError::Corrupt)?;
-        if manual_only && !matches!(draft, Some(Delivery::Fail { .. })) {
+        let record = DeliveryRecord {
+            task,
+            output_schema,
+            revision,
+            manual_only,
+            edit_generation: edit_generation?,
+            source: store::decode(&source)?,
+            draft,
+            submission,
+        };
+        // Untouched v8 manual rows were exclusively refusal corrections of Fail.
+        if (record.edit_generation == 0
+            && manual_only
+            && !matches!(record.draft, Some(Delivery::Fail { .. })))
+            || (record.edit_generation != 0 && (!manual_only || record.draft.is_none()))
+            || (record.is_editing() && (!unconfirmed || record.submission.is_some()))
+        {
             return Err(StoreError::Corrupt);
         }
-        Ok(Some((
-            DeliveryRecord {
-                task,
-                output_schema,
-                revision,
-                manual_only,
-                source: store::decode(&source)?,
-                draft,
-                submission,
-            },
-            extra,
-        )))
+        Ok(Some((record, extra)))
     }
 
     /// No client-provided path or snapshot ID. Resolve just the current manifest, not

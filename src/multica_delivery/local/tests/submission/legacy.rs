@@ -2,18 +2,34 @@
 //! from the public lifecycle before the fixture removes newer schema objects.
 use super::{DeliveryStore, GoldBandPaths};
 
-pub const MIGRATED_VERSION: u32 = 8;
+pub const MIGRATED_VERSION: u32 = 9;
 
 #[track_caller]
 pub fn reopen_upgraded(paths: &GoldBandPaths, expected_bytes: usize) -> DeliveryStore {
-    let store = DeliveryStore::open(paths).unwrap();
+    let store = reopen_unedited(paths, expected_bytes);
     // Neither earlier confirmations nor an occupied operation imply a human revision.
+    let manual: bool = store
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM deliveries
+                 WHERE manual_only IS NOT 0 OR revision_proof IS NOT NULL)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!manual);
+    store
+}
+
+#[track_caller]
+pub(super) fn reopen_unedited(paths: &GoldBandPaths, expected_bytes: usize) -> DeliveryStore {
+    let store = DeliveryStore::open(paths).unwrap();
     let facts: (u32, usize, bool) = store
         .connection()
         .unwrap()
         .query_row(
-            "SELECT user_version, used, EXISTS(SELECT 1 FROM deliveries
-                 WHERE manual_only IS NOT 0 OR revision_proof IS NOT NULL)
+            "SELECT user_version, used, EXISTS(SELECT 1 FROM deliveries WHERE edit_generation IS NOT 0)
              FROM pragma_user_version, quota",
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -24,15 +40,19 @@ pub fn reopen_upgraded(paths: &GoldBandPaths, expected_bytes: usize) -> Delivery
 }
 
 pub fn restore(store: &DeliveryStore, version: u32) {
-    assert!((1..=7).contains(&version));
+    assert!((1..=8).contains(&version));
     let mut db = store.connection().unwrap();
     let tx = db.transaction().unwrap();
-    // b660cde0c: v7 already had the current step, receipt and execution tables.
-    tx.execute_batch(
-        "ALTER TABLE deliveries DROP COLUMN revision_proof;
-         ALTER TABLE deliveries DROP COLUMN manual_only;",
-    )
-    .unwrap();
+    // 7a56f2ff6: v8 already persisted manual revisions and their original proof.
+    tx.execute_batch("ALTER TABLE deliveries DROP COLUMN edit_generation;")
+        .unwrap();
+    if version < 8 {
+        tx.execute_batch(
+            "ALTER TABLE deliveries DROP COLUMN revision_proof;
+             ALTER TABLE deliveries DROP COLUMN manual_only;",
+        )
+        .unwrap();
+    }
     if version < 7 {
         restore_pre_v7(&tx, version);
     }

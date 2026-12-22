@@ -86,7 +86,7 @@ fn reopening_after_upload_first_or_last_creation_verifies_every_reference_and_se
         drop(store);
         let store = DeliveryStore::open(&paths).unwrap();
         let claim = || Some(live.clone());
-        assert_eq!(observe(&store, &live, ready.revision), ready);
+        assert_eq!(observe(&store, &live, unedited(ready.revision)), ready);
         assert_receipts(&store, &task, ready.revision, &ids[..done]);
         let stale = CreateDefect {
             ordinal: if done == 1 { 1 } else { 0 },
