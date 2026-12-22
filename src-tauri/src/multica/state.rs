@@ -13,6 +13,21 @@ use tokio_util::sync::CancellationToken;
 struct RunHandlers {
     pins: Weak<NodePins>,
     terminal: Weak<ActiveRemoteRun>,
+    delivery: Option<DeliveryJoin>,
+}
+
+// RunCompleted may precede Direct's queue settlement or follow submission.
+// Neither side alone can release a successful desktop delivery.
+struct DeliveryJoin {
+    binding: Arc<super::task::Binding>,
+    waiting: Waiting,
+}
+
+#[derive(PartialEq)]
+enum Waiting {
+    Both,
+    Worker,
+    Bridge,
 }
 
 impl RunHandlers {
@@ -20,6 +35,14 @@ impl RunHandlers {
         self.terminal
             .upgrade()
             .is_some_and(|owner| owner.same_generation(run))
+            || self.delivery.as_ref().is_some_and(|join| {
+                join.waiting == Waiting::Worker
+                    && join
+                        .binding
+                        .run
+                        .get()
+                        .is_some_and(|owner| owner.same_generation(run))
+            })
     }
 
     fn pending_pins(&self, run: &ActiveRemoteRun) -> Option<Arc<NodePins>> {
@@ -45,8 +68,8 @@ impl Drop for NodePins {
 #[derive(Default)]
 pub struct MulticaRuntimeState {
     pub(crate) board_access: super::board::BoardAccess,
-    /// workspace_id → server 分配的 runtime_id（register 幂等取回，内存缓存）。
-    pub runtime_ids: HashMap<String, String>,
+    /// A fresh allocation per successful registration, even for the same server ID.
+    pub runtime_ids: HashMap<String, Arc<str>>,
     /// remote_task_id → 本地 task/run 映射（claim/start 后填充；bridge 归属用）。
     pub active_runs: HashMap<String, ActiveRemoteRun>,
     handlers: HashMap<String, RunHandlers>,
@@ -221,12 +244,12 @@ impl MulticaRuntimeState {
     /// 写入 workspace → runtime_id 映射（register 成功后调用）。
     pub fn set_runtime_id(&mut self, workspace_id: &str, runtime_id: &str) {
         self.runtime_ids
-            .insert(workspace_id.to_string(), runtime_id.to_string());
+            .insert(workspace_id.to_string(), Arc::from(runtime_id));
     }
 
     /// 取某 workspace 的 runtime_id。
     pub fn runtime_id(&self, workspace_id: &str) -> Option<&str> {
-        self.runtime_ids.get(workspace_id).map(String::as_str)
+        self.runtime_ids.get(workspace_id).map(AsRef::as_ref)
     }
 
     /// 清空 runtime_id 注册缓存（断开连接时调用）。
@@ -250,8 +273,96 @@ impl MulticaRuntimeState {
     pub fn runtime_id_pairs(&self) -> Vec<(String, String)> {
         self.runtime_ids
             .iter()
-            .map(|(ws, rid)| (ws.clone(), rid.clone()))
+            .map(|(ws, rid)| (ws.clone(), rid.to_string()))
             .collect()
+    }
+
+    pub(super) fn register_delivery(
+        &mut self,
+        remote: &str,
+        run: ActiveRemoteRun,
+        binding: &Arc<super::task::Binding>,
+    ) -> bool {
+        if self.active_runs.contains_key(remote)
+            || !matches!(
+                self.find_active_run_by_local(
+                    &run.local_project_id,
+                    &run.local_task_id,
+                    &run.local_run_id
+                ),
+                Ok(None)
+            )
+            || binding.run.set(run.clone()).is_err()
+        {
+            return false;
+        }
+        self.active_runs.insert(remote.to_owned(), run);
+        self.handlers.entry(remote.to_owned()).or_default().delivery = Some(DeliveryJoin {
+            binding: Arc::clone(binding),
+            waiting: Waiting::Both,
+        });
+        true
+    }
+
+    pub(super) fn delivery_binding(
+        &self,
+        remote: &str,
+        run: &ActiveRemoteRun,
+    ) -> Option<&Arc<super::task::Binding>> {
+        let binding = &self.handlers.get(remote)?.delivery.as_ref()?.binding;
+        binding.run.get()?.same_generation(run).then_some(binding)
+    }
+
+    pub(super) fn finish_worker(
+        &mut self,
+        remote: &str,
+        binding: &Arc<super::task::Binding>,
+        completed: bool,
+    ) -> bool {
+        let Some(run) = self.active_runs.get(remote) else {
+            return false;
+        };
+        let Some(join) = self
+            .handlers
+            .get_mut(remote)
+            .and_then(|h| h.delivery.as_mut())
+        else {
+            return false;
+        };
+        if !Arc::ptr_eq(binding, &join.binding)
+            || !binding
+                .run
+                .get()
+                .is_some_and(|owner| owner.same_generation(run))
+        {
+            return false;
+        }
+        if completed && join.waiting != Waiting::Worker {
+            join.waiting = Waiting::Bridge;
+            return false;
+        }
+        self.drop_active_run(remote).is_some()
+    }
+
+    pub(super) fn finish_success(&mut self, remote: &str, run: &ActiveRemoteRun) -> bool {
+        if !self.current_run(remote, run) {
+            return false;
+        }
+        if let Some(join) = self
+            .handlers
+            .get_mut(remote)
+            .and_then(|h| h.delivery.as_mut())
+            && join
+                .binding
+                .run
+                .get()
+                .is_some_and(|owner| owner.same_generation(run))
+            && join.waiting != Waiting::Bridge
+        {
+            join.waiting = Waiting::Worker;
+            return false;
+        }
+        self.drop_active_run(remote).is_some()
     }
 
     #[cfg(test)]

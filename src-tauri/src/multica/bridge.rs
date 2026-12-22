@@ -1,5 +1,5 @@
 //! Multica 生命周期桥只负责会话 pin、执行记录收尾和技术失败上报。
-//! 本地 Run 成功不等于远端接受交付；本地结束后释放在飞映射，不写成功历史或删除会话。
+//! 本地 Run 成功不等于远端接受交付；成功收尾与交付 worker 都完成后释放映射，不写成功历史或删除会话。
 //! 暂停、干预和单个 ACP 回合结束都不是 Run 终态。
 
 use std::sync::Arc;
@@ -101,12 +101,16 @@ fn dispatch_lifecycle<R: Runtime>(
         _ => return None,
     };
     let shared = shared_multica_state(app)?;
-    let (remote, mut run) = {
+    let (source, mut run) = {
         let guard = MulticaRuntimeState::lock_degraded(&shared)?;
         let (remote, run) = guard
             .find_active_run_by_local(project, task, run_id)
             .ok()??;
-        (remote.clone(), run.clone())
+        let source = EventSource {
+            remote: remote.clone(),
+            binding: guard.delivery_binding(remote, run).cloned(),
+        };
+        (source, run.clone())
     };
     // Event admission may restrict, never expand, the launch's transcript scope.
     if delivery == TranscriptDelivery::LocalOnly {
@@ -117,12 +121,12 @@ fn dispatch_lifecycle<R: Runtime>(
         match event {
             NodeCompleted { attempt_dir, .. } => {
                 let Some(pins) = MulticaRuntimeState::lock_degraded(&shared)
-                    .and_then(|mut state| state.begin_node_pin(&remote, run))
+                    .and_then(|mut state| state.begin_node_pin(&source.remote, run))
                 else {
                     return;
                 };
                 let changed =
-                    pin_attempt_session(&app, &shared, &remote, &pins.run, &attempt_dir).await;
+                    pin_attempt_session(&app, &shared, &source, &pins.run, &attempt_dir).await;
                 drop(pins);
                 if changed {
                     emit_remote_tasks_updated(&app);
@@ -135,14 +139,14 @@ fn dispatch_lifecycle<R: Runtime>(
                 ..
             } => {
                 let Some(run) = MulticaRuntimeState::lock_degraded(&shared)
-                    .and_then(|mut state| state.begin_terminal(&remote, run))
+                    .and_then(|mut state| state.begin_terminal(&source.remote, run))
                 else {
                     return;
                 };
                 handle_run_completed(
                     &app,
                     &shared,
-                    &remote,
+                    &source,
                     &run,
                     outcome,
                     &node_label,
@@ -200,18 +204,53 @@ fn pin_checkpoint(
     true
 }
 
+// Capture transport ownership with the event. Losing a binding after dispatch
+// must never turn a Gateway-owned task into a desktop HTTP request.
+struct EventSource {
+    remote: String,
+    binding: Option<Arc<super::task::Binding>>,
+}
+
+impl EventSource {
+    fn current<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        shared: &SharedMulticaState,
+        run: &ActiveRemoteRun,
+    ) -> bool {
+        let current = MulticaRuntimeState::lock_degraded(shared).is_some_and(|state| {
+            state.current_run(&self.remote, run)
+                && match (&self.binding, state.delivery_binding(&self.remote, run)) {
+                    (None, None) => true,
+                    (Some(expected), Some(actual)) => Arc::ptr_eq(expected, actual),
+                    _ => false,
+                }
+        });
+        current
+            && self
+                .binding
+                .as_ref()
+                .is_none_or(|binding| binding.active(app, shared))
+    }
+
+    fn desktop_client(&self, context: &DesktopContext) -> Option<MulticaClient> {
+        if self.binding.is_some() {
+            return None;
+        }
+        multica_client(context)
+    }
+}
+
 /// Returns whether the current execution's checkpoint changed.
 async fn pin_attempt_session<R: Runtime>(
     app: &AppHandle<R>,
     shared: &SharedMulticaState,
-    remote: &str,
+    source: &EventSource,
     run: &ActiveRemoteRun,
     attempt_dir: &str,
 ) -> bool {
-    let current = || {
-        MulticaRuntimeState::lock_degraded(shared)
-            .is_some_and(|runtime| runtime.current_run(remote, run))
-    };
+    let remote = source.remote.as_str();
+    let current = || source.current(app, shared, run);
     if !current() {
         return false;
     }
@@ -235,7 +274,7 @@ async fn pin_attempt_session<R: Runtime>(
         }
     }
     let work_dir = (!work_dir.is_empty()).then_some(work_dir.as_str());
-    if let Some(client) = multica_client(&context)
+    if let Some(client) = source.desktop_client(&context)
         && let Some(Err(e)) = client
             .pin_task_session(remote, &session_id, work_dir, current)
             .await
@@ -257,12 +296,13 @@ fn failure_reason(outcome: RunOutcome) -> Option<&'static str> {
 async fn handle_run_completed<R: Runtime>(
     app: &AppHandle<R>,
     shared: &SharedMulticaState,
-    remote: &str,
+    source: &EventSource,
     run: &ActiveRemoteRun,
     outcome: RunOutcome,
     node_label: &str,
     attempt_dir: Option<&str>,
 ) {
+    let remote = source.remote.as_str();
     let reason = failure_reason(outcome);
     let (project, task, local_run) = (&run.local_project_id, &run.local_task_id, &run.local_run_id);
     // Preserve the final usage boundary even when a node event has not been processed.
@@ -300,33 +340,41 @@ async fn handle_run_completed<R: Runtime>(
         // If the final node was not scheduled, pin it here. The checkpoint deduplicates
         // the successful node-first path without mistaking a write for an HTTP ack.
         if let Some(dir) = attempt_dir {
-            pin_attempt_session(app, shared, remote, run, dir).await;
+            pin_attempt_session(app, shared, source, run, dir).await;
         }
         // Local success only ends the live run. The server alone can accept a delivery.
         if MulticaRuntimeState::lock_degraded(shared)
-            .and_then(|mut runtime| take_terminal_run(&mut runtime, remote, run))
-            .is_some()
+            .is_some_and(|mut runtime| runtime.finish_success(remote, run))
         {
             emit_remote_tasks_updated(app);
         }
         return;
     };
-    let Some(context) = desktop_context(app) else {
-        return;
-    };
-    if let Some(client) = multica_client(&context) {
+    let current = || source.current(app, shared, run);
+    if let Some(context) = desktop_context(app) {
         // Both transcript drain and HTTP backoff can outlive the captured claim.
-        let current = || {
-            MulticaRuntimeState::lock_degraded(shared)
-                .is_some_and(|state| state.current_run(remote, run))
-        };
-        match client.fail_task(remote, node_label, reason, current).await {
-            None => return,
-            Some(Err(e)) => warn!(task = %remote, %e, "multica fail_task failed"),
-            Some(Ok(())) => {}
+        if let Some(client) = source.desktop_client(&context)
+            && let Some(Err(e)) = client.fail_task(remote, node_label, reason, current).await
+        {
+            warn!(task = %remote, %e, "multica fail_task failed");
+        }
+        if current() {
+            finalize_failure(app, &context, shared, remote, run);
+            return;
         }
     }
-    finalize_failure(app, &context, shared, remote, run);
+    // If this Gateway lost its registration, release only its own mapping.
+    // Never attach failure history to the replacement account.
+    if let Some(expected) = &source.binding
+        && MulticaRuntimeState::lock_degraded(shared).is_some_and(|mut state| {
+            state
+                .delivery_binding(remote, run)
+                .is_some_and(|binding| Arc::ptr_eq(expected, binding))
+                && take_terminal_run(&mut state, remote, run).is_some()
+        })
+    {
+        emit_remote_tasks_updated(app);
+    }
 }
 
 fn finalize_failure<R: Runtime>(

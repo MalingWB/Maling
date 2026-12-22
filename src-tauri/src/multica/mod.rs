@@ -16,6 +16,7 @@ mod markdown_source;
 pub mod runtime_assets;
 pub mod skill_pull;
 pub mod state;
+pub(crate) mod task;
 pub mod transcript;
 pub mod vm;
 
