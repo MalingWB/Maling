@@ -88,9 +88,11 @@ fn revision_boundary_stale_mixed_save_after_peer_reclaims_snapshot_is_conflict_n
     let saved = record(&peer, &task);
     assert_eq!(saved.revision, next);
     assert_eq!(saved.submission, None);
+    assert_eq!(view.bug_ids, existing());
+    assert_eq!(view.locked_bug_ids, refused.ids);
     assert!(
         matches!(saved.draft, Some(Delivery::Fail { reason, bug_ids, .. })
-        if reason == "winner" && bug_ids == view.locked_bug_ids)
+        if reason == "winner" && bug_ids == [existing().as_slice(), &refused.ids].concat())
     );
     assert_receipts(&peer, &task, refused.op.revision, &refused.ids);
     let mut report = peer

@@ -125,11 +125,10 @@ pub(super) enum AttachmentRef {
 }
 
 impl OutputSchema {
-    // A file may be represented by an ordinary string (a URL or remote UUID).
-    pub(super) fn allows_scalar_edit(&self, key: &str) -> bool {
-        self.0
-            .get(key)
-            .is_some_and(|rule| !matches!(rule.kind, Kind::File))
+    // Even a removal must address a declared field; the final draft alone
+    // cannot distinguish removal of an unknown key from an omitted field.
+    pub(super) fn defines(&self, key: &str) -> bool {
+        self.0.contains_key(key)
     }
 
     /// Checks shape only. The Runtime must still resolve material locators and

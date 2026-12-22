@@ -6,13 +6,12 @@ use std::{fmt, path::PathBuf};
 use rusqlite::{TransactionBehavior, params};
 
 use super::super::super::SUPPLEMENT_REVIEW_SQL;
-use super::super::{DeliveryVersion, references};
+use super::super::DeliveryVersion;
 use super::{
-    Delivery, DeliveryRecord, DeliverySource, DeliveryStore, DeliveryTask, EditCommand, FieldValue,
+    Delivery, DeliveryRecord, DeliverySource, DeliveryStore, DeliveryTask, EditCommand,
     RevisionBasis, StoreError, SubmissionAuthority, changes, checked_schema, edit::Transition,
     store,
 };
-use crate::multica_delivery::{BlockCategory, MAX_DELIVERY_BYTES, MAX_NEW_DEFECTS};
 
 pub struct SupplementReview {
     pub record: DeliveryRecord,
@@ -103,13 +102,12 @@ impl DeliveryStore {
         }
         ticket.authorize(live())?;
         let revision = store::next_revision(ticket.version.revision)?;
-        let taken = Transition::Take.next(ticket.version.edit_generation)?;
-        let edit_generation = Transition::Exit.next(taken)?;
+        let edit_generation = Transition::take_and_exit(ticket.version.edit_generation)?;
         let task = &ticket.task;
-        check_input(task, &delivery)?;
         let schema =
             checked_schema(ticket.output_schema.as_deref()).map_err(|_| StoreError::Corrupt)?;
-        let body = changes::encode(delivery, &schema)?;
+        check_input(&delivery)?;
+        let body = changes::encode(task, delivery, &schema)?;
         let manifest = b"[]".as_slice();
         let proof = RevisionBasis::supplement_proof(task, revision, &body, manifest)?;
         let key = store::key(&task.owner, &task.remote_task_id)?;
@@ -154,59 +152,31 @@ impl DeliveryStore {
     }
 }
 
-// Unlike an edit, the entire input is caller-supplied. Bound the raw payload
-// before building the wire field map; the slice writer enforces the exact JSON
-// limit including escaping, and M0 and the claimed schema decide validity.
-fn check_input(task: &DeliveryTask, delivery: &Delivery) -> Result<(), StoreError> {
-    let mut remaining = MAX_DELIVERY_BYTES;
-    let mut charge = |size| -> Result<(), StoreError> {
-        remaining = remaining
-            .checked_sub(size)
-            .ok_or(StoreError::InvalidRevision)?;
-        Ok(())
-    };
-    let note = match delivery {
-        Delivery::Pass { note, .. } => note,
+fn check_input(delivery: &Delivery) -> Result<(), StoreError> {
+    let fields = delivery
+        .fields()
+        .into_iter()
+        .flatten()
+        .map(|(key, value)| (key, Some(value)));
+    match delivery {
+        Delivery::Pass { note, .. } => {
+            changes::check_input(fields, note.as_deref(), None, &[], std::iter::empty())
+        }
         Delivery::Fail {
             note,
             reason,
             defects,
             bug_ids,
             ..
-        } => {
-            if defects.len() > MAX_NEW_DEFECTS {
-                return Err(StoreError::InvalidRevision);
-            }
-            charge(reason.len())?;
-            charge(bug_ids.len().saturating_mul(uuid::fmt::Simple::LENGTH))?;
-            for defect in defects {
-                charge(defect.title.len())?;
-            }
-            note
-        }
-        Delivery::Blocked { category, reason } => {
-            if let BlockCategory::Issue(id) = category
-                && references::blocks_self(task, *id)
-            {
-                return Err(StoreError::InvalidRevision);
-            }
-            return charge(reason.len());
-        }
-    };
-    if let Some(note) = note {
-        charge(note.len())?;
-    }
-    if let Some(fields) = delivery.fields() {
-        for (key, value) in fields {
-            charge(key.len())?;
-            charge(match value {
-                FieldValue::Number(_) => 1,
-                FieldValue::Text(text) => text.len().max(1),
-                FieldValue::File(_) | FieldValue::Material(_) => {
-                    return Err(StoreError::InvalidRevision);
-                }
-            })?;
+        } => changes::check_input(
+            fields,
+            note.as_deref(),
+            Some(reason),
+            bug_ids,
+            defects.iter(),
+        ),
+        Delivery::Blocked { reason, .. } => {
+            changes::check_input(fields, None, Some(reason), &[], std::iter::empty())
         }
     }
-    Ok(())
 }

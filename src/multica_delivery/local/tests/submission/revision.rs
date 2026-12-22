@@ -179,7 +179,8 @@ fn two_revisions_lock_same_title_creations_by_origin_and_require_fresh_manual_ap
     assert_eq!(view.task, task);
     assert_eq!(view.revision, refused.op.revision);
     assert_eq!(view.operation, refused.op);
-    assert_eq!(view.reason, "mismatch");
+    assert_eq!(view.conclusion, RevisionConclusion::Fail);
+    assert_eq!(view.reason.as_deref(), Some("mismatch"));
     assert_eq!(view.note.as_deref(), Some("compare"));
     assert_eq!(
         view.attachments,
@@ -189,8 +190,8 @@ fn two_revisions_lock_same_title_creations_by_origin_and_require_fresh_manual_ap
             bytes: REPORT.len() as u64
         }]
     );
-    let locked = [existing().as_slice(), &ids[..1]].concat();
-    assert_eq!(view.locked_bug_ids, locked);
+    assert_eq!(view.bug_ids, existing());
+    assert_eq!(view.locked_bug_ids, ids[..1]);
     assert_eq!(view.remaining.len(), 1);
     assert_eq!(view.remaining[0].ordinal, 1);
     assert_eq!(
@@ -233,6 +234,7 @@ fn two_revisions_lock_same_title_creations_by_origin_and_require_fresh_manual_ap
         ));
     }
     // Display data is not authority to change the locked IDs or attachment references.
+    view.bug_ids.clear();
     view.locked_bug_ids.clear();
     view.fields.clear();
     let changes = RevisionChanges {
@@ -262,7 +264,7 @@ fn two_revisions_lock_same_title_creations_by_origin_and_require_fresh_manual_ap
         panic!("not Fail")
     };
     assert_eq!(defects.as_slice(), std::slice::from_ref(&revised));
-    assert_eq!(bug_ids, locked);
+    assert_eq!(bug_ids, [existing().as_slice(), &ids[..1]].concat());
     assert!(matches!(
         store.submit(
             command(&task, unedited(next), Explicit),
@@ -319,7 +321,8 @@ fn two_revisions_lock_same_title_creations_by_origin_and_require_fresh_manual_ap
     assert!(fresh.join(files::EXECUTION_LOCK).is_file());
     let last = store.review_revision(edit(&task, &second), claim).unwrap();
     assert!(last.remaining.is_empty());
-    assert_eq!(last.locked_bug_ids, [existing().as_slice(), &ids].concat());
+    assert_eq!(last.bug_ids, existing());
+    assert_eq!(last.locked_bug_ids, ids);
     // The newly locked prefix is a real change, even with an otherwise empty patch.
     let final_revision = store
         .save_revision(&last.ticket, RevisionChanges::default(), claim)
@@ -368,6 +371,7 @@ fn scalar_patch_revalidates_the_schema_and_never_edits_file_typed_text() {
     let schema =
         br#"[{"key":"report","type":"file","required":true},{"key":"previous","type":"file"},
         {"key":"remote","type":"file"},{"key":"unused","type":"file"},{"key":"url","type":"link"},
+        {"key":"remove_id","type":"file"},{"key":"remove_url","type":"file"},
         {"key":"summary","type":"text","required":true},{"key":"count","type":"number"},
         {"key":"grade","type":"enum","options":["A","B"]}]"#;
     let f = DirectFixture::new(&task.owner, "prompt-1", 0);
@@ -377,6 +381,7 @@ fn scalar_patch_revalidates_the_schema_and_never_edits_file_typed_text() {
     fs::write(turn.path().join("files/report.bin"), REPORT).unwrap();
     let mut body: serde_json::Value = serde_json::from_slice(PAIR).unwrap();
     body["fields"] = json!({"report":{"file":"report.bin"},"previous":ID,"remote":"https://old.test/file",
+        "remove_id":ID,"remove_url":"https://old.test/remove",
         "url":"https://old.test/page","summary":"old","count":3,"grade":"A"});
     body["bug_ids"] = json!(existing().map(|id| id.to_string()));
     write_result(&turn, body.to_string().as_bytes());
@@ -390,16 +395,24 @@ fn scalar_patch_revalidates_the_schema_and_never_edits_file_typed_text() {
     );
     let view = refused.review(&store);
     assert!(view.remaining.is_empty());
+    assert_eq!(view.bug_ids, existing());
+    assert_eq!(view.locked_bug_ids, refused.ids);
+    assert_eq!(view.fields["previous"], FieldValue::Text(ID.into()));
+    assert_eq!(
+        view.fields["remote"],
+        FieldValue::Text("https://old.test/file".into())
+    );
     let claim = || Some(refused.live.clone());
     let text = |s: &str| Some(FieldValue::Text(s.into()));
+    // File fields now admit remote references, never local substitutions or malformed text.
     for (key, value) in [
         ("report", None),
         ("report", text(ID)),
-        ("previous", None),
-        ("previous", text(&report.to_string())),
-        ("remote", text("https://new.test/file")),
-        ("remote", None),
-        ("unused", text(ID)),
+        ("previous", Some(FieldValue::File("else.bin".into()))),
+        ("previous", text(&Uuid::nil().to_string())),
+        ("remote", text("file:///new.test/file")),
+        ("remote", Some(FieldValue::Material(ID.into()))),
+        ("unused", text("not a UUID")),
         ("unused", Some(FieldValue::File("else.bin".into()))),
         ("unused", Some(FieldValue::Material(ID.into()))),
         ("summary", Some(FieldValue::File("../else.bin".into()))),
@@ -430,6 +443,11 @@ fn scalar_patch_revalidates_the_schema_and_never_edits_file_typed_text() {
             ("grade".into(), None),
             ("count".into(), Some(FieldValue::Number(4.into()))),
             ("url".into(), text("https://new.test/page")),
+            ("previous".into(), text(&report.to_string())),
+            ("remote".into(), text("https://new.test/file")),
+            ("unused".into(), text(ID)),
+            ("remove_id".into(), None),
+            ("remove_url".into(), None),
         ]
         .into(),
         note: RevisionNote::Clear,
@@ -464,13 +482,16 @@ fn scalar_patch_revalidates_the_schema_and_never_edits_file_typed_text() {
                 assert!(verified.get());
                 assert_eq!(reason, "corrected");
                 assert!(note.is_none() && defects.is_empty());
-                assert_eq!(bug_ids, &view.locked_bug_ids);
-                assert_eq!(fields.len(), 6);
+                assert_eq!(bug_ids, &[existing().as_slice(), &refused.ids].concat());
+                assert_eq!(fields.len(), 7);
                 assert_eq!(fields["report"], FieldValue::Text(report.to_string()));
-                assert_eq!(fields["previous"], FieldValue::Text(ID.into()));
+                assert_eq!(fields["previous"], FieldValue::Text(report.to_string()));
+                assert_eq!(fields["unused"], FieldValue::Text(ID.into()));
+                assert!(!fields.contains_key("remove_id"));
+                assert!(!fields.contains_key("remove_url"));
                 assert_eq!(
                     fields["remote"],
-                    FieldValue::Text("https://old.test/file".into())
+                    FieldValue::Text("https://new.test/file".into())
                 );
                 assert_eq!(
                     fields["url"],
@@ -520,9 +541,11 @@ fn revision_boundary_reason_only_edit_preserves_7000_simple_bug_ids_in_order() {
         .unwrap();
     assert_eq!((op.state, &op.step), (Rejected, &Conclusion));
     let view = store.review_revision(edit(&task, &op), claim).unwrap();
-    assert_eq!(view.reason, "x");
+    assert_eq!(view.conclusion, RevisionConclusion::Fail);
+    assert_eq!(view.reason.as_deref(), Some("x"));
     assert!(view.remaining.is_empty());
-    assert_eq!(view.locked_bug_ids, ids);
+    assert_eq!(view.bug_ids, ids);
+    assert!(view.locked_bug_ids.is_empty());
 
     let next = store
         .save_revision(&view.ticket, correction("y"), claim)
@@ -567,7 +590,8 @@ fn revision_boundary_reason_only_edit_preserves_the_reviewed_number_after_reopen
         .unwrap();
     assert_eq!((op.state, &op.step), (Rejected, &Conclusion));
     let review = store.review_revision(edit(&task, &op), claim).unwrap();
-    assert_eq!(review.reason, "x");
+    assert_eq!(review.conclusion, RevisionConclusion::Fail);
+    assert_eq!(review.reason.as_deref(), Some("x"));
     assert!(review.remaining.is_empty());
     assert!(matches!(
         review.fields.get("ratio"),

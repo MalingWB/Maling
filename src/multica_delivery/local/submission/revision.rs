@@ -14,7 +14,9 @@ use super::{
     ReviewAttachment, Submission, SubmissionAuthority, SubmissionState, SubmissionStep,
     confirmation, current, defects, operation_scope, release_operation, uploads::Manifest,
 };
-use crate::multica_delivery::{Delivery, DeliveryFields, FieldValue, NewDefect, OutputSchema};
+use crate::multica_delivery::{
+    BlockCategory, Delivery, DeliveryFields, FieldValue, NewDefect, OutputSchema,
+};
 
 mod changes;
 mod edit;
@@ -36,10 +38,14 @@ pub struct RevisionReview {
     pub task: DeliveryTask,
     pub revision: u64,
     pub operation: Submission,
+    pub conclusion: RevisionConclusion,
     pub fields: DeliveryFields,
-    pub reason: String,
+    pub reason: Option<String>,
     pub note: Option<String>,
     pub attachments: Vec<ReviewAttachment>,
+    /// Ordinary references only, in draft order.
+    pub bug_ids: Vec<Uuid>,
+    /// Previously created defects followed by this operation's confirmed prefix.
     pub locked_bug_ids: Vec<Uuid>,
     pub remaining: Vec<RevisionProposal>,
     pub ticket: RevisionTicket,
@@ -52,14 +58,35 @@ pub struct RevisionProposal {
     pub defect: NewDefect,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevisionConclusion {
+    Pass,
+    Fail,
+    Blocked(BlockCategory),
+}
+
+impl RevisionConclusion {
+    fn of(draft: &Delivery) -> Self {
+        match draft {
+            Delivery::Pass { .. } => Self::Pass,
+            Delivery::Fail { .. } => Self::Fail,
+            Delivery::Blocked { category, .. } => Self::Blocked(*category),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct RevisionChanges {
-    /// Set or remove a non-file field defined by the original schema.
+    pub conclusion: Option<RevisionConclusion>,
+    /// Set or remove a declared field, never a frozen local reference.
     pub fields: BTreeMap<String, Option<FieldValue>>,
     pub reason: Option<String>,
     pub note: RevisionNote,
+    /// Replace ordinary references only. Locked IDs are appended by the store.
+    pub bug_ids: Option<Vec<Uuid>>,
     /// Update or remove an uncreated proposal by its original ordinal.
     pub proposals: BTreeMap<usize, Option<NewDefect>>,
+    pub append_proposals: Vec<NewDefect>,
 }
 
 #[derive(Debug, Default)]
@@ -177,19 +204,16 @@ impl DeliveryStore {
             }
             (ReviewTarget::Refusal(id), Some(op))
                 if op.operation_id == id
-                    && matches!(draft, Delivery::Fail { .. })
                     && matches!(
                         op.state,
                         SubmissionState::Rejected | SubmissionState::NotSent
-                    )
-                    && matches!(
-                        op.step,
-                        SubmissionStep::CreateDefect { .. } | SubmissionStep::Conclusion
                     ) =>
             {
-                op.step
-                    .ordinal()
-                    .unwrap_or_else(|| defects::proposals(&record).len())
+                match (&op.step, draft) {
+                    (SubmissionStep::Conclusion, _) => defects::proposals(&record).len(),
+                    (SubmissionStep::CreateDefect { ordinal }, Delivery::Fail { .. }) => *ordinal,
+                    _ => return Err(StoreError::Conflict),
+                }
             }
             _ => return Err(StoreError::Conflict),
         };
@@ -243,34 +267,48 @@ impl DeliveryStore {
             operation: record.submission.clone().ok_or(StoreError::Corrupt)?,
             evidence: basis.ticket_evidence(&record)?,
         };
-        let Some(Delivery::Fail {
-            fields,
-            reason,
-            note,
-            defects,
-            mut bug_ids,
-        }) = record.draft
-        else {
-            return Err(StoreError::Corrupt);
-        };
-        bug_ids.extend_from_slice(&basis.ledger.current);
-        let review = RevisionReview {
+        let draft = record.draft.ok_or(StoreError::Corrupt)?;
+        let mut review = RevisionReview {
             task: record.task,
             revision: record.revision,
             operation: record.submission.ok_or(StoreError::Corrupt)?,
-            fields,
-            reason,
-            note,
+            conclusion: RevisionConclusion::of(&draft),
+            fields: DeliveryFields::new(),
+            reason: None,
+            note: None,
             attachments: attachments(basis.entries),
-            locked_bug_ids: bug_ids,
-            remaining: defects
-                .into_iter()
-                .enumerate()
-                .skip(basis.ledger.current.len())
-                .map(|(ordinal, defect)| RevisionProposal { ordinal, defect })
-                .collect(),
+            bug_ids: Vec::new(),
+            locked_bug_ids: basis.ledger.locked_bug_ids(),
+            remaining: Vec::new(),
             ticket,
         };
+        match draft {
+            Delivery::Pass { fields, note } => {
+                review.fields = fields;
+                review.note = note;
+            }
+            Delivery::Fail {
+                fields,
+                reason,
+                note,
+                defects,
+                mut bug_ids,
+            } => {
+                review.fields = fields;
+                review.note = note;
+                review.reason = Some(reason);
+                // prepare verified that history is exactly the trailing suffix.
+                bug_ids.truncate(bug_ids.len() - basis.ledger.history.len());
+                review.bug_ids = bug_ids;
+                review.remaining = defects
+                    .into_iter()
+                    .enumerate()
+                    .skip(basis.ledger.current.len())
+                    .map(|(ordinal, defect)| RevisionProposal { ordinal, defect })
+                    .collect();
+            }
+            Delivery::Blocked { reason, .. } => review.reason = Some(reason),
+        }
         review.ticket.binding.authorize(live())?;
         Ok(review)
     }
@@ -311,15 +349,19 @@ impl DeliveryStore {
         let task = &binding.task;
         let old = binding.revision;
         let revision = store::next_revision(old)?;
-        let edit_generation = if record.submission.is_some() {
-            // A refusal correction is not an edit occupation. Keep the proof domain.
-            record.edit_generation
-        } else {
-            edit::Transition::Exit.next(record.edit_generation)?
-        };
         let draft = record.draft.ok_or(StoreError::Corrupt)?;
-        let body = changes::apply(draft, changes, &schema, &basis.ledger.current)?;
-        let proof = basis.next_proof(task, revision, &body)?;
+        let revised = changes::apply(draft, changes, &schema, &basis)?;
+        let edit_generation = if record.submission.is_none() {
+            edit::Transition::Exit.next(record.edit_generation)?
+        } else if record.edit_generation == 0 && !matches!(revised, Delivery::Fail { .. }) {
+            // A v8 manual proof is legal only for Fail. Publish a non-Fail
+            // correction as a completed takeover, without exposing an occupation.
+            edit::Transition::take_and_exit(record.edit_generation)?
+        } else {
+            record.edit_generation
+        };
+        let body = changes::encode(task, revised, &schema)?;
+        let proof = basis.next_proof(task, revision, edit_generation, &body)?;
         let key = store::key(&task.owner, &task.remote_task_id)?;
         let scope = operation_scope(&task.owner)?;
         let raw_task = store::encode(task)?;

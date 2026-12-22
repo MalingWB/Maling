@@ -7,6 +7,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 mod confirmation;
+mod content_edit;
 mod creation;
 mod edit;
 mod legacy;

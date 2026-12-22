@@ -4,6 +4,7 @@
 use std::fmt;
 
 use rusqlite::{TransactionBehavior, params};
+use uuid::Uuid;
 
 use super::{
     DeliveryRecord, DeliveryStore, DeliveryTask, ManualReview, ReviewAttachment, ReviewBinding,
@@ -21,6 +22,8 @@ pub struct EditCommand<'a> {
 pub struct EditReview {
     pub record: DeliveryRecord,
     pub attachments: Vec<ReviewAttachment>,
+    /// Immutable suffix of the full bug_ids in record.draft.
+    pub locked_bug_ids: Vec<Uuid>,
     pub ticket: EditTicket,
 }
 
@@ -67,6 +70,10 @@ pub(super) enum Transition {
 }
 
 impl Transition {
+    pub(super) fn take_and_exit(generation: u64) -> Result<u64, StoreError> {
+        Self::Exit.next(Self::Take.next(generation)?)
+    }
+
     pub(super) fn next(self, generation: u64) -> Result<u64, StoreError> {
         let increment = match (self, generation % 2) {
             (Self::Take, 0) | (Self::Exit, 1) => 1,
@@ -128,6 +135,7 @@ impl DeliveryStore {
         Ok(EditReview {
             record,
             attachments: attachments(basis.entries),
+            locked_bug_ids: basis.ledger.locked_bug_ids(),
             ticket: EditTicket(binding),
         })
     }

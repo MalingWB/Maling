@@ -180,8 +180,19 @@ pub(super) struct Ledger {
     pub(super) current: Vec<Uuid>,
 }
 
-/// Revisions can only shorten the original proposal list. Read the whole task's
-/// prefix in primary-key order, including one extra row to detect excess evidence.
+impl Ledger {
+    /// The suffix of the next draft's references, in creation order across versions.
+    pub(super) fn locked_bug_ids(&self) -> Vec<Uuid> {
+        self.history
+            .iter()
+            .map(|(_, _, id)| Uuid::from_bytes(*id))
+            .chain(self.current.iter().copied())
+            .collect()
+    }
+}
+
+/// Read the task's cumulative creations in primary-key order, including one
+/// extra row to detect excess evidence regardless of proposal edits.
 pub(super) fn ledger(db: &Connection, key: &[u8], revision: u64) -> Result<Ledger, StoreError> {
     // A fixed LIMIT avoids SQLite STAT4 repreparing this query at the first step.
     let limit = MAX_NEW_DEFECTS + 1;

@@ -432,8 +432,10 @@ fn receipt_changes_after_review_cannot_become_the_new_baseline() {
     }
 }
 
-fn remove_remaining(store: &DeliveryStore, refused: &Refusal) -> u64 {
+fn remove_remaining(store: &DeliveryStore, refused: &Refusal, ordinary: &[Uuid]) -> u64 {
     let view = refused.review(store);
+    assert_eq!(view.bug_ids, ordinary);
+    assert_eq!(view.locked_bug_ids, refused.ids);
     let changes = RevisionChanges {
         proposals: [(1, None)].into(),
         ..Default::default()
@@ -446,7 +448,7 @@ fn remove_remaining(store: &DeliveryStore, refused: &Refusal) -> u64 {
         panic!("not Fail")
     };
     assert!(defects.is_empty());
-    assert_eq!(bug_ids, view.locked_bug_ids);
+    assert_eq!(bug_ids, [ordinary, &refused.ids].concat());
     next
 }
 
@@ -460,7 +462,7 @@ fn a_manual_report_without_proposals_rechecks_both_receipts_before_and_after_ver
             let (_tmp, paths, task) = setup();
             let store = DeliveryStore::open(&paths).unwrap();
             let refused = mixed(&store, &task, 1);
-            let next = remove_remaining(&store, &refused);
+            let next = remove_remaining(&store, &refused, &existing());
             let original = record(&store, &task);
             let peer = DeliveryStore::open(&paths).unwrap();
             if !during_verification {
@@ -579,7 +581,7 @@ fn manual_only_and_the_saved_proof_must_agree_even_without_local_files_or_propos
         let store = DeliveryStore::open(&paths).unwrap();
         let (live, revision) = if manual {
             let refused = bare(&store, &task, 1);
-            let revision = remove_remaining(&store, &refused);
+            let revision = remove_remaining(&store, &refused, &[]);
             inject_fault(&store, "UPDATE deliveries SET revision_proof=NULL");
             (refused.live, revision)
         } else {

@@ -1,5 +1,5 @@
 use super::*;
-use crate::multica_delivery::{DefectSeverity, FoundStage, NewDefect};
+use crate::multica_delivery::{DefectSeverity, FoundStage, MAX_DELIVERY_BYTES, NewDefect};
 use creation::{PAIR, approve, approved, created, existing};
 use references::evidence;
 use serde_json::json;
@@ -68,8 +68,10 @@ fn pass_revalidates_scalars_and_ignores_mutations_of_the_display_record() {
         ("grade", text("C")),
         ("url", text("not a link")),
         ("extra", text("x")),
-        ("previous", None),
-        ("previous", text("https://other.test")),
+        ("previous", text("file:///report.bin")),
+        ("previous", text("https:///other.test")),
+        ("previous", Some(FieldValue::File("new.txt".into()))),
+        ("previous", Some(FieldValue::Material(ID.into()))),
         ("summary", Some(FieldValue::File("new.txt".into()))),
         ("summary", Some(FieldValue::Material(ID.into()))),
     ] {
@@ -121,6 +123,181 @@ fn pass_revalidates_scalars_and_ignores_mutations_of_the_display_record() {
             note: Some("reviewed".into()),
         })
     );
+
+    // Unlike local files, a remote reference can be replaced and then removed.
+    let mut current = saved;
+    for value in [text("https://other.test"), None] {
+        let edit = take_plain(&store, &live, current.revision, current.edit_generation);
+        let changes = RevisionChanges {
+            fields: [("previous".into(), value.clone())].into(),
+            ..Default::default()
+        };
+        let revision = store
+            .save_edit(&edit.ticket, changes, || Some(live.clone()))
+            .unwrap();
+        assert_eq!(revision, edit.record.revision + 1);
+        current = manual_record(&store, &live, revision, current.edit_generation + 2);
+        let Some(Delivery::Pass { fields, .. }) = &current.draft else {
+            panic!("not Pass")
+        };
+        assert_eq!(fields.get("previous"), value.as_ref());
+    }
+}
+
+#[test]
+fn removed_field_budget_takeover_accepts_the_exact_document_limit() {
+    assert_removed_field_budget(false);
+}
+
+#[test]
+fn removed_field_budget_rejected_pass_accepts_the_exact_document_limit() {
+    assert_removed_field_budget(true);
+}
+
+fn assert_removed_field_budget(rejected: bool) {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    // The removed key alone exceeds the final JSON overhead. Neither it nor its
+    // old value consumes space in the saved document.
+    let key = "k".repeat(64);
+    let schema = json!([{"key": key, "type":"text", "required":false}]);
+    let body = json!({"conclusion":"pass", "fields":{(key.clone()):"v".repeat(64)}});
+    let (live, revision) = publish(
+        &store,
+        &task,
+        Some(schema.to_string().as_bytes()),
+        body.to_string().as_bytes(),
+    );
+    let claim = || Some(live.clone());
+    let note = "x".repeat(MAX_DELIVERY_BYTES - br#"{"conclusion":"pass","note":""}"#.len());
+    let expected = serde_json::to_vec(&json!({"conclusion":"pass", "note":note})).unwrap();
+    assert_eq!(expected.len(), 256 * 1024);
+    let patch = |text: String| RevisionChanges {
+        fields: [(key.clone(), None)].into(),
+        note: RevisionNote::Set(text),
+        ..Default::default()
+    };
+    let oversized = patch(format!("{note}x"));
+    let exact = patch(note.clone());
+    let next = if rejected {
+        let op = store
+            .submit(
+                command(&task, unedited(revision), Explicit),
+                claim,
+                never_verify,
+                never_upload,
+                never_create,
+                |_| SubmissionReply::Rejected,
+            )
+            .unwrap();
+        assert_eq!(
+            (op.state, &op.step),
+            (SubmissionState::Rejected, &SubmissionStep::Conclusion)
+        );
+        let view = store
+            .review_revision(
+                RevisionCommand {
+                    task: &task,
+                    expected_revision: revision,
+                    operation_id: op.operation_id,
+                },
+                claim,
+            )
+            .unwrap();
+        assert_eq!(view.conclusion, RevisionConclusion::Pass);
+        assert_eq!(view.fields[&key], FieldValue::Text("v".repeat(64)));
+        assert!(matches!(
+            store.save_revision(&view.ticket, oversized, claim),
+            Err(StoreError::InvalidRevision)
+        ));
+        assert_eq!(record(&store, &task).submission, Some(op));
+        store.save_revision(&view.ticket, exact, claim).unwrap()
+    } else {
+        let view = take_plain(&store, &live, revision, 0);
+        invalid(&store, &live, &view.ticket, oversized);
+        let held = record(&store, &task);
+        assert_eq!(held.version(), view.record.version());
+        assert_eq!(held.draft, view.record.draft);
+        store.save_edit(&view.ticket, exact, claim).unwrap()
+    };
+    assert_eq!(next, revision + 1);
+    drop(store);
+
+    let reopened = DeliveryStore::open(&paths).unwrap();
+    let saved = manual_record(&reopened, &live, next, 2);
+    assert_eq!(
+        saved.draft,
+        Some(Delivery::Pass {
+            fields: Default::default(),
+            note: Some(note)
+        })
+    );
+    let bytes: Vec<u8> = reopened
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT result FROM deliveries WHERE revision=?1",
+            [next],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(bytes.len(), MAX_DELIVERY_BYTES);
+    assert!(
+        bytes == expected,
+        "stored document differs from compact Pass JSON"
+    );
+}
+
+#[test]
+fn fail_and_blocked_require_an_explicit_reason_even_when_the_text_is_identical() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let (live, mut revision) = publish(
+        &store,
+        &task,
+        None,
+        br#"{"conclusion":"fail","reason":"waiting"}"#,
+    );
+    for (generation, target, expected) in [
+        (
+            0,
+            RevisionConclusion::Blocked(BlockCategory::Upstream),
+            Delivery::Blocked {
+                category: BlockCategory::Upstream,
+                reason: "waiting".into(),
+            },
+        ),
+        (
+            2,
+            RevisionConclusion::Fail,
+            Delivery::Fail {
+                reason: "waiting".into(),
+                fields: Default::default(),
+                note: None,
+                defects: vec![],
+                bug_ids: vec![],
+            },
+        ),
+    ] {
+        let view = take_plain(&store, &live, revision, generation);
+        let switch = |reason| RevisionChanges {
+            conclusion: Some(target),
+            reason,
+            ..Default::default()
+        };
+        invalid(&store, &live, &view.ticket, switch(None));
+        let next = store
+            .save_edit(&view.ticket, switch(Some("waiting".into())), || {
+                Some(live.clone())
+            })
+            .unwrap();
+        assert_eq!(next, revision + 1);
+        assert_eq!(
+            manual_record(&store, &live, next, generation + 2).draft,
+            Some(expected)
+        );
+        revision = next;
+    }
 }
 
 #[test]
@@ -180,6 +357,7 @@ fn fail_edits_uncreated_ordinals_and_requires_new_approval_before_explicit_creat
     let claim = || Some(live.clone());
     let old = approve(&store, &live, revision);
     let view = take_plain(&store, &live, revision, 0);
+    assert!(view.locked_bug_ids.is_empty());
     let Some(Delivery::Fail { defects, .. }) = view.record.draft else {
         panic!("not Fail")
     };

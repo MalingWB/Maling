@@ -564,6 +564,7 @@ fn taking_over_a_v8_manual_revision_keeps_the_created_defects_and_report_locked(
         .take_over_edit(edit_cmd(&task, manual, 0), claim)
         .unwrap();
     assert_eq!(view.attachments[0].name, "report.bin");
+    assert_eq!(view.locked_bug_ids, ids);
     let next = store
         .save_edit(&view.ticket, reason("edited"), claim)
         .unwrap();

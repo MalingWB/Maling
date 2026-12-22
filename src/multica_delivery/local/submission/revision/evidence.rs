@@ -293,6 +293,7 @@ impl RevisionBasis {
         &self,
         task: &DeliveryTask,
         revision: u64,
+        edit_generation: u64,
         body: &[u8],
     ) -> Result<Proof, StoreError> {
         let mut history = self.ledger.history.clone();
@@ -308,7 +309,7 @@ impl RevisionBasis {
             revision,
             blake3::hash(body),
             &history,
-            self.edit_generation != 0,
+            edit_generation != 0,
         )
     }
 
@@ -317,8 +318,8 @@ impl RevisionBasis {
         task: &DeliveryTask,
         revision: u64,
     ) -> Result<Proof, StoreError> {
-        // Only the first takeover changes the proof domain, after prepare has
-        // checked any existing v8 proof. Retaking or exiting never rebases it.
+        // For same-version transitions only the first takeover changes the domain,
+        // after prepare has checked any existing v8 proof.
         if self.edit_generation != 0 {
             return self.anchor.proof.ok_or(StoreError::Corrupt);
         }
