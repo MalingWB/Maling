@@ -1104,6 +1104,22 @@ impl DesktopState {
         Some(guard.status.clone())
     }
 
+    pub(crate) fn unpublish_startup_update(
+        &self,
+        revision: u64,
+        unpublish: impl FnOnce() -> Result<(), crate::updater::UpdaterError>,
+    ) -> Result<bool, crate::updater::UpdaterError> {
+        let guard = self
+            .updater
+            .lock()
+            .map_err(|_| crate::updater::UpdaterError::ContextUnavailable)?;
+        if !PendingUpdateSource::Startup(revision).permits(&guard.status) {
+            return Ok(false);
+        }
+        unpublish()?;
+        Ok(true)
+    }
+
     pub(crate) fn commit_pending_update(
         &self,
         pending: PendingUpdate,
@@ -1115,14 +1131,7 @@ impl DesktopState {
             .lock()
             .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))?;
         let current = &guard.status;
-        let allowed = match source {
-            PendingUpdateSource::Startup => !matches!(
-                current.status,
-                UpdateCheckStatus::Downloading | UpdateCheckStatus::Ready
-            ),
-            PendingUpdateSource::Download => current.status == UpdateCheckStatus::Downloading,
-        };
-        if !allowed {
+        if !source.permits(current) {
             return Ok(None);
         }
         guard.status = Arc::new(UpdateStatusVm {
@@ -1131,7 +1140,7 @@ impl DesktopState {
             checked_at: current.checked_at.clone(),
             update: Some(pending.info(running_version)),
             error: None,
-            background: matches!(source, PendingUpdateSource::Startup) || current.background,
+            background: matches!(source, PendingUpdateSource::Startup(_)) || current.background,
         });
         guard.pending = Some(pending);
         guard.poll = None;
@@ -1784,7 +1793,7 @@ pub(crate) mod tests {
                     update: None,
                 },
                 "0.13.1",
-                PendingUpdateSource::Startup,
+                PendingUpdateSource::Startup(state.update_status().unwrap().revision),
             )
             .unwrap()
             .unwrap();

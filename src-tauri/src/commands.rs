@@ -5,8 +5,8 @@ use gold_band::acp::client;
 use gold_band::acp::commands::parse_available_commands;
 use gold_band::acp::elicitation::ElicitationAction;
 use gold_band::acp::events::{
-    AcpTurnExecutionClaim, AcpUiEvent, compact_live_conversation_event, current_timestamp,
-    load_session_metadata,
+    AcpLifecycleOwner, AcpPromptSessionUpdate, AcpTurnExecutionClaim, AcpUiEvent,
+    compact_live_conversation_event, current_timestamp, load_session_metadata,
 };
 use gold_band::acp::prompt_queue::{
     AUTO_DISPATCH_USER_PRIORITY_GRACE_MS, AutoClaimResult, ClaimedPrompt, DispatchMode,
@@ -58,7 +58,7 @@ use std::{
     fs,
     future::Future,
     str::FromStr,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -519,24 +519,51 @@ fn prompt_submission_admission_error(error: anyhow::Error) -> CommandErrorVm {
     }
 }
 
+fn observed_prompt_update<'a>(
+    receipt: &'a OnceLock<AcpLifecycleOwner>,
+    update: Option<&'a dyn Fn() -> anyhow::Result<()>>,
+) -> impl Fn(AcpPromptSessionUpdate) -> anyhow::Result<()> + 'a {
+    move |event| {
+        if let AcpPromptSessionUpdate::FailureCommitted(owner) = event {
+            let _ = receipt.set(owner);
+        }
+        update.map_or(Ok(()), |notify| notify())
+    }
+}
+
+fn finish_failed_prompt_submission(
+    app: &App,
+    locator: &AttemptLocator,
+    owner: &AcpLifecycleOwner,
+    committed: Option<&AcpLifecycleOwner>,
+    task_uuid: Option<String>,
+    agent_label: &str,
+    error: &CommandErrorVm,
+) {
+    let failed = match committed {
+        Some(receipt) => receipt == owner,
+        None => settle_failed_prompt_submission(app, locator, owner, task_uuid, error),
+    };
+    if failed {
+        emit_acp_turn_finished(
+            app,
+            locator,
+            &owner.turn_id,
+            agent_label,
+            AcpTurnOutcome::Failed,
+            AcpTurnBatchProgress::terminal(1),
+        );
+    }
+}
+
 fn settle_failed_prompt_submission(
     app: &App,
     locator: &AttemptLocator,
-    turn_id: &str,
-    operation_id: Option<&str>,
-    expected_revision: u64,
+    owner: &AcpLifecycleOwner,
     task_uuid: Option<String>,
     error: &CommandErrorVm,
 ) -> bool {
     let lifecycle_path = acp_lifecycle_path(&locator.attempt_dir(app));
-    let Some(operation_id) = operation_id else {
-        return false;
-    };
-    let owner = gold_band::acp::events::AcpLifecycleOwner {
-        turn_id: turn_id.to_string(),
-        operation_id: operation_id.to_string(),
-        revision: expected_revision,
-    };
     let info = gold_band::acp::events::session_execution_error(&locator.attempt_dir(app))
         .filter(|failure| {
             failure.owner.turn_id == owner.turn_id
@@ -551,7 +578,7 @@ fn settle_failed_prompt_submission(
                 error.params.clone(),
             )
         });
-    if gold_band::acp::events::observe_session_execution_error(&lifecycle_path, &owner, &info) {
+    if gold_band::acp::events::observe_session_execution_error(&lifecycle_path, owner, &info) {
         let _ = app.emit_acp_session_update(acp_live_event_context(
             &locator.task_id,
             task_uuid,
@@ -563,8 +590,8 @@ fn settle_failed_prompt_submission(
             locator.outer_attempt_id.clone(),
         ));
     }
-    let settled = persist_failed_prompt_submission(app, locator, &owner, &info);
-    gold_band::acp::events::release_session_execution(&lifecycle_path, &owner);
+    let settled = persist_failed_prompt_submission(app, locator, owner, &info);
+    gold_band::acp::events::release_session_execution(&lifecycle_path, owner);
     settled
 }
 
@@ -2801,7 +2828,13 @@ pub(crate) async fn prepare_app_exit_inner(
     if tokio::time::Instant::now() < work_until
         && let Some(pending) = state.take_pending_update()
     {
-        match prepare_pending_update(app_handle, pending, Some(work_until)).await {
+        match prepare_pending_update(
+            app_handle,
+            pending,
+            crate::updater::UpdatePreparation::Exit(work_until),
+        )
+        .await
+        {
             Ok(update) => prepared = Some(update),
             Err(error) => result.record_warning("app-exit.update-install-failed", &error),
         }
@@ -10033,8 +10066,11 @@ async fn execute_admitted_acp_prompt_with_configured_app(
             ));
         }
     };
-    let claimed_revision = claimed_owner.revision;
-    let claimed_operation_id = claimed_owner.operation_id.clone();
+    // The snapshot belongs to the latest turn. Carry the first commit across
+    // this worker join even if another admission has already replaced it.
+    let failed_owner = claimed_owner.clone();
+    let committed = Arc::new(OnceLock::new());
+    let worker_commit = committed.clone();
     let input = submission.input;
     let attachment_paths =
         (!submission.attachment_paths.is_empty()).then_some(submission.attachment_paths);
@@ -10257,7 +10293,10 @@ async fn execute_admitted_acp_prompt_with_configured_app(
                     )
                 }),
                 &mcp_servers,
-                session_update.as_ref().map(|callback| callback as _),
+                Some(&observed_prompt_update(
+                    &worker_commit,
+                    session_update.as_ref().map(|callback| callback as _),
+                )),
                 prompt_accepted.as_ref().map(|callback| callback as _),
                 Some(client::RuntimeStopProbe {
                     run_file: app.paths.run_file(&task_id, &run_id),
@@ -10444,7 +10483,10 @@ async fn execute_admitted_acp_prompt_with_configured_app(
                 )
             }),
             &mcp_servers,
-            session_update.as_ref().map(|callback| callback as _),
+            Some(&observed_prompt_update(
+                &worker_commit,
+                session_update.as_ref().map(|callback| callback as _),
+            )),
             prompt_accepted.as_ref().map(|callback| callback as _),
             Some(client::RuntimeStopProbe {
                 run_file: app.paths.run_file(&task_id, &run_id),
@@ -10477,25 +10519,15 @@ async fn execute_admitted_acp_prompt_with_configured_app(
         task_uuid_for_emit.clone(),
         |error| {
             let _ = clear_auto_dispatch_reply_batch(&locator.attempt_dir(&app_for_emit));
-            let settled = settle_failed_prompt_submission(
+            finish_failed_prompt_submission(
                 &app_for_emit,
                 &locator,
-                &turn_id,
-                Some(&claimed_operation_id),
-                claimed_revision,
+                &failed_owner,
+                committed.get(),
                 task_uuid_for_emit.clone(),
+                &agent_label,
                 error,
             );
-            if settled {
-                emit_acp_turn_finished(
-                    &app_for_emit,
-                    &locator,
-                    &turn_id,
-                    &agent_label,
-                    AcpTurnOutcome::Failed,
-                    AcpTurnBatchProgress::terminal(1),
-                );
-            }
             emit_acp_session_update(
                 &app_handle,
                 &app_for_emit,
@@ -14849,6 +14881,136 @@ mod tests {
             pathname: Some("/conversation/task-001".to_string()),
             user_agent: Some("GoldBandWebView".to_string()),
         }
+    }
+
+    #[tokio::test]
+    async fn frozen_scheduled_provider_failure_survives_successor_before_reconciliation() {
+        use crate::scheduled_runtime::direct_turn_tests::{Continuation, settle_turn, start_turn};
+        use gold_band::acp::events::{AcpLatestTurnStatus, read_lifecycle_header_snapshot};
+        use gold_band::config::{AcpAdapterConfig, DesktopLanguage};
+        use gold_band::domain::{SessionMode, TurnControlMode};
+        use gold_band::provider::{PromptBundle, PromptVisibility, RuntimeControlIntent};
+        use gold_band::scheduler::occurrence::OccurrenceTriggerKind;
+
+        let f = Continuation::with_config(OccurrenceTriggerKind::Scheduled, Default::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let app = f
+            .scheduled_app()
+            .with_inline_lifecycle_subscriber(Arc::new(move |event| {
+                if matches!(event, RuntimeLifecycleEvent::AcpTurnFinished { .. }) {
+                    tx.send(event).unwrap();
+                }
+            }));
+        let locator = AttemptLocator::new(
+            "task-1".into(),
+            "run-1".into(),
+            "round-1".into(),
+            "node-1".into(),
+            "attempt-1".into(),
+            None,
+            None,
+        );
+        let dir = locator.attempt_dir(&app);
+        let snapshot = acp_lifecycle_path(&dir);
+        let owner = start_turn(&snapshot, f.turn_id());
+        let prompt = PromptBundle {
+            system_prompt: String::new(),
+            user_prompt: "test".into(),
+            display_text: None,
+            quotes: vec![],
+            role: None,
+            prompt_id: Some(owner.turn_id.clone()),
+            visibility: PromptVisibility::Visible,
+            hidden_reason: None,
+            turn_control_mode: TurnControlMode::NonRuntimeControlled,
+            runtime_control_intent: RuntimeControlIntent::Unchanged,
+            runtime_control_transition_id: None,
+            runtime_control_source_transition_id: None,
+            runtime_control_transition_cause: None,
+            attachment_metas: vec![],
+            content_blocks: vec![],
+            scheduled_trigger: None,
+            workspace_files: vec![],
+            language: DesktopLanguage::En,
+        };
+        // Fail inside the real provider terminal guard before starting any external adapter.
+        let config = AcpAdapterConfig {
+            command: "unused".into(),
+            args: vec![],
+            display_name: "fixture".into(),
+            env: Default::default(),
+        };
+        let committed = OnceLock::new();
+        let error = client::run_prompt(
+            "fixture",
+            &config,
+            dir.clone(),
+            dir.clone(),
+            dir.clone(),
+            &prompt,
+            SessionMode::Continue,
+            None,
+            false,
+            None,
+            Default::default(),
+            None,
+            false,
+            false,
+            false,
+            1_000_000,
+            500_000,
+            Default::default(),
+            owner.clone(),
+            None,
+            &[],
+            Some(&observed_prompt_update(&committed, None)),
+            None,
+            None,
+        )
+        .err()
+        .expect("invalid continuation must fail");
+        let terminal = read_lifecycle_header_snapshot(&snapshot).unwrap().unwrap();
+        assert_eq!(terminal.latest_turn_status, AcpLatestTurnStatus::Failed);
+        assert_eq!(
+            terminal.operation_id.as_deref(),
+            Some(owner.operation_id.as_str())
+        );
+        assert_eq!(terminal.revision, owner.revision + 1);
+        assert_eq!(
+            terminal.turn_error.unwrap().code_str(),
+            "acp.session-restore-reference-missing"
+        );
+
+        // B takes over the attempt before the desktop command gets A's result.
+        settle_turn(&snapshot, "successor", AcpLatestTurnStatus::Completed);
+        let successor = std::fs::read(&snapshot).unwrap();
+        let error = command_error(error);
+        assert_eq!(committed.get(), Some(&owner));
+        let other = AcpLifecycleOwner {
+            operation_id: "other".into(),
+            ..owner.clone()
+        };
+        finish_failed_prompt_submission(
+            &app,
+            &locator,
+            &owner,
+            Some(&other),
+            None,
+            "fixture",
+            &error,
+        );
+        assert!(rx.try_recv().is_err());
+        finish_failed_prompt_submission(
+            &app,
+            &locator,
+            &owner,
+            committed.get(),
+            None,
+            "fixture",
+            &error,
+        );
+        f.assert_provider_failure(&rx).await;
+        assert_eq!(std::fs::read(&snapshot).unwrap(), successor);
     }
 
     #[tokio::test]

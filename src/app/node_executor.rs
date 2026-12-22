@@ -21,7 +21,7 @@ use crate::provider::{
 };
 use crate::runtime::{
     NodeState, RoundState, RoundTraceStep, WorkerRefState, validate_node_state,
-    validate_worker_ref_state, write_node_state,
+    validate_worker_ref_state,
 };
 use crate::runtime_error::runtime_error;
 use crate::storage::sqlite::{AttemptIndexContext, index_attempt_with_retry};
@@ -1579,55 +1579,37 @@ fn annotate_runtime_control_output_best_effort(
     }
 }
 
+/// Inspect a corrected artifact without publishing it. Only the continuation
+/// owner can commit this result with the corresponding Run transition.
 pub(crate) fn re_evaluate_attempt(
     app: &App,
     task_id: &str,
     run_id: &str,
     round_id: &str,
-    mut node: NodeState,
-) -> Result<NodeState> {
-    let artifact_name = node
+    node: &NodeState,
+) -> Result<NodeOutcome> {
+    let Some(artifact_name) = node
         .resolved_config
         .get("outputArtifact")
         .and_then(|value| value.as_str())
-        .map(str::to_string);
-
-    if let Some(artifact_name) = artifact_name {
-        let path = app.paths.artifact_file(
-            task_id,
-            run_id,
-            round_id,
-            &node.node_id,
-            &node.attempt_id,
-            &artifact_name,
-        );
-        if !path.exists() {
-            node.status = RunStatus::Completed;
-            node.outcome = Some(NodeOutcome::Invalid);
-            validate_node_state(&node)?;
-            write_node_state(
-                &app.paths
-                    .node_file(task_id, run_id, round_id, &node.node_id, &node.attempt_id),
-                &node,
-            )?;
-            return Ok(node);
-        }
-
-        node.outcome = Some(
-            evaluate_json_success_condition(app, task_id, run_id, round_id, &node, &artifact_name)?
-                .unwrap_or(NodeOutcome::Success),
-        );
+    else {
+        return Ok(NodeOutcome::Invalid);
+    };
+    let path = app.paths.artifact_file(
+        task_id,
+        run_id,
+        round_id,
+        &node.node_id,
+        &node.attempt_id,
+        artifact_name,
+    );
+    if !path.try_exists()? {
+        return Ok(NodeOutcome::Invalid);
     }
-
-    node.status = RunStatus::Completed;
-    node.finished_at = Some(now_rfc3339_like());
-    validate_node_state(&node)?;
-    write_node_state(
-        &app.paths
-            .node_file(task_id, run_id, round_id, &node.node_id, &node.attempt_id),
-        &node,
-    )?;
-    Ok(node)
+    Ok(
+        evaluate_json_success_condition(app, task_id, run_id, round_id, node, artifact_name)?
+            .unwrap_or(NodeOutcome::Success),
+    )
 }
 
 #[cfg(test)]

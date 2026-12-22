@@ -3134,8 +3134,9 @@ impl AdapterConnectionManager {
 
     /// A retained Direct reader is the sole scoped user. Recheck under the
     /// acquisition lock so a concurrent session/new cannot lose its process.
-    pub(crate) fn release_unshared_retained_connection(
+    pub(crate) fn claim_unshared_retained_connection(
         &self,
+        attempt: &Utf8Path,
         binding: &LiveAcpSession,
         retained_readers: usize,
     ) -> Result<bool> {
@@ -3156,20 +3157,22 @@ impl AdapterConnectionManager {
             .attempt_sessions
             .lock()
             .map_err(|_| anyhow!("ACP attempt session lock poisoned"))?;
-        let references: Vec<_> = attempts
-            .values()
-            .filter(|s| {
-                s.key == binding.key && s.connection_generation == binding.connection_generation
+        if attempts.get(attempt.as_str()) != Some(binding)
+            || attempts.iter().any(|(path, session)| {
+                path != attempt.as_str()
+                    && session.key == binding.key
+                    && session.connection_generation == binding.connection_generation
             })
-            .collect();
-        if references.len() != 1 || references[0].session_id != binding.session_id {
+            || connection
+                .session_route_watermark(&binding.session_id)
+                .is_none_or(|route| route.route_generation() != binding.route_generation)
+        {
             return Ok(false);
         }
         connection.begin_draining()?;
         connections.remove(&binding.key);
-        drop(attempts);
-        drop(connections);
-        connection.shutdown(AdapterShutdownReason::IdleCapacity);
+        // The original reader now has exclusive release authority. It keeps
+        // that exact connection until shutdown is confirmed outside the locks.
         Ok(true)
     }
 

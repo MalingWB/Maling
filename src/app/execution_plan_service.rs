@@ -7,12 +7,12 @@ use crate::dsl::{NodeDsl, WorkflowDsl, validate_authoring_workflow, validate_wor
 use crate::execution_plan::{
     ExecutionPlanError, ExecutionPlanPayload, ExecutionPlanPreflight, ExecutionPlanRunMode,
     ExecutionPlanSaveCommand, ExecutionPlanSaveResult, ExecutionPlanSnapshot, ExecutionPlanTarget,
-    ExecutionPlanTargetResult, ExecutionPlanView, OperationCommit, OperationPhase, PlanResult,
-    WorkflowAuthoringDraft, affected_node_ids, authoring_lock_key, compile_auto_workflow,
-    current_guard, current_run_editable, evaluate_current_workflow, load_current, outcome_label,
-    payload_eq, publish_revision_checked, read_authoring_revision, read_operation_commit,
-    read_run_state, status_label, try_acquire_plan_write, validate_operation_id,
-    workflow_from_snapshot, write_operation_commit,
+    ExecutionPlanTargetResult, ExecutionPlanView, NextPublication, OperationCommit, OperationPhase,
+    PlanResult, WorkflowAuthoringDraft, affected_node_ids, authoring_lock_key,
+    compile_auto_workflow, current_guard, current_run_editable, evaluate_current_workflow,
+    load_current, outcome_label, payload_eq, publish_revision_checked, read_authoring_revision,
+    read_operation_commit, read_run_state, status_label, try_acquire_plan_write,
+    validate_operation_id, workflow_from_snapshot, write_operation_commit,
 };
 use crate::runtime::RunState;
 use crate::storage::{read_json, write_json};
@@ -23,7 +23,7 @@ use crate::workflow_model_binding::{
 
 use super::App;
 
-const OPERATION_SCHEMA_VERSION: u32 = 1;
+const OPERATION_SCHEMA_VERSION: u32 = 2;
 
 /// Only a rerun with no task settings depends on the project default.
 #[derive(Clone, Copy)]
@@ -80,7 +80,7 @@ impl App {
         command: &ExecutionPlanSaveCommand,
     ) -> PlanResult<ExecutionPlanPreflight> {
         let run = self.ensure_plan_command_locator(command)?;
-        let snapshot = load_current(&self.paths, &command.task_id, &command.run_id)?;
+        let snapshot = self.load_command_snapshot(command)?;
         let next = self.staged_next(command, None)?;
         self.preflight_for(&run, &snapshot, command, next.as_ref(), None)
             .map(|(view, _)| view)
@@ -91,9 +91,25 @@ impl App {
         command: &ExecutionPlanSaveCommand,
     ) -> PlanResult<ExecutionPlanSaveResult> {
         let run = self.ensure_plan_command_locator(command)?;
+        let prepare = || {
+            let snapshot = self.load_command_snapshot(command)?;
+            let next = self.staged_next(command, None)?;
+            let (preflight, current) =
+                self.preflight_for(&run, &snapshot, command, next.as_ref(), None)?;
+            Ok::<_, ExecutionPlanError>((snapshot, next, preflight, current))
+        };
+        // Do not pin an open journal inside a deletable task during fresh
+        // Agent selection. A concurrent winner still takes precedence over
+        // our speculative preflight, including any stale validation error.
+        let mut prepared = None;
         let _operation = if let Some(id) = command.operation_id.as_deref() {
             validate_operation_id(id)?;
-            let lock = self.lock_operation(&command.task_id, &command.run_id, id)?;
+            if read_operation_commit(&self.paths, &command.task_id, &command.run_id, id)?.is_none()
+            {
+                prepared = Some(prepare());
+            }
+            let lock =
+                self.lock_operation(&command.task_id, &command.task_uuid, &command.run_id, id)?;
             if let Some(commit) =
                 read_operation_commit(&self.paths, &command.task_id, &command.run_id, id)?
             {
@@ -113,23 +129,23 @@ impl App {
             }
             None
         };
-        let snapshot = load_current(&self.paths, &command.task_id, &command.run_id)?;
-        let staged_next = self.staged_next(command, None)?;
-        let (preflight, staged_current) =
-            self.preflight_for(&run, &snapshot, command, staged_next.as_ref(), None)?;
+        let (snapshot, staged_next, preflight, staged_current) =
+            prepared.unwrap_or_else(prepare)?;
         if let Some(blocking) = preflight.blocking.first() {
             return Err(blocking.clone());
         }
         if let Some(operation_id) = command.operation_id.as_deref() {
+            let _task = self.pin_plan_instance(command)?;
             self.write_operation_stage(command, operation_id, &staged_current, &staged_next)?;
             let target_plan = snapshot
                 .plan_revision
                 .saturating_add(u64::from(command.target.includes_current()));
-            self.mark_operation(
+            self.write_operation_phase(
                 command,
                 OperationPhase::Staged,
                 target_plan,
                 preflight.authoring_revision,
+                None,
             )?;
         }
 
@@ -184,7 +200,7 @@ impl App {
             }
         }
         if command.target.includes_next() {
-            match self.commit_next(command, staged_next.as_ref(), plan_revision, false) {
+            match self.commit_next(command, staged_next.as_ref(), plan_revision, None) {
                 Ok(revision) => {
                     authoring_revision = revision;
                     targets.push(target_ok(
@@ -240,7 +256,7 @@ impl App {
     ) -> PlanResult<ExecutionPlanSaveResult> {
         validate_operation_id(operation_id)?;
         let run = self.ensure_plan_locator(project_id, task_id, task_uuid, run_id)?;
-        let _operation = self.lock_operation(task_id, run_id, operation_id)?;
+        let _operation = self.lock_operation(task_id, task_uuid, run_id, operation_id)?;
         let commit = read_operation_commit(&self.paths, task_id, run_id, operation_id)?
             .ok_or_else(|| operation_error(operation_id, "operation-missing"))?;
         let command = self.read_operation_command(task_id, run_id, operation_id)?;
@@ -257,7 +273,18 @@ impl App {
 
     // Serialize only replays of this journal. Atomic JSON replacement changes
     // the file identity, so the lock must live on a separate stable file.
-    fn lock_operation(&self, task_id: &str, run_id: &str, id: &str) -> PlanResult<fs::File> {
+    fn lock_operation(
+        &self,
+        task_id: &str,
+        task_uuid: &str,
+        run_id: &str,
+        id: &str,
+    ) -> PlanResult<fs::File> {
+        let task = crate::execution_plan::acquire_dispatch_read(&authoring_lock_key(
+            &self.paths.project_id,
+            task_id,
+        ))?;
+        self.ensure_plan_locator(&self.paths.project_id, task_id, task_uuid, run_id)?;
         let dir = self.paths.execution_plan_operation_dir(task_id, run_id, id);
         let acquire = || -> std::io::Result<fs::File> {
             fs::create_dir_all(&dir)?;
@@ -267,13 +294,18 @@ impl App {
                 .create(true)
                 .truncate(false)
                 .open(dir.join("operation.lock"))?;
+            // An identical operation can be waiting on diagnostics. Do not
+            // retain the task guard while waiting for its journal.
+            drop(task);
             file.lock()?;
             Ok(file)
         };
-        acquire().map_err(|error| ExecutionPlanError::new(
+        let lock = acquire().map_err(|error| ExecutionPlanError::new(
             crate::execution_plan::error::RECOVERY_REQUIRED,
             serde_json::json!({ "operationId": id, "reason": "operation-lock", "detail": error.to_string() }),
-        ))
+        ))?;
+        self.ensure_plan_locator(&self.paths.project_id, task_id, task_uuid, run_id)?;
+        Ok(lock)
     }
 
     fn resume_operation(
@@ -301,6 +333,7 @@ impl App {
             }
         };
         if !valid_phase
+            || (commit.phase == OperationPhase::PublishingNext) != commit.next_publication.is_some()
             || commit.schema_version != OPERATION_SCHEMA_VERSION
             || commit.operation_id != id
             || (current && commit.plan_revision != command.expected_plan_revision.saturating_add(1))
@@ -335,7 +368,7 @@ impl App {
             let staged = self
                 .read_staged_current(&command.task_id, &command.run_id, id)?
                 .ok_or_else(|| operation_error(id, "staged-current-missing"))?;
-            let snapshot = load_current(&self.paths, &command.task_id, &command.run_id)?;
+            let snapshot = self.load_command_snapshot(command)?;
             if !commit.current_committed && snapshot.plan_revision == command.expected_plan_revision
             {
                 // Rebuild process-local launch checks only for an unpublished target.
@@ -376,7 +409,7 @@ impl App {
                 command,
                 staged_next.as_ref(),
                 commit.plan_revision,
-                commit.phase == OperationPhase::PublishingNext,
+                commit.next_publication.as_ref(),
             )?
         } else {
             commit.authoring_revision
@@ -399,9 +432,6 @@ impl App {
             payload_view(&snapshot.payload);
         let (next_workflow, next_bindings, next_auto, authoring_revision) =
             self.next_authoring(run_mode, &run.task_id)?;
-        if run_mode == ExecutionPlanRunMode::Auto && current_auto.is_none() {
-            current_auto = next_auto.clone();
-        }
         let diverged = self.plans_diverged(
             run_mode,
             &snapshot,
@@ -409,6 +439,11 @@ impl App {
             &next_bindings,
             next_auto.as_ref(),
         );
+        // A workflow-only snapshot proves the AUTO settings only when the
+        // executable projection agrees. Never show newer permissions as live.
+        if !diverged && run_mode == ExecutionPlanRunMode::Auto && current_auto.is_none() {
+            current_auto = next_auto.clone();
+        }
         Ok(ExecutionPlanView {
             project_id: self.paths.project_id.clone(),
             task_id: run.task_id.clone(),
@@ -552,7 +587,9 @@ impl App {
             command.expected_authoring_revision,
             staged.payload.clone(),
             |previous| {
-                let run = read_run_state(&self.paths, &command.task_id, &command.run_id)?;
+                // Deletion also requires this Run's writer. Check the original
+                // generation after agent selection, inside that same boundary.
+                let run = self.ensure_plan_command_locator(command)?;
                 if run.is_sealed() {
                     return Err(ExecutionPlanError::new(
                         "workflow.retry.source-sealed",
@@ -584,10 +621,11 @@ impl App {
         command: &ExecutionPlanSaveCommand,
         staged: Option<&StagedNext>,
         plan_revision: u64,
-        publishing_next: bool,
+        publication: Option<&NextPublication>,
     ) -> PlanResult<u64> {
         let task = &command.task_id;
         let _lock = try_acquire_plan_write(&authoring_lock_key(&self.paths.project_id, task))?;
+        self.ensure_plan_command_locator(command)?;
         let _current =
             command
                 .target
@@ -609,6 +647,11 @@ impl App {
         let run_mode = self.effective_run_mode(task, &snapshot);
         let staged = staged.ok_or_else(|| missing_draft(run_mode))?;
         let auto_path = self.paths.task_auto_config_file(task);
+        let stored_auto = if run_mode == ExecutionPlanRunMode::Auto {
+            self.read_task_auto_config(task)?
+        } else {
+            None
+        };
         let (mut authoring, changed_auto) = match run_mode {
             ExecutionPlanRunMode::Workflow => {
                 let draft = staged
@@ -630,8 +673,9 @@ impl App {
                     .ok_or_else(|| missing_draft(run_mode))?;
                 config.active_template_id = None;
                 config.active_template_name = None;
-                let stored_matches = read_json::<ConversationAutoConfig>(&auto_path)
-                    .is_ok_and(|stored| json_eq(&stored, &config));
+                let stored_matches = stored_auto
+                    .as_ref()
+                    .is_some_and(|stored| json_eq(stored, &config));
                 (
                     TaskAuthoringWorkflow {
                         workflow: compile_auto_workflow(Some(&config)),
@@ -641,18 +685,31 @@ impl App {
                 )
             }
         };
-        let persisted = self
-            .prepare_task_authoring_workflow(task, &mut authoring)
-            .map_err(plan_anyhow)?;
-        let changed_workflow = !persisted.is_some_and(|saved| {
+        let persisted = if let Some(frozen) = publication {
+            authoring.model_bindings.clone_from(&frozen.bindings);
+            self.persisted_task_authoring(task).map_err(plan_anyhow)?
+        } else {
+            self.prepare_task_authoring_workflow(task, &mut authoring)
+                .map_err(plan_anyhow)?
+        };
+        let changed_workflow = !persisted.as_ref().is_some_and(|saved| {
             json_eq(&saved.workflow, &authoring.workflow)
                 && json_eq(&saved.model_bindings, &authoring.model_bindings)
         });
         let changed = changed_auto.is_some() || changed_workflow;
         let revision = read_authoring_revision(&self.paths, task);
         let expected = command.expected_authoring_revision;
-        if revision != expected {
-            if publishing_next && revision == expected.saturating_add(1) && !changed {
+        // Another interrupted save can change a file without bumping its
+        // revision. Only complete writes still at our original preimage.
+        let displaced = if let Some(frozen) = publication {
+            (changed_workflow && publication_digest(&persisted)? != frozen.previous_workflow)
+                || (changed_auto.is_some()
+                    && Some(publication_digest(&stored_auto)?) != frozen.previous_auto)
+        } else {
+            false
+        };
+        if revision != expected || displaced {
+            if publication.is_some() && revision == expected.saturating_add(1) && !changed {
                 return Ok(revision);
             }
             return Err(ExecutionPlanError::new(
@@ -662,16 +719,25 @@ impl App {
         }
         // Only an operation that durably declared a change can repair a missing
         // revision bump after the definition already reached disk.
-        if !publishing_next {
+        if publication.is_none() {
             if !changed {
                 return Ok(revision);
             }
-            self.mark_operation(
-                command,
-                OperationPhase::PublishingNext,
-                plan_revision,
-                expected.saturating_add(1),
-            )?;
+            if command.operation_id.is_some() {
+                self.write_operation_phase(
+                    command,
+                    OperationPhase::PublishingNext,
+                    plan_revision,
+                    expected.saturating_add(1),
+                    Some(NextPublication {
+                        bindings: authoring.model_bindings.clone(),
+                        previous_workflow: publication_digest(&persisted)?,
+                        previous_auto: (run_mode == ExecutionPlanRunMode::Auto)
+                            .then(|| publication_digest(&stored_auto))
+                            .transpose()?,
+                    }),
+                )?;
+            }
         }
         if let Some(config) = changed_auto {
             write_json(&auto_path, &config).map_err(plan_anyhow)?;
@@ -789,6 +855,28 @@ impl App {
         Ok(executable)
     }
 
+    fn load_command_snapshot(
+        &self,
+        command: &ExecutionPlanSaveCommand,
+    ) -> PlanResult<ExecutionPlanSnapshot> {
+        // Loading can migrate a legacy Run. Protect that write against ID
+        // reuse too, and release the reader before selecting any Agent.
+        let _task = self.pin_plan_instance(command)?;
+        load_current(&self.paths, &command.task_id, &command.run_id)
+    }
+
+    fn pin_plan_instance(
+        &self,
+        command: &ExecutionPlanSaveCommand,
+    ) -> PlanResult<crate::execution_plan::DispatchReadGuard> {
+        let guard = crate::execution_plan::acquire_dispatch_read(&authoring_lock_key(
+            &self.paths.project_id,
+            &command.task_id,
+        ))?;
+        self.ensure_plan_command_locator(command)?;
+        Ok(guard)
+    }
+
     fn ensure_plan_command_locator(
         &self,
         command: &ExecutionPlanSaveCommand,
@@ -815,10 +903,15 @@ impl App {
         if run.task_id != task_id || run.id != run_id {
             return Err(locator_conflict("runId"));
         }
-        if run
-            .task_uuid
-            .as_deref()
-            .is_some_and(|uuid| uuid != task_uuid)
+        let task = self
+            .task_show(task_id)
+            .map_err(|_| locator_conflict("taskUuid"))?;
+        if task.id != task_id
+            || task.uuid.as_deref().unwrap_or(task_id) != task_uuid
+            || run
+                .task_uuid
+                .as_deref()
+                .is_some_and(|uuid| uuid != task_uuid)
         {
             return Err(locator_conflict("taskUuid"));
         }
@@ -880,7 +973,7 @@ impl App {
         Ok(read_authoring_revision(&self.paths, task_id))
     }
 
-    fn conversation_is_auto(&self, task_id: &str) -> bool {
+    pub(super) fn conversation_is_auto(&self, task_id: &str) -> bool {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct ModeFile {
@@ -914,8 +1007,12 @@ impl App {
         workflow: &WorkflowDsl,
         bindings: &WorkflowModelBindings,
     ) -> anyhow::Result<bool> {
-        let current = self.task_authoring_workflow(task_id)?;
-        Ok(current.model_bindings == *bindings && json_eq(&current.workflow, workflow))
+        // Callers hold an admission reader. A newly replaced legacy file is
+        // a conflict, never a reason to upgrade the guard or write on recheck.
+        let (current, needs_migration) = self.read_task_authoring(task_id)?;
+        Ok(!needs_migration
+            && current.model_bindings == *bindings
+            && json_eq(&current.workflow, workflow))
     }
 
     fn project_auto_default(&self) -> PlanResult<Option<(ConversationAutoConfig, u64)>> {
@@ -1066,7 +1163,8 @@ impl App {
                 ExecutionPlanPayload::Auto { config } => {
                     next_auto.is_none_or(|next| !json_eq(config, next))
                 }
-                ExecutionPlanPayload::Workflow { .. } => false,
+                ExecutionPlanPayload::Workflow { workflow, .. } => next_auto
+                    .is_none_or(|next| !json_eq(workflow, &compile_auto_workflow(Some(next)))),
             },
             ExecutionPlanRunMode::Workflow => {
                 let Some(next_workflow) = next_workflow else {
@@ -1094,7 +1192,7 @@ impl App {
         authoring_revision: u64,
         targets: Vec<ExecutionPlanTargetResult>,
     ) -> PlanResult<ExecutionPlanSaveResult> {
-        let run = read_run_state(&self.paths, &command.task_id, &command.run_id)?;
+        let run = self.ensure_plan_command_locator(command)?;
         Ok(ExecutionPlanSaveResult {
             operation_id: command.operation_id.clone(),
             complete,
@@ -1150,6 +1248,22 @@ impl App {
         plan_revision: u64,
         authoring_revision: u64,
     ) -> PlanResult<()> {
+        if command.operation_id.is_none() {
+            return Ok(());
+        }
+        let _task = self.pin_plan_instance(command)?;
+        self.write_operation_phase(command, phase, plan_revision, authoring_revision, None)
+    }
+
+    // Caller holds the task reader or the PublishingNext authoring writer.
+    fn write_operation_phase(
+        &self,
+        command: &ExecutionPlanSaveCommand,
+        phase: OperationPhase,
+        plan_revision: u64,
+        authoring_revision: u64,
+        next_publication: Option<NextPublication>,
+    ) -> PlanResult<()> {
         let Some(operation_id) = command.operation_id.clone() else {
             return Ok(());
         };
@@ -1167,6 +1281,7 @@ impl App {
                     && phase != OperationPhase::Staged,
                 next_committed: command.target.includes_next()
                     && phase == OperationPhase::Committed,
+                next_publication,
             },
         )
     }
@@ -1369,6 +1484,11 @@ fn target_ok(
         authoring_revision,
         error: None,
     }
+}
+
+fn publication_digest(value: &impl Serialize) -> PlanResult<String> {
+    let bytes = serde_json::to_vec(value).map_err(|e| plan_anyhow(e.into()))?;
+    Ok(blake3::hash(&bytes).to_hex().to_string())
 }
 
 fn json_eq<T: Serialize>(left: &T, right: &T) -> bool {
@@ -2216,7 +2336,7 @@ mod tests {
             &app.paths,
             &task_id,
             run_id,
-            worker_workflow(None, None),
+            compile_auto_workflow(Some(&auto_config(9))),
             WorkflowModelBindings::default(),
         )
         .unwrap();
@@ -2243,5 +2363,13 @@ mod tests {
         );
         assert!(seen.current_auto_config.is_some());
         assert!(!seen.diverged);
+        write_json(&app.paths.task_auto_config_file(&task_id), &auto_config(2)).unwrap();
+        let changed = view(&app, &task_id, run_id);
+        assert!(changed.diverged);
+        assert!(changed.current_auto_config.is_none());
+        assert!(super::json_eq(
+            changed.current_workflow.as_ref().unwrap(),
+            &compile_auto_workflow(Some(&auto_config(9)))
+        ));
     }
 }

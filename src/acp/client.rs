@@ -1347,7 +1347,24 @@ pub fn cancel_attempt_prompt(attempt_dir: &Utf8Path) -> Result<bool> {
 }
 
 pub fn close_attempt_session_bounded(attempt_dir: &Utf8Path) -> Result<bool> {
-    if AcpSessionRuntimeRegistry::shared().invalidate(attempt_dir) {
+    let registry = AcpSessionRuntimeRegistry::shared();
+    let reader = registry
+        .sessions
+        .lock()
+        .map_err(|_| anyhow!("ACP registry lock poisoned"))?
+        .get(attempt_dir.as_str())
+        .and_then(|entry| Some((entry.event_pump.clone(), entry.direct.clone()?)));
+    if let Some((route, direct)) = reader {
+        let _lease = AttemptLease::try_write(attempt_dir)?;
+        direct::close_registered_until(
+            attempt_dir,
+            &route,
+            &direct,
+            Instant::now() + SESSION_EVICTION_CLOSE_TIMEOUT,
+        )?;
+        return Ok(true);
+    }
+    if registry.invalidate_matching(attempt_dir, |entry| entry.direct.is_none()) {
         return Ok(true);
     }
     AdapterConnectionManager::shared()
@@ -1355,15 +1372,18 @@ pub fn close_attempt_session_bounded(attempt_dir: &Utf8Path) -> Result<bool> {
 }
 
 pub fn close_workspace_connections_bounded(workspace_root: &Utf8Path) -> Result<()> {
-    AdapterConnectionManager::shared()
-        .close_workspace_connections_bounded(workspace_root, SESSION_CLOSE_TIMEOUT)?
-        .require_confirmation()
+    let deadline = Instant::now() + SESSION_CLOSE_TIMEOUT;
+    let closed = AdapterConnectionManager::shared()
+        .close_workspace_connections_bounded(
+            workspace_root,
+            deadline.saturating_duration_since(Instant::now()),
+        )
+        .and_then(|outcome| outcome.require_confirmation());
+    direct::finish_batch_until(closed, deadline, |key| key.workspace_root == workspace_root)
 }
 
 pub fn close_all_connections_bounded() -> Result<()> {
-    AdapterConnectionManager::shared()
-        .close_all_connections_bounded(SESSION_CLOSE_TIMEOUT)?
-        .require_confirmation()
+    close_all_connections_until(Instant::now() + SESSION_CLOSE_TIMEOUT)
 }
 
 /// Only desktop exit closes admission permanently. Provider and workspace
@@ -1373,13 +1393,14 @@ pub fn begin_connection_shutdown() {
 }
 
 pub fn close_all_connections_until(deadline: Instant) -> Result<()> {
-    AdapterConnectionManager::shared().close_all_connections_until(deadline)
+    let closed = AdapterConnectionManager::shared().close_all_connections_until(deadline);
+    direct::finish_batch_until(closed, deadline, |_| true)
 }
 
 pub fn close_provider_connections_bounded(provider_id: &str) -> Result<()> {
     let deadline = Instant::now() + SESSION_CLOSE_TIMEOUT;
     let registry = AcpSessionRuntimeRegistry::shared();
-    let consumers = registry.detach_provider(provider_id)?;
+    registry.detach_provider(provider_id)?;
     // A consumer may own stdin while replying to an adapter request. The
     // process owner has to be able to break that write before we can join.
     let closed = AdapterConnectionManager::shared()
@@ -1388,14 +1409,7 @@ pub fn close_provider_connections_bounded(provider_id: &str) -> Result<()> {
             deadline.saturating_duration_since(Instant::now()),
         )
         .and_then(|outcome| outcome.require_confirmation());
-    let mut drained = Ok(());
-    for (attempt, consumer) in consumers {
-        match direct::stop_consumer_until(&consumer, deadline) {
-            Ok(()) => registry.remove_reader(&attempt, &consumer),
-            Err(error) => drained = drained.and(Err(error)),
-        }
-    }
-    closed.and(drained)
+    direct::finish_batch_until(closed, deadline, |key| key.provider_id == provider_id)
 }
 
 pub fn has_active_prompts_in_workspace(workspace_root: &Utf8Path) -> bool {
@@ -2451,17 +2465,20 @@ impl AcpSessionRuntimeRegistry {
         Err(runtime_error(info))
     }
 
-    fn detach_provider(
-        &self,
-        provider_id: &str,
-    ) -> Result<Vec<(Utf8PathBuf, Arc<direct::DirectRuntime>)>> {
+    fn detach_provider(&self, provider_id: &str) -> Result<()> {
         let mut routes = Vec::new();
-        let mut consumers = Vec::new();
         self.sessions
             .lock()
             .map_err(|_| anyhow!("ACP registry lock poisoned"))?
             .retain(|_, entry| {
                 if entry.connection_key.provider_id != provider_id {
+                    return true;
+                }
+                if entry
+                    .direct
+                    .as_ref()
+                    .is_some_and(|direct| direct.finalizing())
+                {
                     return true;
                 }
                 routes.push((
@@ -2475,14 +2492,13 @@ impl AcpSessionRuntimeRegistry {
                 // Deletion must still see the owner until its last write has
                 // completed. An aborted reader is never reused on reattach.
                 direct::request_abort(direct);
-                consumers.push((entry.attempt_dir.clone(), direct.clone()));
                 true
             });
         for (connection, session_id, pump) in routes {
             pump.close();
             connection.unregister_session_route_if_generation(&session_id, pump.route_generation());
         }
-        Ok(consumers)
+        Ok(())
     }
 
     fn remove_reader(&self, attempt: &Utf8Path, reader: &Arc<direct::DirectRuntime>) {
@@ -3497,7 +3513,7 @@ pub fn run_prompt(
     lifecycle_owner: AcpLifecycleOwner,
     live_update: Option<&dyn Fn(&AcpUiEvent, AcpLiveTimelinePosition) -> Result<()>>,
     mcp_servers: &[Value],
-    session_update: Option<&dyn Fn() -> Result<()>>,
+    session_update: Option<&dyn Fn(super::events::AcpPromptSessionUpdate) -> Result<()>>,
     prompt_accepted: Option<&dyn Fn(&str) -> Result<()>>,
     stop_probe: Option<RuntimeStopProbe>,
 ) -> Result<AcpPromptRun> {
@@ -3509,7 +3525,12 @@ pub fn run_prompt(
         lifecycle_owner.clone(),
     )
     .with_notification(session_update);
-    let result = lifecycle_terminal_guard.execute(|| {
+    let changed = || {
+        session_update.map_or(Ok(()), |update| {
+            update(super::events::AcpPromptSessionUpdate::Changed)
+        })
+    };
+    lifecycle_terminal_guard.execute(|| {
         run_prompt_inner(
             &lease,
             provider_id,
@@ -3533,17 +3554,11 @@ pub fn run_prompt(
             lifecycle_owner,
             live_update,
             mcp_servers,
-            session_update,
+            session_update.map(|_| &changed as _),
             prompt_accepted,
             stop_probe,
         )
-    });
-    if result.is_err() {
-        if let Some(session_update) = session_update {
-            let _ = session_update();
-        }
-    }
-    result
+    })
 }
 
 fn run_prompt_inner(
@@ -12027,6 +12042,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let cwd = Utf8PathBuf::from_path_buf(root.path().to_owned()).unwrap();
         let attempt = cwd.join("attempt");
+        let _writer = crate::acp::ownership::AttemptLease::try_write(&attempt).unwrap();
         let snapshot = attempt.join("acp.snapshot.json");
         crate::acp::events::patch_session_metadata(&snapshot, |metadata| {
             metadata["sessionId"] = json!("fixture");
@@ -12057,12 +12073,40 @@ mod tests {
         runtime.session_id = Some("fixture".into());
         runtime.capture_session_config(&session);
         runtime.model_override = Some("target".into());
+        // The desktop owns the attempt writer while a model RPC is in flight.
+        // Let the adapter signal receipt, then reselect from the owning host.
+        let reselect = (mode == "model-config-reselected").then(|| {
+            use std::io::{Read, Write};
+            let address = std::fs::read_to_string(cwd.join("fixture-address")).unwrap();
+            let mut gate = std::net::TcpStream::connect(address).unwrap();
+            gate.set_read_timeout(Some(DOCTOR_FIXTURE_STAGE_TIMEOUT))
+                .unwrap();
+            let snapshot = snapshot.clone();
+            std::thread::spawn(move || {
+                let mut request = [0; 3];
+                gate.read_exact(&mut request).unwrap();
+                assert_eq!(&request, b"set");
+                let selected = crate::acp::events::patch_session_metadata(&snapshot, |metadata| {
+                    crate::acp::session_config::apply_session_snapshot_model_switch(
+                        metadata,
+                        Some("target"),
+                    );
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(super::session_model_selection_revision(&selected), 2);
+                gate.write_all(b"ok").unwrap();
+            })
+        });
         let error = runtime
             .apply_session_mode_options(None, Some("target"), &Default::default(), false)
             .unwrap_err();
+        if let Some(reselect) = reselect {
+            reselect.join().unwrap();
+        }
         let error = error
             .downcast_ref::<crate::runtime_error::RuntimeError>()
-            .unwrap();
+            .unwrap_or_else(|| panic!("{mode}: expected RuntimeError, got {error:#}"));
         assert_eq!(
             error.info.code_str(),
             super::ACP_SESSION_CONFIG_VALUE_UNAVAILABLE_CODE
@@ -12401,17 +12445,14 @@ mod tests {
                     json!({"result": {}})
                 } else {
                     if stall_method == "model-config-reselected" {
-                        crate::acp::events::patch_session_metadata(
-                            camino::Utf8Path::new("attempt/acp.snapshot.json"),
-                            |metadata| {
-                                crate::acp::session_config::apply_session_snapshot_model_switch(
-                                    metadata,
-                                    Some("target"),
-                                );
-                                Ok(())
-                            },
-                        )
-                        .unwrap();
+                        use std::io::Read;
+                        let (mut gate, _) = _listener.accept().unwrap();
+                        gate.set_read_timeout(Some(DOCTOR_FIXTURE_STAGE_TIMEOUT))
+                            .unwrap();
+                        gate.write_all(b"set").unwrap();
+                        let mut committed = [0; 2];
+                        gate.read_exact(&mut committed).unwrap();
+                        assert_eq!(&committed, b"ok");
                     }
                     json!({"result": {"configOptions": [
                         {"id": "model", "category": "model", "currentValue": if stall_method == "model-config-ok" { "target" } else { "initial" }, "options": [{"value": "initial"}, {"value": "target"}]},
@@ -12871,7 +12912,11 @@ mod tests {
             panic!("fixture must own its turn")
         };
         let published = std::cell::RefCell::new(Vec::new());
-        let on_update = || {
+        let commits = std::cell::RefCell::new(Vec::new());
+        let on_update = |event| {
+            if let crate::acp::events::AcpPromptSessionUpdate::FailureCommitted(execution) = event {
+                commits.borrow_mut().push(execution);
+            }
             published
                 .borrow_mut()
                 .push(crate::storage::read_json::<Value>(&snapshot)?);
@@ -12896,7 +12941,7 @@ mod tests {
             1_000_000,
             500_000,
             AcpRuntimePolicy::default(),
-            owner,
+            owner.clone(),
             None,
             &[],
             Some(&on_update),
@@ -12906,6 +12951,7 @@ mod tests {
         super::AdapterConnectionManager::shared()
             .close_workspace_connections_bounded(&cwd, Duration::from_secs(2))
             .unwrap();
+        assert_eq!(*commits.borrow(), [owner]);
         let error = result
             .err()
             .expect("fixture must fail inside session/prompt");
@@ -16084,82 +16130,140 @@ do {
         String::from_utf8(output.stdout).ok()?.trim().parse().ok()
     }
 
-    #[test]
-    fn direct_close_drains_final_output_and_failure_keeps_the_session() {
+    fn retain_direct_close_fixture(
+        mode: &str,
+    ) -> (tempfile::TempDir, super::AttachedSessionRuntime) {
         use crate::acp::events::{
             AcpPromptSubmission, AcpTurnExecutionClaim, admit_session_turn_for_execution,
         };
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let attempt = cwd.join("attempt");
+        crate::acp::branches::initialize_standalone_agent_timeline_storage(&attempt).unwrap();
+        let submission = AcpPromptSubmission {
+            turn_id: "turn-fixture".into(),
+            operation_id: "op".into(),
+            adapter_id: "upgraded-acp".into(),
+            adapter_display_name: "Fixture".into(),
+            cwd: cwd.to_string(),
+            input: crate::provider::ConversationPromptInput {
+                context_connections: Vec::new(),
+                display_text: "test".into(),
+                quotes: vec![],
+                role: None,
+                workspace_files: vec![],
+            },
+            attachment_paths: vec![],
+            admitted_at: super::current_timestamp(),
+        };
+        let AcpTurnExecutionClaim::Claimed(owner) =
+            admit_session_turn_for_execution(&attempt.join("acp.snapshot.json"), &submission)
+                .unwrap()
+        else {
+            panic!("turn ownership")
+        };
+        super::register_direct_session(
+            &attempt,
+            crate::acp::retention::DirectSessionRegistration {
+                project_id: mode.into(),
+                task_id: "direct".into(),
+                resident: false,
+                background_stop_grace: Duration::from_secs(10),
+                live_update: None,
+            },
+        );
+        super::run_prompt(
+            "upgraded-acp",
+            &doctor_fixture_config(mode),
+            cwd.clone(),
+            cwd.clone(),
+            attempt.clone(),
+            &non_runtime_control_test_prompt("turn-fixture"),
+            SessionMode::New,
+            None,
+            false,
+            None,
+            Default::default(),
+            None,
+            false,
+            false,
+            false,
+            1_000_000,
+            500_000,
+            AcpRuntimePolicy::default(),
+            owner,
+            None,
+            &[],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let entry = super::AcpSessionRuntimeRegistry::shared()
+            .sessions
+            .lock()
+            .unwrap()
+            .get(attempt.as_str())
+            .unwrap()
+            .clone();
+        (temp, entry)
+    }
+
+    #[test]
+    fn frozen_direct_exclusive_shutdown_failure_retains_owner_until_confirmed() {
+        check_exclusive_shutdown_retry("upgraded-acp-exclusive", false);
+    }
+
+    #[test]
+    fn frozen_direct_workspace_close_rechecks_unconfirmed_exclusive_owner() {
+        check_exclusive_shutdown_retry("upgraded-acp-exclusive-workspace", true);
+    }
+
+    fn check_exclusive_shutdown_retry(mode: &str, workspace: bool) {
+        let (_temp, entry) = retain_direct_close_fixture(mode);
+        let manager = super::AdapterConnectionManager::shared();
+        let attempt = &entry.attempt_dir;
+        let generation = entry.connection_generation;
+        // Fail only the process owner's confirmation, after the release decision.
+        crate::process::FIXTURE_OBSERVATION_ERRORS.set(1);
+        let first = if workspace {
+            super::close_attempt_session_bounded(attempt).map(|closed| assert!(closed))
+        } else {
+            super::close_direct_conversation(mode, "direct")
+        };
+        assert_eq!(crate::process::FIXTURE_OBSERVATION_ERRORS.take(), 0);
+        let retained = manager.attempt_session(attempt);
+        let reusable = super::renew_session_foreground_lease(attempt, Duration::ZERO);
+        let second = if workspace {
+            super::close_workspace_connections_bounded(&entry.connection_key.workspace_root)
+        } else {
+            super::close_direct_conversation(mode, "direct")
+        };
+        let detached = manager.attempt_session(attempt).is_none();
+        let error = first.expect_err("a closed transport does not prove process termination");
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::PermissionDenied),
+            "{error:#}"
+        );
+        assert_eq!(
+            retained.map(|binding| binding.connection_generation),
+            Some(generation)
+        );
+        assert!(!reusable);
+        second.unwrap();
+        assert!(detached);
+        assert!(entry.connection.is_exited());
+    }
+
+    #[test]
+    fn direct_close_drains_final_output_and_failure_keeps_the_session() {
         for mode in ["upgraded-acp-close", "upgraded-acp-close-fails"] {
-            let temp = tempfile::tempdir().unwrap();
-            let cwd = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
-            let attempt = cwd.join("attempt");
-            crate::acp::branches::initialize_standalone_agent_timeline_storage(&attempt).unwrap();
-            let submission = AcpPromptSubmission {
-                turn_id: "turn-fixture".into(),
-                operation_id: "op".into(),
-                adapter_id: "upgraded-acp".into(),
-                adapter_display_name: "Fixture".into(),
-                cwd: cwd.to_string(),
-                input: crate::provider::ConversationPromptInput {
-                    context_connections: Vec::new(),
-                    display_text: "test".into(),
-                    quotes: vec![],
-                    role: None,
-                    workspace_files: vec![],
-                },
-                attachment_paths: vec![],
-                admitted_at: super::current_timestamp(),
-            };
-            let AcpTurnExecutionClaim::Claimed(owner) =
-                admit_session_turn_for_execution(&attempt.join("acp.snapshot.json"), &submission)
-                    .unwrap()
-            else {
-                panic!("turn ownership")
-            };
-            super::register_direct_session(
-                &attempt,
-                crate::acp::retention::DirectSessionRegistration {
-                    project_id: mode.into(),
-                    task_id: "direct".into(),
-                    resident: false,
-                    background_stop_grace: Duration::from_secs(10),
-                    live_update: None,
-                },
-            );
-            super::run_prompt(
-                "upgraded-acp",
-                &doctor_fixture_config(mode),
-                cwd.clone(),
-                cwd.clone(),
-                attempt.clone(),
-                &non_runtime_control_test_prompt("turn-fixture"),
-                SessionMode::New,
-                None,
-                false,
-                None,
-                Default::default(),
-                None,
-                false,
-                false,
-                false,
-                1_000_000,
-                500_000,
-                AcpRuntimePolicy::default(),
-                owner,
-                None,
-                &[],
-                None,
-                None,
-                None,
-            )
-            .unwrap();
-            let entry = super::AcpSessionRuntimeRegistry::shared()
-                .sessions
-                .lock()
-                .unwrap()
-                .get(attempt.as_str())
-                .unwrap()
-                .clone();
+            let (_temp, entry) = retain_direct_close_fixture(mode);
+            let attempt = entry.attempt_dir.clone();
+            let cwd = entry.connection_key.workspace_root.clone();
             super::direct::assert_registry_retention_scope(&entry);
             let closed = super::close_direct_conversation(mode, "direct");
             let retained = super::AcpSessionRuntimeRegistry::shared()
@@ -16439,7 +16543,7 @@ do {
                     owner,
                     Some(&on_live),
                     mcp_server.as_slice(),
-                    Some(&on_snapshot),
+                    Some(&|_| on_snapshot()),
                     None,
                     None,
                 );

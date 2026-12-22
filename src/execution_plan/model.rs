@@ -198,6 +198,16 @@ pub enum OperationPhase {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct NextPublication {
+    // The definition and AUTO inputs already live in next.staged.json. Only
+    // binding normalization depends on the catalog at publication time.
+    pub bindings: WorkflowModelBindings,
+    pub previous_workflow: String,
+    pub previous_auto: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OperationCommit {
     pub schema_version: u32,
     pub operation_id: String,
@@ -206,4 +216,6 @@ pub struct OperationCommit {
     pub authoring_revision: u64,
     pub current_committed: bool,
     pub next_committed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) next_publication: Option<NextPublication>,
 }

@@ -195,8 +195,26 @@ pub struct PendingUpdate {
 }
 
 pub(crate) enum PendingUpdateSource {
-    Startup,
+    Startup(u64),
     Download,
+}
+
+impl PendingUpdateSource {
+    pub(crate) fn permits(&self, current: &UpdateStatusVm) -> bool {
+        match self {
+            Self::Download => current.status == UpdateCheckStatus::Downloading,
+            Self::Startup(revision) => {
+                // An in-flight check has no release decision yet. Do not
+                // cross a completed check, even if another check has begun.
+                !matches!(
+                    current.status,
+                    UpdateCheckStatus::Downloading | UpdateCheckStatus::Ready
+                ) && (current.revision == *revision
+                    || (current.status == UpdateCheckStatus::Checking
+                        && revision.checked_add(1) == Some(current.revision)))
+            }
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -966,11 +984,18 @@ fn read_pending_update(dir: &Utf8Path) -> Option<PendingUpdate> {
 
 // The caller owns the nonblocking package lock. Unpublish before unlinking
 // either package so a failed manifest removal still leaves a usable pair.
-fn clear_pending_update(dir: &Utf8Path) -> Result<(), UpdaterError> {
-    std::fs::remove_file(pending_manifest_path(dir))
-        .map_err(UpdaterError::io(UpdatePhase::Install))?;
+fn unpublish_pending_update(dir: &Utf8Path) -> Result<(), UpdaterError> {
+    std::fs::remove_file(pending_manifest_path(dir)).map_err(UpdaterError::io(UpdatePhase::Install))
+}
+
+fn reclaim_packages(dir: &Utf8Path) {
     PackageSlot::A.reclaim(dir);
     PackageSlot::B.reclaim(dir);
+}
+
+fn clear_pending_update(dir: &Utf8Path) -> Result<(), UpdaterError> {
+    unpublish_pending_update(dir)?;
+    reclaim_packages(dir);
     Ok(())
 }
 
@@ -1007,6 +1032,28 @@ impl PendingUpdate {
             return Err(UpdaterError::InstallationDeferred);
         }
         clear_pending_update(dir)
+    }
+
+    fn discard_for<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        request: UpdatePreparation,
+    ) -> Result<(), UpdaterError> {
+        match request {
+            UpdatePreparation::Exit(deadline) => self.clear_current(Some(deadline)),
+            UpdatePreparation::Startup(revision) => {
+                // Use the same lock order as Ready publication. Only the
+                // manifest unlink needs to exclude admission of a new download.
+                let (_commit, dir, _) = self.current_manifest()?;
+                if app
+                    .state::<DesktopState>()
+                    .unpublish_startup_update(revision, || unpublish_pending_update(dir))?
+                {
+                    reclaim_packages(dir);
+                }
+                Ok(())
+            }
+        }
     }
 }
 
@@ -1052,10 +1099,22 @@ fn is_newer_version(candidate: &str, running: &str) -> bool {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum UpdatePreparation {
+    Startup(u64),
+    Exit(tokio::time::Instant),
+}
+
+impl UpdatePreparation {
+    fn expired(self) -> bool {
+        matches!(self, Self::Exit(deadline) if tokio::time::Instant::now() >= deadline)
+    }
+}
+
 /// The exit owner may drop a late result. Until it consumes this value the
 /// verified package remains staged and the installer has no side effects.
 pub(crate) struct PreparedUpdate {
-    deadline: Option<tokio::time::Instant>,
+    request: UpdatePreparation,
     pending: PendingUpdate,
     install: Box<dyn FnOnce() -> Result<(), UpdaterError> + Send>,
 }
@@ -1063,17 +1122,17 @@ pub(crate) struct PreparedUpdate {
 pub(crate) async fn prepare_pending_update<R: Runtime>(
     app: &AppHandle<R>,
     mut pending: PendingUpdate,
-    deadline: Option<tokio::time::Instant>,
+    request: UpdatePreparation,
 ) -> Result<PreparedUpdate, UpdaterError> {
     // The staged package survives a deferred installation. Startup does not
     // share the shutdown deadline.
-    let deferred = || deadline.is_some_and(|at| tokio::time::Instant::now() >= at);
+    let deferred = || request.expired();
     if deferred() {
         return Err(UpdaterError::InstallationDeferred);
     }
     let running_version = app.package_info().version.to_string();
     if !is_newer_version(&pending.version, &running_version) {
-        pending.clear_current(deadline)?;
+        pending.discard_for(app, request)?;
         return Err(UpdaterError::StalePackage);
     }
     // File I/O and signature verification can outlive the cleanup future.
@@ -1094,7 +1153,7 @@ pub(crate) async fn prepare_pending_update<R: Runtime>(
     }
     let bytes = verification.inspect_err(|error| {
         if matches!(error, UpdaterError::InvalidSignature)
-            && let Err(err) = pending.clear_current(deadline)
+            && let Err(err) = pending.discard_for(app, request)
         {
             warn!(
                 code = err.code(),
@@ -1116,7 +1175,7 @@ pub(crate) async fn prepare_pending_update<R: Runtime>(
             // displace it on disk before the replacement has committed.
             Some(_) => return Err(UpdaterError::StalePackage),
             None => {
-                pending.clear_current(deadline)?;
+                pending.discard_for(app, request)?;
                 return Err(UpdaterError::StalePackage);
             }
         },
@@ -1126,7 +1185,7 @@ pub(crate) async fn prepare_pending_update<R: Runtime>(
         return Err(UpdaterError::InstallationDeferred);
     }
     Ok(PreparedUpdate {
-        deadline,
+        request,
         pending,
         install: Box::new(move || {
             update
@@ -1137,10 +1196,7 @@ pub(crate) async fn prepare_pending_update<R: Runtime>(
 }
 
 pub(crate) fn install_prepared_update(prepared: PreparedUpdate) -> Result<(), UpdaterError> {
-    if prepared
-        .deadline
-        .is_some_and(|at| tokio::time::Instant::now() >= at)
-    {
+    if prepared.request.expired() {
         return Err(UpdaterError::InstallationDeferred);
     }
     // Windows can exit inside install(), including when the installer never
@@ -1153,10 +1209,7 @@ pub(crate) fn install_prepared_update(prepared: PreparedUpdate) -> Result<(), Up
         manifest.startup_restart_requested = true;
         write_manifest(dir, &manifest).map_err(UpdaterError::io(UpdatePhase::Install))?;
     }
-    if prepared
-        .deadline
-        .is_some_and(|at| tokio::time::Instant::now() >= at)
-    {
+    if prepared.request.expired() {
         return Err(UpdaterError::InstallationDeferred);
     }
     (prepared.install)()?;
@@ -1169,6 +1222,11 @@ pub(crate) fn install_prepared_update(prepared: PreparedUpdate) -> Result<(), Up
 
 /// Retry a package left by a crash or deferred during orderly shutdown.
 pub fn retry_pending_startup_install(app: &AppHandle) {
+    let Ok(status) = app.state::<DesktopState>().update_snapshot() else {
+        warn!("update status unavailable at startup");
+        return;
+    };
+    let request = UpdatePreparation::Startup(status.revision);
     let Some(pending) = read_pending_update(&pending_update_dir()) else {
         return;
     };
@@ -1176,7 +1234,7 @@ pub fn retry_pending_startup_install(app: &AppHandle) {
     tauri::async_runtime::spawn(async move {
         if let Err(error) = finish_startup_retry(
             &handle,
-            prepare_pending_update(&handle, pending, None),
+            prepare_pending_update(&handle, pending, request),
             || request_install_restart(&handle),
         )
         .await
@@ -1193,21 +1251,26 @@ async fn finish_startup_retry<R: Runtime>(
 ) -> Result<(), UpdaterError> {
     // Keep only the resolved release. Never retain an installer or a whole
     // package if saving work is cancelled. Cleanup verifies the bytes again.
-    let PreparedUpdate { pending, .. } = prepare.await?;
+    let PreparedUpdate {
+        pending, request, ..
+    } = prepare.await?;
+    let UpdatePreparation::Startup(revision) = request else {
+        return Err(UpdaterError::ContextUnavailable);
+    };
     let (ready, restart) = {
         let (_commit, dir, mut manifest) = pending.current_manifest()?;
-        manifest.slot.other().reclaim(dir);
         let Some(ready) = app
             .state::<DesktopState>()
             .commit_pending_update(
                 pending.clone(),
                 &app.package_info().version.to_string(),
-                PendingUpdateSource::Startup,
+                PendingUpdateSource::Startup(revision),
             )
             .map_err(|_| UpdaterError::ContextUnavailable)?
         else {
             return Ok(());
         };
+        manifest.slot.other().reclaim(dir);
         // The successor still installs on a later normal exit. It must not
         // reissue an automatic restart when the previous cleanup was deferred.
         let restart = if manifest.startup_restart_requested {
@@ -1391,11 +1454,15 @@ mod tests {
         );
     }
 
+    fn startup_request() -> UpdatePreparation {
+        UpdatePreparation::Startup(super::initial_update_status(None).revision)
+    }
+
     fn staged_retry(dir: &camino::Utf8Path) -> super::PreparedUpdate {
         write_pending_update(dir, "998.0.0", FIXTURE_SIGNATURE, FIXTURE_PACKAGE).unwrap();
         super::PreparedUpdate {
             pending: read_pending_update(dir).unwrap(),
-            deadline: None,
+            request: startup_request(),
             install: Box::new(|| panic!("startup must defer installation")),
         }
     }
@@ -1557,7 +1624,7 @@ mod tests {
         assert_eq!(requested.load(Ordering::SeqCst), 0);
         ready
             .send(Ok(super::PreparedUpdate {
-                deadline: None,
+                request: startup_request(),
                 pending,
                 install: Box::new(move || {
                     calls.fetch_add(1, Ordering::SeqCst);
@@ -1628,7 +1695,7 @@ mod tests {
                     app.handle(),
                     async {
                         Ok(super::PreparedUpdate {
-                            deadline: None,
+                            request: startup_request(),
                             pending,
                             install: Box::new(|| panic!("startup cannot install")),
                         })
@@ -1659,7 +1726,7 @@ mod tests {
         let prepare = |version| {
             write_pending_update(&dir, version, FIXTURE_SIGNATURE, FIXTURE_PACKAGE).unwrap();
             super::PreparedUpdate {
-                deadline: None,
+                request: startup_request(),
                 pending: read_pending_update(&dir).unwrap(),
                 install: Box::new(|| panic!("startup must never launch the installer")),
             }
@@ -1674,7 +1741,7 @@ mod tests {
             .commit_pending_update(
                 current.pending.clone(),
                 "0.1.0",
-                super::PendingUpdateSource::Startup,
+                super::PendingUpdateSource::Startup(state.update_status().unwrap().revision),
             )
             .unwrap()
             .unwrap();
@@ -1705,8 +1772,12 @@ mod tests {
             update: None,
         };
         let app = tauri::test::mock_app();
-        let result =
-            prepare_pending_update(app.handle(), pending, Some(tokio::time::Instant::now())).await;
+        let result = prepare_pending_update(
+            app.handle(),
+            pending,
+            UpdatePreparation::Exit(tokio::time::Instant::now()),
+        )
+        .await;
         assert!(matches!(result, Err(UpdaterError::InstallationDeferred)));
     }
 
@@ -1719,10 +1790,10 @@ mod tests {
         let package =
             write_pending_update(&dir, "0.17.4", FIXTURE_SIGNATURE, FIXTURE_PACKAGE).unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
-        let prepared = |deadline| {
+        let prepared = |request| {
             let calls = Arc::clone(&calls);
             PreparedUpdate {
-                deadline,
+                request,
                 pending: read_pending_update(&dir).unwrap(),
                 install: Box::new(move || {
                     calls.fetch_add(1, Ordering::SeqCst);
@@ -1732,8 +1803,8 @@ mod tests {
         };
         let remaining = Duration::from_secs(1);
         let deadline = tokio::time::Instant::now() + remaining;
-        drop(prepared(Some(deadline)));
-        let delayed = prepared(Some(deadline));
+        drop(prepared(UpdatePreparation::Exit(deadline)));
+        let delayed = prepared(UpdatePreparation::Exit(deadline));
         tokio::time::advance(remaining).await;
         assert!(matches!(
             install_prepared_update(delayed),
@@ -1742,16 +1813,17 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(read_pending_update(&dir).unwrap().package, package);
         assert_eq!(std::fs::read(&package).unwrap(), FIXTURE_PACKAGE);
-        install_prepared_update(prepared(None)).unwrap();
+        install_prepared_update(prepared(startup_request())).unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(read_pending_update(&dir).is_none());
     }
 
     use super::{
         DownloadProgress, PROGRESS_EMIT_INTERVAL, UpdateCheckStatus, UpdateInfoVm, UpdatePhase,
-        UpdaterError, checked_status, is_newer_version, localized_default_updater_endpoint,
-        poll_update_once, read_pending_update, updater_endpoint_strings, updater_settings,
-        validate_updater_url, verify_package_signature, write_pending_update,
+        UpdatePreparation, UpdaterError, checked_status, is_newer_version,
+        localized_default_updater_endpoint, poll_update_once, read_pending_update,
+        updater_endpoint_strings, updater_settings, validate_updater_url, verify_package_signature,
+        write_pending_update,
     };
     use crate::state::{DesktopContext, DesktopState};
     use gold_band::config::DesktopLanguage;

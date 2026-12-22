@@ -1866,6 +1866,7 @@ impl AcpProvider {
             req.cold_attachments.len(),
             req.log_prompts,
         );
+        let on_update = |_| session_update.map_or(Ok(()), |update| update());
         let run = client::run_prompt(
             &self.provider_id,
             &self.adapter_config,
@@ -1888,7 +1889,7 @@ impl AcpProvider {
             lifecycle_owner.clone(),
             live_update,
             &req.mcp_servers,
-            session_update,
+            session_update.map(|_| &on_update as _),
             prompt_accepted,
             Some(client::RuntimeStopProbe {
                 run_file: req.runtime_context.run_dir.join("run.json"),

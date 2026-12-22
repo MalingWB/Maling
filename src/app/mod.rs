@@ -4837,15 +4837,28 @@ impl App {
     }
 
     pub fn task_authoring_workflow(&self, task_id: &str) -> Result<TaskAuthoringWorkflow> {
+        let (current, needs_migration) = self.read_task_authoring(task_id)?;
+        if !needs_migration {
+            return Ok(current);
+        }
+        // A concurrent first read may have already assigned the durable Worker
+        // slots. Discard the speculative conversion and migrate the latest file.
+        let key = crate::execution_plan::authoring_lock_key(&self.paths.project_id, task_id);
+        let _write = crate::execution_plan::acquire_plan_write_wait(&key)?;
+        let (current, needs_migration) = self.read_task_authoring(task_id)?;
+        if needs_migration {
+            write_json(&self.paths.workflow_file(task_id), &current)?;
+        }
+        Ok(current)
+    }
+
+    fn read_task_authoring(&self, task_id: &str) -> Result<(TaskAuthoringWorkflow, bool)> {
         let path = self.paths.workflow_file(task_id);
         let compat: TaskAuthoringWorkflowCompat = read_json(&path)?;
         let (mut current, legacy) = compat.into_current();
         let migrated =
             migrate_authoring_workflow(&mut current.workflow, &mut current.model_bindings, None)?;
-        if legacy || migrated {
-            write_json(&path, &current)?;
-        }
-        Ok(current)
+        Ok((current, legacy || migrated))
     }
 
     pub fn task_workflow(&self, task_id: &str) -> Result<WorkflowDsl> {
@@ -4885,18 +4898,22 @@ impl App {
         Ok(())
     }
 
+    fn persisted_task_authoring(&self, task_id: &str) -> Result<Option<TaskAuthoringWorkflow>> {
+        let path = self.paths.workflow_file(task_id);
+        if path.try_exists()? {
+            let compat: TaskAuthoringWorkflowCompat = read_json(&path)?;
+            Ok(Some(compat.into_current().0))
+        } else {
+            Ok(None)
+        }
+    }
+
     fn prepare_task_authoring_workflow(
         &self,
         task_id: &str,
         authoring: &mut TaskAuthoringWorkflow,
     ) -> Result<Option<TaskAuthoringWorkflow>> {
-        let path = self.paths.workflow_file(task_id);
-        let persisted = if path.exists() {
-            let compat: TaskAuthoringWorkflowCompat = read_json(&path)?;
-            Some(compat.into_current().0)
-        } else {
-            None
-        };
+        let persisted = self.persisted_task_authoring(task_id)?;
         let diagnostics = self.authoring_diagnostics(&authoring.model_bindings);
         crate::workflow_model_binding::normalize_authoring_bindings(
             &mut authoring.model_bindings,
@@ -8484,7 +8501,9 @@ mod tests {
                     &round,
                     &mut node,
                     "rejected-execution",
-                    Some(&admission)
+                    Some(super::orchestrator::FixedContinueSource::Runtime(
+                        &admission
+                    ))
                 )
                 .is_err(),
                 "{change}"

@@ -176,8 +176,40 @@ impl Continuation {
     }
 
     pub(crate) async fn assert_immediate_failure(&self, event: RuntimeLifecycleEvent) {
-        let project = &self.app.paths.project_id;
+        self.assert_active_failure(self.register(), event).await;
+    }
+
+    pub(crate) async fn assert_provider_failure(
+        &self,
+        events: &std::sync::mpsc::Receiver<RuntimeLifecycleEvent>,
+    ) {
         let registry = self.register();
+        let current = self
+            .database
+            .get_occurrence(&self.app.paths.project_id, &self.accepted.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.status, OccurrenceStatus::Running);
+        assert_eq!(current.owner_id.as_deref(), Some(OWNER));
+        assert!(
+            reconcile_running_occurrence_outcome(&self.app, &current)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(registry.lock().unwrap().len(), 1);
+        let event = events
+            .try_recv()
+            .expect("missing scheduled provider failure");
+        self.assert_active_failure(registry, event).await;
+        assert!(events.try_recv().is_err());
+    }
+
+    async fn assert_active_failure(
+        &self,
+        registry: ActiveOccurrenceRegistry,
+        event: RuntimeLifecycleEvent,
+    ) {
+        let project = &self.app.paths.project_id;
         let (tx, mut rx) = mpsc::unbounded_channel();
         // Inline delivery precedes the launcher's write even for a failed preflight.
         enqueue_scheduled_terminal(&tx, event);
@@ -214,6 +246,7 @@ impl Continuation {
             .unwrap()
             .unwrap();
         assert_eq!(metadata.expected_revision, expected);
+        assert!(registry.lock().unwrap().is_empty());
         assert_eq!(failed.status, OccurrenceStatus::Failed);
         assert_eq!(failed.error_code, Some(ScheduledErrorCode::ExecutionFailed));
         persist_terminal_projection(&metadata, &failed, |_| {}).unwrap();
@@ -295,7 +328,7 @@ impl Continuation {
     }
 }
 
-fn start_turn(snapshot: &Utf8Path, turn: &str) -> events::AcpLifecycleOwner {
+pub(crate) fn start_turn(snapshot: &Utf8Path, turn: &str) -> events::AcpLifecycleOwner {
     let submission = AcpPromptSubmission {
         turn_id: turn.into(),
         operation_id: format!("op-{turn}"),
@@ -314,7 +347,7 @@ fn start_turn(snapshot: &Utf8Path, turn: &str) -> events::AcpLifecycleOwner {
     owner
 }
 
-fn settle_turn(snapshot: &Utf8Path, turn: &str, status: AcpLatestTurnStatus) {
+pub(crate) fn settle_turn(snapshot: &Utf8Path, turn: &str, status: AcpLatestTurnStatus) {
     let owner = start_turn(snapshot, turn);
     let terminal = events::persist_session_turn_terminal_owned(
         snapshot,

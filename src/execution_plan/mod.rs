@@ -12,7 +12,7 @@ pub use model::{
     ExecutionPlanSaveCommand, ExecutionPlanSaveResult, ExecutionPlanSnapshot, ExecutionPlanTarget,
     ExecutionPlanTargetResult, ExecutionPlanView, WorkflowAuthoringDraft,
 };
-pub(crate) use model::{OperationCommit, OperationPhase};
+pub(crate) use model::{NextPublication, OperationCommit, OperationPhase};
 pub use store::{
     ai_dynamic_node_for_dispatch, bump_authoring_revision, load_current, load_workflow_projection,
     publish_initial_auto, publish_initial_workflow,

@@ -257,6 +257,13 @@ pub struct AcpExecutionError {
     pub error: RuntimeErrorInfo,
 }
 
+/// A generic update can precede persistence. Only the successful settlement
+/// carries the original execution claim across the worker handoff.
+pub enum AcpPromptSessionUpdate {
+    Changed,
+    FailureCommitted(AcpLifecycleOwner),
+}
+
 /// Owns the terminal settlement fallback for one claimed provider turn.
 ///
 /// Admission and terminal settlement use the same durable owner/CAS tuple, so
@@ -267,7 +274,7 @@ pub(crate) struct AcpLifecycleTerminalGuard<'a> {
     path: Utf8PathBuf,
     owner: AcpLifecycleOwner,
     armed: bool,
-    notification: Option<&'a dyn Fn() -> Result<()>>,
+    notification: Option<&'a dyn Fn(AcpPromptSessionUpdate) -> Result<()>>,
 }
 
 impl<'a> AcpLifecycleTerminalGuard<'a> {
@@ -282,7 +289,7 @@ impl<'a> AcpLifecycleTerminalGuard<'a> {
 
     pub(crate) fn with_notification(
         mut self,
-        notification: Option<&'a dyn Fn() -> Result<()>>,
+        notification: Option<&'a dyn Fn(AcpPromptSessionUpdate) -> Result<()>>,
     ) -> Self {
         self.notification = notification;
         self
@@ -292,33 +299,46 @@ impl<'a> AcpLifecycleTerminalGuard<'a> {
         self.armed = false;
     }
 
+    fn notify(&self, update: AcpPromptSessionUpdate) {
+        if let Some(notify) = self.notification {
+            let _ = notify(update);
+        }
+    }
+
+    fn settle_failure(&mut self, info: &RuntimeErrorInfo) -> Result<()> {
+        if observe_session_execution_error(&self.path, &self.owner, info) {
+            self.notify(AcpPromptSessionUpdate::Changed);
+        }
+        let terminal =
+            persist_session_turn_failure_owned(&self.path, &self.owner, info, &current_timestamp());
+        self.disarm();
+        release_session_execution(&self.path, &self.owner);
+        // The successor may replace the snapshot as soon as the CAS returns.
+        // Preserve generic notifications even when Stop won or the write failed.
+        self.notify(match &terminal {
+            Ok(Some(header)) if header.latest_turn_status == AcpLatestTurnStatus::Failed => {
+                AcpPromptSessionUpdate::FailureCommitted(self.owner.clone())
+            }
+            _ => AcpPromptSessionUpdate::Changed,
+        });
+        terminal.map(drop)
+    }
+
     pub(crate) fn execute<T>(&mut self, execute: impl FnOnce() -> Result<T>) -> Result<T> {
         let result = execute();
         if let Err(error) = &result {
             let mut info = normalize_runtime_error(error);
-            if observe_session_execution_error(&self.path, &self.owner, &info) {
-                if let Some(notify) = self.notification {
-                    let _ = notify();
-                }
-            }
-            if let Err(persistence_error) = persist_session_turn_failure_owned(
-                &self.path,
-                &self.owner,
-                &info,
-                &current_timestamp(),
-            ) {
+            if let Err(persistence_error) = self.settle_failure(&info) {
                 tracing::error!(path = %self.path, error = %persistence_error, "ACP terminal persistence failed");
                 info.diagnostic.push_str(&format!(
                     "\nACP terminal persistence failed: {persistence_error:#}"
                 ));
-                // Do not let Drop retry with an empty, generic replacement error.
-                self.disarm();
-                release_session_execution(&self.path, &self.owner);
                 return Err(crate::runtime_error::runtime_error(info));
             }
+        } else {
+            self.disarm();
+            release_session_execution(&self.path, &self.owner);
         }
-        self.disarm();
-        release_session_execution(&self.path, &self.owner);
         result
     }
 }
@@ -329,18 +349,9 @@ impl Drop for AcpLifecycleTerminalGuard<'_> {
             return;
         }
         let error = placeholder_turn_execution_error("");
-        if observe_session_execution_error(&self.path, &self.owner, &error) {
-            if let Some(notify) = self.notification {
-                let _ = notify();
-            }
+        if let Err(error) = self.settle_failure(&error) {
+            tracing::error!(path = %self.path, %error, "ACP abandoned turn settlement failed");
         }
-        let _ = persist_session_turn_failure_owned(
-            &self.path,
-            &self.owner,
-            &error,
-            &current_timestamp(),
-        );
-        release_session_execution(&self.path, &self.owner);
     }
 }
 
@@ -3533,7 +3544,8 @@ pub fn begin_session_turn(
     submission: &AcpPromptSubmission,
 ) -> Result<AcpTurnAdmission> {
     let lease = metadata_writer(path)?;
-    verify_prompt_timeline(&lease)?;
+    let _queue = lease.lock_prompt_queue()?;
+    super::prompt_queue::verify_admission_under_queue_lock(&lease, path, &submission.turn_id)?;
     let _guard = session_metadata_lock(path).lock().unwrap();
     let mut value = admission_metadata_base(path)?.unwrap_or_else(|| {
         serde_json::json!({
@@ -3572,7 +3584,7 @@ pub fn begin_session_turn(
             operation_id: submission.operation_id.clone(),
             revision: starting.revision,
         },
-        lease,
+        lease.share_writer(),
     );
     Ok(AcpTurnAdmission::Started(starting))
 }
@@ -5215,6 +5227,56 @@ mod tests {
     }
 
     #[test]
+    fn frozen_scheduled_abandoned_execution_receipt_requires_a_winning_failure() {
+        for stopped in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = Utf8PathBuf::from_path_buf(temp.path().join("acp.snapshot.json")).unwrap();
+            let prompt = prompt_submission("turn", "provider");
+            let super::AcpTurnExecutionClaim::Claimed(owner) =
+                super::admit_session_turn_for_execution(&path, &prompt).unwrap()
+            else {
+                panic!("missing execution")
+            };
+            if stopped {
+                let stop = super::request_session_stop(&path, "stop", "10Z").unwrap();
+                super::persist_session_turn_terminal_owned(
+                    &path,
+                    &owner.turn_id,
+                    stop.operation_id.as_deref(),
+                    stop.revision,
+                    AcpLatestTurnStatus::Cancelled,
+                    "cancelled",
+                    "11Z",
+                )
+                .unwrap()
+                .unwrap();
+            }
+            let receipts = std::cell::RefCell::new(Vec::new());
+            let observe = |update| {
+                if let super::AcpPromptSessionUpdate::FailureCommitted(claim) = update {
+                    receipts.borrow_mut().push(claim);
+                }
+                Ok(())
+            };
+            drop(
+                super::AcpLifecycleTerminalGuard::new(path.clone(), owner.clone())
+                    .with_notification(Some(&observe)),
+            );
+            let terminal = super::read_lifecycle_header_snapshot(&path)
+                .unwrap()
+                .unwrap();
+            if stopped {
+                assert_eq!(terminal.latest_turn_status, AcpLatestTurnStatus::Cancelled);
+                assert!(receipts.borrow().is_empty());
+            } else {
+                assert_eq!(terminal.latest_turn_status, AcpLatestTurnStatus::Failed);
+                assert_eq!(*receipts.borrow(), [owner]);
+            }
+            assert!(!super::session_turn_is_active(&path, Some(&prompt.turn_id)));
+        }
+    }
+
+    #[test]
     fn abandoned_execution_persists_displayable_turn_error() {
         let temp = tempfile::tempdir().unwrap();
         let path = Utf8PathBuf::from_path_buf(temp.path().join("acp.snapshot.json")).unwrap();
@@ -5266,7 +5328,8 @@ mod tests {
             .open(&path)
             .unwrap();
         let notified = std::cell::Cell::new(false);
-        let notify = || {
+        let notify = |event| {
+            assert!(matches!(event, super::AcpPromptSessionUpdate::Changed));
             let failure = super::session_execution_error(path.parent().unwrap()).unwrap();
             assert_eq!(failure.owner, owner);
             assert_eq!(failure.error.code_str(), "runtime.io.storage-full");

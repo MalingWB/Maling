@@ -1543,14 +1543,16 @@ impl App {
         // Snapshot authoring under its existing lock, executable preflight outside
         // source dispatch/attempt locks. The revision is checked again at commit.
         let authoring_key = execution_plan::authoring_lock_key(&self.paths.project_id, task_id);
-        let (authoring, revision, task_uuid) = {
+        let (revision, task_uuid) = {
             let _guard = execution_plan::acquire_dispatch_read(&authoring_key)?;
             (
-                self.task_authoring_workflow(task_id)?,
                 execution_plan::read_authoring_revision(&self.paths, task_id),
                 self.task_show(task_id)?.uuid,
             )
         };
+        // First-use migration can require the authoring writer. The captured
+        // identity, revision and complete definition are rechecked at admission.
+        let authoring = self.task_authoring_workflow(task_id)?;
         let diagnostics =
             self.workflow_diagnostics([(&authoring.workflow, &authoring.model_bindings)], true);
         let workflow = validate_and_inject(

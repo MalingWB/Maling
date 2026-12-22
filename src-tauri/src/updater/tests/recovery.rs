@@ -69,7 +69,7 @@ async fn restore(dir: &Utf8Path, version: &str, expect_restart: bool) {
     let pending = read_pending_update(dir).unwrap();
     let recovery = finish_startup_retry(
         app.handle(),
-        prepare_pending_update(app.handle(), pending, None),
+        prepare_pending_update(app.handle(), pending, startup_request()),
         || restarts += 1,
     );
     tokio::select! {
@@ -166,7 +166,7 @@ async fn batch6_committed_upgrade_survives_interruption_and_restarts_only_once()
     assert_eq!(err.kind(), std::io::ErrorKind::StorageFull);
     assert_signed(&dir, "999.0.0", false);
     let stale = PreparedUpdate {
-        deadline: None,
+        request: startup_request(),
         pending: old,
         install: Box::new(|| panic!("stale installer must not run")),
     };
@@ -254,7 +254,7 @@ fn batch6_failed_installer_allows_later_explicit_handoff() {
     let calls = Arc::new(AtomicUsize::new(0));
     let record = calls.clone();
     install_prepared_update(PreparedUpdate {
-        deadline: None,
+        request: startup_request(),
         pending,
         install: Box::new(move || {
             record.fetch_add(1, Ordering::SeqCst);
@@ -281,7 +281,7 @@ async fn batch6_withdrawn_release_is_cleared_without_restart() {
     let mut requests = 0;
     let recovery = finish_startup_retry(
         app.handle(),
-        prepare_pending_update(app.handle(), pending, None),
+        prepare_pending_update(app.handle(), pending, startup_request()),
         || panic!("a withdrawn release cannot initiate restart"),
     );
     let result = tokio::select! {
@@ -302,7 +302,7 @@ fn batch6_duplicate_exit_owners_cannot_install_one_package_twice() {
     let mut owner = staged_retry(&dir);
     let second = calls.clone();
     let duplicate = PreparedUpdate {
-        deadline: None,
+        request: startup_request(),
         pending: owner.pending.clone(),
         install: Box::new(move || {
             second.fetch_add(1, Ordering::SeqCst);
@@ -344,7 +344,7 @@ async fn batch6_remote_upgrade_does_not_unpublish_a_verified_local_release() {
     let mut requests = 0;
     let recovery = finish_startup_retry(
         app.handle(),
-        prepare_pending_update(app.handle(), old, None),
+        prepare_pending_update(app.handle(), old, startup_request()),
         || panic!("a superseded release cannot initiate restart"),
     );
     let result = tokio::select! {
@@ -386,4 +386,156 @@ async fn batch6_matching_verified_file_is_reused_during_remote_download() {
     assert_eq!(pending.version, "998.0.0");
     assert!(pending.update.is_some());
     assert_signed(&dir, "998.0.0", true);
+}
+
+// Wait for the startup request on the loopback server, serve the newer
+// request to completion, then deliver the first response on its own socket.
+fn superseded_startup(winner: UpdateCheckStatus) {
+    use super::super::{begin_download, check_update, download_pending_update, finish_download};
+
+    crate::state::tests::with_isolated_home(|_| {
+        tauri::async_runtime::block_on(async {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let (app, _root) = mock_app(format!("{origin}/latest.json"));
+            let dir = app.state::<TestUpdateDir>().0.clone();
+            let state = app.state::<DesktopState>();
+            let pending = staged_retry(&dir).pending;
+            let package = pending.package.clone();
+            let manifest = |version: &str| {
+                serde_json::json!({
+                    "version": version,
+                    "url": format!("{origin}/package"),
+                    "signature": FIXTURE_SIGNATURE,
+                })
+                .to_string()
+            };
+            let running = app.package_info().version.to_string();
+            let retry = finish_startup_retry(
+                app.handle(),
+                prepare_pending_update(
+                    app.handle(),
+                    pending,
+                    UpdatePreparation::Startup(state.update_status().unwrap().revision),
+                ),
+                || panic!("superseded startup must not request restart"),
+            );
+            tokio::pin!(retry);
+            let mut first = tokio::select! {
+                result = &mut retry => panic!("recovery before server response: {result:?}"),
+                stream = async {
+                    let (mut first, _) = listener.accept().await.unwrap();
+                    let mut headers = BufReader::new(&mut first).lines();
+                    assert_eq!(
+                        headers.next_line().await.unwrap().unwrap(),
+                        "GET /latest.json HTTP/1.1"
+                    );
+                    while !headers.next_line().await.unwrap().unwrap().is_empty() {}
+                    first
+                } => stream,
+            };
+            let mut requests = 0;
+            let delayed = if winner == UpdateCheckStatus::Ready {
+                begin_download(app.handle(), None).unwrap();
+                let reused = tokio::select! {
+                    result = download_pending_update(app.handle(), None) => result.unwrap(),
+                    () = serve_manifest(listener, manifest("998.0.0"), &mut requests) => unreachable!(),
+                };
+                assert_eq!(reused.package, package);
+                assert!(finish_download(app.handle(), Ok(reused)));
+                manifest(&running)
+            } else {
+                let version = if winner == UpdateCheckStatus::Available {
+                    "999.0.0"
+                } else {
+                    &running
+                };
+                tokio::select! {
+                    status = check_update(app.handle(), false) => assert_eq!(status.status, winner),
+                    () = serve_manifest(listener, manifest(version), &mut requests) => unreachable!(),
+                }
+                manifest("998.0.0")
+            };
+            assert_eq!(requests, 1);
+            let current = state.update_snapshot().unwrap();
+            assert_eq!(current.status, winner);
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{delayed}",
+                delayed.len()
+            );
+            first.write_all(reply.as_bytes()).await.unwrap();
+            let result = retry.await;
+            if winner == UpdateCheckStatus::Ready {
+                assert!(matches!(result, Err(UpdaterError::StalePackage)));
+                assert_eq!(state.take_pending_update().unwrap().package, package);
+            } else {
+                result.unwrap();
+                assert!(
+                    !state.has_pending_update(),
+                    "superseded startup won over {winner:?}"
+                );
+            }
+            assert!(Arc::ptr_eq(&current, &state.update_snapshot().unwrap()));
+            assert_signed(&dir, "998.0.0", false);
+        });
+    });
+}
+
+#[test]
+fn frozen_startup_withdrawal_cannot_delete_reused_ready_package() {
+    superseded_startup(UpdateCheckStatus::Ready);
+}
+
+#[test]
+fn frozen_startup_success_cannot_override_newer_release() {
+    superseded_startup(UpdateCheckStatus::Available);
+}
+
+#[test]
+fn frozen_startup_success_cannot_override_withdrawal() {
+    superseded_startup(UpdateCheckStatus::NotAvailable);
+}
+
+#[tokio::test]
+async fn frozen_startup_cannot_reclaim_ownership_after_a_new_decision() {
+    for winner in [UpdateCheckStatus::Downloading, UpdateCheckStatus::Checking] {
+        let (app, _root) = mock_app("https://unused.invalid".into());
+        let dir = app.state::<TestUpdateDir>().0.clone();
+        let state = app.state::<DesktopState>();
+        let prepared = staged_retry(&dir);
+        if winner == UpdateCheckStatus::Downloading {
+            super::super::begin_download(app.handle(), None).unwrap();
+        } else {
+            // A second check cannot undo the first one's release decision.
+            for status in [
+                UpdateCheckStatus::Checking,
+                UpdateCheckStatus::NotAvailable,
+                UpdateCheckStatus::Checking,
+            ] {
+                state
+                    .transition_update_status(|current| {
+                        Some(super::super::UpdateStatusVm {
+                            status,
+                            ..current.as_ref().clone()
+                        })
+                    })
+                    .unwrap();
+            }
+        }
+        let current = state.update_snapshot().unwrap();
+        assert_eq!(current.status, winner);
+        prepared
+            .pending
+            .discard_for(app.handle(), prepared.request)
+            .unwrap();
+        assert_signed(&dir, "998.0.0", false);
+        finish_startup_retry(app.handle(), async { Ok(prepared) }, || {
+            panic!("unexpected restart during {winner:?}")
+        })
+        .await
+        .unwrap();
+        assert!(Arc::ptr_eq(&current, &state.update_snapshot().unwrap()));
+        assert!(!state.has_pending_update());
+        assert_signed(&dir, "998.0.0", false);
+    }
 }

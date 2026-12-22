@@ -2,6 +2,292 @@ use super::*;
 use crate::execution_plan::{ExecutionPlanSaveResult, PlanResult, acquire_dispatch_read, lock_key};
 use crate::storage::fail_json_write_once;
 
+#[test]
+fn frozen_current_rechecks_task_instance_after_selection() {
+    let _guard = env_guard();
+    for target in [
+        ExecutionPlanTarget::Current,
+        ExecutionPlanTarget::CurrentAndNext,
+    ] {
+        let (_temp, app, task) = fixture();
+        let mut request = operation(&app, &task, target);
+        if !target.includes_next() {
+            request.operation_id = None;
+        }
+        let old = request.clone();
+        let edit = app.clone_for_background();
+        let replacement = std::sync::Arc::new(std::sync::OnceLock::new());
+        let slot = replacement.clone();
+        let app = app.with_agent_selection(std::sync::Arc::new(move |_, launch, _| {
+            assert!(launch.is_ok());
+            slot.get_or_init(|| {
+                edit.run_pause(
+                    &old.task_id,
+                    &old.run_id,
+                    crate::domain::PauseReason::ProcessInterrupted,
+                )
+                .unwrap();
+                edit.with_task_deletion_guard(&old.task_id, &old.task_uuid, |dir| {
+                    std::fs::rename(dir, edit.paths.repo_root.join("retired"))
+                })
+                .unwrap()
+                .unwrap();
+                let mut workflow = worker_workflow(None, None);
+                let NodeDsl::Worker(worker) = &mut workflow.nodes[0] else {
+                    unreachable!()
+                };
+                worker.prompt_envelope = crate::dsl::PromptEnvelopeMode::RawAgent;
+                let created = edit
+                    .create_task_from_requirement(CreateTaskInput {
+                        title: Some("replacement".into()),
+                        description: None,
+                        requirement_file_name: None,
+                        requirement_content: "other".into(),
+                        workflow,
+                        workflow_template_id: None,
+                        origin: None,
+                    })
+                    .unwrap()
+                    .task;
+                let new = operation(&edit, &created.id, target);
+                assert_eq!(new.task_id, old.task_id);
+                assert_ne!(new.task_uuid, old.task_uuid);
+                assert_eq!(new.run_id, old.run_id);
+                new
+            });
+        }));
+        let result = app.save_conversation_execution_plan(&request);
+        let new = replacement.get().unwrap();
+        let saved = view(&app, &task, &new.run_id);
+        assert_eq!(
+            (saved.plan_revision, saved.authoring_revision),
+            (new.expected_plan_revision, new.expected_authoring_revision),
+            "{result:?}"
+        );
+        assert!(!journal(&app, new).exists());
+        assert_eq!(result.unwrap_err().code(), error::CURRENT_LOCATOR_CONFLICT);
+        if target.includes_next() {
+            let next = app.staged_next(&request, None).unwrap();
+            let before = std::fs::read(app.paths.workflow_file(&task)).unwrap();
+            let err = app
+                .commit_next(&request, next.as_ref(), new.expected_plan_revision, None)
+                .unwrap_err();
+            assert_eq!(err.code(), error::CURRENT_LOCATOR_CONFLICT);
+            assert_eq!(
+                std::fs::read(app.paths.workflow_file(&task)).unwrap(),
+                before
+            );
+            assert_eq!(
+                recover(&app, &request).unwrap_err().code(),
+                error::CURRENT_LOCATOR_CONFLICT
+            );
+            assert!(!journal(&app, new).exists());
+        }
+        assert_eq!(
+            recover(&app, new).unwrap_err().code(),
+            error::RECOVERY_REQUIRED
+        );
+    }
+}
+
+#[test]
+fn frozen_auto_task_uses_task_settings_during_interrupted_projection() {
+    let _guard = env_guard();
+    let (_temp, app, task) = fixture();
+    let mut previous = auto_config(2);
+    previous.permission_mode = Some("workspace-write".into());
+    let mut reduced = previous.clone();
+    reduced.permission_mode = Some("read-only".into());
+    write_json(
+        &app.paths
+            .task_dir(&task)
+            .join("authoring/conversation.json"),
+        &serde_json::json!({"runMode":"auto"}),
+    )
+    .unwrap();
+    write_json(&app.paths.task_auto_config_file(&task), &previous).unwrap();
+    app.save_task_workflow(&task, compile_auto_workflow(Some(&previous)))
+        .unwrap();
+    fabricate_auto_run(&app, &task, "run-auto", &previous);
+    let initial = view(&app, &task, "run-auto");
+    let mut request = command(&initial, ExecutionPlanTarget::Next);
+    request.operation_id = Some("auto-reduce".into());
+    request.auto_config = Some(reduced.clone());
+    fail_json_write_once(app.paths.workflow_file(&task), None);
+    let err = app.save_conversation_execution_plan(&request).unwrap_err();
+    assert_eq!(err.code(), error::VALIDATION_FAILED);
+    assert_eq!(
+        app.conversation_auto_config_for_task(&task)
+            .unwrap()
+            .permission_mode,
+        reduced.permission_mode
+    );
+    assert!(super::super::json_eq(
+        &app.task_workflow(&task).unwrap(),
+        &compile_auto_workflow(Some(&previous))
+    ));
+    assert!(view(&app, &task, "run-auto").diverged);
+    for session in [true, false] {
+        let prepared = if session {
+            app.prepare_auto_rerun(&task, false)
+        } else {
+            app.prepare_run(&task, None)
+        }
+        .unwrap();
+        let run = prepared.accept().run().id.clone();
+        let seen = view(&app, &task, &run);
+        let actual: crate::dsl::WorkflowDsl =
+            read_json(&app.paths.workflow_snapshot_file(&task, &run)).unwrap();
+        assert!(
+            super::super::json_eq(&actual, &compile_auto_workflow(Some(&reduced))),
+            "session={session} actual={:?}",
+            serde_json::to_value(&actual)
+        );
+        assert_eq!(
+            seen.current_auto_config.unwrap().permission_mode,
+            reduced.permission_mode
+        );
+        assert!(!seen.diverged);
+    }
+    assert!(recover(&app, &request).unwrap().complete);
+}
+
+#[test]
+fn frozen_first_read_of_legacy_worker_has_one_durable_slot() {
+    let _guard = env_guard();
+    let (_temp, app, task) = fixture();
+    let mut workflow = worker_workflow(None, None);
+    let NodeDsl::Worker(worker) = &mut workflow.nodes[0] else {
+        unreachable!()
+    };
+    worker.execution_slot_id = None;
+    write_json(&app.paths.workflow_file(&task), &workflow).unwrap();
+    let start = std::sync::Barrier::new(2);
+    let read = || {
+        start.wait();
+        app.task_authoring_workflow(&task)
+            .unwrap()
+            .model_bindings
+            .bindings[0]
+            .execution_slot_id
+            .clone()
+    };
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(read);
+        let b = s.spawn(read);
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert_eq!(a, b);
+    assert_eq!(
+        a,
+        app.task_authoring_workflow(&task)
+            .unwrap()
+            .model_bindings
+            .bindings[0]
+            .execution_slot_id
+    );
+}
+
+#[test]
+fn frozen_next_replay_rejects_a_different_interrupted_writer_at_the_same_revision() {
+    let _guard = env_guard();
+    for before_write in [true, false] {
+        let (_temp, app, task) = fixture();
+        let request = operation(&app, &task, ExecutionPlanTarget::Next);
+        let workflow = app.paths.workflow_file(&task);
+        let revision = app.paths.task_authoring_revision_file(&task);
+        fail_json_write_once(
+            if before_write {
+                workflow.clone()
+            } else {
+                revision.clone()
+            },
+            None,
+        );
+        app.save_conversation_execution_plan(&request).unwrap_err();
+        let mut other = request.clone();
+        other.operation_id = Some("other".into());
+        other.workflow = Some(workflow_draft(
+            &view(&app, &task, &request.run_id),
+            "other edit",
+        ));
+        fail_json_write_once(revision, None);
+        app.save_conversation_execution_plan(&other).unwrap_err();
+        let bytes = std::fs::read(&workflow).unwrap();
+        assert_eq!(
+            worker_goal(&app.task_workflow(&task).unwrap()).as_deref(),
+            Some("other edit")
+        );
+        assert_eq!(
+            recover(&app, &request).unwrap_err().code(),
+            error::AUTHORING_CONFLICT
+        );
+        assert_eq!(std::fs::read(&workflow).unwrap(), bytes);
+        assert_eq!(
+            view(&app, &task, &request.run_id).authoring_revision,
+            request.expected_authoring_revision
+        );
+        let recovered = recover(&app, &other).unwrap();
+        assert!(recovered.complete);
+        assert_eq!(
+            recovered.authoring_revision,
+            other.expected_authoring_revision + 1
+        );
+        assert_eq!(std::fs::read(&workflow).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn frozen_next_replay_preserves_published_bindings_when_catalog_changes() {
+    let _guard = env_guard();
+    for committed in [false, true] {
+        let (_temp, app, task) = fixture();
+        let mut request = operation(&app, &task, ExecutionPlanTarget::Next);
+        let binding = &mut request.workflow.as_mut().unwrap().model_bindings.bindings[0];
+        binding.model_id = Some("sol".into());
+        binding
+            .config_options
+            .insert("effort".into(), "high".into());
+        if committed {
+            interrupt_marker(&app, &request, "committed");
+        } else {
+            fail_json_write_once(app.paths.task_authoring_revision_file(&task), None);
+            let err = app.save_conversation_execution_plan(&request).unwrap_err();
+            assert!(
+                err.context().to_string().contains("injected-json-write"),
+                "{err:?}"
+            );
+        }
+        let path = app.paths.workflow_file(&task);
+        let published = std::fs::read(&path).unwrap();
+        assert_eq!(
+            app.task_authoring_workflow(&task)
+                .unwrap()
+                .model_bindings
+                .bindings[0]
+                .config_options["effort"],
+            "high"
+        );
+        let root = app.paths.repo_root.clone();
+        drop(app);
+        let app = test_app_with_named_provider_capabilities(
+            root,
+            "claude-acp",
+            serde_json::json!({
+                "configOptions":[{"id":"model","category":"model","currentValue":"sol","options":[{"value":"sol"}]}],
+                "modelBoundCatalogs":{"sol":[]}
+            }),
+        );
+        let first = recover(&app, &request).unwrap();
+        assert_once(&app, &request, first);
+        assert_eq!(
+            std::fs::read(path).unwrap(),
+            published,
+            "replay changed the published definition"
+        );
+    }
+}
+
 fn operation(app: &App, task: &str, target: ExecutionPlanTarget) -> ExecutionPlanSaveCommand {
     let run = app
         .prepare_run(task, None)

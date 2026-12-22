@@ -1365,7 +1365,14 @@ fn prepare_run_snapshot(
         _ => app.task_show(task_id)?.uuid,
     };
     let revision = crate::execution_plan::read_authoring_revision(&app.paths, task_id);
+    let input = match input {
+        RunWorkflowInput::Task if app.conversation_is_auto(task_id) => RunWorkflowInput::Auto(None),
+        other => other,
+    };
+    // Never upgrade a held reader during the first migration of a legacy
+    // workflow. Admission checks the UUID, revision and definition again.
     let from_task = matches!(input, RunWorkflowInput::Task);
+    let read = (!from_task).then_some(read);
     let (workflow, model_bindings, auto) = match input {
         RunWorkflowInput::Task => {
             let authoring = app.task_authoring_workflow(task_id)?;
@@ -2319,9 +2326,12 @@ fn run_continue_with_launch_signal(
     let mut local_commit;
     let committed = if committed.is_none()
         && (has_pending_control_transition(&node)
+            || has_invalid_output(&node)
             || (node.node_type == crate::domain::NodeType::ParallelGroup
                 && is_run_continuable(&run)))
     {
+        let source =
+            has_invalid_output(&node).then_some(FixedContinueSource::CorrectedOutput(&run));
         local_commit = commit_fixed_run_continue(
             app,
             task_id,
@@ -2329,7 +2339,7 @@ fn run_continue_with_launch_signal(
             &round,
             &mut node,
             &next_runtime_execution_id(),
-            None,
+            source,
         )?;
         run = app.run_status(task_id, run_id)?;
         Some(&mut local_commit)
@@ -2515,23 +2525,6 @@ fn run_continue_with_launch_signal(
                 None => unreachable!("validated workflow contains the current node"),
             }
         }
-        RunStatus::Completed if node.outcome == Some(NodeOutcome::Invalid) => {
-            node = re_evaluate_attempt(app, task_id, &run.id, &round.id, node)?;
-            (
-                SessionMode::New,
-                None,
-                None,
-                None,
-                None,
-                UserPromptRenderMode::RequirementTask,
-                RuntimeControlIntent::Unchanged,
-                Vec::new(),
-                None,
-                None,
-                None,
-                None,
-            )
-        }
         _ => bail!("current attempt is not continuable"),
     };
 
@@ -2539,7 +2532,9 @@ fn run_continue_with_launch_signal(
     // before publishing Running. The foreground driver needs the same
     // locator check and uninterrupted ownership as a background launch.
     let mut foreground;
-    let committed = if committed.is_none() && node.status == RunStatus::Paused {
+    let committed = if let Some(commit) = committed {
+        commit
+    } else {
         foreground = commit_fixed_run_continue(
             app,
             task_id,
@@ -2550,9 +2545,7 @@ fn run_continue_with_launch_signal(
             None,
         )?;
         run = app.run_status(task_id, run_id)?;
-        Some(&mut foreground)
-    } else {
-        committed
+        &mut foreground
     };
 
     let ctx = ExecutionContext::for_run(task_id, &run.id)
@@ -2587,20 +2580,6 @@ fn run_continue_with_launch_signal(
         ),
     );
 
-    let runtime_candidate = if committed.is_none() && run.status != RunStatus::Running {
-        let runtime_candidate = app.begin_runtime_candidate(task_id, run_id)?;
-        if let Some(runtime_candidate) = runtime_candidate.as_ref() {
-            run.execution.recovery_candidate_token = Some(runtime_candidate.token().to_string());
-        }
-        runtime_candidate
-    } else {
-        None
-    };
-    let mut local_writer = None;
-    let (metrics, writer) = match committed {
-        Some(commit) => (Some(commit.metrics.clone()), &mut commit.writer),
-        None => (None, &mut local_writer),
-    };
     drive_from_node_with_initial_session(
         app,
         task_id,
@@ -2620,12 +2599,12 @@ fn run_continue_with_launch_signal(
         initial_parent_continue_input,
         initial_parent_continue_prompt_id,
         None,
-        metrics,
-        writer,
+        Some(committed.metrics.clone()),
+        &mut committed.writer,
         initial_model_override,
         initial_permission_mode_override,
         launch,
-        runtime_candidate,
+        None,
     )?;
     Ok(run)
 }
@@ -3607,6 +3586,18 @@ fn begin_resume_write(dir: &Utf8Path) -> Result<Option<AttemptLease>> {
     Ok(Some(lease))
 }
 
+fn has_invalid_output(node: &NodeState) -> bool {
+    node.status == RunStatus::Completed
+        && node.outcome == Some(NodeOutcome::Invalid)
+        && !node.manual_check_pending
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum FixedContinueSource<'a> {
+    Runtime(&'a super::runtime_resume::RuntimeResumeAdmission),
+    CorrectedOutput(&'a RunState),
+}
+
 pub(crate) fn commit_fixed_run_continue(
     app: &App,
     task_id: &str,
@@ -3614,7 +3605,7 @@ pub(crate) fn commit_fixed_run_continue(
     round: &RoundState,
     node: &mut NodeState,
     execution_id: &str,
-    expected: Option<&super::runtime_resume::RuntimeResumeAdmission>,
+    source: Option<FixedContinueSource<'_>>,
 ) -> Result<FixedRunCommit> {
     let runtime_candidate;
     let resume_metrics_context;
@@ -3624,6 +3615,17 @@ pub(crate) fn commit_fixed_run_continue(
             app.paths
                 .attempt_dir(task_id, run_id, &round.id, &node.node_id, &node.attempt_id);
         writer = begin_resume_write(&attempt_dir)?.map(Arc::new);
+        // Artifact I/O runs under the original attempt writer and outside
+        // the runtime state lock. Revalidate its inputs before publishing.
+        let corrected = if let Some(FixedContinueSource::CorrectedOutput(run)) = source {
+            ensure!(
+                is_run_continuable(run) && writer.is_some() && has_invalid_output(node),
+                "current run is not resumable by continue"
+            );
+            Some(re_evaluate_attempt(app, task_id, run_id, &round.id, node)?)
+        } else {
+            None
+        };
         let state_lock = super::attempt_runtime_state_lock(
             app,
             task_id,
@@ -3635,12 +3637,16 @@ pub(crate) fn commit_fixed_run_continue(
         let _guard = state_lock
             .lock()
             .map_err(|_| anyhow!("attempt runtime state lock poisoned"))?;
-        let mut current_run = app.run_status(task_id, run_id)?;
-        if let Some(expected) = expected {
+        let mut current_run = app.read_run_status(task_id, run_id)?;
+        if let Some(FixedContinueSource::Runtime(expected)) = source {
             app.validate_runtime_resume_source(expected, &current_run, None)?;
         }
         ensure!(
             is_run_continuable(&current_run)
+                && !matches!(source, Some(FixedContinueSource::CorrectedOutput(run))
+                    if run.execution.revision != current_run.execution.revision
+                        || run.uuid != current_run.uuid
+                        || run.task_uuid != current_run.task_uuid)
                 && current_run.current_round.as_deref() == Some(round.id.as_str())
                 && current_run.current_node.as_deref() == Some(node.node_id.as_str())
                 && current_run.current_attempt.as_deref() == Some(node.attempt_id.as_str()),
@@ -3657,13 +3663,30 @@ pub(crate) fn commit_fixed_run_continue(
                 }),
             ))
         );
-        *node = read_json(&app.paths.node_file(
-            task_id,
-            run_id,
-            &round.id,
-            &node.node_id,
-            &node.attempt_id,
-        ))?;
+        let node_path =
+            app.paths
+                .node_file(task_id, run_id, &round.id, &node.node_id, &node.attempt_id);
+        let current: NodeState = read_json(&node_path)?;
+        let original = if let Some(outcome) = corrected {
+            ensure!(
+                has_invalid_output(&current)
+                    && current.run_id == run_id
+                    && current.round_id == round.id
+                    && current.node_id == node.node_id
+                    && current.attempt_id == node.attempt_id
+                    && node.uuid == current.uuid
+                    && node.runtime_execution_id == current.runtime_execution_id
+                    && node.resolved_config == current.resolved_config,
+                "invalid attempt was superseded before admission"
+            );
+            *node = current.clone();
+            node.outcome = Some(outcome);
+            node.finished_at = Some(now_rfc3339_like());
+            Some(current)
+        } else {
+            *node = current;
+            None
+        };
         ensure!(
             (node.status == RunStatus::Paused && node.outcome.is_none()
                 || has_pending_control_transition(node))
@@ -3699,16 +3722,15 @@ pub(crate) fn commit_fixed_run_continue(
         );
         crate::runtime::validate_node_state(&node)?;
         validate_run_state(&current_run)?;
-        let node_path =
-            app.paths
-                .node_file(task_id, run_id, &round.id, &node.node_id, &node.attempt_id);
         write_node_state(&node_path, &node)?;
         if let Err(error) = write_json(&app.paths.run_file(task_id, run_id), &current_run) {
             node.runtime_execution_id = None;
-            let _ = write_node_state(&node_path, &node);
+            write_node_state(&node_path, original.as_ref().unwrap_or(node)).with_context(|| {
+                format!("failed to restore attempt after Run write failed: {error:#}")
+            })?;
             return Err(error);
         }
-        if let Some(expected) = expected {
+        if let Some(FixedContinueSource::Runtime(expected)) = source {
             expected.mark_committed(current_run.execution.revision);
         }
     }
@@ -3779,7 +3801,7 @@ pub(crate) fn run_continue_background_checked(
         &round,
         &mut node,
         &execution_id,
-        expected,
+        expected.map(FixedContinueSource::Runtime),
     )?;
     let background_app = app.clone_for_background();
     let task_uuid = initial_run.task_uuid.clone();

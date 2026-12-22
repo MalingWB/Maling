@@ -146,6 +146,10 @@ fn retained_adapter() {
         };
         println!("{}", json!({"jsonrpc":"2.0","id":id,"result":result}));
         std::io::stdout().flush().unwrap();
+        if method == "session/close" && std::path::Path::new("simulate-eof").exists() {
+            until(|| std::path::Path::new("exit-now").exists());
+            return;
+        }
         if method == "session/prompt"
             && pressure == "permission"
             && std::path::Path::new("backpressure").exists()
@@ -636,10 +640,43 @@ fn doctor_cancellation_reclaims_adapter_during_cleanup_write() {
 
 #[test]
 fn batch5_direct_acknowledged_close_cannot_be_reused_or_reissued_after_drain_timeout() {
+    check_acknowledged_close("direct-close-drain");
+}
+
+#[test]
+fn frozen_direct_acknowledged_close_drains_after_eof() {
+    check_acknowledged_close("direct-close-eof");
+}
+
+#[test]
+fn frozen_direct_acknowledged_close_drains_once_during_provider_shutdown() {
+    check_acknowledged_close("direct-close-batch");
+}
+
+#[test]
+fn frozen_direct_acknowledged_close_drains_once_during_workspace_shutdown() {
+    check_acknowledged_close("direct-close-workspace");
+}
+
+fn check_acknowledged_close(provider: &'static str) {
     let temp = tempfile::tempdir().unwrap();
     let cwd = Utf8Path::from_path(temp.path()).unwrap();
-    let provider = "direct-close-drain";
+    if provider == "direct-close-eof" {
+        fs::write(cwd.join("simulate-eof"), []).unwrap();
+    }
     let dir = retain_direct(cwd, provider, "close-drain");
+    let shared = AdapterConnectionManager::shared()
+        .get_or_spawn_with_outcome(
+            provider,
+            &adapter_config("close-drain"),
+            cwd.to_owned(),
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(shared.outcome, AdapterConnectionOutcome::Reused);
+    let connection = shared.connection.clone();
+    drop(shared);
     let (tx, rx) = mpsc::channel();
     let worker = thread::spawn(move || {
         tx.send(client::close_direct_conversation("project", provider))
@@ -649,7 +686,28 @@ fn batch5_direct_acknowledged_close_cannot_be_reused_or_reissued_after_drain_tim
     let first = rx.recv_timeout(Duration::from_secs(3));
     let reusable = client::renew_session_foreground_lease(&dir, Duration::ZERO);
     let busy = AttemptLease::try_maintenance(&dir).is_err_and(|err| ownership::is_busy(&err));
+    let batch = match provider {
+        "direct-close-batch" => Some(thread::spawn(move || {
+            client::close_provider_connections_bounded(provider)
+        })),
+        "direct-close-workspace" => {
+            let workspace = cwd.to_owned();
+            Some(thread::spawn(move || {
+                client::close_workspace_connections_bounded(&workspace)
+            }))
+        }
+        _ => None,
+    };
+    if provider == "direct-close-eof" {
+        fs::write(cwd.join("exit-now"), []).unwrap();
+    }
+    if batch.is_some() || provider == "direct-close-eof" {
+        until(|| connection.is_transport_closed());
+    }
     fs::write(cwd.join("release"), []).unwrap();
+    if let Some(batch) = batch {
+        batch.join().unwrap().unwrap();
+    }
     worker.join().unwrap();
     let mut second = client::close_direct_conversation("project", provider);
     if second.as_ref().is_err_and(ownership::is_busy) {
@@ -707,6 +765,43 @@ fn batch5_direct_failed_reader_preserves_replacement_route() {
 #[test]
 fn batch5_direct_failed_reader_without_close_capability_waits_for_exclusive_transport() {
     check_failed_reader_close("reader-no-close");
+}
+
+#[test]
+fn frozen_direct_exclusive_release_rejects_replaced_route() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = Utf8Path::from_path(temp.path()).unwrap();
+    let provider = "direct-replaced-exclusive";
+    let mode = "reader-no-close";
+    let dir = retain_direct(cwd, provider, mode);
+    let manager = AdapterConnectionManager::shared();
+    let shared = manager
+        .get_or_spawn(
+            provider,
+            &adapter_config(mode),
+            cwd.to_owned(),
+            false,
+            false,
+        )
+        .unwrap();
+    fail_retained_reader(cwd, &dir);
+    until(|| AttemptLease::try_maintenance(&dir).is_ok());
+    let connection = shared.clone();
+    let replacement = connection.register_session_event_pump(SESSION);
+    drop(shared);
+    // No active borrowers remain. Only the route generation distinguishes the
+    // replacement from the failed reader on this same process and session ID.
+    let first = client::close_direct_conversation("project", provider);
+    let retained = !connection.is_transport_closed()
+        && connection
+            .unregister_session_route_if_generation(SESSION, replacement.route_generation());
+    client::close_provider_connections_bounded(provider).unwrap();
+    until(|| adapter_exited(cwd));
+    assert!(first.is_err());
+    assert!(
+        retained,
+        "stale exclusive release terminated the replacement"
+    );
 }
 
 fn check_failed_reader_close(mode: &str) {

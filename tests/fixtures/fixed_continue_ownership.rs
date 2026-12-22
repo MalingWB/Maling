@@ -770,6 +770,102 @@ mod repaired_timeline {
         check_completed_resume(BRANCH);
     }
 
+    fn check_invalid_resume(rollback: Option<&str>, reason: PauseReason) {
+        isolated(|repo| {
+            let provider = InterruptedThenContinueProvider::default();
+            let app = app_with_provider(repo, Box::new(provider.clone()));
+            app.paths.provision_project_manifest().unwrap();
+            write_dev_only_workflow(&app, TASK);
+            let mut run = app.run_start(TASK, None).unwrap();
+            assert_eq!(run.status, RunStatus::Paused);
+            let file = app
+                .paths
+                .node_file(TASK, RUN, "round-001", "dev", "attempt-001");
+            let dir = file.parent().unwrap();
+            let mut node: NodeState = read_json(&file).unwrap();
+            node.status = RunStatus::Completed;
+            node.outcome = Some(NodeOutcome::Invalid);
+            node.finished_at = Some(run.updated_at.clone());
+            node.runtime_execution_id = None;
+            write_json(&file, &node).unwrap();
+            let artifact = app.paths.artifact_file(
+                TASK,
+                RUN,
+                &node.round_id,
+                &node.node_id,
+                &node.attempt_id,
+                node.resolved_config["outputArtifact"].as_str().unwrap(),
+            );
+            write_json(&artifact, &serde_json::json!({"ok":true})).unwrap();
+            run.pause_reason = Some(reason);
+            write_json(&app.paths.run_file(TASK, RUN), &run).unwrap();
+            repair_branch_then_root(&app, dir);
+            let files = protected_files(&app, &file);
+            let bytes = || files.each_ref().map(|file| fs::read(file).ok());
+            if rollback.is_none() && reason == PauseReason::ProcessInterrupted {
+                let before = bytes();
+                let maintenance = AttemptLease::try_maintenance(dir).unwrap();
+                app.run_continue(TASK, RUN, None, None).unwrap_err();
+                assert!(before == bytes(), "busy attempt was modified");
+                drop(maintenance);
+                fs::remove_file(&artifact).unwrap();
+                app.run_continue(TASK, RUN, None, None).unwrap_err();
+                assert!(before == bytes(), "missing output was published");
+                write_json(&artifact, &serde_json::json!({"ok":true})).unwrap();
+            }
+            if let Some(branch_id) = rollback {
+                let journal = branch_timeline_path(dir, branch_id);
+                let intact = fs::read(&journal).unwrap();
+                let first = intact.iter().position(|byte| *byte == b'\n').unwrap();
+                fs::write(&journal, &intact[..=first]).unwrap();
+                let before = bytes();
+                let error = app.run_continue(TASK, RUN, None, None).unwrap_err();
+                assert_eq!(error.downcast_ref(), Some(&MaintenanceError::HistoryOnly));
+                let current: NodeState = read_json(&file).unwrap();
+                assert_eq!(current.outcome, Some(NodeOutcome::Invalid));
+                assert!(
+                    before == bytes(),
+                    "rollback changed protected files: {reason:?}"
+                );
+                fs::write(&journal, &intact).unwrap();
+            }
+            let before = bytes();
+            let result = app.run_continue(TASK, RUN, None, None);
+            if reason == PauseReason::ErrorBlocked {
+                result.unwrap_err();
+                assert!(
+                    before == bytes(),
+                    "blocked run changed despite intact history"
+                );
+            } else {
+                let resumed = result.unwrap();
+                assert_eq!(resumed.status, RunStatus::Completed);
+                assert_eq!(resumed.outcome, Some(RunOutcome::Success));
+            }
+            assert_eq!(provider.invocations.lock().unwrap().len(), 1);
+        });
+    }
+
+    #[test]
+    fn frozen_invalid_resume_rejects_repaired_root_rollback() {
+        check_invalid_resume(Some(ROOT_BRANCH_ID), PauseReason::ErrorBlocked);
+    }
+
+    #[test]
+    fn frozen_invalid_resume_rejects_older_repaired_branch_rollback() {
+        check_invalid_resume(Some(BRANCH), PauseReason::ProcessInterrupted);
+    }
+
+    #[test]
+    fn frozen_invalid_resume_cannot_bypass_error_blocked() {
+        check_invalid_resume(None, PauseReason::ErrorBlocked);
+    }
+
+    #[test]
+    fn frozen_invalid_resume_consumes_corrected_output_once() {
+        check_invalid_resume(None, PauseReason::ProcessInterrupted);
+    }
+
     #[test]
     fn recover_interrupted_rejects_rollback_before_publishing_pause() {
         isolated(|repo| {

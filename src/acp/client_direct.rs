@@ -152,15 +152,21 @@ pub fn cancel_retained_direct_session(
     Ok(accepted)
 }
 
+/// Once either action has occurred the original route cannot be leased again.
+/// The reader owns the acknowledged tail. Only the original process owner can
+/// confirm an exclusive release, even if its transport has already reached EOF.
+enum RetainedClose {
+    Acknowledged(Option<crate::acp::connection::SessionRouteWatermark>),
+    Exclusive,
+}
+
 pub(super) struct DirectRuntime {
     pub registration: DirectSessionRegistration,
     resident: AtomicBool,
     stop: AtomicBool,
     abort: AtomicBool,
     closing: AtomicBool,
-    /// A successful remote close is irreversible even if the local reader
-    /// outlives this caller's deadline. An aborted reader alone still needs close.
-    close_confirmed: AtomicBool,
+    close: std::sync::OnceLock<RetainedClose>,
     busy: AtomicBool,
     active_tools: Mutex<HashMap<String, ActiveToolState>>,
     last_activity: Mutex<Instant>,
@@ -172,7 +178,7 @@ pub(super) struct DirectRuntime {
     /// Accepted background stop awaiting its canonical timeline record, ordered
     /// after the route frames received before the stop.
     pending_cancel_marker: Mutex<Option<Option<crate::acp::connection::SessionRouteWatermark>>>,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    worker: Mutex<Option<JoinHandle<Result<()>>>>,
 }
 
 pub fn register_direct_session(attempt: &Utf8Path, registration: DirectSessionRegistration) {
@@ -211,55 +217,73 @@ pub fn close_direct_conversation(project_id: &str, task_id: &str) -> Result<()> 
         .sessions
         .lock()
         .expect("ACP registry lock")
-        .iter()
-        .filter(|(_, entry)| {
-            entry.direct.as_ref().is_some_and(|d| {
-                d.registration.project_id == project_id && d.registration.task_id == task_id
-            })
+        .values()
+        .filter_map(|entry| {
+            let direct = entry.direct.as_ref()?;
+            (direct.registration.project_id == project_id && direct.registration.task_id == task_id)
+                .then(|| {
+                    (
+                        entry.attempt_dir.clone(),
+                        entry.event_pump.clone(),
+                        direct.clone(),
+                    )
+                })
         })
-        .map(|(key, entry)| (key.clone(), entry.event_pump.clone()))
         .collect();
-    for (key, route) in keys {
-        let _lease = AttemptLease::try_write(Utf8Path::new(&key))?;
-        let lock = registry.prompt_lock(Utf8Path::new(&key));
-        let _guard = lock.try_lock().map_err(|error| match error {
-            std::sync::TryLockError::WouldBlock => crate::acp::ownership::busy(),
-            std::sync::TryLockError::Poisoned(_) => anyhow!("ACP prompt lock poisoned"),
-        })?;
-        let entry = {
-            let sessions = registry.sessions.lock().expect("ACP registry lock");
-            let Some(entry) = sessions.get(&key) else {
-                continue;
-            };
-            let Some(direct) = &entry.direct else {
-                return Err(crate::acp::ownership::busy());
-            };
-            if entry.active
-                || !Arc::ptr_eq(&entry.event_pump, &route)
-                || direct.registration.project_id != project_id
-                || direct.registration.task_id != task_id
-                || direct.draining()
-            {
-                return Err(crate::acp::ownership::busy());
-            }
-            direct.closing.store(true, Ordering::Release);
-            entry.clone()
-        };
-        let direct = entry.direct.as_ref().expect("Direct entry");
-        match close_retained(&entry) {
-            Ok(true) => {}
-            result => {
-                direct.closing.store(false, Ordering::Release);
-                result?;
-                bail!("ACP shared connection cannot release this session");
-            }
-        }
-        release_reader(&entry, direct);
+    for (attempt, route, direct) in keys {
+        let _lease = AttemptLease::try_write(&attempt)?;
+        close_registered_until(
+            &attempt,
+            &route,
+            &direct,
+            Instant::now() + SESSION_EVICTION_CLOSE_TIMEOUT,
+        )?;
     }
     PENDING
         .lock()
         .expect("Direct registration lock")
         .retain(|_, d| d.project_id != project_id || d.task_id != task_id);
+    Ok(())
+}
+
+pub(super) fn close_registered_until(
+    attempt: &Utf8Path,
+    route: &Arc<SessionEventPump>,
+    direct: &Arc<DirectRuntime>,
+    deadline: Instant,
+) -> Result<()> {
+    let registry = AcpSessionRuntimeRegistry::shared();
+    let lock = registry.prompt_lock(attempt);
+    let _guard = lock.try_lock().map_err(|error| match error {
+        std::sync::TryLockError::WouldBlock => crate::acp::ownership::busy(),
+        std::sync::TryLockError::Poisoned(_) => anyhow!("ACP prompt lock poisoned"),
+    })?;
+    let entry = {
+        let sessions = registry.sessions.lock().expect("ACP registry lock");
+        let Some(entry) = sessions.get(attempt.as_str()) else {
+            return Ok(());
+        };
+        if entry.active
+            || !Arc::ptr_eq(&entry.event_pump, route)
+            || !entry
+                .direct
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, direct))
+            || (direct.draining() && !direct.owns_process())
+        {
+            return Err(crate::acp::ownership::busy());
+        }
+        direct.closing.store(true, Ordering::Release);
+        entry.clone()
+    };
+    match close_retained_until(&entry, deadline) {
+        Ok(true) => release_reader(&entry, direct),
+        result => {
+            direct.closing.store(false, Ordering::Release);
+            result?;
+            bail!("ACP shared connection cannot release this session");
+        }
+    }
     Ok(())
 }
 
@@ -271,6 +295,9 @@ pub(super) fn prepare_direct_session(attempt: &Utf8Path) -> Result<Option<Arc<Di
             .map_err(|_| anyhow!("ACP registry lock poisoned"))?;
         sessions.get_mut(attempt.as_str()).and_then(|entry| {
             let direct = entry.direct.clone()?;
+            if direct.finalizing() {
+                return Some(direct);
+            }
             if entry.connection.is_transport_closed() {
                 direct.abort.store(true, Ordering::Release);
             }
@@ -278,10 +305,7 @@ pub(super) fn prepare_direct_session(attempt: &Utf8Path) -> Result<Option<Arc<Di
             Some(direct)
         })
     };
-    if existing
-        .as_ref()
-        .is_some_and(|direct| direct.close_confirmed.load(Ordering::Acquire))
-    {
+    if existing.as_ref().is_some_and(|direct| direct.finalizing()) {
         // Let the reader persist the tail. A prompt handoff would stop it at
         // the next frame boundary and discard the rest of the old route.
         return Err(crate::acp::ownership::busy());
@@ -318,7 +342,7 @@ pub(super) fn prepare_direct_session(attempt: &Utf8Path) -> Result<Option<Arc<Di
             busy: AtomicBool::new(false),
             abort: AtomicBool::new(false),
             closing: AtomicBool::new(false),
-            close_confirmed: AtomicBool::new(false),
+            close: std::sync::OnceLock::new(),
             active_tools: Mutex::new(HashMap::new()),
             last_activity: Mutex::new(Instant::now()),
             last_background_activity: Mutex::new(None),
@@ -370,7 +394,15 @@ impl DirectRuntime {
 
     /// The reader failed, was aborted or the remote session has closed.
     pub(super) fn aborted(&self) -> bool {
-        self.abort.load(Ordering::Acquire) || self.close_confirmed.load(Ordering::Acquire)
+        self.abort.load(Ordering::Acquire) || self.finalizing()
+    }
+
+    pub(super) fn finalizing(&self) -> bool {
+        self.close.get().is_some()
+    }
+
+    fn owns_process(&self) -> bool {
+        matches!(self.close.get(), Some(RetainedClose::Exclusive))
     }
 
     fn draining(&self) -> bool {
@@ -389,7 +421,8 @@ impl DirectRuntime {
     }
 
     pub(super) fn protected(&self) -> bool {
-        self.resident.load(Ordering::Acquire)
+        self.finalizing()
+            || self.resident.load(Ordering::Acquire)
             || self.busy.load(Ordering::Acquire)
             || self.closing.load(Ordering::Acquire)
             || !self
@@ -522,8 +555,12 @@ pub(super) fn abort_consumer(direct: &DirectRuntime) {
 
 /// Keep the handle in the session on timeout. Deletion and eviction must not
 /// report success or hand the attempt to another reader while it is draining.
-pub(super) fn stop_consumer_until(direct: &DirectRuntime, deadline: Instant) -> Result<()> {
+fn stop_consumer_until(direct: &DirectRuntime, deadline: Instant) -> Result<()> {
     direct.stop.store(true, Ordering::Release);
+    wait_consumer_until(direct, deadline)
+}
+
+fn wait_consumer_until(direct: &DirectRuntime, deadline: Instant) -> Result<()> {
     loop {
         {
             let mut worker = direct.worker.lock().expect("Direct worker lock");
@@ -531,7 +568,7 @@ pub(super) fn stop_consumer_until(direct: &DirectRuntime, deadline: Instant) -> 
                 if let Some(worker) = worker.take() {
                     worker
                         .join()
-                        .map_err(|_| anyhow!("ACP Direct consumer panicked"))?;
+                        .map_err(|_| anyhow!("ACP Direct consumer panicked"))??;
                 }
                 return Ok(());
             }
@@ -596,7 +633,15 @@ pub(super) fn start_consumer(
             raw_max,
             raw_target,
         );
-        if let Err(error) = result {
+        let result = result.and_then(|()| {
+            if let Some(RetainedClose::Acknowledged(Some(mark))) = state.close.get()
+                && !entry.event_pump.has_consumed(*mark)
+            {
+                bail!("ACP Direct reader ended before its acknowledged close watermark");
+            }
+            Ok(())
+        });
+        if let Err(error) = &result {
             state.abort.store(true, Ordering::Release);
             state
                 .active_tools
@@ -617,9 +662,14 @@ pub(super) fn start_consumer(
         // Do not make a dead transport look fully detached while this reader
         // still owns the attempt or has diagnostics left to write.
         drop(lease);
-        if entry.connection.is_transport_closed() || state.close_confirmed.load(Ordering::Acquire) {
+        if state.finalizing() {
+            // Preserve a failed drain for the closer, including a later retry.
+            result?;
+        }
+        if !state.owns_process() && (entry.connection.is_transport_closed() || state.finalizing()) {
             release_reader(&entry, &state);
         }
+        Ok(())
     }));
     drop(handle);
     ensure_retention_sweep(policy);
@@ -667,10 +717,15 @@ fn consume(
     runtime.modes = entry.modes.clone();
     runtime.config_options = entry.config_options.clone();
     control_registration.commit();
-    while !runtime.connection.is_transport_closed() {
+    // Transport EOF closes ingress. The pump reports disconnection only after
+    // both bounded queues have forwarded all accepted frames.
+    loop {
         // Claim the stop only at a frame boundary. A foreground request can
         // withdraw it on timeout while this reader still owns the route.
-        if direct.stop.load(Ordering::Acquire) && direct.stop.swap(false, Ordering::AcqRel) {
+        if direct.stop.load(Ordering::Acquire)
+            && !direct.finalizing()
+            && direct.stop.swap(false, Ordering::AcqRel)
+        {
             break;
         }
         match entry
@@ -765,20 +820,83 @@ fn release_reader(entry: &AttachedSessionRuntime, direct: &Arc<DirectRuntime>) {
     );
 }
 
-fn close_retained(entry: &AttachedSessionRuntime) -> Result<bool> {
-    let deadline = Instant::now() + SESSION_EVICTION_CLOSE_TIMEOUT;
+fn close_retained_until(entry: &AttachedSessionRuntime, deadline: Instant) -> Result<bool> {
     if !close_retained_route(entry, deadline)? {
         return Ok(false);
     }
-    if let Some(direct) = &entry.direct {
-        stop_consumer_until(direct, deadline)?;
-    }
+    finish_retained_until(entry, deadline)?;
     Ok(true)
+}
+
+/// The pool has already interrupted blocked writes. A confirmed route can
+/// still own a tail, and an exclusive owner has already left the pool.
+pub(super) fn finish_batch_until(
+    mut closed: Result<()>,
+    deadline: Instant,
+    matches: impl Fn(&AdapterConnectionKey) -> bool,
+) -> Result<()> {
+    let registry = AcpSessionRuntimeRegistry::shared();
+    let consumers: Vec<_> = registry
+        .sessions
+        .lock()
+        .map_err(|_| anyhow!("ACP registry lock poisoned"))?
+        .values()
+        .filter_map(|entry| {
+            let direct = entry.direct.as_ref()?;
+            (matches(&entry.connection_key)
+                && (direct.finalizing()
+                    || (direct.aborted() && entry.connection.is_transport_closed())))
+            .then(|| {
+                (
+                    entry.attempt_dir.clone(),
+                    entry.event_pump.clone(),
+                    direct.clone(),
+                )
+            })
+        })
+        .collect();
+    for (attempt, route, direct) in consumers {
+        let result = if direct.owns_process() {
+            close_registered_until(&attempt, &route, &direct, deadline)
+        } else {
+            wait_consumer_until(&direct, deadline)
+                .map(|()| registry.remove_reader(&attempt, &direct))
+        };
+        if let Err(error) = result {
+            closed = Err(match closed {
+                Ok(()) => error,
+                Err(previous) => previous.context(format!("ACP Direct cleanup failed: {error:#}")),
+            });
+        }
+    }
+    closed
+}
+
+fn finish_retained_until(entry: &AttachedSessionRuntime, deadline: Instant) -> Result<()> {
+    let direct = entry.direct.as_ref().expect("Direct entry");
+    if direct.owns_process() {
+        let termination = entry
+            .connection
+            .shutdown_until(AdapterShutdownReason::IdleCapacity, deadline);
+        let drained = wait_consumer_until(direct, deadline);
+        if let Err(error) = termination {
+            return match drained {
+                Ok(()) => Err(error.into()),
+                Err(reader) => {
+                    Err(anyhow!(error).context(format!("ACP Direct reader: {reader:#}")))
+                }
+            };
+        }
+        drained?;
+    } else {
+        wait_consumer_until(direct, deadline)?;
+    }
+    Ok(())
 }
 
 fn close_retained_route(entry: &AttachedSessionRuntime, deadline: Instant) -> Result<bool> {
     let direct = entry.direct.as_ref().expect("Direct entry");
-    if entry.connection.is_transport_closed() || direct.close_confirmed.load(Ordering::Acquire) {
+    if entry.connection.is_transport_closed() || direct.finalizing() {
         return Ok(true);
     }
     if !entry
@@ -796,10 +914,18 @@ fn close_retained_route(entry: &AttachedSessionRuntime, deadline: Instant) -> Re
                 .as_ref()
                 .is_some_and(JoinHandle::is_finished)
         });
-        return AdapterConnectionManager::shared().release_unshared_retained_connection(
+        if !AdapterConnectionManager::shared().claim_unshared_retained_connection(
+            &entry.attempt_dir,
             &live_session_binding(entry),
             usize::from(!reader_finished),
-        );
+        )? {
+            return Ok(false);
+        }
+        direct
+            .close
+            .set(RetainedClose::Exclusive)
+            .map_err(|_| crate::acp::ownership::busy())?;
+        return Ok(true);
     }
     // The response captures the watermark of all frames preceding close.
     let request = entry.connection.begin_retained_close(
@@ -819,27 +945,22 @@ fn close_retained_route(entry: &AttachedSessionRuntime, deadline: Instant) -> Re
     if let Some(error) = response.frame.get("error") {
         bail!("ACP session close failed: {error}");
     }
-    direct.close_confirmed.store(true, Ordering::Release);
+    direct
+        .close
+        .set(RetainedClose::Acknowledged(
+            response.session_route_watermark,
+        ))
+        .map_err(|_| crate::acp::ownership::busy())?;
+    // The binding is the batch closer's authority to send session/close.
+    // Retire only that authority now. The reader and writer lease remain live.
+    AdapterConnectionManager::shared()
+        .unregister_attempt_session_if_matches(&entry.attempt_dir, &live_session_binding(entry));
     // Disconnect only ingress. Both receiver queues drain before EOF, so even
     // a timeout below leaves a live consumer to finish and release its lease.
     let generation = entry.event_pump.route_generation();
     entry
         .connection
         .unregister_session_route_if_generation(&entry.session_id, generation);
-    while !direct.abort.load(Ordering::Acquire)
-        && response.session_route_watermark.is_some_and(|mark| {
-            mark.route_generation() == generation && !entry.event_pump.has_consumed(mark)
-        })
-    {
-        if Instant::now() >= deadline {
-            bail!("ACP close drain timed out");
-        }
-        std::thread::sleep(
-            deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(10)),
-        );
-    }
     Ok(true)
 }
 
@@ -889,7 +1010,7 @@ pub(super) fn evict_selected(policy: AcpRuntimePolicy) {
             direct.closing.store(true, Ordering::Release);
             entry.clone()
         };
-        match close_retained(&entry) {
+        match close_retained_until(&entry, Instant::now() + SESSION_EVICTION_CLOSE_TIMEOUT) {
             Ok(true) => release_reader(&entry, entry.direct.as_ref().expect("Direct entry")),
             result => {
                 if let Some(direct) = &entry.direct {

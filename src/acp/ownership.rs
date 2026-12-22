@@ -123,6 +123,9 @@ struct HeldLock {
     proof: String,
     maintenance: bool,
     pending: AtomicU8,
+    // Local writers share the same physical attempt, including path aliases.
+    // Queue reconciliation and replacement of its last admission must serialize.
+    prompt_queue: std::sync::Mutex<()>,
 }
 
 #[must_use]
@@ -165,6 +168,10 @@ impl AttemptLease {
 
     pub fn attempt_dir(&self) -> &Utf8Path {
         &self.held().slot.dir
+    }
+
+    pub(super) fn lock_prompt_queue(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+        self.held().prompt_queue.lock().map_err(|_| unverified())
     }
 
     pub fn is_maintenance(&self) -> bool {
@@ -250,6 +257,7 @@ impl AttemptLease {
             slot: slot.clone(),
             maintenance,
             pending: AtomicU8::new(0),
+            prompt_queue: std::sync::Mutex::new(()),
             proof,
         });
         *current = Arc::downgrade(&held);
