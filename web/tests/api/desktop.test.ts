@@ -1,6 +1,4 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { mockIPC, clearMocks } from '@tauri-apps/api/mocks';
-import type { Channel } from '@tauri-apps/api/core';
 import type { RuntimeResumeOfferVm } from '../../src/types';
 
 const runtimeContinueOffer: RuntimeResumeOfferVm = {
@@ -54,42 +52,38 @@ describe('desktopApi', () => {
       projectId: 'project-a', taskId: 'task-002', spec, taskUuid: 'old-forge-generation',
     });
   });
-  it('reads the board, execution and history separately and binds local removal to its original locator', async () => {
+  it('passes scoped option, group, task continuation and preview requests without coercing plan IDs', async () => {
+    const scope = { workspaceId: 'ws-A', bindingGeneration: 3 };
+    const options = { ...scope, projectId: 'remote-project', cursor: null };
+    const query = { ...options, filter: 'queued' as const, search: 'GB-4', issueId: null };
+    const unscheduled = { ...query, planId: null };
+    const registrationId = 'reg-7';
+    const more = { ...query, registrationId, issueId: 'issue-4', cursor: 'opaque/+==', planId: '-9007199254740993' };
+    const locator = { ...scope, registrationId, runtimeId: 'current-runtime', remoteTaskId: 'task-2' };
+    await desktopApi.getRemoteTaskOptions(options);
+    await desktopApi.getRemoteTaskBoard(query);
+    await desktopApi.getRemoteTaskBoard(unscheduled);
+    await desktopApi.getRemoteTaskBoard(more);
+    await desktopApi.previewRemoteQueuedTask(locator);
+    expect(vi.mocked(invokeCommand).mock.calls).toStrictEqual([
+      ['get_remote_task_options', { query: options }],
+      ['get_remote_task_board', { query }],
+      ['get_remote_task_board', { query: unscheduled }],
+      ['get_remote_task_board', { query: more }],
+      ['preview_remote_queued_task', { locator }],
+    ]);
+  });
+  it('reads execution and history separately and binds local removal to its original locator', async () => {
     const workspaceId = 'ws-A', bindingGeneration = 3;
-    await desktopApi.getRemoteIssueBoard(workspaceId);
     await desktopApi.getRemoteExecutionSummary(workspaceId);
     await desktopApi.getRemoteExecutionHistory(workspaceId);
     const locator = { projectId: 'p', taskId: 't', runId: 'r' };
     await desktopApi.removeRemoteCompletedTask('t', workspaceId, bindingGeneration, locator, 'page');
     expect(vi.mocked(invokeCommand).mock.calls).toEqual([
-      ['get_remote_issue_board', { workspaceId }], ['get_remote_execution_summary', { workspaceId }],
+      ['get_remote_execution_summary', { workspaceId }],
       ['get_remote_execution_history', { workspaceId }],
       ['remove_remote_completed_task', { remoteTaskId: 't', workspaceId, bindingGeneration, locator, origin: 'page' }],
     ]);
-  });
-  it('closes only the cancelled board lease even when its registration arrives after abort', async () => {
-    const ipc = vi.fn();
-    vi.stubGlobal('window', { crypto: globalThis.crypto });
-    mockIPC(ipc);
-    try {
-      const finish: Array<() => void> = [];
-      const channels: Channel<number>[] = [];
-      const pending = (_cmd: string, args?: unknown) => {
-        channels.push((args as { onRead: Channel<number> }).onRead);
-        return new Promise<void>(resolve => finish.push(resolve));
-      };
-      vi.mocked(invokeCommand).mockImplementationOnce(pending).mockImplementationOnce(pending);
-      const a = new AbortController(), b = new AbortController();
-      const reads = [desktopApi.getRemoteIssueBoard('a', a.signal), desktopApi.getRemoteIssueBoard('b', b.signal)];
-      a.abort();
-      channels[0].onmessage(17);
-      channels[1].onmessage(23);
-      expect(ipc.mock.calls).toEqual([['plugin:resources|close', { rid: 17 }]]);
-      finish.forEach(resolve => resolve());
-      await Promise.all(reads);
-      b.abort();
-      expect(ipc).toHaveBeenCalledTimes(1); // normal return reclaims the lease in Rust
-    } finally { clearMocks(); vi.unstubAllGlobals(); }
   });
   it('requires the confirmed task generation at the delete IPC boundary', async () => {
     await desktopApi.deleteConversationTask('project-a', 'task-001', 'uuid-a');

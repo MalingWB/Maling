@@ -3499,6 +3499,65 @@
     "forgeModifyTemplate": "Modificar {{name}} conversando"
   },
   "remote": {
+    "board": {
+      "project": "Proyecto",
+      "allProjects": "Todos los proyectos",
+      "plan": "Plan de lanzamiento",
+      "allPlans": "Todos los planes",
+      "unscheduled": "Sin programar",
+      "search": "Buscar por número o título del requisito",
+      "filter": {
+        "all": "Todas",
+        "queued": "Pendientes",
+        "running": "En ejecución",
+        "finished": "Finalizadas"
+      },
+      "status": {
+        "queued": "Pendiente de aceptación",
+        "dispatched": "Enviada",
+        "running": "En ejecución",
+        "waiting_local_directory": "En espera de un directorio local",
+        "completed": "Finalizadas",
+        "failed": "Fallida",
+        "cancelled": "Cancelada",
+        "unknown": "Estado desconocido"
+      },
+      "moreGroups": "Más requisitos",
+      "moreTasks": "Ver las demás tareas",
+      "moreOptions": "Más opciones",
+      "loading": "Cargando tareas…",
+      "loadFailed": "No se pudieron cargar las tareas.",
+      "unavailable": "El tablero de tareas no está disponible temporalmente.",
+      "empty": "No hay tareas que coincidan con los filtros.",
+      "optionsFailed": "No se pudieron cargar las opciones.",
+      "prepare": "Preparar ejecución",
+      "openRun": "Ver sesión",
+      "local": "Ejecución local",
+      "history": "Historial de ejecuciones de este equipo",
+      "recent": "De las tareas finalizadas, solo se muestran las de los últimos 30 días."
+    },
+    "queue": {
+      "unavailable": "La vista previa de la tarea no está disponible temporalmente.",
+      "preview": "Vista previa de la tarea",
+      "loadingPreview": "Cargando la vista previa de la tarea…",
+      "previewFailed": "No se pudo cargar la vista previa de la tarea.",
+      "round": "Ronda {{round}}",
+      "goal": "Objetivo de la tarea",
+      "materials": "Materiales de referencia",
+      "requirements": "Requisitos de la tarea",
+      "feedback": "Motivo de la devolución",
+      "project": "Proyecto local",
+      "chooseProject": "Selecciona un proyecto local",
+      "noProjects": "No hay proyectos locales disponibles.",
+      "projectsFailed": "No se pudo cargar la lista de proyectos locales.",
+      "mode": "Modo de ejecución",
+      "direct": "Direct",
+      "workflow": "Workflow",
+      "supplement": "Instrucciones adicionales",
+      "supplementPlaceholder": "Introduce instrucciones adicionales para esta ejecución",
+      "executionUnavailable": "Solo puedes ver la vista previa. Aún no puedes asumir ni ejecutar la tarea.",
+      "start": "Asumir y ejecutar"
+    },
     "connect": {
       "body": "A punto de conectar con:",
       "cancelConnect": "Cancelar conexión",
@@ -3519,10 +3578,6 @@
         "connected": "Conectado"
       },
       "openPlatform": "Abrir la plataforma de {{source}}",
-      "column": {
-        "empty": "Sin demandas",
-        "loadMore": "Cargar más (quedan {{count}})"
-      },
       "source": {
         "label": "Origen de la tarea",
         "multica": "Multica"
@@ -3531,18 +3586,6 @@
       "workspace": {
         "label": "Espacio de trabajo"
       },
-      "issueKind": {
-        "bug": "Defecto",
-        "dev": "Desarrollo",
-        "test": "Prueba"
-      },
-      "issueKindFilter": {
-        "all": "Todos",
-        "dev": "Desarrollo",
-        "label": "Tipo",
-        "test": "Prueba"
-      },
-      "searchPlaceholder": "Buscar nombre de tarea…",
       "issueStatus": {
         "backlog": "Backlog",
         "todo": "Pendiente",
@@ -3552,20 +3595,11 @@
         "cancelled": "Cancelado",
         "in_review": "En revisión"
       },
-      "directTasks": "Tareas directas",
-      "staleBoard": "No se puede sincronizar. Se muestra el último tablero sincronizado.",
       "syncUnavailable": "Sincronización de estado no disponible",
       "authInvalidated": {
         "title": "Sesión caducada",
         "description": "La credencial de conexión caducó o fue revocada. Reconéctate a {{source}} para reanudar la sincronización.",
         "reconnect": "Reconectar"
-      },
-      "assignee": {
-        "agent": "Agent",
-        "member": "Miembro",
-        "squad": "Equipo",
-        "unassigned": "Sin asignar",
-        "other": "Otro responsable"
       },
       "executionUnavailable": "No se pudo cargar el estado de ejecución local. Actualiza la vista para volver a intentarlo.",
       "historyLoading": "Cargando el historial de ejecuciones de este equipo…",

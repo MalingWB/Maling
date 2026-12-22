@@ -64,12 +64,19 @@ impl Drop for NodePins {
     }
 }
 
+/// One local registration, even when the server reuses its runtime ID. The
+/// opaque ID is a stale-read guard for IPC, not a credential or permission.
+pub(super) struct RuntimeRegistration {
+    pub runtime_id: String,
+    pub registration_id: String,
+}
+
 /// 运行期内存状态容器。
 #[derive(Default)]
 pub struct MulticaRuntimeState {
     pub(crate) board_access: super::board::BoardAccess,
     /// A fresh allocation per successful registration, even for the same server ID.
-    pub runtime_ids: HashMap<String, Arc<str>>,
+    pub(super) runtime_ids: HashMap<String, Arc<RuntimeRegistration>>,
     /// remote_task_id → 本地 task/run 映射（claim/start 后填充；bridge 归属用）。
     pub active_runs: HashMap<String, ActiveRemoteRun>,
     handlers: HashMap<String, RunHandlers>,
@@ -243,13 +250,20 @@ impl MulticaRuntimeState {
 
     /// 写入 workspace → runtime_id 映射（register 成功后调用）。
     pub fn set_runtime_id(&mut self, workspace_id: &str, runtime_id: &str) {
-        self.runtime_ids
-            .insert(workspace_id.to_string(), Arc::from(runtime_id));
+        self.runtime_ids.insert(
+            workspace_id.to_string(),
+            Arc::new(RuntimeRegistration {
+                runtime_id: runtime_id.to_owned(),
+                registration_id: uuid::Uuid::new_v4().to_string(),
+            }),
+        );
     }
 
     /// 取某 workspace 的 runtime_id。
     pub fn runtime_id(&self, workspace_id: &str) -> Option<&str> {
-        self.runtime_ids.get(workspace_id).map(AsRef::as_ref)
+        self.runtime_ids
+            .get(workspace_id)
+            .map(|r| r.runtime_id.as_str())
     }
 
     /// 清空 runtime_id 注册缓存（断开连接时调用）。
@@ -273,7 +287,7 @@ impl MulticaRuntimeState {
     pub fn runtime_id_pairs(&self) -> Vec<(String, String)> {
         self.runtime_ids
             .iter()
-            .map(|(ws, rid)| (ws.clone(), rid.to_string()))
+            .map(|(ws, registration)| (ws.clone(), registration.runtime_id.clone()))
             .collect()
     }
 

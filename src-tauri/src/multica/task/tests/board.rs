@@ -1,0 +1,694 @@
+use super::{REMOTE, SharedMulticaState, Target, WorkspaceSync, desktop, isolated_home};
+use crate::commands::CommandResult;
+use crate::multica::{
+    MulticaError,
+    task::board::{
+        BoardPage, OptionsPage, Preview, ReadBinding, RemoteBoardFilter, RemoteBoardTaskVm,
+        RemoteQueueLocator, RemoteTaskBoardQuery, RemoteTaskGroupVm, RemoteTaskOptionVm,
+        RemoteTaskOptionsQuery, TaskBoardSource, get_remote_task_board as board,
+        get_remote_task_options as options, preview_remote_queued_task as preview,
+    },
+};
+use serde_json::json;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+};
+use tauri::Manager;
+
+const PLAN: &str = "-90071992547409931234";
+const UNAVAILABLE: &str = "multica.node-delivery-unavailable";
+const STALE: &str = "multica.runtime-offline";
+const DENIED: &str = "multica.auth-failed";
+const RETRY: &str = "multica.network-failed";
+const EXPIRED: &str = "multica.token-invalid";
+
+struct Source {
+    target: Target,
+    ready: AtomicBool,
+    reads: AtomicUsize,
+    during_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Source {
+    fn new(target: Target) -> Arc<Self> {
+        Arc::new(Self {
+            target,
+            ready: true.into(),
+            reads: 0.into(),
+            during_read: Mutex::new(None),
+        })
+    }
+
+    fn read(&self) {
+        self.reads.fetch_add(1, SeqCst);
+        if let Some(change) = self.during_read.lock().unwrap().take() {
+            change();
+        }
+    }
+}
+
+impl TaskBoardSource for Source {
+    fn ready(&self, binding: &ReadBinding) -> bool {
+        binding.scope == self.target.scope
+            && binding.generation == self.target.generation
+            && self.ready.load(SeqCst)
+    }
+
+    fn board(
+        &self,
+        binding: &ReadBinding,
+        query: &RemoteTaskBoardQuery,
+    ) -> Result<(ReadBinding, BoardPage), MulticaError> {
+        self.read();
+        let mut observed = binding.clone();
+        let mut group_count = 1;
+        let mut task_count = 1;
+        let mut group_start = 0;
+        let mut task_start = 0;
+        let mut next_cursor = None;
+        let mut more_tasks = None;
+        match (
+            query.search.as_str(),
+            query.cursor.as_deref(),
+            query.issue_id.as_deref(),
+        ) {
+            ("GB-201", cursor, issue)
+                if query.filter == RemoteBoardFilter::Queued
+                    && query.project_id.as_deref() == Some("project")
+                    && query.plan_id == Some(Some(PLAN.into())) =>
+            {
+                match (cursor, issue) {
+                    (None, None) => {
+                        group_count = 20;
+                        task_count = 20;
+                        next_cursor = Some("groups".into());
+                        more_tasks = Some("tasks".into());
+                    }
+                    (Some("groups"), None) => group_start = 20,
+                    (Some("tasks"), Some("issue-0")) => task_start = 20,
+                    _ => return Err(MulticaError::NetworkFailed("invalid cursor".into())),
+                }
+            }
+            ("", None, None) if query.plan_id.is_none() => {}
+            ("unscheduled", None, None) if query.plan_id == Some(None) => {}
+            ("mixed", ..) => {
+                task_count = 4;
+                more_tasks = Some("tasks".into());
+                next_cursor = Some("groups".into());
+            }
+            ("oversized-groups", ..) => group_count = 21,
+            ("oversized-tasks", ..) => task_count = 21,
+            ("wrong-group", ..) => group_start = 1,
+            ("multiple-groups", ..) => group_count = 2,
+            ("repeating", Some(c), ..) => more_tasks = Some(c.into()),
+            ("wrong-runtime", ..) => observed.scope.runtime_id = "other".into(),
+            ("wrong-workspace", ..) => observed.scope.workspace_id = "other".into(),
+            ("wrong-origin", ..) => observed.scope.origin.account = "other".into(),
+            ("wrong-generation", ..) => observed.generation += 1,
+            ("wrong-registration", ..) => observed.registration_id = "other".into(),
+            ("denied", ..) => return Err(MulticaError::AuthFailed("private".into())),
+            ("expired", ..) => return Err(MulticaError::TokenInvalid("private".into())),
+            _ => return Err(MulticaError::NetworkFailed("private".into())),
+        }
+        let groups = (group_start..group_start + group_count)
+            .map(|i| RemoteTaskGroupVm {
+                issue_id: format!("issue-{i}"),
+                issue_key: Some("GB-201".into()),
+                issue_title: "title".into(),
+                issue_status: "review".into(),
+                project_name: Some("project".into()),
+                plan_name: query
+                    .plan_id
+                    .as_ref()
+                    .map(|plan| plan.as_ref().map(|_| "plan".into())),
+                tasks: (task_start..task_start + task_count)
+                    .map(|j| RemoteBoardTaskVm {
+                        remote_task_id: match (query.search.as_str(), i, j) {
+                            (_, 0, 0) => REMOTE.into(),
+                            ("mixed", _, 1) => " ".into(),
+                            ("mixed", _, _) => "duplicate".into(),
+                            _ => format!("task-{i}-{j}"),
+                        },
+                        node_name: "node".into(),
+                        round: 2,
+                        agent_name: "agent".into(),
+                        status: "queued".into(),
+                    })
+                    .collect(),
+                next_cursor: if i == 0 { more_tasks.clone() } else { None },
+            })
+            .collect();
+        Ok((
+            observed,
+            BoardPage {
+                groups,
+                next_cursor,
+            },
+        ))
+    }
+
+    fn options(
+        &self,
+        binding: &ReadBinding,
+        query: &RemoteTaskOptionsQuery,
+    ) -> Result<(ReadBinding, OptionsPage), MulticaError> {
+        self.read();
+        let mut observed = binding.clone();
+        let mut project_id = query.project_id.clone();
+        let count = match query.cursor.as_deref() {
+            None => 50,
+            Some("end") => 0,
+            Some("oversized") => 51,
+            Some("wrong-project") => {
+                project_id = Some("other".into());
+                1
+            }
+            Some("wrong-scope") => {
+                observed.scope.workspace_id = "other".into();
+                1
+            }
+            _ => return Err(MulticaError::NetworkFailed("private".into())),
+        };
+        let items = (0..count)
+            .map(|i| RemoteTaskOptionVm {
+                id: if project_id.is_none() {
+                    format!("project-{i}")
+                } else if i == 0 {
+                    PLAN.into()
+                } else {
+                    i.to_string()
+                },
+                name: "name".into(),
+            })
+            .collect();
+        Ok((
+            observed,
+            OptionsPage {
+                project_id,
+                items,
+                next_cursor: query.cursor.is_none().then(|| "end".into()),
+            },
+        ))
+    }
+
+    fn preview(&self, _: &ReadBinding, task: &str) -> Result<(Target, Preview), MulticaError> {
+        self.read();
+        if task == "denied" {
+            return Err(MulticaError::AuthFailed("private".into()));
+        }
+        Ok((
+            self.target.clone(),
+            Preview {
+                goal: "goal".into(),
+                materials: vec!["ref".into()],
+                requirements: vec![],
+                feedback: None,
+            },
+        ))
+    }
+}
+
+fn error<T>(result: CommandResult<T>, code: &str) {
+    let error = result.err().expect("expected structured read failure");
+    assert_eq!(error.code, code);
+    assert!(!error.params.to_string().contains("private"));
+}
+
+fn query(search: &str) -> RemoteTaskBoardQuery {
+    serde_json::from_value(json!({
+        "workspaceId":"ws", "bindingGeneration":0, "projectId":null, "filter":"all",
+        "search":search, "cursor":null, "issueId":null
+    }))
+    .unwrap()
+}
+
+fn locator(registration: &str) -> RemoteQueueLocator {
+    RemoteQueueLocator {
+        workspace_id: "ws".into(),
+        binding_generation: 0,
+        runtime_id: "runtime".into(),
+        registration_id: registration.into(),
+        remote_task_id: REMOTE.into(),
+    }
+}
+
+fn options_query(project: Option<&str>) -> RemoteTaskOptionsQuery {
+    RemoteTaskOptionsQuery {
+        workspace_id: "ws".into(),
+        binding_generation: 0,
+        registration_id: None,
+        project_id: project.map(str::to_owned),
+        cursor: None,
+    }
+}
+
+#[tokio::test]
+async fn task_board_mixed_rows_keep_only_unambiguous_queued_tasks_actionable() {
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let (app, _, target) = desktop(home);
+    app.manage::<Arc<dyn TaskBoardSource>>(Source::new(target));
+    let page = json!(board(app.handle().clone(), query("mixed")).await.unwrap());
+    let actionable = page["groups"][0]["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|task| task["status"] == "queued")
+        .map(|task| task["remoteTaskId"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(actionable, [REMOTE]);
+    assert_eq!(page["nextCursor"], "groups");
+    assert_eq!(page["groups"][0]["nextCursor"], "tasks");
+}
+
+#[tokio::test]
+async fn task_board_preview_denial_reaches_settings_even_when_caller_drops_the_result() {
+    use tauri::Listener;
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let (app, _, target) = desktop(home);
+    let handle = app.handle();
+    app.manage::<Arc<dyn TaskBoardSource>>(Source::new(target));
+    let page = json!(board(handle.clone(), query("")).await.unwrap());
+    let mut task = locator(page["registrationId"].as_str().unwrap());
+    task.remote_task_id = "denied".into();
+    let (sent, events) = std::sync::mpsc::channel();
+    app.listen_any(
+        crate::remote::REMOTE_SOURCE_SETTINGS_UPDATED_EVENT,
+        move |_| {
+            sent.send(()).unwrap();
+        },
+    );
+    // The Sheet no longer consumes the result. Only the persistent settings
+    // listener and a fresh snapshot can invalidate the rest of the page.
+    drop(preview(handle.clone(), task).await);
+    let summary = crate::multica::commands::get_remote_execution_summary(
+        handle.clone(),
+        app.state(),
+        app.state(),
+        "ws".into(),
+    )
+    .await
+    .unwrap();
+    assert!(!summary.sync_complete);
+    let settings = json!(
+        crate::commands::get_multica_settings(app.state(), app.state(), app.state()).unwrap()
+    );
+    assert_eq!(
+        (
+            &settings["inaccessibleWorkspaceIds"],
+            events.try_iter().count()
+        ),
+        (&json!(["ws"]), 1)
+    );
+    board(handle.clone(), query("")).await.unwrap();
+    board(handle.clone(), query("")).await.unwrap();
+    let restored = json!(
+        crate::commands::get_multica_settings(app.state(), app.state(), app.state()).unwrap()
+    );
+    assert_eq!(restored["inaccessibleWorkspaceIds"], json!([]));
+    assert_eq!(
+        events.try_iter().count(),
+        1,
+        "only the grant changes access"
+    );
+}
+
+#[tokio::test]
+async fn task_board_one_page_per_call_with_independent_group_task_and_option_cursors() {
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let (app, _, target) = desktop(home);
+    let handle = app.handle();
+    let source = Source::new(target);
+    app.manage::<Arc<dyn TaskBoardSource>>(source.clone());
+    let filtered = || {
+        serde_json::from_value::<RemoteTaskBoardQuery>(json!({
+            "workspaceId":"ws", "bindingGeneration":0, "projectId":"project", "planId":PLAN,
+            "filter":"queued", "search":"GB-201", "cursor":null, "issueId":null
+        }))
+        .unwrap()
+    };
+    let first = json!(board(handle.clone(), filtered()).await.unwrap());
+    assert_eq!(
+        source.reads.load(SeqCst),
+        1,
+        "no per-Issue or content reads"
+    );
+    assert_eq!(first["groups"].as_array().unwrap().len(), 20);
+    assert_eq!(first["groups"][0]["tasks"].as_array().unwrap().len(), 20);
+    assert_eq!(first["groups"][0]["planName"], "plan");
+    assert_eq!(
+        first["groups"][0]["tasks"][0],
+        json!({
+            "remoteTaskId":REMOTE,"nodeName":"node","round":2,"agentName":"agent","status":"queued"
+        })
+    );
+    assert_eq!(first["workspaceId"], "ws");
+    assert_eq!(first["runtimeId"], "runtime");
+    assert_eq!(first["bindingGeneration"], 0);
+    let id = first["registrationId"].as_str().unwrap();
+    assert!(uuid::Uuid::parse_str(id).is_ok());
+    let next = |cursor: &str, issue: Option<&str>| RemoteTaskBoardQuery {
+        registration_id: Some(id.into()),
+        cursor: Some(cursor.into()),
+        issue_id: issue.map(str::to_owned),
+        ..filtered()
+    };
+    let more = board(
+        handle.clone(),
+        next(first["nextCursor"].as_str().unwrap(), None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(json!(more)["groups"][0]["issueId"], "issue-20");
+    let rest = board(
+        handle.clone(),
+        next(
+            first["groups"][0]["nextCursor"].as_str().unwrap(),
+            Some("issue-0"),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        json!(rest)["groups"][0]["tasks"][0]["remoteTaskId"],
+        "task-0-20"
+    );
+    assert_eq!(source.reads.load(SeqCst), 3);
+    error(board(handle.clone(), next("tasks", None)).await, RETRY);
+    error(
+        board(handle.clone(), next("groups", Some("issue-0"))).await,
+        RETRY,
+    );
+    for search in ["wrong-group", "multiple-groups", "repeating"] {
+        error(
+            board(
+                handle.clone(),
+                RemoteTaskBoardQuery {
+                    search: search.into(),
+                    ..next("tasks", Some("issue-0"))
+                },
+            )
+            .await,
+            RETRY,
+        );
+    }
+    for search in ["oversized-groups", "oversized-tasks"] {
+        error(board(handle.clone(), query(search)).await, RETRY);
+    }
+    let unscheduled = serde_json::from_value(json!({
+        "workspaceId":"ws","bindingGeneration":0,"projectId":"project", "planId":null,
+        "filter":"all","search":"unscheduled","cursor":null,"issueId":null
+    }))
+    .unwrap();
+    let group = &json!(board(handle.clone(), unscheduled).await.unwrap())["groups"][0];
+    assert_eq!(group.get("planName"), Some(&serde_json::Value::Null));
+    let all = json!(board(handle.clone(), query("")).await.unwrap());
+    assert!(all["groups"][0].get("planName").is_none());
+    let projects = json!(options(handle.clone(), options_query(None)).await.unwrap());
+    assert_eq!(projects["items"][0]["id"], "project-0");
+    assert_eq!(projects["registrationId"], id);
+    let plans = json!(
+        options(handle.clone(), options_query(Some("project-0")))
+            .await
+            .unwrap()
+    );
+    assert_eq!(plans["projectId"], "project-0");
+    assert_eq!(plans["items"].as_array().unwrap().len(), 50);
+    assert_eq!(plans["items"][0], json!({"id":PLAN,"name":"name"}));
+    let more_options = |cursor: &str| RemoteTaskOptionsQuery {
+        registration_id: Some(id.into()),
+        cursor: Some(cursor.into()),
+        ..options_query(Some("project-0"))
+    };
+    let end = options(
+        handle.clone(),
+        more_options(plans["nextCursor"].as_str().unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(json!(end)["items"], json!([]));
+    for (cursor, code) in [
+        ("oversized", RETRY),
+        ("wrong-project", STALE),
+        ("wrong-scope", STALE),
+    ] {
+        error(options(handle.clone(), more_options(cursor)).await, code);
+    }
+    let before = source.reads.load(SeqCst);
+    let detail = preview(handle.clone(), locator(id)).await.unwrap();
+    assert_eq!(
+        json!(detail),
+        json!({
+            "workspaceId":"ws", "bindingGeneration":0, "runtimeId":"runtime", "registrationId":id,
+            "remoteTaskId":REMOTE, "goal":"goal", "materials":["ref"], "requirements":[], "feedback":null
+        })
+    );
+    assert_eq!(source.reads.load(SeqCst), before + 1);
+    assert!(
+        app.state::<SharedMulticaState>()
+            .lock()
+            .unwrap()
+            .active_runs
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn task_board_rejects_wrong_scope_and_same_runtime_reregistration_across_calls() {
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let (app, _, target) = desktop(home);
+    let handle = app.handle();
+    let shared = app.state::<SharedMulticaState>().inner().clone();
+    error(board(handle.clone(), query("")).await, UNAVAILABLE);
+    let source = Source::new(target);
+    app.manage::<Arc<dyn TaskBoardSource>>(source.clone());
+    source.ready.store(false, SeqCst);
+    error(
+        options(handle.clone(), options_query(None)).await,
+        UNAVAILABLE,
+    );
+    source.ready.store(true, SeqCst);
+    error(
+        board(
+            handle.clone(),
+            RemoteTaskBoardQuery {
+                workspace_id: "other".into(),
+                ..query("")
+            },
+        )
+        .await,
+        DENIED,
+    );
+    error(
+        board(
+            handle.clone(),
+            RemoteTaskBoardQuery {
+                binding_generation: 1,
+                ..query("")
+            },
+        )
+        .await,
+        DENIED,
+    );
+    error(
+        board(
+            handle.clone(),
+            RemoteTaskBoardQuery {
+                plan_id: Some(None),
+                ..query("")
+            },
+        )
+        .await,
+        STALE,
+    );
+    error(
+        board(
+            handle.clone(),
+            RemoteTaskBoardQuery {
+                project_id: Some("p".into()),
+                plan_id: Some(Some("1.25".into())),
+                ..query("")
+            },
+        )
+        .await,
+        STALE,
+    );
+    error(
+        board(
+            handle.clone(),
+            RemoteTaskBoardQuery {
+                cursor: Some("groups".into()),
+                ..query("")
+            },
+        )
+        .await,
+        STALE,
+    );
+    error(
+        board(
+            handle.clone(),
+            RemoteTaskBoardQuery {
+                issue_id: Some("i".into()),
+                ..query("")
+            },
+        )
+        .await,
+        STALE,
+    );
+    error(
+        options(
+            handle.clone(),
+            RemoteTaskOptionsQuery {
+                cursor: Some("end".into()),
+                ..options_query(None)
+            },
+        )
+        .await,
+        STALE,
+    );
+    assert_eq!(source.reads.load(SeqCst), 0);
+    for search in [
+        "wrong-workspace",
+        "wrong-origin",
+        "wrong-generation",
+        "wrong-runtime",
+        "wrong-registration",
+    ] {
+        error(board(handle.clone(), query(search)).await, STALE);
+    }
+    let page = json!(board(handle.clone(), query("")).await.unwrap());
+    let id = page["registrationId"].as_str().unwrap();
+    error(
+        preview(
+            handle.clone(),
+            RemoteQueueLocator {
+                remote_task_id: "other".into(),
+                ..locator(id)
+            },
+        )
+        .await,
+        STALE,
+    );
+    let reads = source.reads.load(SeqCst);
+    error(
+        preview(
+            handle.clone(),
+            RemoteQueueLocator {
+                runtime_id: "other".into(),
+                ..locator(id)
+            },
+        )
+        .await,
+        STALE,
+    );
+    shared.lock().unwrap().set_runtime_id("ws", "runtime");
+    error(preview(handle.clone(), locator(id)).await, STALE);
+    error(
+        board(
+            handle.clone(),
+            RemoteTaskBoardQuery {
+                registration_id: Some(id.into()),
+                cursor: Some("tasks".into()),
+                issue_id: Some("i".into()),
+                ..query("")
+            },
+        )
+        .await,
+        STALE,
+    );
+    error(
+        options(
+            handle.clone(),
+            RemoteTaskOptionsQuery {
+                registration_id: Some(id.into()),
+                cursor: Some("end".into()),
+                ..options_query(None)
+            },
+        )
+        .await,
+        STALE,
+    );
+    assert_eq!(
+        source.reads.load(SeqCst),
+        reads,
+        "old registration never reaches the source"
+    );
+    let replacement = json!(board(handle.clone(), query("")).await.unwrap());
+    let new_id = replacement["registrationId"].as_str().unwrap();
+    assert_ne!(id, new_id);
+    let state = shared.clone();
+    *source.during_read.lock().unwrap() = Some(Box::new(move || {
+        state.try_lock().unwrap().set_runtime_id("ws", "runtime")
+    }));
+    error(preview(handle.clone(), locator(new_id)).await, STALE);
+    *source.during_read.lock().unwrap() = Some(Box::new(move || {
+        shared
+            .try_lock()
+            .unwrap()
+            .board_access
+            .revoke_workspace(0, "ws")
+    }));
+    error(options(handle.clone(), options_query(None)).await, DENIED);
+    let reads = source.reads.load(SeqCst);
+    error(board(handle.clone(), query("")).await, DENIED);
+    assert_eq!(source.reads.load(SeqCst), reads);
+}
+
+#[tokio::test]
+async fn task_board_authorization_is_shared_and_stale_token_failures_are_discarded() {
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let (app, _, target) = desktop(home);
+    let handle = app.handle();
+    let source = Source::new(target);
+    app.manage::<Arc<dyn TaskBoardSource>>(source.clone());
+    let summary = || {
+        crate::multica::commands::get_remote_execution_summary(
+            handle.clone(),
+            app.state(),
+            app.state(),
+            "ws".into(),
+        )
+    };
+    let page = json!(board(handle.clone(), query("")).await.unwrap());
+    let id = page["registrationId"].as_str().unwrap();
+    error(board(handle.clone(), query("transient")).await, RETRY);
+    assert!(summary().await.unwrap().sync_complete);
+    error(board(handle.clone(), query("denied")).await, DENIED);
+    let reads = source.reads.load(SeqCst);
+    error(preview(handle.clone(), locator(id)).await, DENIED);
+    error(options(handle.clone(), options_query(None)).await, DENIED);
+    assert_eq!(source.reads.load(SeqCst), reads);
+    error(board(handle.clone(), query("transient")).await, RETRY);
+    assert!(!summary().await.unwrap().sync_complete);
+    board(handle.clone(), query("")).await.unwrap();
+    assert!(summary().await.unwrap().sync_complete);
+    let shared = app.state::<SharedMulticaState>();
+    error(board(handle.clone(), query("expired")).await, EXPIRED);
+    assert!(shared.lock().unwrap().auth_invalidated);
+    let history = crate::multica::commands::get_remote_execution_history(
+        handle.clone(),
+        app.state(),
+        app.state(),
+        "ws".into(),
+    )
+    .await;
+    let codes = [summary().await, history].map(|read| read.err().map(|error| error.code));
+    assert_eq!(codes, [Some(EXPIRED.to_owned()), Some(EXPIRED.to_owned())]);
+    shared.lock().unwrap().reset_auth_state();
+    let worker = handle.clone();
+    *source.during_read.lock().unwrap() = Some(Box::new(move || {
+        *worker.state::<WorkspaceSync>().binding().unwrap() += 1;
+    }));
+    error(board(handle.clone(), query("expired")).await, DENIED);
+    assert!(!shared.lock().unwrap().auth_invalidated);
+}

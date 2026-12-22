@@ -1272,6 +1272,10 @@ let browserExternalGrantRevision = 0;
 // null = 使用渠道编译期默认。保存后 getMulticaSettings 回显，模拟弹窗重开时的字段预填。
 let browserMulticaAddressOverride: { baseUrl: string; appUrl: string } | null = null;
 
+function remoteTaskUnavailable(): Promise<never> {
+  return Promise.reject({ code: 'multica.node-delivery-unavailable', params: {} });
+}
+
 function normalizeBrowserWindowsFilePathname(path: string) {
   return path.replace(/^\/(?=[A-Za-z]:[\\/])/u, '');
 }
@@ -3511,17 +3515,9 @@ export const browserApi: RuntimeApi = {
   requestMulticaWorkspaceSync() {
     return Promise.resolve();
   },
-  getRemoteIssueBoard(_workspaceId) {
-    return Promise.resolve({
-      bindingGeneration: 0,
-      source: 'multica',
-      workspaces: [],
-      boardsByWorkspace: {},
-      lastActiveWorkspaceId: null,
-      connected: false,
-      authInvalidated: false,
-    });
-  },
+  getRemoteTaskBoard: remoteTaskUnavailable,
+  getRemoteTaskOptions: remoteTaskUnavailable,
+  previewRemoteQueuedTask: remoteTaskUnavailable,
   getRemoteExecutionSummary(workspaceId) {
     return Promise.resolve({ bindingGeneration: 0, workspaceId, tasks: [], syncComplete: false });
   },

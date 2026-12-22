@@ -121,7 +121,7 @@ use gold_band::storage::sqlite::init_search_index;
 use gold_band::storage::{GoldBandPaths, configure_storage_paths};
 use multica::commands::{
     cancel_remote_skill_pull, get_remote_execution_history, get_remote_execution_summary,
-    get_remote_issue_board, get_remote_skill_detail, list_remote_skills, pull_remote_skills,
+    get_remote_skill_detail, list_remote_skills, pull_remote_skills,
     recover_remote_work_dir_sessions, remove_remote_completed_task, set_active_multica_workspace,
 };
 // Heartbeat signals are projected by the RuntimeLifecycleBus metrics subscriber.
@@ -763,7 +763,9 @@ fn run() -> anyhow::Result<()> {
             disconnect_multica,
             cancel_multica_connect,
             save_multica_connection_address,
-            get_remote_issue_board,
+            multica::task::board::get_remote_task_board,
+            multica::task::board::get_remote_task_options,
+            multica::task::board::preview_remote_queued_task,
             remove_remote_completed_task,
             get_remote_execution_summary,
             get_remote_execution_history,

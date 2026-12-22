@@ -1,0 +1,478 @@
+//! Read-only task discovery. No Issue mirror, local Run or cursor confers authority.
+
+use std::{collections::HashSet, sync::Arc};
+
+use gold_band::{app::multica_task::Target, multica_delivery::local::PendingScope};
+use serde::{Deserialize, Deserializer, Serialize};
+use tauri::{AppHandle, Manager, Runtime};
+
+use super::{Access, MulticaError, bridge, with_registration};
+use crate::commands::{CommandErrorVm, CommandResult};
+
+pub(crate) const GROUP_LIMIT: usize = 20;
+pub(crate) const TASK_LIMIT: usize = 20;
+pub(crate) const OPTION_LIMIT: usize = 50;
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ReadBinding {
+    pub scope: PendingScope,
+    pub generation: u64,
+    pub registration_id: String,
+}
+
+/// Installed only by the backend as `Arc<dyn TaskBoardSource>`. Authorize every
+/// read independently. Opaque cursors must bind the entire registration, query,
+/// first reference time and direction (group page vs tasks of a specific Issue).
+/// Return only observed identity and display facts. AuthFailed means loss of
+/// workspace access, not a missing project/task; transient errors are NetworkFailed.
+pub(crate) trait TaskBoardSource: Send + Sync + 'static {
+    /// Local capability check only. No transport or admission side effects.
+    fn ready(&self, binding: &ReadBinding) -> bool;
+    /// Filter tasks before grouping. Active tasks have no age limit; terminal
+    /// tasks are limited to 30 days from the original page's reference time.
+    /// One page only, bounded by GROUP_LIMIT and TASK_LIMIT, without detail reads.
+    fn board(
+        &self,
+        binding: &ReadBinding,
+        query: &RemoteTaskBoardQuery,
+    ) -> Result<(ReadBinding, BoardPage), MulticaError>;
+    /// One page of at most OPTION_LIMIT workspace projects or one project's plans.
+    fn options(
+        &self,
+        binding: &ReadBinding,
+        query: &RemoteTaskOptionsQuery,
+    ) -> Result<(ReadBinding, OptionsPage), MulticaError>;
+    /// Resolve only the named task if still queued in this registration.
+    fn preview(
+        &self,
+        binding: &ReadBinding,
+        remote_task_id: &str,
+    ) -> Result<(Target, Preview), MulticaError>;
+}
+
+#[derive(Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum RemoteBoardFilter {
+    All,
+    Queued,
+    Running,
+    Finished,
+}
+
+// Missing = no plan filter. Explicit null = only unscheduled tasks. Never
+// round-trip a decimal ID through a JavaScript number or a bounded Rust integer.
+fn plan_filter<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RemoteTaskBoardQuery {
+    pub workspace_id: String,
+    pub binding_generation: u64,
+    pub registration_id: Option<String>,
+    pub filter: RemoteBoardFilter,
+    pub project_id: Option<String>,
+    #[serde(default, deserialize_with = "plan_filter")]
+    pub plan_id: Option<Option<String>>,
+    pub search: String,
+    pub cursor: Option<String>,
+    pub issue_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RemoteTaskOptionsQuery {
+    pub workspace_id: String,
+    pub binding_generation: u64,
+    pub registration_id: Option<String>,
+    pub project_id: Option<String>,
+    pub cursor: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RemoteQueueLocator {
+    pub workspace_id: String,
+    pub binding_generation: u64,
+    pub runtime_id: String,
+    pub registration_id: String,
+    pub remote_task_id: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RemoteBoardTaskVm {
+    pub remote_task_id: String,
+    pub node_name: String,
+    pub round: u32,
+    pub agent_name: String,
+    pub status: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RemoteTaskGroupVm {
+    pub issue_id: String,
+    pub issue_key: Option<String>,
+    pub issue_title: String,
+    pub issue_status: String,
+    pub project_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_name: Option<Option<String>>,
+    pub tasks: Vec<RemoteBoardTaskVm>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BoardPage {
+    pub groups: Vec<RemoteTaskGroupVm>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RemoteTaskBoardPageVm {
+    workspace_id: String,
+    binding_generation: u64,
+    runtime_id: String,
+    registration_id: String,
+    #[serde(flatten)]
+    page: BoardPage,
+}
+
+#[derive(Serialize)]
+pub(crate) struct RemoteTaskOptionVm {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OptionsPage {
+    pub project_id: Option<String>,
+    pub items: Vec<RemoteTaskOptionVm>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RemoteTaskOptionsPageVm {
+    workspace_id: String,
+    binding_generation: u64,
+    registration_id: String,
+    #[serde(flatten)]
+    page: OptionsPage,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Preview {
+    pub goal: String,
+    pub materials: Vec<String>,
+    pub requirements: Vec<String>,
+    pub feedback: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct RemoteQueuePreviewVm {
+    #[serde(flatten)]
+    locator: RemoteQueueLocator,
+    #[serde(flatten)]
+    preview: Preview,
+}
+
+fn ipc_error(error: MulticaError) -> CommandErrorVm {
+    // No transport diagnostics or credentials cross the IPC boundary.
+    CommandErrorVm::new(error.code(), serde_json::json!({}))
+}
+
+async fn read<R: Runtime, T: Send + 'static>(
+    app: AppHandle<R>,
+    workspace: String,
+    generation: u64,
+    registration_id: Option<String>,
+    access: Access,
+    fetch: impl FnOnce(&dyn TaskBoardSource, &ReadBinding) -> Result<T, MulticaError> + Send + 'static,
+) -> CommandResult<T> {
+    let unavailable = || ipc_error(MulticaError::NodeDeliveryUnavailable);
+    let shared = bridge::shared_multica_state(&app).ok_or_else(unavailable)?;
+    let Some(source) = app.try_state::<Arc<dyn TaskBoardSource>>() else {
+        // Token failures can also be observed by heartbeat without a task source.
+        if shared.try_lock().is_ok_and(|state| state.auth_invalidated) {
+            return Err(ipc_error(MulticaError::TokenInvalid(String::new())));
+        }
+        return Err(unavailable());
+    };
+    let source = source.inner().clone();
+    // Pin before scheduling. Even a registration with the same runtime ID is
+    // a distinct instance, both across calls and while this call is in flight.
+    let (binding, registration, sequence) = with_registration(
+        &app,
+        &shared,
+        &workspace,
+        generation,
+        access,
+        |origin, registration, state| {
+            let binding = ReadBinding {
+                scope: PendingScope {
+                    origin,
+                    workspace_id: workspace.clone(),
+                    runtime_id: registration.runtime_id.clone(),
+                },
+                generation,
+                registration_id: registration.registration_id.clone(),
+            };
+            (binding, registration, state.board_access.begin(generation))
+        },
+    )
+    .map_err(ipc_error)?;
+    if registration_id
+        .as_ref()
+        .is_some_and(|id| id != &binding.registration_id)
+        || workspace.trim().is_empty()
+        || binding.scope.runtime_id.trim().is_empty()
+    {
+        return Err(ipc_error(MulticaError::RuntimeOffline));
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let check = |decision: Option<bool>| {
+            let mut changed = false;
+            let checked = with_registration(
+                &app,
+                &shared,
+                &workspace,
+                generation,
+                access,
+                |origin, current, state| {
+                    if origin != binding.scope.origin || !Arc::ptr_eq(&current, &registration) {
+                        return Err(MulticaError::RuntimeOffline);
+                    }
+                    if let Some(denied) = decision {
+                        changed = state.board_access.observe(&workspace, sequence, denied);
+                        if state.board_access.is_inaccessible(generation, &workspace) {
+                            return Err(MulticaError::AuthFailed(String::new()));
+                        }
+                        if denied {
+                            // A newer success superseded this refusal. Do not
+                            // revoke the UI or return data from the failed read.
+                            return Err(MulticaError::NetworkFailed(String::new()));
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            if changed {
+                bridge::emit_remote_source_settings_updated(&app);
+            }
+            checked
+        };
+        if !source.ready(&binding) {
+            return Err(MulticaError::NodeDeliveryUnavailable);
+        }
+        check(None)?;
+        let result = fetch(source.as_ref(), &binding);
+        check(match &result {
+            Ok(_) => Some(false),
+            Err(MulticaError::AuthFailed(_)) => Some(true),
+            _ => None,
+        })?;
+        if matches!(result, Err(MulticaError::TokenInvalid(_))) {
+            crate::multica::loop_::observe_token_invalid(&app, generation);
+        }
+        result
+    })
+    .await
+    .map_err(|_| unavailable())?
+    .map_err(ipc_error)
+}
+
+fn decimal(id: &str) -> bool {
+    let digits = id.strip_prefix('-').unwrap_or(id);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn valid_page_request(
+    project: Option<&str>,
+    cursor: Option<&str>,
+    registration: Option<&str>,
+) -> bool {
+    project.is_none_or(|id| !id.trim().is_empty())
+        && cursor.is_none_or(|c| !c.trim().is_empty() && registration.is_some())
+}
+
+fn advances(next: Option<&str>, current: Option<&str>, empty: bool) -> bool {
+    next.is_none_or(|c| !empty && !c.trim().is_empty() && Some(c) != current)
+}
+
+impl BoardPage {
+    fn valid(&self, query: &RemoteTaskBoardQuery) -> bool {
+        let cursor = query.cursor.as_deref();
+        if self.groups.len() > GROUP_LIMIT
+            || !advances(self.next_cursor.as_deref(), cursor, self.groups.is_empty())
+            || query.issue_id.is_some() && (self.groups.len() != 1 || self.next_cursor.is_some())
+        {
+            return false;
+        }
+        let mut issues = HashSet::new();
+        self.groups.iter().all(|group| {
+            !group.issue_id.trim().is_empty()
+                && issues.insert(&group.issue_id)
+                && query
+                    .issue_id
+                    .as_ref()
+                    .is_none_or(|id| id == &group.issue_id)
+                && group.tasks.len() <= TASK_LIMIT
+                && advances(group.next_cursor.as_deref(), cursor, group.tasks.is_empty())
+        })
+    }
+
+    /// Validate the raw page first. Drop *all* copies of an ambiguous task,
+    /// including collisions across groups, without rewriting source cursors.
+    fn retain_identifiable_tasks(&mut self) {
+        let mut seen = HashSet::new();
+        let mut duplicates = HashSet::new();
+        for task in self.groups.iter().flat_map(|group| &group.tasks) {
+            if !seen.insert(&task.remote_task_id) {
+                duplicates.insert(task.remote_task_id.clone());
+            }
+        }
+        for group in &mut self.groups {
+            group.tasks.retain(|task| {
+                !task.remote_task_id.trim().is_empty() && !duplicates.contains(&task.remote_task_id)
+            });
+        }
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn get_remote_task_board<R: Runtime>(
+    app: AppHandle<R>,
+    query: RemoteTaskBoardQuery,
+) -> CommandResult<RemoteTaskBoardPageVm> {
+    if !valid_page_request(
+        query.project_id.as_deref(),
+        query.cursor.as_deref(),
+        query.registration_id.as_deref(),
+    ) || query
+        .issue_id
+        .as_deref()
+        .is_some_and(|id| id.trim().is_empty() || query.cursor.is_none())
+        || (query.plan_id.is_some() && query.project_id.is_none())
+        || query
+            .plan_id
+            .as_ref()
+            .is_some_and(|plan| plan.as_deref().is_some_and(|id| !decimal(id)))
+    {
+        return Err(ipc_error(MulticaError::RuntimeOffline));
+    }
+    let access = if query.cursor.is_none() {
+        Access::BoardProbe
+    } else {
+        Access::Required
+    };
+    read(
+        app,
+        query.workspace_id.clone(),
+        query.binding_generation,
+        query.registration_id.clone(),
+        access,
+        move |source, binding| {
+            let (observed, mut page) = source.board(binding, &query)?;
+            if &observed != binding {
+                return Err(MulticaError::RuntimeOffline);
+            }
+            if !page.valid(&query) {
+                return Err(MulticaError::NetworkFailed(String::new()));
+            }
+            page.retain_identifiable_tasks();
+            Ok(RemoteTaskBoardPageVm {
+                workspace_id: observed.scope.workspace_id,
+                binding_generation: observed.generation,
+                runtime_id: observed.scope.runtime_id,
+                registration_id: observed.registration_id,
+                page,
+            })
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn get_remote_task_options<R: Runtime>(
+    app: AppHandle<R>,
+    query: RemoteTaskOptionsQuery,
+) -> CommandResult<RemoteTaskOptionsPageVm> {
+    if !valid_page_request(
+        query.project_id.as_deref(),
+        query.cursor.as_deref(),
+        query.registration_id.as_deref(),
+    ) {
+        return Err(ipc_error(MulticaError::RuntimeOffline));
+    }
+    read(
+        app,
+        query.workspace_id.clone(),
+        query.binding_generation,
+        query.registration_id.clone(),
+        Access::Required,
+        move |source, binding| {
+            let (observed, page) = source.options(binding, &query)?;
+            if &observed != binding || page.project_id != query.project_id {
+                return Err(MulticaError::RuntimeOffline);
+            }
+            let mut ids = HashSet::new();
+            if page.items.len() > OPTION_LIMIT
+                || !advances(
+                    page.next_cursor.as_deref(),
+                    query.cursor.as_deref(),
+                    page.items.is_empty(),
+                )
+                || page.items.iter().any(|item| {
+                    item.id.trim().is_empty()
+                        || !ids.insert(&item.id)
+                        || (page.project_id.is_some() && !decimal(&item.id))
+                })
+            {
+                return Err(MulticaError::NetworkFailed(String::new()));
+            }
+            Ok(RemoteTaskOptionsPageVm {
+                workspace_id: observed.scope.workspace_id,
+                binding_generation: observed.generation,
+                registration_id: observed.registration_id,
+                page,
+            })
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn preview_remote_queued_task<R: Runtime>(
+    app: AppHandle<R>,
+    locator: RemoteQueueLocator,
+) -> CommandResult<RemoteQueuePreviewVm> {
+    read(
+        app,
+        locator.workspace_id.clone(),
+        locator.binding_generation,
+        Some(locator.registration_id.clone()),
+        Access::Required,
+        move |source, binding| {
+            if binding.scope.runtime_id != locator.runtime_id
+                || locator.remote_task_id.trim().is_empty()
+            {
+                return Err(MulticaError::RuntimeOffline);
+            }
+            let (target, preview) = source.preview(binding, &locator.remote_task_id)?;
+            if target.scope != binding.scope
+                || target.generation != binding.generation
+                || target.remote_task_id != locator.remote_task_id
+            {
+                return Err(MulticaError::RuntimeOffline);
+            }
+            Ok(RemoteQueuePreviewVm { locator, preview })
+        },
+    )
+    .await
+}

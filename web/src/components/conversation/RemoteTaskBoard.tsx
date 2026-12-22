@@ -1,496 +1,311 @@
-import { useMemo, useState } from 'react';
-import { useReadOnlyExperience } from '@/components/ReadOnlyExperience';
-import { Loader2, Trash2 } from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Card, CardContent } from '@/components/ui/card';
+import { ChevronDown, History, Loader2, MessageSquare, RotateCw } from 'lucide-react';
+import { getRemoteExecutionHistory, getRemoteExecutionSummary, subscribeRemoteTaskUpdates } from '@/api';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import { useOverflowTooltip } from '@/hooks/useOverflowTooltip';
+import { useEventDrivenRefresh } from '@/lib/use-event-driven-refresh';
 import { cn } from '@/lib/utils';
-import { formatLocalDateTime, splitDateTimeParts } from '@/lib/datetime';
-import type { RemoteIssueCard as RemoteIssueCardVm, RemoteTaskVm } from '../../types';
+import type {
+  RemoteBoardFilter, RemoteBoardTaskVm, RemoteTaskBoardQuery, RemoteTaskGroupVm, RemoteTaskVm,
+} from '@/types';
+import { RemoteTaskOptions, TaskSearch } from './RemoteTaskFilters';
+import { RemoteTaskPreparationSheet } from './RemoteTaskPreparationSheet';
+import { mergeBoardPage, readBoardPage, type BoardWindow } from './remoteTaskBoardWindow';
+import { checkBoardScope, useTaskRead, type AccessLost, type BoardScope } from './remoteTaskReads';
 
-/** The workspace issue mirror owns card identity and columns. Tasks only supply local actions. */
-export const BOARD_COLUMNS = ['backlog', 'todo', 'in_progress', 'in_review', 'done', 'blocked', 'cancelled'] as const;
-export type BoardColumnCategory = (typeof BOARD_COLUMNS)[number];
+const FILTERS: RemoteBoardFilter[] = ['all', 'queued', 'running', 'finished'];
+const ISSUE_STATES = ['backlog', 'todo', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled'] as const;
+const TASK_STATES = ['queued', 'dispatched', 'running', 'waiting_local_directory', 'completed', 'failed', 'cancelled'] as const;
 
-export const VISIBLE_BOARD_COLUMNS: readonly BoardColumnCategory[] = BOARD_COLUMNS.filter(
-  (category) => category !== 'backlog' && category !== 'in_review',
-);
-
-// Limit mounted cards independently of the network page size.
-export const COLUMN_PAGE_SIZE = 10;
-
-/// 卡内时间两段式显隐（内网初测反馈）：日期段恒显；时钟段挂在卡片内容容器上做 CSS 容器
-/// 查询——容器 ≥264px 显示完整时间，更窄只显示日期（无 JS 测量、无重渲染）。类名字符串
-/// 必须以字面量出现在源码里供 Tailwind 扫描，故收拢为模块常量。
-const CARD_TIME_CLOCK_VISIBLE_CLASS = '@[264px]:inline';
-
-/// 两段式时间的公共渲染（issue 卡 `updatedAt` / 直接任务卡 `lastActivityAt` 共用）：
-/// 悬停 Tooltip 给完整本地时间（截断/降级内容的全文提示，ui-interaction §9）。
-function CardTimeText({ value, testId }: { value: string; testId: string }) {
-  const parts = splitDateTimeParts(value);
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <span
-          data-testid={testId}
-          className="ml-auto shrink-0 whitespace-nowrap text-[10px] tabular-nums text-muted-foreground"
-        >
-          <span>{parts.date}</span>
-          {parts.clock && (
-            /* 空格放在时钟段内部：时钟隐藏（display:none）时随段一起消失，显示时与日期段
-               以空格相连（textContent 与视觉都与 formatLocalDateTime 的完整输出一致）。 */
-            <span data-testid={`${testId}-clock`} className={cn('hidden', CARD_TIME_CLOCK_VISIBLE_CLASS)}>
-              {` ${parts.clock}`}
-            </span>
-          )}
-        </span>
-      </TooltipTrigger>
-      <TooltipContent side="top" className="text-xs">{formatLocalDateTime(value)}</TooltipContent>
-    </Tooltip>
-  );
+type Filters = Pick<RemoteTaskBoardQuery, 'filter' | 'projectId' | 'planId' | 'search'>;
+type SelectRun = (projectId: string, taskId: string, runId: string) => void;
+interface BoardProps extends BoardScope {
+  workspacePicker: ReactNode;
+  probeOnly: boolean;
+  onProbeSuccess: () => void;
+  onSelectRun: SelectRun;
+  onAccessLost: AccessLost;
+  refreshSettings: () => void;
 }
 
-export const ISSUE_CATEGORY_TONE: Record<BoardColumnCategory, string> = {
-  backlog: 'border-transparent bg-muted text-muted-foreground',
-  todo: 'border-transparent bg-sky-500/15 text-sky-600 dark:text-sky-300',
-  in_progress: 'border-transparent bg-amber-500/15 text-amber-600 dark:text-amber-300',
-  in_review: 'border-transparent bg-violet-500/15 text-violet-600 dark:text-violet-300',
-  blocked: 'border-transparent bg-destructive/15 text-destructive',
-  done: 'border-transparent bg-emerald-500/15 text-emerald-600 dark:text-emerald-300',
-  cancelled: 'border-transparent bg-muted text-muted-foreground',
-};
-
-export const REMOTE_STATUS_TONE: Record<string, string> = {
-  running: 'border-transparent bg-amber-500/15 text-amber-600 dark:text-amber-300',
-  completed: 'border-transparent bg-emerald-500/15 text-emerald-600 dark:text-emerald-300',
-  failed: 'border-transparent bg-destructive/15 text-destructive',
-};
-
-/// 工作项类型徽标：只有 dev/test/bug 渲染（story dev/test 拆分）。
-///
-/// `general` 与无类型任务不渲染——对齐来源自有 views 的 `hideGeneral` 惯例，降低噪音；
-/// 闭集外的未知值同样不渲染（版本前向兼容：新类型不猜文案）。
-export const REMOTE_ISSUE_KINDS = ['dev', 'test', 'bug'] as const;
-export type RemoteIssueKind = (typeof REMOTE_ISSUE_KINDS)[number];
-
-/// 工作项类型 → 徽标色调（与 `ISSUE_CATEGORY_TONE` 同款 token 风格：语义色调 + 明暗双主题变体）。
-/// dev = 开发（sky）、test = 测试（violet）、bug = 缺陷（destructive，与 blocked 同色系）。
-export const REMOTE_ISSUE_KIND_TONE: Record<RemoteIssueKind, string> = {
-  dev: 'border-transparent bg-sky-500/15 text-sky-600 dark:text-sky-300',
-  test: 'border-transparent bg-violet-500/15 text-violet-600 dark:text-violet-300',
-  bug: 'border-transparent bg-destructive/15 text-destructive',
-};
-
-/// 纯函数：中立 `kind` → 可渲染的类型徽标（不可渲染返回 null）。
-/// 导出供单测固化「哪些类型渲染徽标」这一接口层验收。
-export function visibleIssueKind(kind: string | null): RemoteIssueKind | null {
-  return REMOTE_ISSUE_KINDS.find((value) => value === kind) ?? null;
+async function localRuns(scope: BoardScope, history: boolean) {
+  const summary = await (history ? getRemoteExecutionHistory : getRemoteExecutionSummary)(scope.workspaceId);
+  checkBoardScope(scope, summary);
+  if (!summary.syncComplete) throw { code: 'multica.auth-failed' };
+  return summary.tasks.filter(row => row.workspaceId === scope.workspaceId && row.id.trim()
+    && row.projectId?.trim() && row.localTaskId?.trim() && row.runId?.trim());
 }
 
-/// 纯函数：卡内最新带本地链接的终态 task（只用于回看）。终态行按 completed_at
-/// 倒序传入（后端保证），带本地 run 链接者优先——本地无会话的终态行（远程他端完成）
-/// 不可回看。导出供单测固化选取规则。
-export function pickLatestTerminalTask(card: Pick<RemoteIssueCardVm, 'tasks'>): RemoteTaskVm | null {
-  return (
-    card.tasks.find(
-      (task) =>
-        (task.status === 'completed' || task.status === 'failed')
-        && task.projectId && task.localTaskId && task.runId,
-    ) ?? null
-  );
-}
-
-/// 优先查看本机正在运行的会话，其次回看最新带本地链接的终态会话。
-export function pickLocalRunTarget(card: Pick<RemoteIssueCardVm, 'tasks'>): RemoteTaskVm | null {
-  return (
-    card.tasks.find(
-      (task) => task.status === 'running' && task.projectId && task.localTaskId && task.runId,
-    ) ?? pickLatestTerminalTask(card)
-  );
-}
-
-export function bucketIssuesByCategory(issues: RemoteIssueCardVm[]): Record<BoardColumnCategory, RemoteIssueCardVm[]> {
-  const buckets: Record<BoardColumnCategory, RemoteIssueCardVm[]> = {
-    backlog: [],
-    todo: [],
-    in_progress: [],
-    in_review: [],
-    blocked: [],
-    done: [],
-    cancelled: [],
+function useLocalRuns(scope: BoardScope, onAccessLost: AccessLost, enabled: boolean) {
+  const { state: live, load: readLive } = useTaskRead<RemoteTaskVm[]>(onAccessLost);
+  const { state: history, load: readHistory } = useTaskRead<RemoteTaskVm[]>(onAccessLost);
+  const [expanded, setExpanded] = useState(false);
+  const refreshLive = useCallback((refresh = true) => readLive('live', () => localRuns(scope, false), refresh), [scope, readLive]);
+  const refreshHistory = (refresh = true) => {
+    if (live?.value && live.status !== 'error') void readHistory('history', () => localRuns(scope, true), refresh);
   };
-  for (const card of issues) {
-    const category = card.statusCategory;
-    if ((BOARD_COLUMNS as readonly string[]).includes(category ?? '')) {
-      buckets[category as BoardColumnCategory].push(card);
+  useEffect(() => { if (enabled) void refreshLive(false); }, [refreshLive, enabled]);
+  const runs = useMemo(() => {
+    const indexed = new Map<string, RemoteTaskVm>();
+    for (const row of live?.value ?? []) indexed.set(row.id, row);
+    for (const row of history?.value ?? []) {
+      if (!indexed.has(row.id) || live?.status === 'error') indexed.set(row.id, row);
+    }
+    return indexed;
+  }, [live, history]);
+  return { runs, live, history, expanded, refreshLive, refreshHistory,
+    toggle() {
+      if (!expanded && !history?.value) refreshHistory(false);
+      setExpanded(!expanded);
+    },
+  };
+}
+
+export function RemoteTaskBoard({ workspacePicker, workspaceId, bindingGeneration, probeOnly, onProbeSuccess,
+  onAccessLost, onSelectRun, refreshSettings }: BoardProps) {
+  const { t } = useTranslation();
+  const scope = useMemo(() => ({ workspaceId, bindingGeneration }), [workspaceId, bindingGeneration]);
+  const [filters, setFilters] = useState<Filters>({ filter: 'all', projectId: null, search: '' });
+  const query = useMemo(() => ({ ...scope, filter: filters.filter, projectId: filters.projectId,
+    ...(filters.planId !== undefined && { planId: filters.planId }), search: filters.search, cursor: null, issueId: null,
+  }), [scope, filters]);
+  const key = JSON.stringify(query);
+  const { state, load, invalidate, retireFlights } = useTaskRead<BoardWindow>(onAccessLost);
+  const board = state?.key === key ? state : undefined;
+  const page = board?.value;
+  const busy = !board || board.status === 'loading';
+  const [continuation, setContinuation] = useState<RemoteTaskBoardQuery | null>(null);
+  const local = useLocalRuns(scope, onAccessLost, !probeOnly);
+  useLayoutEffect(() => {
+    if (probeOnly && page) onProbeSuccess();
+  }, [probeOnly, page, onProbeSuccess]);
+  const scopedFailure = useCallback<AccessLost>(reason => {
+    if (reason === 'runtime') invalidate();
+    else onAccessLost(reason);
+  }, [invalidate, onAccessLost]);
+
+  const firstPage = useCallback((refresh = false, retained?: BoardWindow) => {
+    setContinuation(null);
+    return load(key, () => readBoardPage(query), refresh, {
+      flightKey: key, merge: result => mergeBoardPage(query, result, retained),
+    });
+  }, [load, key, query]);
+  useEffect(() => { void firstPage(); }, [firstPage]);
+
+  function more(issueId: string | null, cursor: string) {
+    if (!page || busy) return;
+    const next = { ...query, issueId, cursor, registrationId: page.registrationId };
+    setContinuation(next);
+    void load(key, () => readBoardPage(next), false, {
+      flightKey: JSON.stringify(next), merge: result => mergeBoardPage(next, result, page),
+    });
+  }
+
+  const pendingRefresh = useRef(false);
+  const refresh = (manual: boolean) => {
+    if (probeOnly || document.visibilityState !== 'visible') return;
+    if (manual) refreshSettings();
+    if (!manual && busy && continuation) pendingRefresh.current = true;
+    else if (manual || board?.status !== 'unavailable') void firstPage(true, manual ? undefined : page);
+    void local.refreshLive();
+    if (local.history) local.refreshHistory();
+  };
+  useEffect(() => {
+    if (!busy && pendingRefresh.current) {
+      pendingRefresh.current = false;
+      if (board?.status === 'ready') void firstPage(true, page);
+    }
+  }, [busy, board, firstPage, page]);
+  const wake = useRef(refresh);
+  useLayoutEffect(() => { wake.current = refresh; });
+  useEffect(() => {
+    const show = () => { if (document.visibilityState === 'visible') wake.current(false); };
+    document.addEventListener('visibilitychange', show);
+    return () => document.removeEventListener('visibilitychange', show);
+  }, []);
+  const historyChanged = useRef(() => {});
+  useLayoutEffect(() => {
+    historyChanged.current = () => {
+      if (document.visibilityState === 'visible' && local.history) local.refreshHistory();
+    };
+  });
+  useEventDrivenRefresh(() => refresh(false), [notify => subscribeRemoteTaskUpdates((_, id) => {
+    if (id === undefined) notify();
+    else if (id === workspaceId) historyChanged.current();
+  })]);
+
+  // A changed registration retires both selectors even if the runtime ID was reused.
+  const registration = page && JSON.stringify([page.runtimeId, page.registrationId]);
+  const [options, setOptions] = useState({ registration: '', epoch: 0 });
+  useLayoutEffect(() => { if (options.epoch) retireFlights(); }, [options.epoch, retireFlights]);
+  if (registration && options.registration !== registration) {
+    setOptions({ registration, epoch: options.registration ? options.epoch + 1 : options.epoch });
+    if (options.registration && filters.projectId !== null) {
+      setFilters({ filter: filters.filter, search: filters.search, projectId: null });
     }
   }
-  for (const column of Object.values(buckets)) column.sort((a, b) => a.position - b.position);
-  return buckets;
+  const matched = useMemo(() => {
+    const ids = new Set<string>();
+    for (const group of page?.groups ?? []) {
+      for (const task of group.tasks) {
+        if (task.status !== 'queued' && TASK_STATES.some(status => status === task.status)) ids.add(task.remoteTaskId);
+      }
+    }
+    return ids;
+  }, [page]);
+  const failed = board?.status === 'error';
+  const unavailable = board?.status === 'unavailable';
+  const groupTarget = continuation?.issueId;
+  // Only B1 can recheck a refusal. Keep its first page mounted when the gate
+  // opens; options, local reads and task actions are not part of the probe.
+  if (probeOnly) return <>
+    <div data-testid="remote-board-toolbar" className="flex max-w-72 px-5 py-2">{workspacePicker}</div>
+    {busy ? <p role="status" className="py-10 text-center text-sm text-muted-foreground">{t('remote.board.loading')}</p>
+      : !page && <BoardError unavailable={unavailable} retry={() => void firstPage()} />}
+  </>;
+  return <>
+    <div data-testid="remote-board-toolbar" className="flex min-w-0 shrink-0 flex-wrap items-center gap-2 px-5 py-2 xl:px-6">
+      {workspacePicker}
+      {!unavailable && <>
+        <RemoteTaskOptions key={`project:${options.epoch}`} scope={scope} registrationId={page?.registrationId}
+          value={filters.projectId ?? undefined} onAccessLost={scopedFailure}
+          onChange={projectId => setFilters(({ filter, search }) => ({ filter, search, projectId: projectId ?? null }))} />
+        <RemoteTaskOptions key={JSON.stringify([options.epoch, filters.projectId])} scope={scope} registrationId={page?.registrationId}
+          projectId={filters.projectId} value={filters.planId} onAccessLost={scopedFailure}
+          onChange={planId => setFilters(({ filter, search, projectId }) => ({ filter, search, projectId,
+            ...(planId !== undefined && { planId }) }))} />
+      </>}
+      <TaskSearch onSearch={search => setFilters(prev => prev.search === search ? prev : { ...prev, search })} />
+      <Tooltip>
+        <TooltipTrigger asChild><Button size="icon" variant="outline" className="size-8" disabled={busy}
+          onClick={() => refresh(true)} aria-label={t('common.refresh')}><RotateCw className={cn(busy && 'animate-spin')} /></Button></TooltipTrigger>
+        <TooltipContent>{t('common.refresh')}</TooltipContent>
+      </Tooltip>
+    </div>
+    <Tabs value={filters.filter} onValueChange={filter => setFilters(prev => ({ ...prev, filter: filter as RemoteBoardFilter }))}
+      className="min-h-0 min-w-0 flex-1 gap-0">
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-1 border-b border-border/60 px-5 pb-1 xl:px-6">
+        <TabsList variant="line" className="max-w-full flex-wrap group-data-[orientation=horizontal]/tabs:h-auto">
+          {FILTERS.map(filter => <TabsTrigger key={filter} value={filter} data-testid={`remote-filter-${filter}`}>
+            {t(`remote.board.filter.${filter}`)}
+          </TabsTrigger>)}
+        </TabsList>
+        <Button type="button" variant="ghost" size="sm" data-testid="remote-local-history" aria-expanded={local.expanded}
+          disabled={!local.live?.value || (!local.expanded && local.live.status === 'error')}
+          onClick={local.toggle} className="max-w-full text-xs text-muted-foreground">
+          <History />{t('remote.board.history')}<ChevronDown className={cn(local.expanded && 'rotate-180')} />
+        </Button>
+      </div>
+      <TabsContent value={filters.filter} className="flex min-h-0 min-w-0 flex-col overflow-x-hidden overflow-y-auto px-5 pb-5 text-sm [overflow-wrap:anywhere] xl:px-6">
+        <LocalRuns local={local} matched={matched} onSelectRun={onSelectRun} />
+        {(filters.filter === 'finished' || filters.filter === 'all') && !unavailable && <p className="pt-3 text-xs text-muted-foreground">{t('remote.board.recent')}</p>}
+        {busy && !page && <p role="status" className="flex items-center justify-center gap-2 py-10 text-muted-foreground">
+          <Loader2 className="size-4 animate-spin" />{t('remote.board.loading')}
+        </p>}
+        {((failed && !continuation) || unavailable) && <BoardError unavailable={unavailable} retry={() => void firstPage()} />}
+        {page && <div key={registration} className="divide-y divide-border/60">
+          {page.groups.map(group => <section key={group.issueId} data-testid={`remote-group-${group.issueId}`} className="min-w-0 py-4">
+            <GroupHeader group={group} />
+            {group.tasks.map(task => <TaskRow key={task.remoteTaskId} group={group} task={task} page={page}
+              local={local.runs.get(task.remoteTaskId)} onSelectRun={onSelectRun} onAccessLost={scopedFailure} />)}
+            {group.nextCursor && (failed && groupTarget === group.issueId
+              ? <BoardError issueId={group.issueId} retry={() => more(group.issueId, group.nextCursor!)} />
+              : <Button variant="ghost" size="sm" disabled={busy} data-testid={`remote-more-tasks-${group.issueId}`}
+                  onClick={() => more(group.issueId, group.nextCursor!)} className="mt-1 text-xs text-muted-foreground">
+                  {busy && groupTarget === group.issueId ? <Loader2 className="animate-spin" /> : <ChevronDown />}{t('remote.board.moreTasks')}
+                </Button>)}
+          </section>)}
+          {!page.groups.length && !page.nextCursor && board.status === 'ready' && <p role="status" className="py-10 text-center text-muted-foreground">{t('remote.board.empty')}</p>}
+        </div>}
+        {page?.nextCursor && (failed && continuation && !groupTarget
+          ? <BoardError retry={() => more(null, page.nextCursor!)} />
+          : <Button variant="outline" size="sm" disabled={busy} data-testid="remote-more-groups" className="mx-auto mt-2"
+              onClick={() => more(null, page.nextCursor!)}>
+              {busy && continuation && !groupTarget ? <Loader2 className="animate-spin" /> : <ChevronDown />}{t('remote.board.moreGroups')}
+            </Button>)}
+      </TabsContent>
+    </Tabs>
+  </>;
 }
 
-interface RemoteTaskBoardProps {
-  issues: RemoteIssueCardVm[] | null;
-  directTasks: RemoteTaskVm[];
-  busyKey: string | null;
-  issueStale: boolean;
-  executionStale: boolean;
-  historyStale: boolean;
-  /// 移出直接任务（原语义：终态真删除 / active 视图隐藏）。
-  onRemoveDirectTask: (task: RemoteTaskVm) => void;
-  /// 卡片主体（或带本地链接的终态 task 行）点击 → 直达本地 conversation-run。
-  onSelectRun: (projectId: string, taskId: string, runId: string) => void;
-}
-
-export function RemoteTaskBoard({
-  issues,
-  directTasks,
-  busyKey,
-  issueStale,
-  executionStale,
-  historyStale,
-  onRemoveDirectTask,
-  onSelectRun,
-}: RemoteTaskBoardProps) {
+function BoardError({ issueId, unavailable, retry }: { issueId?: string; unavailable?: boolean; retry: () => void }) {
   const { t } = useTranslation();
-  const buckets = useMemo(() => issues && bucketIssuesByCategory(issues), [issues]);
-  // 列内已展开的追加批数（分批呈现）：展开量只由用户「加载更多」点击推进；后台刷新重渲染
-  // 不折叠已展开的列（data-loading §6：后台刷新不打断用户展开状态）；切换 workspace 由容器
-  // `key` 重挂本组件自然重置。
-  const [revealExtra, setRevealExtra] = useState<Partial<Record<BoardColumnCategory, number>>>({});
+  return <div className="flex flex-wrap items-center justify-center gap-2 py-5 text-sm">
+    <p role="alert" className={unavailable ? 'text-muted-foreground' : 'text-destructive'}>{t(unavailable ? 'remote.board.unavailable' : 'remote.board.loadFailed')}</p>
+    <Button size="sm" variant="outline" data-testid={issueId ? `remote-retry-tasks-${issueId}` : 'remote-board-retry'} onClick={retry}>{t('common.retry')}</Button>
+  </div>;
+}
 
-  return (
-    <div className="flex min-h-0 flex-1 flex-col gap-4">
-      {buckets && issueStale && (
-        /* 同步降级提示（设计 §3.5-4）：本轮同步失败，板面为上一轮成功快照——不降级、
-           不淘汰、不跳列；一行轻量提示，下一 tick 自动重试。 */
-        <p
-          data-testid="remote-board-sync-degraded"
-          className="mt-5 shrink-0 rounded-md border border-dashed border-border/60 px-3 py-1.5 text-xs text-muted-foreground xl:mt-6"
-        >
-          {t('remote.taskManagement.staleBoard')}
-        </p>
-      )}
-      {buckets && <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-5">
-        {VISIBLE_BOARD_COLUMNS.map((category) => {
-          const colCards = buckets[category];
-          const visibleCount = COLUMN_PAGE_SIZE + (revealExtra[category] ?? 0);
-          const visibleCards = colCards.slice(0, visibleCount);
-          const remaining = colCards.length - visibleCards.length;
-          return (
-            <section key={category} className="flex min-h-0 min-w-0 flex-col gap-2">
-              {/* 列头吸顶（内网初测反馈）：标题 + 数量行与工具条同为固定元素——sticky 在页面
-                  滚动区顶部，主题背景遮罩滚过的卡片；纯 CSS（合成器路径），无 JS 滚动监听。
-                  穿模修复（内网三测反馈）：顶部留白由 header 自带 pt 承担（页面容器已去 pt），
-                  吸顶时遮罩自滚动区 0px 满覆盖，卡片无处可穿。 */}
-              <header className="sticky top-0 z-10 flex items-center justify-between gap-2 bg-background px-1 pt-6 pb-1 xl:pt-7">
-                <h2 className="truncate text-sm font-semibold tracking-tight text-foreground">
-                  {t(`remote.taskManagement.issueStatus.${category}`)}
-                </h2>
-                <Badge
-                  variant="outline"
-                  className={cn('h-5 shrink-0 px-1.5 text-[11px] leading-none', ISSUE_CATEGORY_TONE[category])}
-                >
-                  {colCards.length}
-                </Badge>
-              </header>
-              <div className="space-y-2">
-                {colCards.length > 0 ? (
-                  <>
-                    {visibleCards.map((card) => (
-                      <RemoteIssueCard
-                        key={card.issueId}
-                        card={card}
-                        onSelectRun={onSelectRun}
-                        t={t}
-                      />
-                    ))}
-                    {remaining > 0 && (
-                      /* 加载更多（分批呈现）：列底追加一批；列头计数是总量，不受展开量影响。 */
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className="h-7 w-full justify-center px-2 text-[11px] text-muted-foreground"
-                        data-testid={`column-load-more-${category}`}
-                        onClick={() =>
-                          setRevealExtra((prev) => ({
-                            ...prev,
-                            [category]: (prev[category] ?? 0) + COLUMN_PAGE_SIZE,
-                          }))
-                        }
-                      >
-                        {t('remote.taskManagement.column.loadMore', { count: remaining })}
-                      </Button>
-                    )}
-                  </>
-                ) : (
-                  <p className="rounded-md border border-dashed border-border/60 px-3 py-6 text-center text-[11px] text-muted-foreground">
-                    {t('remote.taskManagement.column.empty')}
-                  </p>
-                )}
-              </div>
-            </section>
-          );
-        })}
-      </div>}
-      {directTasks.length > 0 && (
-        /* 无 issue 关联的本地会话：仅回看和移出。 */
-        <section className="flex shrink-0 flex-col gap-2">
-          {/* 与列头同款吸顶（含自带 pt，见列头注释）：滚到直接任务区时接棒固定（grid 区结束后才轮到本区，不与列头同屏碰撞）。 */}
-          <header className="sticky top-0 z-10 flex items-center justify-between gap-2 bg-background px-1 pt-6 pb-1 xl:pt-7">
-            <h2 className="truncate text-sm font-semibold tracking-tight text-foreground">
-              {t('remote.taskManagement.directTasks')}
-            </h2>
-            <Badge variant="outline" className="h-5 shrink-0 px-1.5 text-[11px] leading-none">
-              {directTasks.length}
-            </Badge>
-          </header>
-          <div className="space-y-2">
-            {directTasks.map((task) => (
-              <DirectTaskCard
-                key={task.id}
-                task={task}
-                stale={task.status === 'completed' || task.status === 'failed' ? historyStale : executionStale}
-                busy={busyKey === task.id}
-                onRemove={onRemoveDirectTask}
-                onSelectRun={onSelectRun}
-                t={t}
-              />
-            ))}
-          </div>
-        </section>
-      )}
+function GroupHeader({ group }: { group: RemoteTaskGroupVm }) {
+  const { t } = useTranslation();
+  const status = ISSUE_STATES.find(item => item === group.issueStatus);
+  return <header className="mb-2 space-y-1">
+    <h2 className="text-sm font-semibold leading-relaxed">
+      <span className="mr-2 break-all text-xs font-medium text-muted-foreground">{group.issueKey ?? group.issueId}</span>
+      {group.issueTitle}
+    </h2>
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+      {group.projectName && <span>{group.projectName}</span>}
+      {group.planName !== undefined && <span>{group.planName ?? t('remote.board.unscheduled')}</span>}
+      <span>{status ? t(`remote.taskManagement.issueStatus.${status}`) : group.issueStatus}</span>
     </div>
-  );
+  </header>;
 }
 
-type TranslationFn = ReturnType<typeof useTranslation>['t'];
-
-/// 标题截断全文（ui-interaction §9）hook 的公共提取：卡片主体悬停显示被截断全名，
-/// 仅真实溢出时弹出；操作按钮在命中区之外。
-function useTitleOverflowTooltip() {
-  return useOverflowTooltip<HTMLDivElement>();
-}
-
-function titleTooltipTriggerEvents(hooks: ReturnType<typeof useTitleOverflowTooltip>) {
-  return {
-    onFocus: hooks.handleTooltipFocus,
-    onBlur: hooks.hideTooltip,
-    onPointerLeave: hooks.hideTooltip,
-  };
-}
-
-function RemoteIssueCard({
-  card,
-  onSelectRun,
-  t,
-}: {
-  card: RemoteIssueCardVm;
-  onSelectRun: (projectId: string, taskId: string, runId: string) => void;
-  t: TranslationFn;
+function TaskRow({ group, task, page, local, onSelectRun, onAccessLost }: {
+  group: RemoteTaskGroupVm; task: RemoteBoardTaskVm; page: BoardWindow; local?: RemoteTaskVm;
+  onSelectRun: SelectRun; onAccessLost: AccessLost;
 }) {
-  // 点击跳转目标（内网初测反馈）：优先 running 带链接（看现场），否则最新终态带链接（回看）。
-  const localRunTarget = pickLocalRunTarget(card);
-  const issueKind = visibleIssueKind(card.kind);
-  const assignee = card.assigneeType;
-  const assigneeKey = assignee === 'agent' || assignee === 'member' || assignee === 'squad' ? assignee : assignee ? 'other' : 'unassigned';
-  const builtin = BOARD_COLUMNS.find(category => category === card.status);
-  // The localized column header already names a matching built-in status.
-  const statusLabel = builtin === card.statusCategory ? null
-    : builtin ? t(`remote.taskManagement.issueStatus.${builtin}`) : card.statusName;
-
-  // 卡片主体点击 → 跳转本地 run：优先 running（看现场），否则最新终态（回看）；无本地链接
-  // （他端执行且无终态链接）不绑点击。
-  const clickable = localRunTarget !== null;
-
-  const titleTooltip = useTitleOverflowTooltip();
-  const triggerEvents = titleTooltipTriggerEvents(titleTooltip);
-
-  const content = (
-    <div className="space-y-1.5">
-      <div className="flex min-w-0 items-baseline gap-1.5">
-        {card.issueKey && (
-          <span className="max-w-[45%] shrink-0 truncate text-[11px] font-medium tabular-nums text-muted-foreground">
-            {card.issueKey}
-          </span>
-        )}
-        <div
-          ref={titleTooltip.valueRef}
-          data-remote-issue-title="true"
-          className="truncate text-[13px] font-medium leading-snug text-foreground"
-        >
-          {card.title}
-        </div>
-      </div>
-      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-        {assignee !== 'agent' && (
-          <span className="break-all text-[11px] text-muted-foreground">
-            {t(`remote.taskManagement.assignee.${assigneeKey}`)}{card.assigneeName && <> · {card.assigneeName}</>}
-          </span>
-        )}
-        {statusLabel && (
-          <Badge variant="outline" className="h-auto max-w-full whitespace-normal break-all px-1 text-[10px]">
-            {statusLabel}
-          </Badge>
-        )}
-        {issueKind && (
-          <Badge
-            variant="outline"
-            className={cn('h-4 shrink-0 px-1 text-[10px] leading-none', REMOTE_ISSUE_KIND_TONE[issueKind])}
-          >
-            {t(`remote.taskManagement.issueKind.${issueKind}`)}
-          </Badge>
-        )}
-        {localRunTarget?.status === 'running' && (
-          <Badge variant="outline" className={cn('h-4 shrink-0 px-1 text-[10px]', REMOTE_STATUS_TONE.running)}>
-            {t('conversation.sidebar.remoteTasks.status.running')}
-          </Badge>
-        )}
-        {card.updatedAt && <CardTimeText value={card.updatedAt} testId="issue-card-time" />}
-      </div>
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const { workspaceId, bindingGeneration, registrationId, runtimeId } = page;
+  const { remoteTaskId } = task;
+  const status = TASK_STATES.find(item => item === task.status) ?? 'unknown';
+  const queued = status === 'queued' && !!remoteTaskId.trim();
+  return <div data-testid={`remote-task-${remoteTaskId}`} className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1.5 rounded-md px-2 py-2 hover:bg-muted/40">
+    <div className="flex min-w-0 flex-[1_1_16rem] flex-wrap items-baseline gap-x-3 gap-y-1">
+      <span className="min-w-0 flex-[1_1_9rem]">{task.nodeName}</span>
+      <span className="text-xs tabular-nums text-muted-foreground">{t('remote.queue.round', { round: task.round })}</span>
+      <span className="min-w-0 flex-[1_1_6rem] text-xs text-muted-foreground">{task.agentName}</span>
     </div>
-  );
-
-  return (
-    <Card className="gap-2 py-2.5 shadow-none">
-      <CardContent className="@container px-3">
-        <Tooltip open={titleTooltip.tooltipOpen} onOpenChange={titleTooltip.handleTooltipOpenChange}>
-          <TooltipTrigger asChild>
-            {clickable && localRunTarget ? (
-              <button
-                type="button"
-                className="block w-full cursor-pointer text-left"
-                onClick={() =>
-                  onSelectRun(localRunTarget.projectId!, localRunTarget.localTaskId!, localRunTarget.runId!)
-                }
-                {...triggerEvents}
-              >
-                {content}
-              </button>
-            ) : (
-              <div className="block w-full text-left" {...triggerEvents}>
-                {content}
-              </div>
-            )}
-          </TooltipTrigger>
-          <TooltipContent
-            side="top"
-            sideOffset={6}
-            className="max-w-[360px] whitespace-pre-wrap break-words text-xs"
-          >
-            {card.title}
-          </TooltipContent>
-        </Tooltip>
-      </CardContent>
-    </Card>
-  );
+    <Badge variant={status === 'failed' ? 'destructive' : 'secondary'} className="max-w-full whitespace-normal text-xs font-normal">
+      {t(`remote.board.status.${status}`)}
+    </Badge>
+    {queued ? <>
+      <Button type="button" variant="outline" size="sm" data-testid={`remote-prepare-${remoteTaskId}`} aria-haspopup="dialog" aria-expanded={open}
+        onClick={() => setOpen(true)}>{t('remote.board.prepare')}</Button>
+      {open && <RemoteTaskPreparationSheet locator={{ workspaceId, bindingGeneration, runtimeId, registrationId, remoteTaskId }}
+        group={group} task={task} onClose={() => setOpen(false)} onAccessLost={onAccessLost} />}
+    </> : status !== 'unknown' && local && <Button type="button" size="sm" variant="ghost" data-testid={`remote-open-${remoteTaskId}`}
+      onClick={() => onSelectRun(local.projectId!, local.localTaskId!, local.runId!)}><MessageSquare />{t('remote.board.openRun')}</Button>}
+  </div>;
 }
 
-function DirectTaskCard({
-  task,
-  busy,
-  stale,
-  onRemove,
-  onSelectRun,
-  t,
-}: {
-  task: RemoteTaskVm;
-  busy: boolean;
-  stale: boolean;
-  onRemove: (task: RemoteTaskVm) => void;
-  onSelectRun: (projectId: string, taskId: string, runId: string) => void;
-  t: TranslationFn;
+function LocalRuns({ local, matched, onSelectRun }: {
+  local: ReturnType<typeof useLocalRuns>; matched: Set<string>; onSelectRun: SelectRun;
 }) {
-  const readOnly = useReadOnlyExperience();
-  const issueKind = visibleIssueKind(task.kind);
-  const terminal = task.status === 'completed' || task.status === 'failed';
-  const statusTone = REMOTE_STATUS_TONE[task.status];
-
-  const { projectId, localTaskId, runId } = task;
-  const clickable = !!(projectId?.trim() && localTaskId?.trim() && runId?.trim());
-
-  const titleTooltip = useTitleOverflowTooltip();
-  const triggerEvents = titleTooltipTriggerEvents(titleTooltip);
-
-  const content = (
-    <div className="space-y-1.5">
-      <div
-        ref={titleTooltip.valueRef}
-        data-remote-task-title="true"
-        className="truncate text-[13px] font-medium leading-snug text-foreground"
-      >
-        {task.title}
-      </div>
-      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-        {issueKind && (
-          <Badge
-            variant="outline"
-            className={cn('h-4 shrink-0 px-1 text-[10px] leading-none', REMOTE_ISSUE_KIND_TONE[issueKind])}
-          >
-            {t(`remote.taskManagement.issueKind.${issueKind}`)}
-          </Badge>
-        )}
-        <Badge variant="outline" className={cn('h-4 shrink-0 px-1 text-[10px] leading-none', statusTone)}>
-          {t(`conversation.sidebar.remoteTasks.status.${task.status}`, task.status)}
-        </Badge>
-        {task.lastActivityAt && <CardTimeText value={task.lastActivityAt} testId="direct-task-time" />}
-      </div>
-    </div>
-  );
-
-  return (
-    <Card className={cn('gap-2 py-2.5 shadow-none', busy && 'pointer-events-none opacity-60')}>
-      <CardContent className="@container px-3">
-        <div className="flex items-center gap-1.5">
-          <div className="min-w-0 flex-1">
-            <Tooltip open={titleTooltip.tooltipOpen} onOpenChange={titleTooltip.handleTooltipOpenChange}>
-              <TooltipTrigger asChild>
-                {clickable && projectId && localTaskId && runId ? (
-                  <button
-                    type="button"
-                    className="block w-full cursor-pointer text-left"
-                    onClick={() => onSelectRun(projectId, localTaskId, runId)}
-                    {...triggerEvents}
-                  >
-                    {content}
-                  </button>
-                ) : (
-                  <div className="block w-full text-left" {...triggerEvents}>
-                    {content}
-                  </div>
-                )}
-              </TooltipTrigger>
-              <TooltipContent
-                side="top"
-                sideOffset={6}
-                className="max-w-[360px] whitespace-pre-wrap break-words text-xs"
-              >
-                {task.title}
-              </TooltipContent>
-            </Tooltip>
-          </div>
-          <div className="flex shrink-0 items-center gap-0.5">
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  size="icon"
-                  variant="ghost"
-                  className="size-7 hover:text-destructive"
-                  disabled={stale || readOnly || busy || (terminal && !clickable)}
-                  onClick={() => onRemove(task)}
-                  aria-label={t('conversation.sidebar.remoteTasks.removeTask')}
-                >
-                  {busy ? <Loader2 className="size-3.5 animate-spin" /> : <Trash2 className="size-3.5" />}
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent side="top" className="text-xs">{t(terminal ? 'conversation.sidebar.remoteTasks.removeTaskTerminalHint' : 'conversation.sidebar.remoteTasks.removeTaskHint')}</TooltipContent>
-            </Tooltip>
-          </div>
-        </div>
-      </CardContent>
-    </Card>
-  );
+  const { t } = useTranslation();
+  const { live, history, expanded, runs } = local;
+  const liveIds = new Set(live?.value?.map(task => task.id));
+  const other = [...runs.values()].filter(task => !matched.has(task.id) && (expanded || liveIds.has(task.id)));
+  return <>
+    {live?.status === 'error' && <p role="alert" className="pt-2 text-xs text-destructive">{t('remote.taskManagement.executionUnavailable')}</p>}
+    {expanded && history?.status === 'loading' && <p role="status" className="pt-2 text-xs text-muted-foreground">{t('remote.taskManagement.historyLoading')}</p>}
+    {expanded && history?.status === 'error' && <div className="flex flex-wrap items-center gap-2 pt-2 text-xs">
+      <p role="alert" className="text-destructive">{t('remote.taskManagement.historyUnavailable')}</p>
+      <Button size="sm" variant="outline" onClick={() => local.refreshHistory()}>{t('common.retry')}</Button>
+    </div>}
+    {(other.length > 0 || (expanded && history?.status === 'ready')) && <section className="border-b border-border/60 py-3">
+      <h2 className="mb-1 text-xs font-medium text-muted-foreground">{t(expanded ? 'remote.board.history' : 'remote.board.local')}</h2>
+      {other.map(row => <Button key={row.id} variant="ghost" size="sm" data-testid={`remote-local-${row.id}`}
+        className="flex h-auto w-full justify-start whitespace-normal py-2 text-left font-normal"
+        onClick={() => onSelectRun(row.projectId!, row.localTaskId!, row.runId!)}>
+        <MessageSquare className="text-muted-foreground" />{row.title}
+      </Button>)}
+      {expanded && history?.value?.length === 0 && <p className="text-xs text-muted-foreground">{t('remote.board.empty')}</p>}
+    </section>}
+  </>;
 }

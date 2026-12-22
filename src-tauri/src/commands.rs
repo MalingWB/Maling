@@ -6541,12 +6541,24 @@ pub fn save_metrics_settings(
 pub fn get_multica_settings(
     state: State<'_, DesktopState>,
     sync: State<'_, crate::multica::loop_::WorkspaceSync>,
+    shared: State<'_, SharedMulticaState>,
 ) -> CommandResult<crate::multica::config::MulticaSettingsSnapshotVm> {
     let binding = sync.binding().map_err(|e| command_error(e.into()))?;
-    let context = state.context().map_err(command_error)?;
+    let settings = multica_settings(&state.context().map_err(command_error)?.config);
+    let runtime = shared
+        .lock()
+        .map_err(|_| command_error(MulticaError::RuntimeOffline.into()))?;
+    let inaccessible_workspace_ids = settings
+        .workspaces
+        .iter()
+        .filter(|ws| runtime.board_access.is_inaccessible(*binding, &ws.id))
+        .map(|ws| ws.id.clone())
+        .collect();
     Ok(crate::multica::config::MulticaSettingsSnapshotVm {
         binding_generation: *binding,
-        settings: multica_settings(&context.config),
+        auth_invalidated: runtime.auth_invalidated,
+        inaccessible_workspace_ids,
+        settings,
     })
 }
 

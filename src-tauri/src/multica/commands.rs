@@ -1,8 +1,8 @@
-//! Multica 看板、执行链接、本地历史和 Skill 同步。issue 镜像不授予执行权限。
+//! Multica 执行链接、本地历史和 Skill 同步。
 
 pub(crate) mod resume;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
 use camino::Utf8PathBuf;
 use gold_band::app::App;
@@ -14,7 +14,6 @@ use tracing::{info, warn};
 use crate::commands::{
     CommandErrorVm, CommandResult, command_error, schedule_agent_command_catalog_refresh,
 };
-use crate::multica::board::build_issue_board;
 use crate::multica::client::MulticaClient;
 use crate::multica::config::{MulticaSettingsVm, get_pat, multica_base_url, multica_settings};
 use crate::multica::error::MulticaError;
@@ -25,10 +24,8 @@ use crate::multica::skill_pull::{
 };
 use crate::multica::state::{MulticaRuntimeState, SharedMulticaState};
 use crate::multica::vm::{
-    MulticaSkillDetailVm, MulticaSkillListItemVm, RemoteExecutionSummaryVm, RemoteIssueBoardVm,
-    RemoteTaskVm,
+    MulticaSkillDetailVm, MulticaSkillListItemVm, RemoteExecutionSummaryVm, RemoteTaskVm,
 };
-use crate::remote::remote_task_source;
 use crate::state::DesktopState;
 use crate::view_models_conversation::ConversationRunLocatorVm;
 
@@ -39,182 +36,8 @@ fn selected_workspace(config: &gold_band::config::RuntimeConfig) -> Option<&str>
         .or_else(|| rows.first())
         .map(|w| w.id.as_str())
 }
-fn reader(config: &gold_band::config::RuntimeConfig) -> Result<MulticaClient, MulticaError> {
-    MulticaClient::new(
-        multica_base_url(config).ok_or(MulticaError::InvalidAddress)?,
-        Some(get_pat(config).ok_or(MulticaError::NotConfigured)?),
-    )
-}
 fn lock_error() -> CommandErrorVm {
     command_error(MulticaError::RuntimeOffline.into())
-}
-
-struct BoardRead;
-impl tauri::Resource for BoardRead {}
-
-/// One IPC invocation owns the lease. Navigation without JS teardown cannot leak it.
-struct BoardReadLease<'a, R: tauri::Runtime> {
-    view: &'a tauri::Webview<R>,
-    rid: tauri::ResourceId,
-    token: std::sync::Arc<BoardRead>,
-}
-impl<R: tauri::Runtime> BoardReadLease<'_, R> {
-    fn current(&self) -> bool {
-        self.view
-            .resources_table()
-            .get::<BoardRead>(self.rid)
-            .is_ok_and(|entry| std::sync::Arc::ptr_eq(&entry, &self.token))
-    }
-
-    // The winner of this take vs. the caller's close owns the publish decision.
-    // No resource-table lock spans a state update or destruction of a full board.
-    fn take(&self) -> bool {
-        let mut table = self.view.resources_table();
-        if table
-            .get::<BoardRead>(self.rid)
-            .is_ok_and(|entry| std::sync::Arc::ptr_eq(&entry, &self.token))
-        {
-            return table.take::<BoardRead>(self.rid).is_ok();
-        }
-        false
-    }
-}
-impl<R: tauri::Runtime> Drop for BoardReadLease<'_, R> {
-    fn drop(&mut self) {
-        self.take();
-    }
-}
-
-/// Only a complete workspace response can publish issue membership. No local runtime,
-/// execution summary or task history participates in issue discovery.
-#[tauri::command]
-pub async fn get_remote_issue_board<R: tauri::Runtime>(
-    view: tauri::Webview<R>,
-    state: State<'_, DesktopState>,
-    shared: State<'_, SharedMulticaState>,
-    workspace_id: Option<String>,
-    on_read: Option<tauri::ipc::JavaScriptChannelId>,
-) -> CommandResult<RemoteIssueBoardVm> {
-    let app_handle = view.app_handle();
-    let lease = if let Some(channel) = on_read {
-        let token = std::sync::Arc::new(BoardRead);
-        let rid = view.resources_table().add_arc(token.clone());
-        let lease = BoardReadLease {
-            view: &view,
-            rid,
-            token,
-        };
-        channel
-            .channel_on(view.clone())
-            .send(rid)
-            .map_err(|_| command_error(MulticaError::ConnectCancelled.into()))?;
-        Some(lease)
-    } else {
-        None
-    };
-    let sync = app_handle.state::<crate::multica::loop_::WorkspaceSync>();
-    let (mut result, client, id, read) = {
-        let binding = sync.binding().map_err(|e| command_error(e.into()))?;
-        let config = state.context().map_err(command_error)?.config;
-        let mut guard = shared.lock().map_err(|_| lock_error())?;
-        let result = RemoteIssueBoardVm {
-            binding_generation: *binding,
-            source: remote_task_source(&config),
-            workspaces: config.desktop_multica_workspaces.clone(),
-            boards_by_workspace: BTreeMap::new(),
-            last_active_workspace_id: config.desktop_multica_active_workspace_id.clone(),
-            connected: get_pat(&config).is_some(),
-            auth_invalidated: guard.auth_invalidated,
-            inaccessible_workspace_id: None,
-        };
-        let Some(id) = workspace_id
-            .as_deref()
-            .or_else(|| selected_workspace(&config))
-        else {
-            return Ok(result);
-        };
-        if !result.connected
-            || result.auth_invalidated
-            || !result.workspaces.iter().any(|w| w.id == id)
-        {
-            return Ok(result);
-        }
-        let read = guard.board_access.begin(*binding, id);
-        (
-            result,
-            reader(&config).map_err(|e| command_error(e.into()))?,
-            id.to_owned(),
-            read,
-        )
-    };
-    let response = client
-        .issue_board(&id, || {
-            let _binding = sync.current_binding(result.binding_generation)?;
-            let guard = shared.lock().map_err(|_| MulticaError::RuntimeOffline)?;
-            if guard.auth_invalidated || !guard.board_access.board_read_current(&id, read) {
-                return Err(MulticaError::ConnectCancelled);
-            }
-            if lease.as_ref().is_some_and(|lease| !lease.current()) {
-                return Err(MulticaError::ConnectCancelled);
-            }
-            Ok(())
-        })
-        .await;
-    let cancelled = matches!(response, Err(MulticaError::ConnectCancelled))
-        || (response.is_ok() && lease.as_ref().is_some_and(|lease| !lease.current()));
-    let denied = matches!(
-        response,
-        Err(MulticaError::TaskNotFound | MulticaError::AuthFailed(_))
-    );
-    if matches!(response, Err(MulticaError::TokenInvalid(_))) {
-        crate::multica::loop_::observe_token_invalid(app_handle, result.binding_generation);
-    }
-    let board = match response {
-        Ok(_) if cancelled => None,
-        Ok(rows) => Some(build_issue_board(rows)),
-        Err(error) => {
-            warn!(workspace=%id,%error,"workspace issue board unavailable");
-            None
-        }
-    };
-    let _binding = sync
-        .current_binding(result.binding_generation)
-        .map_err(|e| command_error(e.into()))?;
-    let config = state.context().map_err(command_error)?.config;
-    result.workspaces = config.desktop_multica_workspaces;
-    result.last_active_workspace_id = config.desktop_multica_active_workspace_id;
-    let mut guard = shared.lock().map_err(|_| lock_error())?;
-    result.auth_invalidated = guard.auth_invalidated;
-    if cancelled || (board.is_some() && lease.as_ref().is_some_and(|lease| !lease.take())) {
-        guard.board_access.observe_board(&id, read, false, false);
-        // Return authoritative permission loss, never a partial board or a transient
-        // error that would keep already-revoked titles in the last-good view.
-        if result.auth_invalidated {
-            return Ok(result);
-        }
-        if guard
-            .board_access
-            .is_inaccessible(result.binding_generation, &id)
-        {
-            result.inaccessible_workspace_id = Some(id);
-            return Ok(result);
-        }
-        return Err(command_error(MulticaError::ConnectCancelled.into()));
-    }
-    if !result.auth_invalidated && result.workspaces.iter().any(|w| w.id == id) {
-        let current = guard
-            .board_access
-            .observe_board(&id, read, denied, board.is_some());
-        if guard
-            .board_access
-            .is_inaccessible(result.binding_generation, &id)
-        {
-            result.inaccessible_workspace_id = Some(id);
-        } else if current && let Some(board) = board {
-            result.boards_by_workspace.insert(id, board);
-        }
-    }
-    Ok(result)
 }
 
 fn can_read_execution(
@@ -222,14 +45,18 @@ fn can_read_execution(
     generation: u64,
     config: &gold_band::config::RuntimeConfig,
     workspace: &str,
-) -> bool {
-    !runtime.auth_invalidated
-        && !runtime.board_access.is_inaccessible(generation, workspace)
+) -> CommandResult<bool> {
+    if runtime.auth_invalidated {
+        return Err(command_error(
+            MulticaError::TokenInvalid(String::new()).into(),
+        ));
+    }
+    Ok(!runtime.board_access.is_inaccessible(generation, workspace)
         && get_pat(config).is_some()
         && config
             .desktop_multica_workspaces
             .iter()
-            .any(|w| w.id == workspace)
+            .any(|w| w.id == workspace))
 }
 
 /// 只投影本机在飞会话。无需注册 runtime，也不查询远程任务或读取历史。
@@ -244,7 +71,7 @@ pub async fn get_remote_execution_summary<R: tauri::Runtime>(
     let binding = sync.binding().map_err(|e| command_error(e.into()))?;
     let context = state.context().map_err(command_error)?;
     let guard = shared.lock().map_err(|_| lock_error())?;
-    let sync_complete = can_read_execution(&guard, *binding, &context.config, &workspace_id);
+    let sync_complete = can_read_execution(&guard, *binding, &context.config, &workspace_id)?;
     let tasks = if sync_complete {
         guard
             .active_runs
@@ -275,12 +102,7 @@ pub async fn get_remote_execution_history<R: tauri::Runtime>(
     let authorized =
         |generation, config: &gold_band::config::RuntimeConfig| -> CommandResult<bool> {
             let guard = shared.lock().map_err(|_| lock_error())?;
-            Ok(can_read_execution(
-                &guard,
-                generation,
-                config,
-                &workspace_id,
-            ))
+            can_read_execution(&guard, generation, config, &workspace_id)
         };
     let (mut result, context) = {
         let binding = sync.binding().map_err(|e| command_error(e.into()))?;
@@ -769,7 +591,7 @@ mod tests {
     use gold_band::storage::{StoragePathConfig, write_json};
     use tempfile::tempdir;
 
-    fn board_app(
+    fn execution_app(
         root: &tempfile::TempDir,
         listener: &tokio::net::TcpListener,
     ) -> tauri::App<tauri::test::MockRuntime> {
@@ -806,7 +628,7 @@ mod tests {
         use crate::multica::state::ActiveRemoteRun;
         let root = tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let app = board_app(&root, &listener);
+        let app = execution_app(&root, &listener);
         let shared = app.state::<SharedMulticaState>();
         for workspace in ["ws", "other"] {
             shared.lock().unwrap().register_active_run(

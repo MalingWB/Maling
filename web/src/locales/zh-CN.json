@@ -3499,6 +3499,65 @@
     "forgeModifyTemplate": "对话式修改 {{name}}"
   },
   "remote": {
+    "board": {
+      "project": "项目",
+      "allProjects": "全部项目",
+      "plan": "发布计划",
+      "allPlans": "全部计划",
+      "unscheduled": "未排期",
+      "search": "搜索需求编号或标题",
+      "filter": {
+        "all": "全部",
+        "queued": "待处理",
+        "running": "执行中",
+        "finished": "已结束"
+      },
+      "status": {
+        "queued": "待领取",
+        "dispatched": "已派发",
+        "running": "执行中",
+        "waiting_local_directory": "等待本地目录",
+        "completed": "已结束",
+        "failed": "失败",
+        "cancelled": "已取消",
+        "unknown": "状态未知"
+      },
+      "moreGroups": "更多需求",
+      "moreTasks": "再看其余任务",
+      "moreOptions": "更多选项",
+      "loading": "正在加载任务…",
+      "loadFailed": "任务加载失败",
+      "unavailable": "任务看板暂不可用",
+      "empty": "暂无匹配任务",
+      "optionsFailed": "选项加载失败",
+      "prepare": "准备执行",
+      "openRun": "查看会话",
+      "local": "本机执行",
+      "history": "本机执行历史",
+      "recent": "已结束任务仅显示近 30 天"
+    },
+    "queue": {
+      "unavailable": "任务预览暂不可用",
+      "preview": "任务预览",
+      "loadingPreview": "正在加载任务预览…",
+      "previewFailed": "任务预览加载失败",
+      "round": "第 {{round}} 轮",
+      "goal": "任务目标",
+      "materials": "参考材料",
+      "requirements": "任务要求",
+      "feedback": "打回原因",
+      "project": "本地项目",
+      "chooseProject": "选择本地项目",
+      "noProjects": "暂无本地项目",
+      "projectsFailed": "本地项目列表加载失败",
+      "mode": "执行模式",
+      "direct": "Direct",
+      "workflow": "Workflow",
+      "supplement": "补充说明",
+      "supplementPlaceholder": "输入本次执行的补充说明",
+      "executionUnavailable": "当前仅可预览，暂不能领取执行",
+      "start": "领取并执行"
+    },
     "taskManagement": {
       "title": "需求管理",
       "source": {
@@ -3508,18 +3567,6 @@
       "workspace": {
         "label": "工作空间"
       },
-      "issueKind": {
-        "dev": "开发",
-        "test": "测试",
-        "bug": "缺陷"
-      },
-      "issueKindFilter": {
-        "label": "类型",
-        "all": "全部",
-        "dev": "开发",
-        "test": "测试"
-      },
-      "searchPlaceholder": "搜索任务名…",
       "issueStatus": {
         "backlog": "待办池",
         "todo": "待办",
@@ -3529,12 +3576,6 @@
         "cancelled": "已取消",
         "in_review": "评审中"
       },
-      "column": {
-        "empty": "暂无需求",
-        "loadMore": "加载更多（剩 {{count}}）"
-      },
-      "directTasks": "直接任务",
-      "staleBoard": "同步暂不可用，当前显示上次同步的看板。",
       "syncUnavailable": "状态同步暂不可用",
       "authInvalidated": {
         "title": "登录已失效",
@@ -3545,13 +3586,6 @@
         "connected": "已连接"
       },
       "openPlatform": "打开 {{source}} 平台",
-      "assignee": {
-        "agent": "Agent",
-        "member": "成员",
-        "squad": "小组",
-        "unassigned": "未指派",
-        "other": "其他指派"
-      },
       "executionUnavailable": "暂时无法读取本机执行状态，请刷新后再试。",
       "historyLoading": "正在读取本机执行历史…",
       "historyUnavailable": "暂时无法读取本机执行历史，请刷新后再试。",

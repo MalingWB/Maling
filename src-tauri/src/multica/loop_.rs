@@ -21,7 +21,7 @@ use tauri::{AppHandle, Manager, Runtime};
 
 use crate::channel::current_channel_config;
 use crate::metrics::get_system_username;
-use crate::multica::bridge::emit_remote_tasks_updated;
+use crate::multica::bridge::emit_remote_source_settings_updated;
 use crate::multica::client::{
     HeartbeatAck, MulticaClient, PendingRuntimeAssetsRef, RegisterRequest, RuntimeSpec,
 };
@@ -474,16 +474,26 @@ async fn mirror_workspace_bindings<R: Runtime>(
     session: u64,
     schedule: &mut WorkspaceSyncSchedule,
 ) {
+    let mut notify = false;
     let ok = sync_workspace_memberships(app, client, sync, session, |rows| {
         // Only a current, successful list can replace the projection status. A failed
         // fetch cannot undo a known revocation, including during reconnect/backoff.
-        let applied = apply_workspace_memberships(app, rows, session, schedule.projection_pending);
+        let applied = apply_workspace_memberships(
+            app,
+            rows,
+            session,
+            schedule.projection_pending,
+            &mut notify,
+        );
         schedule.projection_pending = !applied;
         applied
     })
     .await;
     if let Ok(_binding) = sync.current_binding(session) {
         schedule.finished(Instant::now(), ok);
+    }
+    if notify {
+        emit_remote_source_settings_updated(app);
     }
 }
 
@@ -492,6 +502,7 @@ fn apply_workspace_memberships<R: Runtime>(
     server: Vec<crate::multica::client::WorkspaceInfo>,
     generation: u64,
     projection_pending: bool,
+    notify: &mut bool,
 ) -> bool {
     // The caller holds the current binding. Revoke against the authoritative list,
     // not the (possibly unreadable or already updated) settings projection.
@@ -518,6 +529,18 @@ fn apply_workspace_memberships<R: Runtime>(
         let Ok(mut guard) = shared.lock() else {
             return false;
         };
+        // An authoritative removal/rejoin affects visibility even if projecting
+        // settings to disk fails. Defer the event until the binding is unlocked.
+        *notify = context.config.desktop_multica_workspaces.iter().any(|ws| {
+            if server_ids.contains(ws.id.as_str()) {
+                !guard.board_access.may_probe(generation, &ws.id)
+            } else {
+                !guard.board_access.is_inaccessible(generation, &ws.id)
+            }
+        });
+        guard
+            .board_access
+            .reconcile_memberships(generation, &server_ids);
         for workspace in &context.config.desktop_multica_workspaces {
             if !server_ids.contains(workspace.id.as_str()) {
                 guard
@@ -586,8 +609,7 @@ fn apply_workspace_memberships<R: Runtime>(
         total,
         "multica workspace sync mirrored membership changes"
     );
-    // 绑定变更 → 通知任务列表 + 设置页 re-fetch（跨视图同步）。
-    crate::multica::bridge::emit_remote_source_settings_updated(app);
+    *notify = true;
     true
 }
 
@@ -702,12 +724,10 @@ async fn run_pat_renewal<R: Runtime>(app: &AppHandle<R>, client: &MulticaClient,
     }
 }
 
-/// 观察 PAT 失效（401）→ 置标志；**首次**置位记 warn + 发 `remote-tasks-updated`（页面立即
-/// 重取看板，后端早退重登录态 VM，UI 转「登录已失效，请重新连接」）。多路径（续期/心跳/
-/// 自愈注册/启动 verify）都会撞同一 401——幂等，只发一次事件。
+/// PAT 失效由设置快照统一投影，即使尚无 workspace。多条路径观察同一 401 只通知一次。
 pub(crate) fn observe_token_invalid<R: Runtime>(app: &AppHandle<R>, session: u64) {
     let sync = app.state::<WorkspaceSync>();
-    let Ok(_binding) = sync.current_binding(session) else {
+    let Ok(binding) = sync.current_binding(session) else {
         return;
     };
     let Some(shared) = app.try_state::<SharedMulticaState>() else {
@@ -717,11 +737,12 @@ pub(crate) fn observe_token_invalid<R: Runtime>(app: &AppHandle<R>, session: u64
         .lock()
         .map(|mut g| g.mark_auth_invalidated())
         .unwrap_or(false);
+    drop(binding);
     if newly {
         tracing::warn!(
             "multica pat expired or revoked (401), server calls suspended until reconnect"
         );
-        emit_remote_tasks_updated(app);
+        emit_remote_source_settings_updated(app);
     }
 }
 
@@ -1462,6 +1483,15 @@ mod tests {
             Some("runtime-revoked")
         );
         let registered = serve(connect(1), &listener, || {}).await;
+        let summary = || {
+            crate::multica::commands::get_remote_execution_summary(
+                app.handle().clone(),
+                app.state(),
+                app.state(),
+                "revoked".into(),
+            )
+        };
+        assert!(!summary().await.unwrap().sync_complete);
         assert_eq!(
             shared.lock().unwrap().runtime_id("revoked"),
             None,
@@ -1491,6 +1521,74 @@ mod tests {
         assert_eq!(
             shared.lock().unwrap().runtime_id("new"),
             Some("runtime-new")
+        );
+        assert!(!summary().await.unwrap().sync_complete);
+        // A real rejoin on this same connection restores local history even
+        // before registration, without consulting any task source.
+        {
+            let _binding = sync.current_binding(1).unwrap();
+            let rows = ["keep", "new", "revoked"].map(|id| crate::multica::client::WorkspaceInfo {
+                id: id.into(),
+                name: id.into(),
+            });
+            let mut notify = false;
+            assert!(super::apply_workspace_memberships(
+                app.handle(),
+                rows.into(),
+                1,
+                false,
+                &mut notify,
+            ));
+            assert!(notify);
+        }
+        assert!(summary().await.unwrap().sync_complete);
+    }
+
+    #[tokio::test]
+    async fn multica_auth_scope_heartbeat_401_reaches_settings_without_workspaces() {
+        use crate::state::{DesktopContext, DesktopState};
+        use tauri::{Listener, Manager};
+        let app = tauri::test::mock_app();
+        app.manage(super::WorkspaceSync::default());
+        app.manage(crate::multica::shared_state());
+        let root = tempfile::tempdir().unwrap();
+        let (listener, client) = loopback_client().await;
+        let mut config = gold_band::config::RuntimeConfig::default();
+        config.desktop_multica_base_url =
+            Some(format!("http://{}", listener.local_addr().unwrap()));
+        config.desktop_multica_pat = Some("test".into());
+        config.desktop_multica_workspaces.clear();
+        app.manage(DesktopState::new(DesktopContext {
+            repo_root: camino::Utf8PathBuf::from_path_buf(root.path().to_owned()).unwrap(),
+            config,
+            recent_workspaces: vec![],
+            needs_workspace: false,
+            connection_mcp_endpoint: None,
+        }));
+        let (sent, events) = std::sync::mpsc::channel();
+        app.listen_any(
+            crate::remote::REMOTE_SOURCE_SETTINGS_UPDATED_EVENT,
+            move |_| {
+                sent.send(()).unwrap();
+            },
+        );
+        let beat = super::heartbeat_once(app.handle(), &client, "former-ws", "former-runtime", 0);
+        let server = reply_after_request(listener, "401 Unauthorized", "{}", || {});
+        tokio::join!(beat, server);
+        assert!(
+            app.state::<super::SharedMulticaState>()
+                .lock()
+                .unwrap()
+                .auth_invalidated
+        );
+        let settings = serde_json::json!(
+            crate::commands::get_multica_settings(app.state(), app.state(), app.state()).unwrap()
+        );
+        assert_eq!(settings["workspaces"], serde_json::json!([]));
+        assert_eq!(
+            (&settings["authInvalidated"], events.try_iter().count()),
+            (&serde_json::json!(true), 1),
+            "the settings consumer cannot rely on a task request when no workspace exists"
         );
     }
 
@@ -1704,7 +1802,9 @@ mod tests {
                 connection_mcp_endpoint: None,
             }))
             .invoke_handler(tauri::generate_handler![
-                crate::multica::commands::get_remote_issue_board,
+                crate::multica::task::board::get_remote_task_board,
+                crate::multica::task::board::get_remote_task_options,
+                crate::multica::task::board::preview_remote_queued_task,
                 crate::multica::commands::get_remote_execution_summary
             ])
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
@@ -1740,14 +1840,33 @@ mod tests {
                 },
             )
         };
-        let result = invoke(
-            "get_remote_issue_board",
-            serde_json::json!({ "workspaceId": null, "onRead": "__CHANNEL__:2" }),
-        );
-        assert_eq!(
-            result.unwrap().deserialize::<serde_json::Value>().unwrap()["connected"],
-            false
-        );
+        for (cmd, body) in [
+            (
+                "get_remote_task_board",
+                serde_json::json!({"query":{
+                    "workspaceId":"ws", "bindingGeneration":0, "filter":"all", "projectId":null,
+                    "search":"", "cursor":null, "issueId":null
+                }}),
+            ),
+            (
+                "get_remote_task_options",
+                serde_json::json!({"query":{
+                    "workspaceId":"ws", "bindingGeneration":0, "projectId":null, "cursor":null
+                }}),
+            ),
+            (
+                "preview_remote_queued_task",
+                serde_json::json!({"locator":{
+                    "workspaceId":"ws", "bindingGeneration":0, "runtimeId":"runtime", "registrationId":"reg", "remoteTaskId":"task"
+                }}),
+            ),
+        ] {
+            let error = invoke(cmd, body).err().unwrap();
+            assert_eq!(
+                error["code"], "multica.node-delivery-unavailable",
+                "{cmd}: {error}"
+            );
+        }
         let summary = invoke(
             "get_remote_execution_summary",
             serde_json::json!({ "workspaceId": "ws" }),
@@ -1764,7 +1883,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workspace_board_without_runtime_publishes_only_complete_authorized_reads() {
+    async fn workspace_board_local_reads_are_independent_of_runtime_and_history_errors() {
         // This test damages its local history file. Isolate GOLD_BAND_HOME from the
         // developer's machine and from parallel tests, without mutating process env.
         const CHILD: &str = "GOLD_BAND_TEST_BOARD_HISTORY_CHILD";
@@ -1811,34 +1930,6 @@ mod tests {
             needs_workspace: false,
             connection_mcp_endpoint: None,
         }));
-        let view = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
-            .build()
-            .unwrap();
-        let read = |id: Option<&str>| {
-            crate::multica::commands::get_remote_issue_board(
-                view.as_ref().clone(),
-                app.state(),
-                app.state(),
-                id.map(str::to_owned),
-                None,
-            )
-        };
-        let remote_only = || async {
-            let response = r#"{"issues":[{"issue_id":"i1","issue_key":"P-1","title":"Remote only","assignee_type":"agent","status_category":"done","status":"custom_done","position":1,"updated_at":"2026-12-08T00:00:00Z"}],"total":1,"next_cursor":null}"#;
-            let (request, _) = capture_request(&listener, "200 OK", response, || {}).await;
-            assert!(
-                request
-                    .starts_with("GET /api/daemon/workspaces/ws-a/board?scope=maling&limit=200 ")
-            );
-        };
-        let (board, _) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            tokio::join!(read(None), remote_only())
-        })
-        .await
-        .expect("board must fetch workspace issues even without a registered runtime");
-        let board = board.unwrap();
-        assert_eq!(board.workspaces.len(), 2);
-        assert_eq!(board.boards_by_workspace["ws-a"].issues[0].issue_id, "i1");
         let history = || {
             crate::multica::commands::get_remote_execution_history(
                 app.handle().clone(),
@@ -1867,239 +1958,27 @@ mod tests {
             _ = listener.accept() => panic!("read-only summary contacted the server"),
         };
         assert!(live.sync_complete && live.tasks.is_empty());
-        let unknown =
-            tokio::time::timeout(std::time::Duration::from_secs(1), read(Some("unbound")))
-                .await
-                .expect("explicit unbound ID must not wait for any runtime")
-                .unwrap();
-        assert_eq!(unknown.workspaces.len(), 2);
-        assert!(unknown.boards_by_workspace.is_empty());
-
-        let (failed, _) = tokio::join!(
-            read(Some("ws-a")),
-            capture_request(&listener, "404 Not Found", "{}", || {})
+        let shared = app.state::<super::SharedMulticaState>();
+        shared
+            .lock()
+            .unwrap()
+            .board_access
+            .revoke_workspace(0, "ws-a");
+        assert!(
+            !history().await.unwrap().sync_complete,
+            "revocation precedes disk I/O"
         );
-        let failed = failed.unwrap();
-        assert_eq!(failed.inaccessible_workspace_id.as_deref(), Some("ws-a"));
-        assert!(!failed.auth_invalidated && failed.boards_by_workspace.is_empty());
-        let (other, _) = tokio::join!(
-            read(Some("ws-b")),
-            capture_request(
-                &listener,
-                "200 OK",
-                r#"{"issues":[],"total":0,"next_cursor":null}"#,
-                || {}
-            )
-        );
-        let other = other.unwrap();
-        assert!(other.boards_by_workspace["ws-b"].sync_complete);
-        assert!(other.inaccessible_workspace_id.is_none());
-        let partial = async {
-            capture_request(&listener,"200 OK",r#"{"issues":[{"issue_id":"i1","issue_key":"P-1","title":"Remote only","assignee_type":"agent","status_category":"blocked","status":"blocked","position":1,"updated_at":"2026-12-08T00:00:00Z"}],"total":2,"next_cursor":"i1"}"#,||{}).await;
-            capture_request(&listener, "500 Internal Server Error", "{}", || {}).await;
-        };
-        let (snapshot, _) = tokio::join!(read(Some("ws-b")), partial);
-        assert!(snapshot.unwrap().boards_by_workspace.is_empty());
-        // A hidden/unmounted WebView consumer closes just its own lease during page one.
-        let channel = || {
-            Some(
-                "__CHANNEL__:1"
-                    .parse::<tauri::ipc::JavaScriptChannelId>()
-                    .unwrap(),
-            )
-        };
-        let scoped = || {
-            crate::multica::commands::get_remote_issue_board(
-                view.as_ref().clone(),
+        for (workspace, allowed) in [("ws-a", false), ("ws-b", true), ("unbound", false)] {
+            let live = crate::multica::commands::get_remote_execution_summary(
+                app.handle().clone(),
                 app.state(),
                 app.state(),
-                Some("ws-b".into()),
-                channel(),
+                workspace.into(),
             )
-        };
-        let lease_id = || {
-            view.resources_table()
-                .names()
-                .find(|(_, name)| name.ends_with("::BoardRead"))
-                .map(|(rid, _)| rid)
-        };
-        let (cancelled, _) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            tokio::join!(scoped(), capture_request(&listener, "200 OK", r#"{"issues":[{"issue_id":"i1","title":"first","status_category":"done","status":"done","position":1,"updated_at":"now"}],"total":2,"next_cursor":"i1"}"#, || {
-                let rid = lease_id().unwrap();
-                view.resources_table().close(rid).unwrap();
-            }))
-        }).await.expect("closed lease must not request page two");
-        assert!(cancelled.is_err());
-        // One page hides with R1 on the wire and restores into R2. A pending or
-        // failed R2 is not an authorization decision; a completed R2 is.
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            for newer_grant_first in [false, true] {
-                let r1 = scoped();
-                tokio::pin!(r1);
-                let (_, _, wire1) = tokio::select! {
-                    req = read_request(&listener) => req,
-                    _ = &mut r1 => panic!("R1 ended before its GET"),
-                };
-                let rid = lease_id().unwrap();
-                view.resources_table().close(rid).unwrap();
-                let r2 = scoped();
-                tokio::pin!(r2);
-                let (_, _, wire2) = tokio::select! {
-                    req = read_request(&listener) => req,
-                    _ = &mut r2 => panic!("R2 ended before its GET"),
-                };
-                let complete = r#"{"issues":[],"total":0,"next_cursor":null}"#;
-                if newer_grant_first {
-                    send_response(wire2, "200 OK", complete).await;
-                    assert!(r2.await.unwrap().boards_by_workspace["ws-b"].sync_complete);
-                    send_response(wire1, "404 Not Found", "{}").await;
-                    assert!(r1.await.unwrap().inaccessible_workspace_id.is_none());
-                } else {
-                    send_response(wire1, "404 Not Found", "{}").await;
-                    assert_eq!(
-                        r1.await.unwrap().inaccessible_workspace_id.as_deref(),
-                        Some("ws-b"),
-                        "pending R2 masked the earlier explicit refusal"
-                    );
-                    send_response(wire2, "500 Internal Server Error", "{}").await;
-                    let failed = r2.await.unwrap();
-                    assert_eq!(failed.inaccessible_workspace_id.as_deref(), Some("ws-b"));
-                    assert!(failed.boards_by_workspace.is_empty());
-                    let (recovered, _) = tokio::join!(
-                        scoped(),
-                        capture_request(&listener, "200 OK", complete, || {})
-                    );
-                    let recovered = recovered.unwrap();
-                    assert!(
-                        recovered.inaccessible_workspace_id.is_none()
-                            && recovered.boards_by_workspace["ws-b"].sync_complete
-                    );
-                }
-            }
-        })
-        .await
-        .unwrap();
-        let interrupted = read(Some("ws-b"));
-        tokio::pin!(interrupted);
-        let mut membership_pages = 0;
-        loop {
-            tokio::select! {
-                result = &mut interrupted => {
-                    let denied = result.unwrap();
-                    assert_eq!(denied.inaccessible_workspace_id.as_deref(), Some("ws-b"));
-                    assert!(denied.boards_by_workspace.is_empty());
-                    break;
-                },
-                (_, _, stream) = read_request(&listener) => {
-                    membership_pages += 1;
-                    let body = if membership_pages == 1 {
-                        app.state::<super::SharedMulticaState>().lock().unwrap().board_access.revoke_workspace(0, "ws-b");
-                        r#"{"issues":[{"issue_id":"i1","title":"first","status_category":"done","status":"done","position":1,"updated_at":"now"}],"total":2,"next_cursor":"i1"}"#
-                    } else { r#"{"issues":[],"total":2,"next_cursor":null}"# };
-                    send_response(stream, "200 OK", body).await;
-                }
-            }
+            .await
+            .unwrap();
+            assert_eq!(live.sync_complete, allowed);
         }
-        assert_eq!(
-            membership_pages, 1,
-            "membership revocation must stop pagination"
-        );
-        // A newly started probe may recover this denied workspace.
-        let (complete, _) = tokio::join!(
-            scoped(),
-            capture_request(
-                &listener,
-                "200 OK",
-                r#"{"issues":[],"total":0,"next_cursor":null}"#,
-                || {
-                    assert!(lease_id().is_some());
-                }
-            )
-        );
-        assert!(complete.unwrap().boards_by_workspace["ws-b"].sync_complete);
-        assert!(
-            lease_id().is_none(),
-            "command return reclaims the lease without a JS close"
-        );
-        // Binding replacement while page one is on the wire must stop the round before page two.
-        let stale = read(Some("ws-b"));
-        tokio::pin!(stale);
-        let mut page_requests = 0;
-        loop {
-            tokio::select! {
-                result = &mut stale => { assert!(result.is_err()); break; },
-                (_, _, stream) = read_request(&listener) => {
-                    page_requests += 1;
-                    let body = if page_requests == 1 {
-                        *app.state::<super::WorkspaceSync>().binding().unwrap() += 1;
-                        r#"{"issues":[{"issue_id":"i1","title":"first","status_category":"done","status":"done","position":1,"updated_at":"now"}],"total":2,"next_cursor":"i1"}"#
-                    } else { r#"{"issues":[],"total":2,"next_cursor":null}"# };
-                    send_response(stream, "200 OK", body).await;
-                }
-            }
-        }
-        assert_eq!(page_requests, 1, "revoked round requested another page");
-        let (failed, _) = tokio::join!(
-            read(Some("ws-b")),
-            capture_request(&listener, "401 Unauthorized", "{}", || {})
-        );
-        let failed = failed.unwrap();
-        assert!(failed.boards_by_workspace.is_empty());
-        assert!(failed.auth_invalidated);
-    }
-
-    #[tokio::test]
-    async fn multica_auth_scope_late_board_401_ignores_replacement_connection() {
-        use crate::state::{DesktopContext, DesktopState};
-        use tauri::Manager;
-        let app = tauri::test::mock_app();
-        app.manage(super::WorkspaceSync::default());
-        let shared = crate::multica::shared_state();
-        shared.lock().unwrap().set_runtime_id("ws", "old-runtime");
-        app.manage(shared.clone());
-        let sync = app.state::<super::WorkspaceSync>();
-        let (listener, _) = loopback_client().await;
-        let root = tempfile::tempdir().unwrap();
-        let mut config = gold_band::config::RuntimeConfig::default();
-        config.desktop_multica_base_url =
-            Some(format!("http://{}", listener.local_addr().unwrap()));
-        config.desktop_multica_pat = Some("test".into());
-        config.desktop_multica_workspaces = vec![super::RemoteWorkspaceRef {
-            id: "ws".into(),
-            name: "Workspace".into(),
-            slug: "ws".into(),
-            provider: "provider".into(),
-        }];
-        app.manage(DesktopState::new(DesktopContext {
-            repo_root: camino::Utf8PathBuf::from_path_buf(root.path().to_owned()).unwrap(),
-            config,
-            recent_workspaces: vec![],
-            needs_workspace: false,
-            connection_mcp_endpoint: None,
-        }));
-        let read = crate::multica::commands::get_remote_issue_board(
-            tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
-                .build()
-                .unwrap()
-                .as_ref()
-                .clone(),
-            app.state(),
-            app.state(),
-            None,
-            None,
-        );
-        let server = reply_after_request(listener, "401 Unauthorized", "{}", || {
-            *sync.binding().unwrap() += 1;
-        });
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            tokio::join!(read, server)
-        })
-        .await
-        .unwrap();
-        assert!(
-            !shared.lock().unwrap().auth_invalidated,
-            "old board must not invalidate replacement PAT"
-        );
     }
 
     #[tokio::test]

@@ -1,12 +1,56 @@
 import type { RuntimeApi } from '@/api/client';
-import type { DesktopLanguage, RemoteSkillListItemVm, RemoteSkillPullItemResultVm, RemoteTaskVm, ScheduledOccurrenceVm, ScheduledTaskVm } from '@/types';
+import type {
+  DesktopLanguage, RemoteBoardTaskVm, RemoteQueueLocator, RemoteQueuePreviewVm,
+  RemoteSkillListItemVm, RemoteSkillPullItemResultVm, RemoteTaskBoardQuery, RemoteTaskGroupVm,
+  RemoteTaskOptionsQuery, RemoteTaskVm,
+  ScheduledOccurrenceVm, ScheduledTaskVm,
+} from '@/types';
 import { DEMO_PROJECT_ID, DEMO_RUN_ID, demoTitle } from './fixtures';
+import { missing } from './history-query';
 
 const reviewTaskId = 'demo-review';
-
 const workspace = { id: 'demo-team', name: 'MALING', slug: 'maling', provider: 'claude-acp' };
+const bindingGeneration = 0;
+const optionsScope = { workspaceId: workspace.id, bindingGeneration, registrationId: 'demo-registration' };
+const boardScope = { ...optionsScope, runtimeId: 'demo-runtime' };
+const statementId = 'demo-statement';
+const structureReviewId = 'demo-structure-review';
+// 演示时间固定；所有终态都在此参考时间前 30 天内。
 const timestamp = '2026-09-09T01:00:00Z';
-const missing = () => { throw { code: 'demo.resource-not-found', params: {} }; };
+const demoPageSize = 2;
+
+type DemoIssue = Omit<RemoteTaskGroupVm, 'tasks' | 'nextCursor'> & { projectId: string; planId?: string | null };
+type DemoTask = {
+  issue: DemoIssue;
+  item: RemoteBoardTaskVm;
+  preview?: () => Omit<RemoteQueuePreviewVm, keyof RemoteQueueLocator>;
+};
+
+function checkScope(scope: RemoteTaskBoardQuery | RemoteTaskOptionsQuery | RemoteQueueLocator) {
+  if (scope.workspaceId !== workspace.id || scope.bindingGeneration !== bindingGeneration) missing();
+  if ('remoteTaskId' in scope) {
+    if (scope.runtimeId !== boardScope.runtimeId || scope.registrationId !== boardScope.registrationId) missing();
+    return;
+  }
+  const continuing = scope.cursor !== null || ('issueId' in scope && scope.issueId !== null);
+  if ((continuing || scope.registrationId !== undefined) && scope.registrationId !== boardScope.registrationId) missing();
+}
+
+const boardStatuses = {
+  queued: ['queued'],
+  running: ['dispatched', 'running', 'waiting_local_directory'],
+  finished: ['completed', 'failed', 'cancelled'],
+};
+
+function demoPage<T>(rows: T[], cursor: string | null, scope: unknown[], id: (row: T) => string) {
+  const after = (row: T) => JSON.stringify([boardScope, timestamp, ...scope, id(row)]);
+  const start = cursor === null ? 0 : rows.findIndex(row => after(row) === cursor) + 1;
+  if (cursor !== null && (!start || start >= rows.length || start % demoPageSize !== 0)) {
+    throw { code: 'demo.invalid-cursor', params: {} };
+  }
+  const items = rows.slice(start, start + demoPageSize);
+  return { items, nextCursor: start + items.length < rows.length ? after(items[items.length - 1]) : null };
+}
 
 export function demoManagementApi(language: () => DesktopLanguage): Partial<RuntimeApi> {
   function tasks(): ScheduledTaskVm[] {
@@ -28,16 +72,96 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
       taskId: item.mode === 'direct' ? 'mock-task' : reviewTaskId, runId: item.mode === 'workflow' && index ? 'run-051' : DEMO_RUN_ID,
       startedAt: index ? '2026-09-08T01:00:00Z' : timestamp, finishedAt: index ? '2026-09-08T01:03:00Z' : '2026-09-09T01:03:00Z' }));
   }
-  function issueTitles() {
-    const review = demoTitle(reviewTaskId, language());
-    return language() === 'en'
-      ? ['Add export options', 'Review configuration defaults', review, 'Investigate acceptance failure', 'Review design']
-      : ['补充导出选项', '检查配置默认值', review, '排查验收失败原因', '审阅设计'];
-  }
-  function execution(index: number, status: string, runId: string | null): RemoteTaskVm {
+  function remoteProjects() {
+    const en = language() === 'en';
     return {
-      id: `demo-requirement-${index}`, issueRef: `demo-issue-${index}`, status,
-      workspaceId: workspace.id, title: issueTitles()[index], lastActivityAt: timestamp, kind: null,
+      orders: { id: 'demo-orders', name: en ? 'Order center' : '订单中心',
+        plan: { id: '9007199254740993', name: en ? 'September release' : '九月发布' } },
+      platform: { id: 'demo-platform', name: en ? 'Developer platform' : '研发平台',
+        plan: { id: '-7', name: en ? 'Pilot release' : '试点发布' } },
+      support: { id: 'demo-support', name: en ? 'Customer support' : '客户服务', plan: null },
+    };
+  }
+  // 固定顺序的轻量任务；只有用户打开对应 queued 行时才生成正文。
+  function remoteTasks(): DemoTask[] {
+    const en = language() === 'en';
+    const { orders, platform, support } = remoteProjects();
+    const inProgress = en ? 'In progress' : '进行中';
+    const refund = {
+      issueId: 'demo-refunds', issueKey: 'GB-201', issueStatus: inProgress,
+      issueTitle: en ? 'Support partial refunds' : '支持订单部分退款',
+      projectId: orders.id, projectName: orders.name, planId: orders.plan.id, planName: orders.plan.name,
+    };
+    const monthEnd = {
+      issueId: 'demo-month-end', issueKey: 'GB-202', issueStatus: inProgress,
+      issueTitle: en ? 'Reconcile month-end payments, partial refunds and settlement differences across stores in different time zones'
+        : '核对不同时区门店月末跨日订单的支付流水、部分退款记录与结算差额，按门店汇总异常明细',
+      projectId: orders.id, projectName: orders.name, planId: null, planName: null,
+    };
+    return [
+      {
+        issue: refund,
+        item: { status: 'queued', remoteTaskId: 'demo-refund-api', round: 2,
+          nodeName: en ? 'Revise refund API' : '修订退款接口', agentName: en ? 'Backend engineer' : '后端工程师' },
+        preview: () => ({
+          goal: en ? 'Prevent duplicate refunds when a request is retried.' : '避免重试请求导致重复退款。',
+          materials: en ? ['Refund API contract', 'Failed retry example'] : ['退款接口约定', '重试失败样例'],
+          requirements: en ? ['Return the original refund ID on retry.', 'Add a concurrent retry test.'] : ['重试时返回原退款编号。', '补充并发重试测试。'],
+          feedback: en ? 'Sent back: two simultaneous requests reduced the balance twice.' : '上轮回退：两个并发请求导致余额被扣减两次。',
+        }),
+      },
+      {
+        issue: refund,
+        item: { status: 'queued', remoteTaskId: 'demo-refund-form', round: 1,
+          nodeName: en ? 'Design refund form' : '设计退款表单', agentName: en ? 'Product designer' : '产品设计师' },
+        preview: () => ({
+          goal: en ? 'Show the remaining refundable amount before confirmation.' : '确认退款前展示剩余可退金额。',
+          materials: en ? ['Order details mockup'] : ['订单详情原型'],
+          requirements: en ? ['Show how to correct an amount above the limit.'] : ['金额超限时提示如何调整。'],
+          feedback: null,
+        }),
+      },
+      {
+        issue: refund,
+        item: { status: 'failed', remoteTaskId: 'demo-refund-check', round: 1,
+          nodeName: en ? 'Check concurrent refunds' : '验证并发退款', agentName: en ? 'QA engineer' : '测试工程师' },
+      },
+      {
+        issue: monthEnd,
+        item: { status: 'queued', remoteTaskId: 'demo-reconciliation', round: 3,
+          nodeName: en ? 'Verify settlement totals' : '复核结算汇总', agentName: en ? 'QA engineer' : '测试工程师' },
+        preview: () => ({
+          goal: en ? 'Check that each store closes its books at local midnight.' : '确认各门店按当地零点划分账期。',
+          materials: en ? ['Month-end statement', 'Store time zones'] : ['月末账单', '门店时区表'],
+          requirements: en ? ['Report discrepancies by store and order ID.'] : ['按门店和订单编号列出差额。'],
+          feedback: en ? 'The last report omitted refunds posted after midnight.' : '上一版漏计了零点后入账的退款。',
+        }),
+      },
+      {
+        issue: monthEnd,
+        item: { status: 'running', remoteTaskId: statementId, round: 1,
+          nodeName: en ? 'Compare store statements' : '比对门店账单', agentName: en ? 'Data analyst' : '数据分析师' },
+      },
+      {
+        issue: { issueId: 'demo-project-review', issueKey: 'GB-203', issueStatus: en ? 'Done' : '已完成',
+          issueTitle: demoTitle(reviewTaskId, language()), projectId: platform.id, projectName: platform.name,
+          planId: platform.plan.id, planName: platform.plan.name },
+        item: { status: 'completed', remoteTaskId: structureReviewId, round: 2,
+          nodeName: en ? 'Review project structure' : '审阅项目结构', agentName: en ? 'Project reviewer' : '项目审阅员' },
+      },
+      {
+        issue: { issueId: 'demo-service', issueKey: 'GB-204', issueStatus: inProgress,
+          issueTitle: en ? 'Classify support tickets' : '整理客服工单分类', projectId: support.id, projectName: support.name },
+        item: { status: 'waiting_local_directory', remoteTaskId: 'demo-classify', round: 1,
+          nodeName: en ? 'Import ticket samples' : '导入工单样本', agentName: en ? 'Support specialist' : '客服专员' },
+      },
+    ];
+  }
+  function execution(remoteTaskId: string, runId: string | null): RemoteTaskVm {
+    const { issue, item } = remoteTasks().find(row => row.item.remoteTaskId === remoteTaskId) ?? missing();
+    return {
+      id: remoteTaskId, issueRef: issue.issueId, status: item.status,
+      workspaceId: workspace.id, title: issue.issueTitle, lastActivityAt: timestamp, kind: null,
       localTaskId: runId ? reviewTaskId : null, runId, projectId: runId ? DEMO_PROJECT_ID : null,
     };
   }
@@ -65,23 +189,6 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
     return en
       ? '# Project review\n\n1. Read the project documentation.\n2. Inspect the relevant implementation.\n3. Record findings with file references.\n4. Verify the result.\n'
       : '# 项目审阅\n\n1. 阅读项目说明与设计文档。\n2. 检查相关实现。\n3. 记录问题及对应的文件位置。\n4. 验证结果。\n';
-  }
-  function issueBoard(workspaceId: string | null) {
-    const titles = issueTitles();
-    return {
-      source: 'multica', bindingGeneration: 0, connected: true, authInvalidated: false, workspaces: [{ ...workspace }], lastActiveWorkspaceId: workspace.id,
-      boardsByWorkspace: workspaceId !== null && workspaceId !== workspace.id ? {} : {
-        [workspace.id]: {
-          syncComplete: true,
-          issues: ['todo', 'in_progress', 'done', 'blocked', 'in_review'].map((category, index) => ({
-            issueId: `demo-issue-${index}`, issueKey: `GB-${101 + index}`, title: titles[index],
-            statusCategory: category, status: category, statusName: null, position: index,
-            assigneeType: index === 4 ? 'member' : 'agent', assigneeName: index === 4 ? 'Demo' : null,
-            updatedAt: timestamp, kind: null,
-          })),
-        },
-      },
-    };
   }
   // 逐项 600ms 推进并推送进度；取消后剩余项记为 skipped（与后端「未开始项跳过」语义一致）。
   let nextPull = 0;
@@ -142,19 +249,62 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
       return { scheduledTaskId: id, projectId, nextAt: task(projectId, id).nextAt, lastStatus: 'succeeded', runCount: 2, retryCount: 0, occurrences: occurrences(projectId, id) };
     },
     async getMulticaSettings() {
-      return { bindingGeneration: 0, enabled: true, toggleLocked: true, multicaBaseUrl: null, multicaAppUrl: null, patSet: true, daemonIdSet: true,
+      return { bindingGeneration, enabled: true, toggleLocked: true, multicaBaseUrl: null, multicaAppUrl: null, patSet: true, daemonIdSet: true,
         workspaces: [{ ...workspace }], activeWorkspaceId: workspace.id, connected: true,
         connectedAccount: { name: 'Demo', email: 'demo@example.com' }, addressOverrideSet: false };
     },
     async requestMulticaWorkspaceSync() { /* Demo membership is fixed. */ },
-    async getRemoteIssueBoard(workspaceId) { return issueBoard(workspaceId); },
+    async getRemoteTaskOptions(query) {
+      checkScope(query);
+      const { projectId, cursor } = query;
+      const projects = Object.values(remoteProjects());
+      const project = projectId === null ? null : projects.find(row => row.id === projectId) ?? missing();
+      const options = project === null ? projects.map(({ id, name }) => ({ id, name })) : project.plan ? [project.plan] : [];
+      return { ...optionsScope, projectId, ...demoPage(options, cursor, ['options', projectId], row => row.id) };
+    },
+    async getRemoteTaskBoard(query) {
+      checkScope(query);
+      const { filter, projectId, planId, search, cursor, issueId } = query;
+      if ((projectId === null && planId !== undefined) || (issueId !== null && cursor === null)) {
+        throw { code: 'demo.invalid-query', params: {} };
+      }
+      const term = search.trim().toLowerCase();
+      const matches = new Map<string, RemoteTaskGroupVm>();
+      for (const { issue, item } of remoteTasks()) {
+        if (filter !== 'all' && !boardStatuses[filter].includes(item.status)) continue;
+        if (projectId !== null && projectId !== issue.projectId) continue;
+        if (planId !== undefined && planId !== issue.planId) continue;
+        if (issueId !== null && issueId !== issue.issueId) continue;
+        if (term && !issue.issueKey?.toLowerCase().includes(term) && !issue.issueTitle.toLowerCase().includes(term)) continue;
+        const group = matches.get(issue.issueId);
+        if (group) group.tasks.push(item);
+        else {
+          const { projectId: _project, planId: _plan, ...header } = issue;
+          matches.set(issue.issueId, { ...header, tasks: [item], nextCursor: null });
+        }
+      }
+      const scope = { filter, projectId, planId, search };
+      const page = demoPage([...matches.values()], issueId === null ? cursor : null, ['groups', scope], group => group.issueId);
+      if (issueId !== null && !page.items.length) missing();
+      const groups = page.items.map(group => {
+        const tasks = demoPage(group.tasks, issueId === null ? null : cursor, ['tasks', scope, group.issueId], task => task.remoteTaskId);
+        return { ...group, tasks: tasks.items, nextCursor: tasks.nextCursor };
+      });
+      return { ...boardScope, groups, nextCursor: page.nextCursor };
+    },
+    async previewRemoteQueuedTask(locator) {
+      checkScope(locator);
+      const task = remoteTasks().find(({ item }) => item.remoteTaskId === locator.remoteTaskId && item.status === 'queued');
+      if (!task?.preview) return missing();
+      return { ...boardScope, remoteTaskId: task.item.remoteTaskId, ...task.preview() };
+    },
     async getRemoteExecutionSummary(workspaceId) {
-      return { bindingGeneration: 0, workspaceId, syncComplete: workspaceId === workspace.id,
-        tasks: workspaceId === workspace.id ? [execution(1, 'running', null)] : [] };
+      return { bindingGeneration, workspaceId, syncComplete: workspaceId === workspace.id,
+        tasks: workspaceId === workspace.id ? [execution(statementId, null)] : [] };
     },
     async getRemoteExecutionHistory(workspaceId) {
-      return { bindingGeneration: 0, workspaceId, syncComplete: workspaceId === workspace.id,
-        tasks: workspaceId === workspace.id ? [execution(2, 'completed', DEMO_RUN_ID)] : [] };
+      return { bindingGeneration, workspaceId, syncComplete: workspaceId === workspace.id,
+        tasks: workspaceId === workspace.id ? [execution(structureReviewId, DEMO_RUN_ID)] : [] };
     },
     async listRemoteSkills(_workspaceId) { return remoteSkills(); },
     async getRemoteSkillDetail(_workspaceId, skillId) {

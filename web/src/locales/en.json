@@ -3499,6 +3499,65 @@
     "forgeModifyTemplate": "Modify {{name}} conversationally"
   },
   "remote": {
+    "board": {
+      "project": "Project",
+      "allProjects": "All projects",
+      "plan": "Release plan",
+      "allPlans": "All plans",
+      "unscheduled": "Unscheduled",
+      "search": "Search by requirement number or title",
+      "filter": {
+        "all": "All",
+        "queued": "Pending",
+        "running": "Running",
+        "finished": "Finished"
+      },
+      "status": {
+        "queued": "Awaiting claim",
+        "dispatched": "Dispatched",
+        "running": "Running",
+        "waiting_local_directory": "Waiting for a local directory",
+        "completed": "Finished",
+        "failed": "Failed",
+        "cancelled": "Cancelled",
+        "unknown": "Unknown status"
+      },
+      "moreGroups": "More requirements",
+      "moreTasks": "Show remaining tasks",
+      "moreOptions": "More options",
+      "loading": "Loading tasks…",
+      "loadFailed": "Could not load tasks.",
+      "unavailable": "The task board is temporarily unavailable.",
+      "empty": "No matching tasks.",
+      "optionsFailed": "Could not load options.",
+      "prepare": "Prepare to run",
+      "openRun": "View session",
+      "local": "Local execution",
+      "history": "Local execution history",
+      "recent": "Finished tasks: last 30 days only."
+    },
+    "queue": {
+      "unavailable": "Task preview is temporarily unavailable.",
+      "preview": "Task preview",
+      "loadingPreview": "Loading task preview…",
+      "previewFailed": "Could not load the task preview.",
+      "round": "Round {{round}}",
+      "goal": "Task goal",
+      "materials": "Reference materials",
+      "requirements": "Task requirements",
+      "feedback": "Reason for rejection",
+      "project": "Local project",
+      "chooseProject": "Select a local project",
+      "noProjects": "No local projects available.",
+      "projectsFailed": "Could not load local projects.",
+      "mode": "Execution mode",
+      "direct": "Direct",
+      "workflow": "Workflow",
+      "supplement": "Additional instructions",
+      "supplementPlaceholder": "Enter additional instructions for this run",
+      "executionUnavailable": "Preview only. You can’t claim or run this task yet.",
+      "start": "Claim and run"
+    },
     "taskManagement": {
       "title": "Requirements",
       "source": {
@@ -3508,18 +3567,6 @@
       "workspace": {
         "label": "Workspace"
       },
-      "issueKind": {
-        "dev": "Dev",
-        "test": "Test",
-        "bug": "Bug"
-      },
-      "issueKindFilter": {
-        "label": "Type",
-        "all": "All",
-        "dev": "Dev",
-        "test": "Test"
-      },
-      "searchPlaceholder": "Search task name…",
       "issueStatus": {
         "backlog": "Backlog",
         "todo": "To do",
@@ -3529,12 +3576,6 @@
         "cancelled": "Cancelled",
         "in_review": "In review"
       },
-      "column": {
-        "empty": "No issues",
-        "loadMore": "Load more ({{count}} left)"
-      },
-      "directTasks": "Direct tasks",
-      "staleBoard": "Sync is unavailable. Showing the last synced board.",
       "syncUnavailable": "Status sync is temporarily unavailable",
       "authInvalidated": {
         "title": "Sign-in expired",
@@ -3545,13 +3586,6 @@
         "connected": "Connected"
       },
       "openPlatform": "Open {{source}} platform",
-      "assignee": {
-        "agent": "Agent",
-        "member": "Member",
-        "squad": "Squad",
-        "unassigned": "Unassigned",
-        "other": "Other assignee"
-      },
       "executionUnavailable": "Unable to load local execution status. Refresh to try again.",
       "historyLoading": "Loading local execution history…",
       "historyUnavailable": "Local execution history is unavailable. Refresh to try again.",

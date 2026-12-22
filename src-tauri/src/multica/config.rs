@@ -44,6 +44,8 @@ pub struct MulticaSettingsVm {
 #[serde(rename_all = "camelCase")]
 pub struct MulticaSettingsSnapshotVm {
     pub binding_generation: u64,
+    pub auth_invalidated: bool,
+    pub inaccessible_workspace_ids: Vec<String>,
     #[serde(flatten)]
     pub settings: MulticaSettingsVm,
 }

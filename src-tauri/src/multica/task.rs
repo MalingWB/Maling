@@ -10,6 +10,7 @@ use gold_band::{
         multica_task::{self, Claim, Gateway, Outcome, Target},
         observability::TranscriptDelivery,
     },
+    config::RemoteTranscriptOrigin,
     domain::RunStatus,
     multica_delivery::local::{DeliveryTask, StoreError, SubmissionReply, SubmissionRequest},
     runtime::RunState,
@@ -19,11 +20,12 @@ use tauri::{AppHandle, Manager, Runtime};
 use super::{
     MulticaError, bridge,
     loop_::WorkspaceSync,
-    state::{ActiveRemoteRun, MulticaRuntimeState, SharedMulticaState},
+    state::{ActiveRemoteRun, MulticaRuntimeState, RuntimeRegistration, SharedMulticaState},
     transcript,
 };
 use crate::state::DesktopState;
 
+pub(crate) mod board;
 #[cfg(test)]
 mod tests;
 
@@ -41,7 +43,7 @@ pub(crate) async fn run<R: Runtime>(
         .try_lock()
         .ok()
         .and_then(|state| state.runtime_ids.get(&target.scope.workspace_id).cloned())
-        .filter(|id| id.as_ref() == target.scope.runtime_id)
+        .filter(|registration| registration.runtime_id == target.scope.runtime_id)
         .ok_or(MulticaError::RuntimeOffline)?;
     let binding = Arc::new(Binding {
         target: target.clone(),
@@ -93,58 +95,92 @@ pub(crate) async fn run<R: Runtime>(
 /// No PAT or task credential is stored in the desktop mapping.
 pub(super) struct Binding {
     target: Target,
-    registration: Arc<str>,
+    registration: Arc<RuntimeRegistration>,
     pub(super) run: OnceLock<ActiveRemoteRun>,
 }
 
+#[derive(Clone, Copy)]
+enum Access {
+    Required,
+    BoardProbe,
+}
+
+// Fail closed on contention. Both board reads and worker live() must take a
+// coherent snapshot without waiting for a settings writer or doing I/O here.
+fn with_registration<R: Runtime, T>(
+    app: &AppHandle<R>,
+    shared: &SharedMulticaState,
+    workspace: &str,
+    generation: u64,
+    access: Access,
+    f: impl FnOnce(RemoteTranscriptOrigin, Arc<RuntimeRegistration>, &mut MulticaRuntimeState) -> T,
+) -> Result<T, MulticaError> {
+    let sync = app
+        .try_state::<WorkspaceSync>()
+        .ok_or(MulticaError::RuntimeOffline)?;
+    let binding = sync
+        .try_binding()
+        .map_err(|_| MulticaError::RuntimeOffline)?;
+    if *binding != generation {
+        return Err(MulticaError::AuthFailed(String::new()));
+    }
+    let desktop = app
+        .try_state::<DesktopState>()
+        .ok_or(MulticaError::RuntimeOffline)?;
+    let origin = desktop
+        .try_read_config(|config| {
+            config
+                .desktop_multica_pat
+                .as_deref()
+                .filter(|pat| !pat.trim().is_empty())?;
+            config
+                .desktop_multica_workspaces
+                .iter()
+                .find(|ws| ws.id == workspace)?;
+            transcript::origin(config)
+        })
+        .map_err(|_| MulticaError::RuntimeOffline)?
+        .ok_or(MulticaError::RuntimeOffline)?
+        .ok_or_else(|| MulticaError::AuthFailed(String::new()))?;
+    let mut state = shared
+        .try_lock()
+        .map_err(|_| MulticaError::RuntimeOffline)?;
+    if state.auth_invalidated {
+        return Err(MulticaError::TokenInvalid(String::new()));
+    }
+    if state.board_access.is_inaccessible(generation, workspace)
+        && !(matches!(access, Access::BoardProbe)
+            && state.board_access.may_probe(generation, workspace))
+    {
+        return Err(MulticaError::AuthFailed(String::new()));
+    }
+    let registration = state
+        .runtime_ids
+        .get(workspace)
+        .ok_or(MulticaError::RuntimeOffline)?
+        .clone();
+    Ok(f(origin, registration, &mut state))
+}
+
 impl Binding {
-    // Fail closed on contention. In particular, live() can run under a delivery
-    // writer and must not wait for a settings transaction or perform any I/O.
     fn with_current<R: Runtime>(
         &self,
         app: &AppHandle<R>,
         shared: &SharedMulticaState,
         f: impl FnOnce(&mut MulticaRuntimeState) -> bool,
     ) -> bool {
-        let Some(sync) = app.try_state::<WorkspaceSync>() else {
-            return false;
-        };
-        let Ok(generation) = sync.try_binding() else {
-            return false;
-        };
         let scope = &self.target.scope;
-        if *generation != self.target.generation {
-            return false;
-        }
-        let Some(desktop) = app.try_state::<DesktopState>() else {
-            return false;
-        };
-        let member = desktop.try_read_config(|config| {
-            config
-                .desktop_multica_pat
-                .as_deref()
-                .is_some_and(|pat| !pat.trim().is_empty())
-                && config
-                    .desktop_multica_workspaces
-                    .iter()
-                    .any(|ws| ws.id == scope.workspace_id)
-                && transcript::origin(config).as_ref() == Some(&scope.origin)
-        });
-        if !matches!(member, Ok(Some(true))) {
-            return false;
-        }
-        let Ok(mut state) = shared.try_lock() else {
-            return false;
-        };
-        !state.auth_invalidated
-            && !state
-                .board_access
-                .is_inaccessible(*generation, &scope.workspace_id)
-            && state
-                .runtime_ids
-                .get(&scope.workspace_id)
-                .is_some_and(|id| Arc::ptr_eq(id, &self.registration))
-            && f(&mut state)
+        with_registration(
+            app,
+            shared,
+            &scope.workspace_id,
+            self.target.generation,
+            Access::Required,
+            |origin, id, state| {
+                origin == scope.origin && Arc::ptr_eq(&id, &self.registration) && f(state)
+            },
+        )
+        .unwrap_or(false)
     }
 
     pub(super) fn active<R: Runtime>(

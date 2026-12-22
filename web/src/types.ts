@@ -156,6 +156,9 @@ export interface MulticaAccountRefVm {
 
 export interface MulticaSettingsVm {
   bindingGeneration: number;
+  /// 仅 getMulticaSettings 提供的只读授权快照；普通设置响应缺省时不代表已获授权。
+  authInvalidated?: boolean;
+  inaccessibleWorkspaceIds?: string[];
   enabled: boolean;
   toggleLocked: boolean;
   multicaBaseUrl: string | null;
@@ -168,6 +171,86 @@ export interface MulticaSettingsVm {
   connectedAccount: MulticaAccountRefVm | null;
   /// 是否存在运行期地址覆盖（desktop_multica_base_url 已设置）；false = 使用渠道编译期默认。
   addressOverrideSet: boolean;
+}
+
+export type RemoteBoardFilter = 'all' | 'queued' | 'running' | 'finished';
+
+export interface RemoteTaskBoardQuery {
+  workspaceId: string;
+  bindingGeneration: number;
+  /// 首屏可省略；组页和组内续读必须沿用原注册实例。
+  registrationId?: string;
+  filter: RemoteBoardFilter;
+  projectId: string | null;
+  /// 缺省为全部，null 为未排期；计划 ID 保留原始十进制字符串，不转为 number。
+  planId?: string | null;
+  search: string;
+  cursor: string | null;
+  /// null 读取需求页，指定需求时只续读该组的任务。
+  issueId: string | null;
+}
+
+export interface RemoteBoardTaskVm {
+  remoteTaskId: string;
+  nodeName: string;
+  round: number;
+  agentName: string;
+  status: string;
+}
+
+export interface RemoteTaskGroupVm {
+  issueId: string;
+  issueKey: string | null;
+  issueTitle: string;
+  issueStatus: string;
+  projectName: string | null;
+  /// 缺省表示计划信息不可用，null 表示未排期。
+  planName?: string | null;
+  tasks: RemoteBoardTaskVm[];
+  nextCursor: string | null;
+}
+
+export interface RemoteTaskBoardPageVm {
+  workspaceId: string;
+  bindingGeneration: number;
+  runtimeId: string;
+  registrationId: string;
+  groups: RemoteTaskGroupVm[];
+  nextCursor: string | null;
+}
+
+export interface RemoteTaskOptionsQuery {
+  workspaceId: string;
+  bindingGeneration: number;
+  /// 续页必须沿用原注册实例。
+  registrationId?: string;
+  /// null 读取远端项目，指定项目时读取该项目的发布计划。
+  projectId: string | null;
+  cursor: string | null;
+}
+
+export interface RemoteTaskOptionsPageVm {
+  workspaceId: string;
+  bindingGeneration: number;
+  registrationId: string;
+  projectId: string | null;
+  items: { id: string; name: string }[];
+  nextCursor: string | null;
+}
+
+export interface RemoteQueueLocator {
+  workspaceId: string;
+  bindingGeneration: number;
+  runtimeId: string;
+  registrationId: string;
+  remoteTaskId: string;
+}
+
+export interface RemoteQueuePreviewVm extends RemoteQueueLocator {
+  goal: string;
+  materials: string[];
+  requirements: string[];
+  feedback: string | null;
 }
 
 export interface RemoteTaskVm {
@@ -186,28 +269,6 @@ export interface RemoteTaskVm {
   kind: string | null;
 }
 
-/// issue 镜像决定卡片和所在列，本机执行及历史仅提供会话链接。
-export interface RemoteIssueBoardVm {
-  bindingGeneration: number;
-  /// 当前任务来源指针取值（`desktop_remote_task_source`，如 "multica"）——来源选择器的选中值。
-  source: string;
-  workspaces: MulticaWorkspaceRefVm[];
-  /// 按 workspace 的看板投影；某 workspace 本轮同步失败时**缺席**（前端沿用上一轮成功快照）。
-  boardsByWorkspace: Record<string, RemoteWorkspaceBoardVm>;
-  inaccessibleWorkspaceId?: string | null;
-  lastActiveWorkspaceId: string | null;
-  connected: boolean;
-  /// PAT 已失效（401 过期/吊销，M5-dg）：true → 整表切「登录已失效，请重新连接」重登录态，
-  /// 快照保留语义不适用（数据不可能再新鲜）；boardsByWorkspace 恒空。
-  authInvalidated: boolean;
-}
-
-/// issue 镜像和执行摘要独立读取，后者不参与卡片发现。
-export interface RemoteWorkspaceBoardVm {
-  syncComplete: boolean;
-  issues: RemoteIssueVm[];
-}
-
 /// For live and history reads, syncComplete=false revokes workspace access to both.
 /// Transport failures reject the request instead.
 export interface RemoteExecutionSummaryVm {
@@ -215,25 +276,6 @@ export interface RemoteExecutionSummaryVm {
   workspaceId: string;
   tasks: RemoteTaskVm[];
   syncComplete: boolean;
-}
-
-export interface RemoteIssueVm {
-  issueId: string;
-  issueKey: string | null;
-  title: string;
-  statusCategory: string;
-  status: string;
-  statusName: string | null;
-  position: number;
-  assigneeType: string | null;
-  assigneeName: string | null;
-  updatedAt: string;
-  kind: string | null;
-}
-
-export interface RemoteIssueCard extends RemoteIssueVm {
-  /// UI 投影：仅同绑定、同空间、同 issue 的执行摘要可以填入。
-  tasks: RemoteTaskVm[];
 }
 
 /// multica 被动安装落地事件载荷（M5-cr）：前端按 `assetType`（'workflow' | 'role'）只重拉

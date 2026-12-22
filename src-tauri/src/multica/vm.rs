@@ -1,8 +1,6 @@
-//! Multica 看板与执行摘要的展示 VM：issue 来自远端 workspace board；task 来自执行侧。
+//! Multica 本地执行、历史与 Skill 展示 VM。
 
-use std::collections::BTreeMap;
-
-use gold_band::config::{RemoteCompletedTask, RemoteWorkspaceRef};
+use gold_band::config::RemoteCompletedTask;
 use serde::Serialize;
 
 use crate::multica::markdown_source::markdown_source_to_plain_text;
@@ -23,49 +21,6 @@ pub struct RemoteTaskVm {
     pub run_id: Option<String>,
     pub project_id: Option<String>,
     pub kind: Option<String>,
-}
-
-/// 远程看板身份及本轮成功读取的 workspace。读板不依赖本机是否认识任何 task。
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteIssueBoardVm {
-    pub binding_generation: u64,
-    /// 当前任务来源，供来源选择器展示。
-    pub source: String,
-    pub workspaces: Vec<RemoteWorkspaceRef>,
-    pub boards_by_workspace: BTreeMap<String, RemoteWorkspaceBoardVm>,
-    pub last_active_workspace_id: Option<String>,
-    pub connected: bool,
-    /// PAT 失效（重登录态判据）：loop/看板任一路径观察到 401 即置位（`auth_invalidated`
-    /// 运行期标志）；`connect_multica` 清除。true 时本 VM 只含身份字段，无看板数据。
-    pub auth_invalidated: bool,
-    /// 本轮因 404 而无法确认访问权的空间；不得继续显示其旧快照，不代表全局 PAT 失效。
-    pub inaccessible_workspace_id: Option<String>,
-}
-
-/// 只发布已读完所有页的 issue 快照；执行摘要读取失败不影响看板完整性。
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteWorkspaceBoardVm {
-    pub sync_complete: bool,
-    pub issues: Vec<RemoteIssueVm>,
-}
-
-/// 卡的身份、列、位置与指派完全来自远端 issue，独立于本机 task。
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteIssueVm {
-    pub issue_id: String,
-    pub issue_key: Option<String>,
-    pub title: String,
-    pub status: String,
-    pub status_category: String,
-    pub status_name: Option<String>,
-    pub position: f64,
-    pub updated_at: String,
-    pub kind: Option<String>,
-    pub assignee_type: Option<String>,
-    pub assignee_name: Option<String>,
 }
 
 /// sync_complete 只描述当前请求的本地执行或历史来源。
@@ -233,32 +188,6 @@ mod tests {
                 })
             );
         }
-    }
-
-    #[test]
-    fn issue_board_vm_serializes_board_keys() {
-        let board = RemoteIssueBoardVm {
-            binding_generation: 7,
-            source: "multica".to_string(),
-            workspaces: Vec::new(),
-            boards_by_workspace: BTreeMap::new(),
-            last_active_workspace_id: Some("ws-1".into()),
-            connected: true,
-            auth_invalidated: false,
-            inaccessible_workspace_id: Some("ws-1".into()),
-        };
-        let json = serde_json::to_value(&board).unwrap();
-        assert!(json["workspaces"].is_array());
-        assert!(json["boardsByWorkspace"].is_object());
-        assert_eq!(json["source"], "multica");
-        assert_eq!(json["bindingGeneration"], 7);
-        assert_eq!(json["lastActiveWorkspaceId"], "ws-1");
-        assert_eq!(json["connected"], true);
-        // M5-dg：PAT 失效标志 camelCase 键（前端重登录态判据）。
-        assert_eq!(json["authInvalidated"], false);
-        assert_eq!(json["inaccessibleWorkspaceId"], "ws-1");
-        // 旧 sidebar 键已删（看板 issue 化）：tasksByWorkspace 不得再出现。
-        assert!(json.get("tasksByWorkspace").is_none());
     }
 
     #[test]

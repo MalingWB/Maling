@@ -101,7 +101,12 @@ import type {
   RemoteSkillPullReportVm,
   RuntimeAssetInstalledEventVm,
   RuntimeAssetUninstalledEventVm,
-  RemoteIssueBoardVm,
+  RemoteTaskBoardQuery,
+  RemoteTaskBoardPageVm,
+  RemoteTaskOptionsQuery,
+  RemoteTaskOptionsPageVm,
+  RemoteQueueLocator,
+  RemoteQueuePreviewVm,
   RemoteExecutionSummaryVm,
   WorkflowDsl,
   WorkflowModelBindings,
@@ -668,7 +673,9 @@ export interface RuntimeApi {
   cancelMulticaConnect(): Promise<void>;
   /// 请求后端校准成员资格；后端限频，有变更时通过设置事件通知。
   requestMulticaWorkspaceSync(): Promise<void>;
-  getRemoteIssueBoard(workspaceId: string | null, signal?: AbortSignal): Promise<RemoteIssueBoardVm>;
+  getRemoteTaskBoard(query: RemoteTaskBoardQuery): Promise<RemoteTaskBoardPageVm>;
+  getRemoteTaskOptions(query: RemoteTaskOptionsQuery): Promise<RemoteTaskOptionsPageVm>;
+  previewRemoteQueuedTask(locator: RemoteQueueLocator): Promise<RemoteQueuePreviewVm>;
   getRemoteExecutionSummary(workspaceId: string): Promise<RemoteExecutionSummaryVm>;
   getRemoteExecutionHistory(workspaceId: string): Promise<RemoteExecutionSummaryVm>;
   /// 移出终态行的「最近完成」本地历史条目（真删除，刷新不复活）；不存在时幂等成功。

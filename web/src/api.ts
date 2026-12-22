@@ -3,7 +3,7 @@ export function resolveRightWorkspaceFileTarget(source: import('./types').Prompt
 export function revealRightWorkspaceFile(source: import('./types').PromptWorkspaceFileRef) { return getRuntimeApi().revealRightWorkspaceFile(source); }
 import { AGENT_MODEL_CONFIG_UPDATED_EVENT } from './lib/agent-diagnostic-update';
 import type { RuntimeApi } from './api/client';
-import type { ConversationRunLocatorVm, CreateWorkspaceEntryInput, DetachedWindowKind, DetachedWindowVm, FeishuScanMode, RecentConnectionVm, RemoteSkillPullEventVm, ResolvedColorScheme, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, ServerConnectionInput, ServerConnectionVm, TerminalEventVm, TerminalHistorySnapshotVm, TerminalSessionVm, WorkspaceRootRef } from './types';
+import type { ConversationRunLocatorVm, CreateWorkspaceEntryInput, DetachedWindowKind, DetachedWindowVm, FeishuScanMode, RecentConnectionVm, RemoteQueueLocator, RemoteSkillPullEventVm, RemoteTaskBoardQuery, RemoteTaskOptionsQuery, ResolvedColorScheme, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, ServerConnectionInput, ServerConnectionVm, TerminalEventVm, TerminalHistorySnapshotVm, TerminalSessionVm, WorkspaceRootRef } from './types';
 
 export { isTauriRuntime } from './api/shared';
 export function readProjectMemory(projectId: string) { return getRuntimeApi().readProjectMemory(projectId); }
@@ -809,8 +809,16 @@ export function requestMulticaWorkspaceSync(): Promise<void> {
   return getRuntimeApi().requestMulticaWorkspaceSync();
 }
 
-export function getRemoteIssueBoard(workspaceId: string | null, signal?: AbortSignal) {
-  return getRuntimeApi().getRemoteIssueBoard(workspaceId, signal);
+export function getRemoteTaskBoard(query: RemoteTaskBoardQuery) {
+  return getRuntimeApi().getRemoteTaskBoard(query);
+}
+
+export function getRemoteTaskOptions(query: RemoteTaskOptionsQuery) {
+  return getRuntimeApi().getRemoteTaskOptions(query);
+}
+
+export function previewRemoteQueuedTask(locator: RemoteQueueLocator) {
+  return getRuntimeApi().previewRemoteQueuedTask(locator);
 }
 
 export function getRemoteExecutionSummary(workspaceId: string) {

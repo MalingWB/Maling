@@ -3499,6 +3499,65 @@
     "forgeModifyTemplate": "對話式修改 {{name}}"
   },
   "remote": {
+    "board": {
+      "project": "專案",
+      "allProjects": "全部專案",
+      "plan": "發布計畫",
+      "allPlans": "全部計畫",
+      "unscheduled": "尚未排程",
+      "search": "搜尋需求編號或標題",
+      "filter": {
+        "all": "全部",
+        "queued": "待處理",
+        "running": "執行中",
+        "finished": "已結束"
+      },
+      "status": {
+        "queued": "待認領",
+        "dispatched": "已派發",
+        "running": "執行中",
+        "waiting_local_directory": "等待本機目錄",
+        "completed": "已結束",
+        "failed": "失敗",
+        "cancelled": "已取消",
+        "unknown": "狀態不明"
+      },
+      "moreGroups": "更多需求",
+      "moreTasks": "查看其餘任務",
+      "moreOptions": "更多選項",
+      "loading": "正在載入任務…",
+      "loadFailed": "無法載入任務",
+      "unavailable": "任務看板暫時無法使用",
+      "empty": "目前沒有符合條件的任務",
+      "optionsFailed": "無法載入選項",
+      "prepare": "準備執行",
+      "openRun": "查看工作階段",
+      "local": "本機執行",
+      "history": "本機執行記錄",
+      "recent": "僅顯示近 30 天內結束的任務"
+    },
+    "queue": {
+      "unavailable": "暫時無法預覽任務",
+      "preview": "任務預覽",
+      "loadingPreview": "正在載入任務預覽…",
+      "previewFailed": "無法載入任務預覽",
+      "round": "第 {{round}} 輪",
+      "goal": "任務目標",
+      "materials": "參考資料",
+      "requirements": "任務要求",
+      "feedback": "退回原因",
+      "project": "本機專案",
+      "chooseProject": "選擇本機專案",
+      "noProjects": "目前沒有本機專案",
+      "projectsFailed": "無法載入本機專案清單",
+      "mode": "執行模式",
+      "direct": "Direct",
+      "workflow": "Workflow",
+      "supplement": "補充說明",
+      "supplementPlaceholder": "輸入本次執行的補充說明",
+      "executionUnavailable": "目前僅可預覽，暫時無法認領並執行任務",
+      "start": "認領並執行"
+    },
     "connect": {
       "body": "即將連線到以下網址：",
       "cancelConnect": "取消連線",
@@ -3519,10 +3578,6 @@
         "connected": "已連線"
       },
       "openPlatform": "開啟 {{source}} 平台",
-      "column": {
-        "empty": "暫無需求",
-        "loadMore": "載入更多（剩 {{count}}）"
-      },
       "source": {
         "label": "任務來源",
         "multica": "Multica"
@@ -3531,18 +3586,6 @@
       "workspace": {
         "label": "工作區"
       },
-      "issueKind": {
-        "bug": "缺陷",
-        "dev": "開發",
-        "test": "測試"
-      },
-      "issueKindFilter": {
-        "all": "全部",
-        "dev": "開發",
-        "label": "類型",
-        "test": "測試"
-      },
-      "searchPlaceholder": "搜尋任務名稱…",
       "issueStatus": {
         "backlog": "待辦池",
         "todo": "待辦",
@@ -3552,20 +3595,11 @@
         "cancelled": "已取消",
         "in_review": "審查中"
       },
-      "directTasks": "直接任務",
-      "staleBoard": "暫時無法同步，目前顯示上次同步的看板。",
       "syncUnavailable": "狀態同步暫無法使用",
       "authInvalidated": {
         "title": "登入已失效",
         "description": "連線憑證已過期或已失效，請重新連線{{source}}以恢復同步。",
         "reconnect": "重新連線"
-      },
-      "assignee": {
-        "agent": "Agent",
-        "member": "成員",
-        "squad": "小組",
-        "unassigned": "未指派",
-        "other": "其他指派"
       },
       "executionUnavailable": "暫時無法讀取本機執行狀態，請重新整理後再試。",
       "historyLoading": "正在讀取本機執行記錄…",

@@ -22,22 +22,30 @@ it('pushes the canonical conversation route when opening local history from the 
   const host = document.body.appendChild(document.createElement('div'));
   const root = createRoot(host);
   const workspace = { id: 'ws', name: 'Team', slug: 'team', provider: 'claude-acp' };
-  const scope = { workspaceId: workspace.id, bindingGeneration: 0, syncComplete: true };
-  vi.spyOn(browserApi, 'getRemoteIssueBoard').mockResolvedValue({
-    source: 'multica', connected: true, authInvalidated: false, workspaces: [workspace], lastActiveWorkspaceId: workspace.id,
-    bindingGeneration: 0, boardsByWorkspace: { [workspace.id]: { syncComplete: true, issues: [] } },
+  const scope = { workspaceId: workspace.id, bindingGeneration: 0 };
+  vi.spyOn(browserApi, 'getMulticaSettings').mockResolvedValue({
+    ...await browserApi.getMulticaSettings(), enabled: true, connected: true, patSet: true, daemonIdSet: true,
+    workspaces: [workspace], activeWorkspaceId: workspace.id,
   });
-  vi.spyOn(browserApi, 'getRemoteExecutionSummary').mockResolvedValue({ ...scope, tasks: [] });
-  vi.spyOn(browserApi, 'getRemoteExecutionHistory').mockResolvedValue({ ...scope, tasks: [{
-    id: 'saved', workspaceId: workspace.id, title: 'Saved remote session', issueRef: null, status: 'completed',
+  vi.spyOn(browserApi, 'getRemoteTaskBoard').mockResolvedValue({
+    ...scope, runtimeId: 'runtime', registrationId: 'reg', nextCursor: null, groups: [{
+      issueId: 'issue', issueKey: 'GB-1', issueTitle: 'Reconcile', issueStatus: 'done', projectName: null, nextCursor: null,
+      tasks: [{ remoteTaskId: 'saved', nodeName: 'Review', round: 1, agentName: 'Reviewer', status: 'completed' }],
+    }],
+  });
+  vi.spyOn(browserApi, 'getRemoteTaskOptions').mockResolvedValue({ ...scope, registrationId: 'reg', projectId: null, items: [], nextCursor: null });
+  vi.spyOn(browserApi, 'getRemoteExecutionSummary').mockResolvedValue({ ...scope, syncComplete: true, tasks: [] });
+  vi.spyOn(browserApi, 'getRemoteExecutionHistory').mockResolvedValue({ ...scope, syncComplete: true, tasks: [{
+    id: 'saved', workspaceId: workspace.id, title: 'Saved remote session', issueRef: 'issue', status: 'completed',
     projectId: 'default', localTaskId: 'mock-task', runId: 'run-052', kind: null, lastActivityAt: null,
   }] });
   vi.spyOn(browserApi, 'getConversationRun').mockReturnValue(new Promise(() => {}));
   try {
     await act(async () => root.render(<AppProviders><App /></AppProviders>));
-    const link = [...host.querySelectorAll('button')].find(button => button.textContent?.includes('Saved remote session'))!;
-    expect(link).toBeDefined();
-    await act(async () => link.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="remote-local-history"]')!.click());
+    const link = host.querySelector<HTMLButtonElement>('[data-testid="remote-open-saved"]');
+    expect(link).not.toBeNull();
+    await act(async () => link!.click());
     expect(location.pathname).toBe('/chat/projects/default/tasks/mock-task/runs/run-052');
   } finally {
     await act(async () => root.unmount());

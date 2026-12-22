@@ -3499,6 +3499,65 @@
     "forgeModifyTemplate": "{{name}} 대화로 수정"
   },
   "remote": {
+    "board": {
+      "project": "프로젝트",
+      "allProjects": "모든 프로젝트",
+      "plan": "릴리스 계획",
+      "allPlans": "모든 계획",
+      "unscheduled": "일정 미정",
+      "search": "요구사항 번호 또는 제목으로 검색",
+      "filter": {
+        "all": "전체",
+        "queued": "처리 대기",
+        "running": "실행 중",
+        "finished": "종료됨"
+      },
+      "status": {
+        "queued": "수락 대기 중",
+        "dispatched": "배정됨",
+        "running": "실행 중",
+        "waiting_local_directory": "로컬 디렉터리 대기 중",
+        "completed": "종료됨",
+        "failed": "실패",
+        "cancelled": "취소됨",
+        "unknown": "상태 알 수 없음"
+      },
+      "moreGroups": "요구사항 더 보기",
+      "moreTasks": "나머지 작업 보기",
+      "moreOptions": "옵션 더 보기",
+      "loading": "작업을 불러오는 중…",
+      "loadFailed": "작업을 불러오지 못했습니다.",
+      "unavailable": "현재 작업 보드를 사용할 수 없습니다.",
+      "empty": "조건에 맞는 작업이 없습니다.",
+      "optionsFailed": "옵션을 불러오지 못했습니다.",
+      "prepare": "실행 준비",
+      "openRun": "세션 보기",
+      "local": "이 기기에서 실행",
+      "history": "이 기기의 실행 기록",
+      "recent": "종료된 작업은 최근 30일분만 표시됩니다."
+    },
+    "queue": {
+      "unavailable": "현재 작업을 미리 볼 수 없습니다.",
+      "preview": "작업 미리 보기",
+      "loadingPreview": "작업 미리 보기를 불러오는 중…",
+      "previewFailed": "작업 미리 보기를 불러오지 못했습니다.",
+      "round": "{{round}}차",
+      "goal": "작업 목표",
+      "materials": "참고 자료",
+      "requirements": "작업 요구 사항",
+      "feedback": "반려 사유",
+      "project": "로컬 프로젝트",
+      "chooseProject": "로컬 프로젝트 선택",
+      "noProjects": "로컬 프로젝트가 없습니다.",
+      "projectsFailed": "로컬 프로젝트 목록을 불러오지 못했습니다.",
+      "mode": "실행 모드",
+      "direct": "Direct",
+      "workflow": "Workflow",
+      "supplement": "추가 설명",
+      "supplementPlaceholder": "이번 실행에 대한 추가 설명을 입력하세요",
+      "executionUnavailable": "현재는 미리 보기만 가능합니다. 아직 작업을 맡거나 실행할 수 없습니다.",
+      "start": "작업 맡고 실행"
+    },
     "connect": {
       "body": "다음 주소로 연결합니다:",
       "cancelConnect": "연결 취소",
@@ -3519,10 +3578,6 @@
         "connected": "연결됨"
       },
       "openPlatform": "{{source}} 플랫폼 열기",
-      "column": {
-        "empty": "요청 없음",
-        "loadMore": "더 불러오기({{count}}개 남음)"
-      },
       "source": {
         "label": "작업 소스",
         "multica": "Multica"
@@ -3531,18 +3586,6 @@
       "workspace": {
         "label": "워크스페이스"
       },
-      "issueKind": {
-        "bug": "버그",
-        "dev": "개발",
-        "test": "테스트"
-      },
-      "issueKindFilter": {
-        "all": "전체",
-        "dev": "개발",
-        "label": "유형",
-        "test": "테스트"
-      },
-      "searchPlaceholder": "작업 이름 검색…",
       "issueStatus": {
         "backlog": "백로그",
         "todo": "할 일",
@@ -3552,20 +3595,11 @@
         "cancelled": "취소됨",
         "in_review": "검토 중"
       },
-      "directTasks": "직접 작업",
-      "staleBoard": "동기화할 수 없습니다. 마지막으로 동기화된 보드를 표시합니다.",
       "syncUnavailable": "상태 동기를 일시적으로 사용할 수 없음",
       "authInvalidated": {
         "title": "로그인 만료",
         "description": "연결 자격 증명이 만료되었거나 해지되었습니다. 동기화를 재개하려면 {{source}}에 다시 연결하세요.",
         "reconnect": "다시 연결"
-      },
-      "assignee": {
-        "agent": "Agent",
-        "member": "멤버",
-        "squad": "팀",
-        "unassigned": "미배정",
-        "other": "기타 담당자"
       },
       "executionUnavailable": "이 기기의 실행 상태를 불러올 수 없습니다. 새로 고친 후 다시 시도하세요.",
       "historyLoading": "이 기기의 실행 기록을 불러오는 중…",

@@ -3499,6 +3499,65 @@
     "forgeModifyTemplate": "{{name}} を対話で修正"
   },
   "remote": {
+    "board": {
+      "project": "プロジェクト",
+      "allProjects": "すべてのプロジェクト",
+      "plan": "リリース計画",
+      "allPlans": "すべての計画",
+      "unscheduled": "日程未定",
+      "search": "要件番号またはタイトルで検索",
+      "filter": {
+        "all": "すべて",
+        "queued": "未対応",
+        "running": "実行中",
+        "finished": "終了済み"
+      },
+      "status": {
+        "queued": "引き受け待ち",
+        "dispatched": "割り当て済み",
+        "running": "実行中",
+        "waiting_local_directory": "ローカルディレクトリ待ち",
+        "completed": "終了済み",
+        "failed": "失敗",
+        "cancelled": "取り消し",
+        "unknown": "状態不明"
+      },
+      "moreGroups": "要件をもっと見る",
+      "moreTasks": "残りのタスクを表示",
+      "moreOptions": "他の選択肢を表示",
+      "loading": "タスクを読み込み中…",
+      "loadFailed": "タスクを読み込めませんでした。",
+      "unavailable": "現在、タスクボードを利用できません。",
+      "empty": "条件に一致するタスクはありません。",
+      "optionsFailed": "選択肢を読み込めませんでした。",
+      "prepare": "実行の準備",
+      "openRun": "セッションを見る",
+      "local": "この端末での実行",
+      "history": "この端末の実行履歴",
+      "recent": "終了済みのタスクは過去30日分のみ表示されます。"
+    },
+    "queue": {
+      "unavailable": "現在、タスクをプレビューできません。",
+      "preview": "タスクのプレビュー",
+      "loadingPreview": "タスクのプレビューを読み込み中…",
+      "previewFailed": "タスクのプレビューを読み込めませんでした。",
+      "round": "第{{round}}ラウンド",
+      "goal": "タスクの目標",
+      "materials": "参考資料",
+      "requirements": "タスクの要件",
+      "feedback": "差し戻し理由",
+      "project": "ローカルプロジェクト",
+      "chooseProject": "ローカルプロジェクトを選択",
+      "noProjects": "ローカルプロジェクトがありません。",
+      "projectsFailed": "ローカルプロジェクトの一覧を読み込めませんでした。",
+      "mode": "実行モード",
+      "direct": "Direct",
+      "workflow": "Workflow",
+      "supplement": "補足説明",
+      "supplementPlaceholder": "今回の実行に関する補足説明を入力",
+      "executionUnavailable": "現在はプレビューのみ可能です。タスクの引き受けと実行はまだできません。",
+      "start": "引き受けて実行"
+    },
     "connect": {
       "body": "接続しようとしています:",
       "cancelConnect": "接続をキャンセルする",
@@ -3519,10 +3578,6 @@
         "connected": "接続済み"
       },
       "openPlatform": "{{source}} プラットフォームを開く",
-      "column": {
-        "empty": "需求はありません",
-        "loadMore": "さらに読み込む（残り {{count}}）"
-      },
       "source": {
         "label": "タスクソース",
         "multica": "Multica"
@@ -3531,18 +3586,6 @@
       "workspace": {
         "label": "ワークスペース"
       },
-      "issueKind": {
-        "bug": "バグ",
-        "dev": "開発",
-        "test": "テスト"
-      },
-      "issueKindFilter": {
-        "all": "すべて",
-        "dev": "開発",
-        "label": "種類",
-        "test": "テスト"
-      },
-      "searchPlaceholder": "タスク名を検索…",
       "issueStatus": {
         "backlog": "バックログ",
         "todo": "未着手",
@@ -3552,20 +3595,11 @@
         "cancelled": "取り消し",
         "in_review": "レビュー中"
       },
-      "directTasks": "直接タスク",
-      "staleBoard": "現在同期できません。最後に同期したボードを表示しています。",
       "syncUnavailable": "状態の同期は現在利用できません",
       "authInvalidated": {
         "title": "サインインの有効期限が切れました",
         "description": "接続資格情報の有効期限が切れたか失効しました。同期を再開するには{{source}}に再接続してください。",
         "reconnect": "再接続"
-      },
-      "assignee": {
-        "agent": "Agent",
-        "member": "メンバー",
-        "squad": "チーム",
-        "unassigned": "担当なし",
-        "other": "その他の担当者"
       },
       "executionUnavailable": "この端末での実行状況を取得できません。更新してもう一度お試しください。",
       "historyLoading": "この端末の実行履歴を読み込み中…",

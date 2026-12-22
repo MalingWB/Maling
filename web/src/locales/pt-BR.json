@@ -3499,6 +3499,65 @@
     "forgeModifyTemplate": "Modificar {{name}} conversando"
   },
   "remote": {
+    "board": {
+      "project": "Projeto",
+      "allProjects": "Todos os projetos",
+      "plan": "Plano de lançamento",
+      "allPlans": "Todos os planos",
+      "unscheduled": "Sem agendamento",
+      "search": "Buscar por número ou título do requisito",
+      "filter": {
+        "all": "Todas",
+        "queued": "Pendentes",
+        "running": "Em execução",
+        "finished": "Encerradas"
+      },
+      "status": {
+        "queued": "Aguardando aceite",
+        "dispatched": "Despachada",
+        "running": "Em execução",
+        "waiting_local_directory": "Aguardando diretório local",
+        "completed": "Encerradas",
+        "failed": "Falhou",
+        "cancelled": "Cancelada",
+        "unknown": "Status desconhecido"
+      },
+      "moreGroups": "Mais requisitos",
+      "moreTasks": "Ver as demais tarefas",
+      "moreOptions": "Mais opções",
+      "loading": "Carregando tarefas…",
+      "loadFailed": "Não foi possível carregar as tarefas.",
+      "unavailable": "O quadro de tarefas está temporariamente indisponível.",
+      "empty": "Nenhuma tarefa corresponde aos filtros.",
+      "optionsFailed": "Não foi possível carregar as opções.",
+      "prepare": "Preparar execução",
+      "openRun": "Ver sessão",
+      "local": "Execução local",
+      "history": "Histórico de execuções deste dispositivo",
+      "recent": "Tarefas encerradas: apenas as dos últimos 30 dias."
+    },
+    "queue": {
+      "unavailable": "A prévia da tarefa está temporariamente indisponível.",
+      "preview": "Prévia da tarefa",
+      "loadingPreview": "Carregando a prévia da tarefa…",
+      "previewFailed": "Não foi possível carregar a prévia da tarefa.",
+      "round": "Rodada {{round}}",
+      "goal": "Objetivo da tarefa",
+      "materials": "Materiais de referência",
+      "requirements": "Requisitos da tarefa",
+      "feedback": "Motivo da devolução",
+      "project": "Projeto local",
+      "chooseProject": "Selecione um projeto local",
+      "noProjects": "Nenhum projeto local disponível.",
+      "projectsFailed": "Não foi possível carregar a lista de projetos locais.",
+      "mode": "Modo de execução",
+      "direct": "Direct",
+      "workflow": "Workflow",
+      "supplement": "Instruções adicionais",
+      "supplementPlaceholder": "Insira instruções adicionais para esta execução",
+      "executionUnavailable": "No momento, só é possível visualizar a tarefa. Ainda não é possível assumi-la ou executá-la.",
+      "start": "Assumir e executar"
+    },
     "connect": {
       "body": "Prestes a conectar a:",
       "cancelConnect": "Cancelar conexão",
@@ -3519,10 +3578,6 @@
         "connected": "Conectado"
       },
       "openPlatform": "Abrir a plataforma {{source}}",
-      "column": {
-        "empty": "Nenhuma demanda",
-        "loadMore": "Carregar mais ({{count}} restantes)"
-      },
       "source": {
         "label": "Origem da tarefa",
         "multica": "Multica"
@@ -3531,18 +3586,6 @@
       "workspace": {
         "label": "Espaço de trabalho"
       },
-      "issueKind": {
-        "bug": "Bug",
-        "dev": "Desenvolvimento",
-        "test": "Teste"
-      },
-      "issueKindFilter": {
-        "all": "Todos",
-        "dev": "Desenvolvimento",
-        "label": "Tipo",
-        "test": "Teste"
-      },
-      "searchPlaceholder": "Pesquisar nome da tarefa…",
       "issueStatus": {
         "backlog": "Backlog",
         "todo": "A fazer",
@@ -3552,20 +3595,11 @@
         "cancelled": "Cancelado",
         "in_review": "Em revisão"
       },
-      "directTasks": "Tarefas diretas",
-      "staleBoard": "Não foi possível sincronizar. Exibindo o último quadro sincronizado.",
       "syncUnavailable": "Sincronização de status indisponível",
       "authInvalidated": {
         "title": "Sessão expirada",
         "description": "A credencial de conexão expirou ou foi revogada. Reconecte-se ao {{source}} para retomar a sincronização.",
         "reconnect": "Reconectar"
-      },
-      "assignee": {
-        "agent": "Agent",
-        "member": "Membro",
-        "squad": "Equipe",
-        "unassigned": "Sem responsável",
-        "other": "Outro responsável"
       },
       "executionUnavailable": "Não foi possível carregar o status de execução local. Atualize para tentar novamente.",
       "historyLoading": "Carregando o histórico de execuções deste dispositivo…",

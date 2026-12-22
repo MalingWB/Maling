@@ -131,35 +131,6 @@ pub struct RuntimeRow {
     pub id: String,
 }
 
-const ISSUE_BOARD_PAGE_LIMIT: usize = 200;
-
-/// Lightweight workspace board row. Issue identity and display facts are independent of tasks.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct BoardIssue {
-    pub issue_id: String,
-    pub issue_key: Option<String>,
-    pub title: String,
-    pub status_category: String,
-    pub status: String,
-    pub status_name: Option<String>,
-    pub position: f64,
-    pub assignee_type: Option<String>,
-    pub assignee_name: Option<String>,
-    pub issue_kind: Option<String>,
-    pub updated_at: String,
-}
-
-#[derive(Deserialize)]
-struct IssueBoardPage {
-    issues: Vec<BoardIssue>,
-    // Required, but may change between requests; never allocate or stop based on total.
-    #[serde(rename = "total")]
-    _total: u64,
-    // Only an explicit null ends the round. Missing is a malformed response.
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    next_cursor: Option<String>,
-}
-
 /// fail 请求（接入方案 C7：body error + failure_reason）。
 ///
 /// `failure_reason` 如实传值（runtime_offline/agent_error/runtime_recovery），供 server 决定 auto-retry。
@@ -491,23 +462,6 @@ fn shared_http() -> &'static Client {
             .timeout(DAEMON_REQUEST_TIMEOUT)
             .build()
             .expect("reqwest client build with default settings must not fail")
-    })
-}
-
-/// Exact-endpoint transport for workspace board reads.
-/// Neither redirects nor protocol NACK retries may issue a second request.
-fn single_request_http() -> &'static Client {
-    static HTTP: OnceLock<Client> = OnceLock::new();
-    HTTP.get_or_init(|| {
-        let builder = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .timeout(Duration::from_secs(LIVENESS_TIMEOUT_SECS));
-        #[cfg(test)]
-        let builder = builder.no_proxy();
-        builder
-            .build()
-            .expect("single-request HTTP client build failed")
     })
 }
 
@@ -1004,82 +958,6 @@ impl MulticaClient {
         .await
     }
 
-    fn board_url(&self, id: &str) -> Result<url::Url, MulticaError> {
-        if id.trim().is_empty() || matches!(id, "." | "..") {
-            return Err(MulticaError::InvalidAddress);
-        }
-        let mut url = url::Url::parse(&self.url("/api/daemon/workspaces"))
-            .map_err(|_| MulticaError::InvalidAddress)?;
-        url.path_segments_mut()
-            .map_err(|_| MulticaError::InvalidAddress)?
-            .extend([id, "board"]);
-        Ok(url)
-    }
-
-    fn issue_pat(&self) -> Result<&str, MulticaError> {
-        self.token
-            .as_deref()
-            .filter(|t| !t.is_empty())
-            .ok_or(MulticaError::NotConfigured)
-    }
-
-    /// Fetch one complete keyset enumeration. No partially read workspace escapes on error.
-    pub async fn issue_board(
-        &self,
-        workspace_id: &str,
-        check: impl Fn() -> Result<(), MulticaError>,
-    ) -> Result<Vec<BoardIssue>, MulticaError> {
-        let mut url = self.board_url(workspace_id)?;
-        url.query_pairs_mut()
-            .append_pair("scope", "maling")
-            .append_pair("limit", &ISSUE_BOARD_PAGE_LIMIT.to_string());
-        let pat = self.issue_pat()?;
-        let mut board = Vec::<BoardIssue>::new();
-        let mut cursor: Option<String> = None;
-        loop {
-            check()?;
-            let mut request = single_request_http().get(url.clone()).bearer_auth(pat);
-            if let Some(id) = cursor.as_deref() {
-                request = request.query(&[("cursor", id)]);
-            }
-            let resp = request
-                .send()
-                .await
-                .map_err(|e| MulticaError::NetworkFailed(e.to_string()))?;
-            map_status(url.path(), resp.status())?;
-            let page = decode_board_page(url.path(), resp).await?;
-            if page.issues.len() > ISSUE_BOARD_PAGE_LIMIT {
-                return Err(MulticaError::NetworkFailed(
-                    "board page exceeds limit".into(),
-                ));
-            }
-            // The cursor is the last row's immutable ID. Strict order detects duplicates and
-            // non-advancing cursors across the entire round without another set of N IDs.
-            let mut previous = cursor.as_deref();
-            for row in &page.issues {
-                let id = row.issue_id.as_str();
-                if id.trim().is_empty() || previous.is_some_and(|prev| prev >= id) {
-                    return Err(MulticaError::NetworkFailed(
-                        "invalid board issue order or identity".into(),
-                    ));
-                }
-                previous = Some(id);
-            }
-            if page.next_cursor.is_some()
-                && (page.issues.is_empty() || page.next_cursor.as_deref() != previous)
-            {
-                return Err(MulticaError::NetworkFailed(
-                    "invalid board next_cursor".into(),
-                ));
-            }
-            board.extend(page.issues);
-            cursor = page.next_cursor;
-            if cursor.is_none() {
-                return Ok(board);
-            }
-        }
-    }
-
     /// `POST /api/daemon/tasks/{tid}/fail` —— 失败终态（接入方案 C7）。
     /// 仅网络错误退避重试；每次发送和等待前确认仍有上报权。失去归属返回 None，不是确认成功。
     pub async fn fail_task(
@@ -1267,19 +1145,6 @@ impl MulticaClient {
 
         Ok((pat, me))
     }
-}
-
-/// A board page requires complete JSON on 200, never a parseable 206 slice.
-async fn decode_board_page(path: &str, resp: Response) -> Result<IssueBoardPage, MulticaError> {
-    if resp.status() != StatusCode::OK {
-        return Err(MulticaError::NetworkFailed(format!(
-            "{path}: HTTP {}",
-            resp.status()
-        )));
-    }
-    resp.json()
-        .await
-        .map_err(|e| MulticaError::NetworkFailed(format!("decode {path} failed: {e}")))
 }
 
 /// 按状态码映射 multica 错误（开发设计第 5 章码表）。
@@ -1556,170 +1421,6 @@ pub(crate) mod tests {
         assert_eq!(body["supports_batch_import"], true);
     }
 
-    fn issue_row(id: &str) -> serde_json::Value {
-        json!({"issue_id": id, "issue_key": null, "title": "Title", "status_category": "todo",
-               "status": "ready", "status_name": null, "assignee_type": null, "assignee_name": null,
-               "issue_kind": null, "position": 1.25, "updated_at": "2026-12-08T00:00:00Z"})
-    }
-
-    fn board_page(rows: Vec<serde_json::Value>, total: usize, cursor: Option<&str>) -> String {
-        json!({"issues": rows, "total": total, "next_cursor": cursor}).to_string()
-    }
-
-    #[tokio::test]
-    async fn issue_board_reads_maling_in_200_row_pages() {
-        for count in [0_usize, 1, 200, 201, 5000] {
-            let pages = count.div_ceil(200).max(1);
-            let responses = (0..pages)
-                .map(|p| {
-                    let end = ((p + 1) * 200).min(count);
-                    let rows = (p * 200..end)
-                        .map(|i| issue_row(&format!("id-{i:04}")))
-                        .collect();
-                    let next = (p + 1 < pages).then(|| format!("id-{:04}", end - 1));
-                    (200, board_page(rows, count, next.as_deref()))
-                })
-                .collect();
-            let (base, server) = mock_http_with_stats(responses, move |actual_pages, bytes| {
-                eprintln!(
-                    "issue_board fixture: rows={count} pages={actual_pages} response_bytes={bytes}"
-                );
-                assert_eq!(actual_pages, pages);
-            });
-            let client = MulticaClient::new(base, Some("pat-test".into())).unwrap();
-            let rows = client.issue_board("team/x", || Ok(())).await.unwrap();
-            assert_eq!(rows.len(), count);
-            for (i, row) in rows.iter().enumerate() {
-                assert_eq!(row.issue_id, format!("id-{i:04}"));
-                assert_eq!(row.position, 1.25);
-                assert!(row.issue_kind.is_none() && row.assignee_name.is_none());
-            }
-            let requests = server.join().unwrap();
-            assert_eq!(requests.len(), pages);
-            for (p, request) in requests.iter().enumerate() {
-                let cursor = if p == 0 {
-                    String::new()
-                } else {
-                    format!("&cursor=id-{:04}", p * 200 - 1)
-                };
-                assert_eq!(
-                    request.lines().next().unwrap(),
-                    format!(
-                        "GET /api/daemon/workspaces/team%2Fx/board?scope=maling&limit=200{cursor} HTTP/1.1"
-                    )
-                );
-                assert!(
-                    request
-                        .to_ascii_lowercase()
-                        .contains("authorization: bearer pat-test\r\n")
-                );
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn issue_board_follows_short_page_cursor_even_when_total_changes() {
-        let mut assigned = issue_row("z");
-        assigned["issue_key"] = json!("GB-9");
-        assigned["status_name"] = json!("Ready for review");
-        assigned["assignee_type"] = json!("agent");
-        assigned["assignee_name"] = json!("Reviewer");
-        assigned["issue_kind"] = json!("test");
-        let (base, server) = mock_http_responses(vec![
-            (200, board_page(vec![issue_row("a&b")], 1, Some("a&b"))),
-            (200, board_page(vec![assigned], 3, None)),
-        ]);
-        let rows = test_client(base)
-            .issue_board("ws", || Ok(()))
-            .await
-            .unwrap();
-        assert_eq!(
-            rows.iter().map(|r| r.issue_id.as_str()).collect::<Vec<_>>(),
-            ["a&b", "z"]
-        );
-        let row = &rows[1];
-        assert_eq!(row.issue_key.as_deref(), Some("GB-9"));
-        assert_eq!(row.status_name.as_deref(), Some("Ready for review"));
-        assert_eq!(row.assignee_type.as_deref(), Some("agent"));
-        assert_eq!(row.assignee_name.as_deref(), Some("Reviewer"));
-        assert_eq!(row.issue_kind.as_deref(), Some("test"));
-        assert!(server.join().unwrap()[1].starts_with(
-            "GET /api/daemon/workspaces/ws/board?scope=maling&limit=200&cursor=a%26b HTTP/1.1"
-        ));
-    }
-
-    #[tokio::test]
-    async fn issue_board_discards_bad_pages_and_starts_next_read_from_scratch() {
-        let valid = || board_page(vec![issue_row("a")], 10, Some("a"));
-        let mut missing_title = issue_row("b");
-        missing_title.as_object_mut().unwrap().remove("title");
-        for (status, bad) in [
-            (200, json!({"issues":[], "total":0}).to_string()),
-            (200, json!({"issues":[], "next_cursor":null}).to_string()),
-            (200, json!({"total":0, "next_cursor":null}).to_string()),
-            (200, board_page(vec![], 10, Some("b"))),
-            (200, board_page(vec![issue_row("b")], 10, Some(""))),
-            (200, board_page(vec![issue_row("b")], 10, Some("a"))),
-            (200, board_page(vec![issue_row("b")], 10, Some("c"))),
-            (200, board_page(vec![issue_row("a")], 10, None)),
-            (200, board_page(vec![issue_row("0")], 10, None)),
-            (
-                200,
-                board_page(vec![issue_row("b"), issue_row("b")], 10, None),
-            ),
-            (200, board_page(vec![missing_title], 10, None)),
-            (
-                200,
-                board_page(
-                    (0..201).map(|i| issue_row(&format!("b{i:03}"))).collect(),
-                    201,
-                    None,
-                ),
-            ),
-            (206, board_page(vec![], 0, None)),
-            (200, "not JSON".into()),
-            (500, "".into()),
-        ] {
-            let (base, server) = mock_http_responses(vec![
-                (200, valid()),
-                (status, bad),
-                (200, board_page(vec![], 0, None)),
-            ]);
-            let client = test_client(base);
-            assert!(client.issue_board("ws", || Ok(())).await.is_err());
-            assert!(
-                client
-                    .issue_board("ws", || Ok(()))
-                    .await
-                    .unwrap()
-                    .is_empty()
-            );
-            let requests = server.join().unwrap();
-            assert!(requests[1].contains("&cursor=a "));
-            assert_eq!(requests[0].lines().next(), requests[2].lines().next());
-        }
-    }
-
-    #[tokio::test]
-    async fn issue_board_preserves_access_errors() {
-        for (status, code) in [
-            (401, "multica.token-invalid"),
-            (403, "multica.auth-failed"),
-            (404, "multica.task-not-found"),
-        ] {
-            let (base, server) = mock_http_responses(vec![(status, "{}")]);
-            assert_eq!(
-                test_client(base)
-                    .issue_board("w", || Ok(()))
-                    .await
-                    .unwrap_err()
-                    .code(),
-                code
-            );
-            server.join().unwrap();
-        }
-    }
-
     #[test]
     fn fail_request_serializes_error_and_failure_reason() {
         // 接入方案 C7：fail body {error, failure_reason}，如实传 reason 供 server auto-retry 决策。
@@ -1761,13 +1462,6 @@ pub(crate) mod tests {
     pub(crate) fn mock_http_responses(
         responses: Vec<(u16, impl AsRef<str> + Send + 'static)>,
     ) -> (String, std::thread::JoinHandle<Vec<String>>) {
-        mock_http_with_stats(responses, |_, _| {})
-    }
-
-    fn mock_http_with_stats(
-        responses: Vec<(u16, impl AsRef<str> + Send + 'static)>,
-        report: impl FnOnce(usize, usize) + Send + 'static,
-    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -1775,7 +1469,6 @@ pub(crate) mod tests {
         let handle = std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             let mut requests = Vec::new();
-            let mut response_bytes = 0;
             for (status, body) in responses {
                 let mut stream = loop {
                     match listener.accept() {
@@ -1840,9 +1533,7 @@ pub(crate) mod tests {
                     body.len()
                 );
                 stream.write_all(response.as_bytes()).unwrap();
-                response_bytes += response.len(); // Actual HTTP/1.1 headers + body written to the socket.
             }
-            report(requests.len(), response_bytes);
             requests
         });
         (format!("http://{address}"), handle)
