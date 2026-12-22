@@ -355,6 +355,7 @@ macro_rules! delivery_detail_sql {
 const DELIVERY_DETAIL_SQL: &str = delivery_detail_sql!(", defects_confirmed");
 const SUBMISSION_DETAIL_SQL: &str =
     delivery_detail_sql!(", confirmation_generation, defects_confirmed, snapshot_id");
+const PENDING_REVIEW_SQL: &str = delivery_detail_sql!(", attachments");
 
 fn checked_missing(row: &rusqlite::Row<'_>) -> Result<bool, StoreError> {
     // The SQL projection returns NULL for an invalid flag or contradictory state.

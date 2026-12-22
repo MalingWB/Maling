@@ -1215,7 +1215,8 @@
     "delivery": {
       "conflict": "操作与当前交付状态冲突，请刷新后重试。",
       "invalid_claim": "当前任务或授权已失效，请刷新后重试。",
-      "invalid_request": "执行参数无效，请检查选择后重试。"
+      "invalid_request": "执行参数无效，请检查选择后重试。",
+      "corrupt": "该交付记录无法读取，请刷新后重试。"
     },
     "dynamic": {
       "completion": {
@@ -3567,7 +3568,48 @@
         "create_defect": "创建缺陷",
         "conclusion": "提交结论"
       },
-      "revision": "第 {{revision}} 版"
+      "revision": "第 {{revision}} 版",
+      "view": "查看",
+      "draftTitle": "当前交付稿",
+      "draftLoading": "正在加载当前交付稿…",
+      "draftFailed": "当前交付稿加载失败",
+      "conclusionLabel": "结论",
+      "conclusion": {
+        "pass": "通过",
+        "fail": "不通过",
+        "blocked": "受阻"
+      },
+      "reasonLabel": "原因",
+      "noteLabel": "备注",
+      "blockCategory": {
+        "upstream": "上游阻塞",
+        "issue": "关联 Issue",
+        "other": "其他"
+      },
+      "fieldsLabel": "字段",
+      "attachmentsLabel": "附件",
+      "defectsLabel": "拟新增缺陷",
+      "referencesLabel": "已有缺陷引用",
+      "referencesMore": "共 {{count}} 项，显示前 {{shown}} 项",
+      "defectSeverity": {
+        "blocker": "阻断",
+        "critical": "严重",
+        "major": "主要",
+        "minor": "次要",
+        "trivial": "轻微"
+      },
+      "foundStage": {
+        "dev": "开发",
+        "test": "测试",
+        "regression": "回归",
+        "production": "生产"
+      },
+      "fieldKind": {
+        "number": "数字",
+        "text": "文本",
+        "file": "附件",
+        "material": "材料"
+      }
     },
     "queue": {
       "unavailable": "任务预览暂不可用",

@@ -258,6 +258,7 @@ export type LocalPendingItemVm =
   | {
       kind: 'submission';
       remoteTaskId: string;
+      operationId: string;
       updatedAt: number;
       revision: number;
       mode: LocalPendingMode;
@@ -280,6 +281,69 @@ export interface LocalPendingPageVm {
   category: LocalPendingCategory;
   items: LocalPendingItemVm[];
   nextCursor: string | null;
+}
+
+export type LocalPendingConclusion = 'pass' | 'fail' | 'blocked';
+export type LocalPendingDefectSeverity = 'blocker' | 'critical' | 'major' | 'minor' | 'trivial';
+export type LocalPendingFoundStage = 'dev' | 'test' | 'regression' | 'production';
+
+export interface LocalPendingFieldVm {
+  key: string;
+  kind: 'number' | 'text' | 'file' | 'material';
+  value: string;
+}
+
+export interface LocalPendingAttachmentVm {
+  field: string;
+  name: string;
+  bytes: number;
+}
+
+export interface LocalPendingDefectVm {
+  ordinal: number;
+  title: string;
+  severity: LocalPendingDefectSeverity;
+  foundStage: LocalPendingFoundStage;
+}
+
+export interface LocalPendingOperationVm {
+  operationId: string;
+  revision: number;
+  mode: LocalPendingMode;
+  state: LocalPendingState;
+  step: LocalPendingStep;
+  field?: string;
+  ordinal?: number;
+}
+
+export interface LocalPendingDraftQuery {
+  workspaceId: string;
+  bindingGeneration: number;
+  registrationId?: string;
+  remoteTaskId: string;
+  operationId: string;
+  revision: number;
+  step: LocalPendingStep;
+  field?: string;
+  ordinal?: number;
+}
+
+export interface LocalPendingDraftVm {
+  remoteTaskId: string;
+  revision: number;
+  editGeneration: number;
+  manualOnly: boolean;
+  operation: LocalPendingOperationVm;
+  conclusion: LocalPendingConclusion;
+  fields: LocalPendingFieldVm[];
+  reason?: string;
+  note?: string;
+  blockCategory?: 'upstream' | 'issue' | 'other';
+  blockIssueId?: string;
+  attachments: LocalPendingAttachmentVm[];
+  defects: LocalPendingDefectVm[];
+  bugIds: string[];
+  bugIdCount: number;
 }
 
 export interface RemoteQueueLocator {

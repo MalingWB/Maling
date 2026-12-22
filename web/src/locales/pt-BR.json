@@ -1211,7 +1211,8 @@
     "delivery": {
       "conflict": "Esta ação entra em conflito com o estado atual da entrega. Atualize e tente novamente.",
       "invalid_claim": "A tarefa atual ou a autorização não é mais válida. Atualize e tente novamente.",
-      "invalid_request": "Parâmetros de execução inválidos. Verifique as opções selecionadas e tente novamente."
+      "invalid_request": "Parâmetros de execução inválidos. Verifique as opções selecionadas e tente novamente.",
+      "corrupt": "Não foi possível ler este registro de entrega. Atualize e tente novamente."
     },
     "dynamic": {
       "completion": {
@@ -3567,7 +3568,48 @@
         "create_defect": "Criar defeito",
         "conclusion": "Enviar conclusão"
       },
-      "revision": "Versão {{revision}}"
+      "revision": "Versão {{revision}}",
+      "view": "Ver",
+      "draftTitle": "Rascunho atual",
+      "draftLoading": "Carregando rascunho atual…",
+      "draftFailed": "Não foi possível carregar o rascunho atual.",
+      "conclusionLabel": "Conclusão",
+      "conclusion": {
+        "pass": "Aprovado",
+        "fail": "Reprovado",
+        "blocked": "Bloqueado"
+      },
+      "reasonLabel": "Motivo",
+      "noteLabel": "Observação",
+      "blockCategory": {
+        "upstream": "Bloqueio upstream",
+        "issue": "Issue relacionada",
+        "other": "Outro"
+      },
+      "fieldsLabel": "Campos",
+      "attachmentsLabel": "Anexos",
+      "defectsLabel": "Defeitos a criar",
+      "referencesLabel": "Referências a defeitos existentes",
+      "referencesMore": "{{count}} itens no total, mostrando os primeiros {{shown}}",
+      "defectSeverity": {
+        "blocker": "Bloqueador",
+        "critical": "Crítico",
+        "major": "Grave",
+        "minor": "Menor",
+        "trivial": "Trivial"
+      },
+      "foundStage": {
+        "dev": "Desenvolvimento",
+        "test": "Testes",
+        "regression": "Regressão",
+        "production": "Produção"
+      },
+      "fieldKind": {
+        "number": "Número",
+        "text": "Texto",
+        "file": "Anexo",
+        "material": "Material"
+      }
     },
     "queue": {
       "unavailable": "A prévia da tarefa está temporariamente indisponível.",

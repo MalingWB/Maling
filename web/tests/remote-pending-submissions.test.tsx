@@ -11,10 +11,19 @@ const pending = reads.listLocalPendingSubmissions;
 
 type SubmissionItem = Extract<LocalPendingItemVm, { kind: 'submission' }>;
 
+function operationIdFor(remoteTaskId: string) {
+  let hash = 2_166_136_261;
+  for (const char of remoteTaskId) {
+    hash ^= char.charCodeAt(0);
+    hash = Math.imul(hash, 16_777_619);
+  }
+  return `00000000-0000-4000-8000-${(hash >>> 0).toString(16).padStart(12, '0')}`;
+}
+
 function submission(remoteTaskId: string, overrides: Partial<SubmissionItem> = {}): LocalPendingItemVm {
   return {
-    kind: 'submission', remoteTaskId, updatedAt: 1_757_379_600, revision: 2, mode: 'explicit', state: 'unknown', step: 'conclusion',
-    ...overrides,
+    kind: 'submission', remoteTaskId, operationId: operationIdFor(remoteTaskId), updatedAt: 1_757_379_600, revision: 2,
+    mode: 'explicit', state: 'unknown', step: 'conclusion', ...overrides,
   };
 }
 

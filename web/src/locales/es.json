@@ -1211,7 +1211,8 @@
     "delivery": {
       "conflict": "Esta acción entra en conflicto con el estado actual de la entrega. Actualiza la vista y vuelve a intentarlo.",
       "invalid_claim": "La tarea actual o la autorización ya no son válidas. Actualiza la vista y vuelve a intentarlo.",
-      "invalid_request": "Los parámetros de ejecución no son válidos. Revisa las opciones seleccionadas y vuelve a intentarlo."
+      "invalid_request": "Los parámetros de ejecución no son válidos. Revisa las opciones seleccionadas y vuelve a intentarlo.",
+      "corrupt": "No se pudo leer este registro de entrega. Actualiza la vista y vuelve a intentarlo."
     },
     "remote": {
       "source-not-configured": "El origen de tareas no está configurado. Conéctese primero.",
@@ -3567,7 +3568,48 @@
         "create_defect": "Crear defecto",
         "conclusion": "Enviar conclusión"
       },
-      "revision": "Versión {{revision}}"
+      "revision": "Versión {{revision}}",
+      "view": "Ver",
+      "draftTitle": "Borrador actual",
+      "draftLoading": "Cargando borrador actual…",
+      "draftFailed": "No se pudo cargar el borrador actual.",
+      "conclusionLabel": "Conclusión",
+      "conclusion": {
+        "pass": "Aprobado",
+        "fail": "No aprobado",
+        "blocked": "Bloqueado"
+      },
+      "reasonLabel": "Motivo",
+      "noteLabel": "Nota",
+      "blockCategory": {
+        "upstream": "Bloqueo upstream",
+        "issue": "Issue relacionada",
+        "other": "Otro"
+      },
+      "fieldsLabel": "Campos",
+      "attachmentsLabel": "Adjuntos",
+      "defectsLabel": "Defectos a crear",
+      "referencesLabel": "Referencias a defectos existentes",
+      "referencesMore": "{{count}} elementos en total, mostrando los primeros {{shown}}",
+      "defectSeverity": {
+        "blocker": "Bloqueante",
+        "critical": "Crítico",
+        "major": "Mayor",
+        "minor": "Menor",
+        "trivial": "Trivial"
+      },
+      "foundStage": {
+        "dev": "Desarrollo",
+        "test": "Pruebas",
+        "regression": "Regresión",
+        "production": "Producción"
+      },
+      "fieldKind": {
+        "number": "Número",
+        "text": "Texto",
+        "file": "Adjunto",
+        "material": "Material"
+      }
     },
     "queue": {
       "unavailable": "La vista previa de la tarea no está disponible temporalmente.",

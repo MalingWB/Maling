@@ -1,18 +1,27 @@
-//! Read-only local pending delivery listing. An opaque cursor never confers authority.
+//! Read-only local pending delivery listing and draft review. An opaque cursor
+//! or a query identity never confers authority.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gold_band::multica_delivery::local::{
-    DeliveryStore, PendingCategory, PendingCursor, PendingScope, StoreError, Submission,
-    SubmissionMode, SubmissionState, SubmissionStep,
+    DeliveryStore, PendingCategory, PendingCursor, PendingDraftCommand, PendingDraftReview,
+    PendingScope, StoreError, Submission, SubmissionMode, SubmissionState, SubmissionStep,
+};
+use gold_band::multica_delivery::{
+    BlockCategory, DefectSeverity, Delivery, FieldValue, FoundStage, MAX_NEW_DEFECTS, NewDefect,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime};
+use uuid::Uuid;
 
 use super::{Access, MulticaError, bridge, with_registration};
 use crate::commands::{CommandErrorVm, CommandResult};
 use crate::state::DesktopState;
+
+const MAX_REVIEW_BUG_IDS: usize = 50;
+const MAX_STEP_FIELD_BYTES: usize = 65_536;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -42,6 +51,8 @@ pub(crate) enum LocalPendingItemVm {
     Submission {
         #[serde(rename = "remoteTaskId")]
         remote_task_id: String,
+        #[serde(rename = "operationId")]
+        operation_id: String,
         #[serde(rename = "updatedAt")]
         updated_at: i64,
         revision: u64,
@@ -61,6 +72,83 @@ pub(crate) enum LocalPendingItemVm {
     },
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct LocalPendingDraftQuery {
+    pub workspace_id: String,
+    pub binding_generation: u64,
+    pub registration_id: Option<String>,
+    pub remote_task_id: String,
+    pub operation_id: String,
+    pub revision: u64,
+    pub step: String,
+    pub field: Option<String>,
+    pub ordinal: Option<u64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LocalPendingDraftVm {
+    remote_task_id: String,
+    revision: u64,
+    edit_generation: u64,
+    manual_only: bool,
+    operation: PendingOperationVm,
+    conclusion: &'static str,
+    fields: Vec<PendingFieldVm>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    block_category: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    block_issue_id: Option<String>,
+    attachments: Vec<PendingAttachmentVm>,
+    defects: Vec<PendingDefectVm>,
+    bug_ids: Vec<String>,
+    bug_id_count: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingOperationVm {
+    operation_id: String,
+    revision: u64,
+    mode: &'static str,
+    state: &'static str,
+    step: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    field: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ordinal: Option<u64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingFieldVm {
+    key: String,
+    kind: &'static str,
+    value: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingAttachmentVm {
+    field: String,
+    name: String,
+    bytes: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingDefectVm {
+    ordinal: u64,
+    title: String,
+    severity: &'static str,
+    found_stage: &'static str,
+}
+
 fn ipc_error(error: MulticaError) -> CommandErrorVm {
     CommandErrorVm::new(error.code(), serde_json::json!({}))
 }
@@ -69,10 +157,14 @@ fn conflict() -> CommandErrorVm {
     CommandErrorVm::new("delivery.conflict", serde_json::json!({}))
 }
 
+fn invalid_request() -> CommandErrorVm {
+    CommandErrorVm::new("delivery.invalid_request", serde_json::json!({}))
+}
+
 fn store_error(error: StoreError) -> CommandErrorVm {
     match error {
         StoreError::InvalidClaim => ipc_error(MulticaError::RuntimeOffline),
-        StoreError::Conflict => conflict(),
+        StoreError::Conflict | StoreError::NotFound => conflict(),
         error => CommandErrorVm::new(error.to_string(), serde_json::json!({})),
     }
 }
@@ -95,14 +187,201 @@ fn state_str(state: SubmissionState) -> &'static str {
     }
 }
 
-fn item_vm(remote_task_id: String, updated_at: i64, submission: Submission) -> LocalPendingItemVm {
-    let (step, field, ordinal) = match submission.step {
-        SubmissionStep::Upload { field } => ("upload", Some(field), None),
-        SubmissionStep::CreateDefect { ordinal } => ("create_defect", None, Some(ordinal as u64)),
+fn step_parts(step: &SubmissionStep) -> (&'static str, Option<String>, Option<u64>) {
+    match step {
+        SubmissionStep::Upload { field } => ("upload", Some(field.clone()), None),
+        SubmissionStep::CreateDefect { ordinal } => ("create_defect", None, Some(*ordinal as u64)),
         SubmissionStep::Conclusion => ("conclusion", None, None),
+    }
+}
+
+fn parse_draft_step(
+    step: &str,
+    field: Option<String>,
+    ordinal: Option<u64>,
+) -> Option<SubmissionStep> {
+    match step {
+        "upload" => {
+            if ordinal.is_some() {
+                return None;
+            }
+            let field = field?;
+            (!field.is_empty()
+                && field.trim() == field
+                && !field.chars().any(char::is_control)
+                && field.len() <= MAX_STEP_FIELD_BYTES)
+                .then_some(SubmissionStep::Upload { field })
+        }
+        "create_defect" => {
+            if field.is_some() {
+                return None;
+            }
+            let ordinal = usize::try_from(ordinal?)
+                .ok()
+                .filter(|ordinal| *ordinal < MAX_NEW_DEFECTS)?;
+            Some(SubmissionStep::CreateDefect { ordinal })
+        }
+        "conclusion" => {
+            (field.is_none() && ordinal.is_none()).then_some(SubmissionStep::Conclusion)
+        }
+        _ => None,
+    }
+}
+
+fn severity_str(severity: DefectSeverity) -> &'static str {
+    match severity {
+        DefectSeverity::Blocker => "blocker",
+        DefectSeverity::Critical => "critical",
+        DefectSeverity::Major => "major",
+        DefectSeverity::Minor => "minor",
+        DefectSeverity::Trivial => "trivial",
+    }
+}
+
+fn found_stage_str(stage: FoundStage) -> &'static str {
+    match stage {
+        FoundStage::Dev => "dev",
+        FoundStage::Test => "test",
+        FoundStage::Regression => "regression",
+        FoundStage::Production => "production",
+    }
+}
+
+fn field_vms(fields: &BTreeMap<String, FieldValue>) -> Vec<PendingFieldVm> {
+    fields
+        .iter()
+        .map(|(key, value)| {
+            let (kind, value) = match value {
+                FieldValue::Number(number) => ("number", number.to_string()),
+                FieldValue::Text(text) => ("text", text.clone()),
+                FieldValue::File(name) => ("file", name.clone()),
+                FieldValue::Material(id) => ("material", id.clone()),
+            };
+            PendingFieldVm {
+                key: key.clone(),
+                kind,
+                value,
+            }
+        })
+        .collect()
+}
+
+fn defect_vms(defects: &[NewDefect]) -> Vec<PendingDefectVm> {
+    defects
+        .iter()
+        .enumerate()
+        .map(|(ordinal, defect)| PendingDefectVm {
+            ordinal: ordinal as u64,
+            title: defect.title.clone(),
+            severity: severity_str(defect.severity),
+            found_stage: found_stage_str(defect.found_stage),
+        })
+        .collect()
+}
+
+fn draft_vm(review: PendingDraftReview) -> LocalPendingDraftVm {
+    let PendingDraftReview {
+        remote_task_id,
+        operation,
+        edit_generation,
+        manual_only,
+        draft,
+        attachments,
+    } = review;
+    let revision = operation.revision;
+    let (step, field, ordinal) = step_parts(&operation.step);
+    let operation_vm = PendingOperationVm {
+        operation_id: operation.operation_id.to_string(),
+        revision,
+        mode: mode_str(operation.mode),
+        state: state_str(operation.state),
+        step,
+        field,
+        ordinal,
     };
+    let mut fields = Vec::new();
+    let mut reason = None;
+    let mut note = None;
+    let mut block_category = None;
+    let mut block_issue_id = None;
+    let mut defects = Vec::new();
+    let mut bug_ids = Vec::new();
+    let mut bug_id_count = 0;
+    let conclusion = match draft {
+        Delivery::Pass {
+            fields: draft_fields,
+            note: draft_note,
+        } => {
+            fields = field_vms(&draft_fields);
+            note = draft_note;
+            "pass"
+        }
+        Delivery::Fail {
+            fields: draft_fields,
+            note: draft_note,
+            reason: draft_reason,
+            defects: draft_defects,
+            bug_ids: draft_bug_ids,
+        } => {
+            fields = field_vms(&draft_fields);
+            note = draft_note;
+            reason = Some(draft_reason);
+            defects = defect_vms(&draft_defects);
+            bug_id_count = draft_bug_ids.len() as u64;
+            bug_ids = draft_bug_ids
+                .into_iter()
+                .take(MAX_REVIEW_BUG_IDS)
+                .map(|id| id.to_string())
+                .collect();
+            "fail"
+        }
+        Delivery::Blocked {
+            category,
+            reason: block_reason,
+        } => {
+            reason = Some(block_reason);
+            match category {
+                BlockCategory::Upstream => block_category = Some("upstream"),
+                BlockCategory::Issue(id) => {
+                    block_category = Some("issue");
+                    block_issue_id = Some(id.to_string());
+                }
+                BlockCategory::Other => block_category = Some("other"),
+            }
+            "blocked"
+        }
+    };
+    LocalPendingDraftVm {
+        remote_task_id,
+        revision,
+        edit_generation,
+        manual_only,
+        operation: operation_vm,
+        conclusion,
+        fields,
+        reason,
+        note,
+        block_category,
+        block_issue_id,
+        attachments: attachments
+            .into_iter()
+            .map(|attachment| PendingAttachmentVm {
+                field: attachment.field,
+                name: attachment.name,
+                bytes: attachment.bytes,
+            })
+            .collect(),
+        defects,
+        bug_ids,
+        bug_id_count,
+    }
+}
+
+fn item_vm(remote_task_id: String, updated_at: i64, submission: Submission) -> LocalPendingItemVm {
+    let (step, field, ordinal) = step_parts(&submission.step);
     LocalPendingItemVm::Submission {
         remote_task_id,
+        operation_id: submission.operation_id.to_string(),
         updated_at,
         revision: submission.revision,
         mode: mode_str(submission.mode),
@@ -212,6 +491,99 @@ pub(crate) async fn list_local_pending_submissions<R: Runtime>(
             items,
             next_cursor,
         })
+    })
+    .await
+    .map_err(|_| ipc_error(MulticaError::NodeDeliveryUnavailable))?
+}
+
+#[tauri::command]
+pub(crate) async fn get_local_pending_draft<R: Runtime>(
+    app: AppHandle<R>,
+    query: LocalPendingDraftQuery,
+) -> CommandResult<LocalPendingDraftVm> {
+    let LocalPendingDraftQuery {
+        workspace_id,
+        binding_generation,
+        registration_id,
+        remote_task_id,
+        operation_id,
+        revision,
+        step,
+        field,
+        ordinal,
+    } = query;
+    let shared = bridge::shared_multica_state(&app)
+        .ok_or_else(|| ipc_error(MulticaError::NodeDeliveryUnavailable))?;
+    let (origin, registration) = with_registration(
+        &app,
+        &shared,
+        &workspace_id,
+        binding_generation,
+        Access::Required,
+        |origin, registration, _| (origin, registration),
+    )
+    .map_err(ipc_error)?;
+    if registration_id
+        .as_ref()
+        .is_some_and(|id| id != &registration.registration_id)
+    {
+        return Err(ipc_error(MulticaError::RuntimeOffline));
+    }
+    if remote_task_id.trim().is_empty() || revision == 0 {
+        return Err(invalid_request());
+    }
+    let operation_id = Uuid::try_parse(&operation_id)
+        .ok()
+        .filter(|id| {
+            id.get_variant() == uuid::Variant::RFC4122
+                && id.get_version_num() == 4
+                && id.to_string() == operation_id
+        })
+        .ok_or_else(invalid_request)?;
+    let expected_step = parse_draft_step(&step, field, ordinal).ok_or_else(invalid_request)?;
+    let scope = PendingScope {
+        origin,
+        workspace_id: workspace_id.clone(),
+        runtime_id: registration.runtime_id.clone(),
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let desktop = app
+            .try_state::<DesktopState>()
+            .ok_or_else(|| ipc_error(MulticaError::NodeDeliveryUnavailable))?;
+        let paths = desktop
+            .app()
+            .map_err(|_| ipc_error(MulticaError::NodeDeliveryUnavailable))?
+            .paths;
+        let store = DeliveryStore::open(&paths).map_err(store_error)?;
+        // Recheck the exact registration before and after the database read.
+        // with_registration only takes non-blocking locks and reads in-memory config.
+        let current_scope = || {
+            with_registration(
+                &app,
+                &shared,
+                &workspace_id,
+                binding_generation,
+                Access::Required,
+                |origin, current, _| {
+                    (origin == scope.origin && Arc::ptr_eq(&current, &registration))
+                        .then(|| scope.clone())
+                },
+            )
+            .ok()
+            .flatten()
+        };
+        let review = store
+            .review_pending_draft(
+                current_scope,
+                PendingDraftCommand {
+                    remote_task_id: &remote_task_id,
+                    operation_id,
+                    revision,
+                    expected_step: &expected_step,
+                },
+            )
+            .map_err(store_error)?;
+        Ok(draft_vm(review))
     })
     .await
     .map_err(|_| ipc_error(MulticaError::NodeDeliveryUnavailable))?

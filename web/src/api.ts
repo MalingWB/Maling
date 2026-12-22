@@ -3,7 +3,7 @@ export function resolveRightWorkspaceFileTarget(source: import('./types').Prompt
 export function revealRightWorkspaceFile(source: import('./types').PromptWorkspaceFileRef) { return getRuntimeApi().revealRightWorkspaceFile(source); }
 import { AGENT_MODEL_CONFIG_UPDATED_EVENT } from './lib/agent-diagnostic-update';
 import type { RuntimeApi } from './api/client';
-import type { ConversationRunLocatorVm, CreateWorkspaceEntryInput, DetachedWindowKind, DetachedWindowVm, FeishuScanMode, LocalPendingQuery, RecentConnectionVm, RemoteQueueLocator, RemoteSkillPullEventVm, RemoteTaskBoardQuery, RemoteTaskOptionsQuery, ResolvedColorScheme, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, ServerConnectionInput, ServerConnectionVm, StartRemoteTaskRequest, TerminalEventVm, TerminalHistorySnapshotVm, TerminalSessionVm, WorkspaceRootRef } from './types';
+import type { ConversationRunLocatorVm, CreateWorkspaceEntryInput, DetachedWindowKind, DetachedWindowVm, FeishuScanMode, LocalPendingQuery, LocalPendingDraftQuery, RecentConnectionVm, RemoteQueueLocator, RemoteSkillPullEventVm, RemoteTaskBoardQuery, RemoteTaskOptionsQuery, ResolvedColorScheme, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, ServerConnectionInput, ServerConnectionVm, StartRemoteTaskRequest, TerminalEventVm, TerminalHistorySnapshotVm, TerminalSessionVm, WorkspaceRootRef } from './types';
 
 export { isTauriRuntime } from './api/shared';
 export function readProjectMemory(projectId: string) { return getRuntimeApi().readProjectMemory(projectId); }
@@ -827,6 +827,10 @@ export function startRemoteQueuedTask(request: StartRemoteTaskRequest) {
 
 export function listLocalPendingSubmissions(query: LocalPendingQuery) {
   return getRuntimeApi().listLocalPendingSubmissions(query);
+}
+
+export function getLocalPendingDraft(query: LocalPendingDraftQuery) {
+  return getRuntimeApi().getLocalPendingDraft(query);
 }
 
 export function getRemoteExecutionSummary(workspaceId: string) {

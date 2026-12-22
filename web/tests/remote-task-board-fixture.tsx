@@ -86,6 +86,7 @@ beforeEach(() => {
     workspaceId: query.workspaceId, bindingGeneration: query.bindingGeneration, runtimeId: page.runtimeId,
     registrationId: query.registrationId ?? page.registrationId, category: query.category, items: [], nextCursor: null,
   }));
+  reads.getLocalPendingDraft.mockRejectedValue(unavailable);
   reads.getRemoteExecutionSummary.mockImplementation(async workspaceId => ({ ...scope, workspaceId, syncComplete: true, tasks: [] }));
   reads.getRemoteExecutionHistory.mockImplementation(async workspaceId => ({ ...scope, workspaceId, syncComplete: true, tasks: [] }));
   reads.getAgentRegistry.mockResolvedValue(agentRegistry);

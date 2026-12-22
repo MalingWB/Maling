@@ -7,6 +7,9 @@ use super::super::{DeliveryStore, StoreError, store, valid_key, validate_scope};
 use super::{Submission, read_submission};
 use crate::config::RemoteTranscriptOrigin;
 
+mod review;
+pub use review::*;
+
 #[cfg(test)]
 mod tests;
 

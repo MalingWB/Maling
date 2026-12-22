@@ -1211,7 +1211,8 @@
     "delivery": {
       "conflict": "操作與目前交付狀態衝突，請重新整理後再試。",
       "invalid_claim": "目前任務或授權已失效，請重新整理後再試。",
-      "invalid_request": "執行參數無效，請檢查所選項目後再試。"
+      "invalid_request": "執行參數無效，請檢查所選項目後再試。",
+      "corrupt": "無法讀取該交付記錄，請重新整理後再試。"
     },
     "remote": {
       "source-not-configured": "尚未設定任務來源，請先完成連接。",
@@ -3567,7 +3568,48 @@
         "create_defect": "建立缺陷",
         "conclusion": "提交結論"
       },
-      "revision": "第 {{revision}} 版"
+      "revision": "第 {{revision}} 版",
+      "view": "查看",
+      "draftTitle": "目前交付稿",
+      "draftLoading": "正在載入目前交付稿…",
+      "draftFailed": "無法載入目前交付稿",
+      "conclusionLabel": "結論",
+      "conclusion": {
+        "pass": "通過",
+        "fail": "不通過",
+        "blocked": "受阻"
+      },
+      "reasonLabel": "原因",
+      "noteLabel": "備註",
+      "blockCategory": {
+        "upstream": "上游阻塞",
+        "issue": "關聯 Issue",
+        "other": "其他"
+      },
+      "fieldsLabel": "欄位",
+      "attachmentsLabel": "附件",
+      "defectsLabel": "擬新增缺陷",
+      "referencesLabel": "已有缺陷引用",
+      "referencesMore": "共 {{count}} 項，顯示前 {{shown}} 項",
+      "defectSeverity": {
+        "blocker": "阻斷",
+        "critical": "嚴重",
+        "major": "主要",
+        "minor": "次要",
+        "trivial": "輕微"
+      },
+      "foundStage": {
+        "dev": "開發",
+        "test": "測試",
+        "regression": "回歸",
+        "production": "正式"
+      },
+      "fieldKind": {
+        "number": "數字",
+        "text": "文字",
+        "file": "附件",
+        "material": "資料"
+      }
     },
     "queue": {
       "unavailable": "暫時無法預覽任務",

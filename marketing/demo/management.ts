@@ -1,6 +1,7 @@
 import type { RuntimeApi } from '@/api/client';
 import type {
-  DesktopLanguage, LocalPendingCategory, LocalPendingItemVm, RemoteBoardTaskVm, RemoteQueueLocator, RemoteQueuePreviewVm,
+  DesktopLanguage, LocalPendingCategory, LocalPendingDraftQuery, LocalPendingDraftVm, LocalPendingItemVm,
+  LocalPendingOperationVm, RemoteBoardTaskVm, RemoteQueueLocator, RemoteQueuePreviewVm,
   RemoteSkillListItemVm, RemoteSkillPullItemResultVm, RemoteTaskBoardQuery, RemoteTaskGroupVm,
   RemoteTaskOptionsQuery, RemoteTaskVm,
   ScheduledOccurrenceVm, ScheduledTaskVm,
@@ -60,18 +61,141 @@ const pendingCursorPattern = /^demo-pending-v1:(verify|revise|continue):([1-9]\d
 function pendingItems(category: LocalPendingCategory): LocalPendingItemVm[] {
   if (category === 'verify') {
     return [
-      { kind: 'submission', remoteTaskId: statementId, updatedAt: 1757379600, revision: 2, mode: 'explicit', state: 'unknown', step: 'conclusion' },
-      { kind: 'submission', remoteTaskId: 'demo-reconciliation', updatedAt: 1757379500, revision: 2, mode: 'explicit', state: 'intent', step: 'upload', field: 'report' },
+      { kind: 'submission', remoteTaskId: statementId, operationId: '10000000-0000-4000-8000-000000000001', updatedAt: 1757379600, revision: 2, mode: 'explicit', state: 'unknown', step: 'conclusion' },
+      { kind: 'submission', remoteTaskId: 'demo-reconciliation', operationId: '10000000-0000-4000-8000-000000000002', updatedAt: 1757379500, revision: 2, mode: 'explicit', state: 'intent', step: 'upload', field: 'report' },
     ];
   }
   if (category === 'revise') {
     return [
-      { kind: 'submission', remoteTaskId: 'demo-classify', updatedAt: 1757379400, revision: 2, mode: 'explicit', state: 'not_sent', step: 'upload', field: 'report' },
+      { kind: 'submission', remoteTaskId: 'demo-classify', operationId: '10000000-0000-4000-8000-000000000003', updatedAt: 1757379400, revision: 2, mode: 'explicit', state: 'not_sent', step: 'upload', field: 'report' },
     ];
   }
   return [
-    { kind: 'submission', remoteTaskId: 'demo-refund-api', updatedAt: 1757379300, revision: 3, mode: 'explicit', state: 'ready', step: 'create_defect', ordinal: 0 },
+    { kind: 'submission', remoteTaskId: 'demo-refund-api', operationId: '10000000-0000-4000-8000-000000000004', updatedAt: 1757379300, revision: 3, mode: 'explicit', state: 'ready', step: 'create_defect', ordinal: 0 },
   ];
+}
+
+type PendingSubmission = Extract<LocalPendingItemVm, { kind: 'submission' }>;
+
+function pendingOperation(item: PendingSubmission): LocalPendingOperationVm {
+  return {
+    operationId: item.operationId,
+    revision: item.revision,
+    mode: item.mode,
+    state: item.state,
+    step: item.step,
+    ...(item.field !== undefined ? { field: item.field } : {}),
+    ...(item.ordinal !== undefined ? { ordinal: item.ordinal } : {}),
+  };
+}
+
+function pendingMatches(item: PendingSubmission, query: LocalPendingDraftQuery) {
+  if (item.remoteTaskId !== query.remoteTaskId || item.operationId !== query.operationId) return false;
+  if (item.revision !== query.revision || item.step !== query.step) return false;
+  if (item.step === 'upload') return item.field === query.field && query.ordinal === undefined;
+  if (item.step === 'create_defect') return item.ordinal === query.ordinal && query.field === undefined;
+  return query.field === undefined && query.ordinal === undefined;
+}
+
+function findPending(remoteTaskId: string): PendingSubmission | undefined {
+  for (const category of pendingCategories) {
+    const item = pendingItems(category).find((row): row is PendingSubmission =>
+      row.kind === 'submission' && row.remoteTaskId === remoteTaskId);
+    if (item) return item;
+  }
+  return undefined;
+}
+
+// 演示只读当前稿：与待处理摘要保持一致的操作身份和静态展示内容，不读写任何文件。
+function pendingDraft(item: PendingSubmission, en: boolean): LocalPendingDraftVm {
+  const operation = pendingOperation(item);
+  if (item.remoteTaskId === statementId) {
+    return {
+      remoteTaskId: item.remoteTaskId,
+      revision: item.revision,
+      editGeneration: 0,
+      manualOnly: false,
+      operation,
+      conclusion: 'fail',
+      fields: [
+        { key: 'summary', kind: 'text', value: en ? 'Month-end settlement comparison across stores' : '跨门店月末结算核对结果' },
+        { key: 'discrepancy_count', kind: 'number', value: '3' },
+        { key: 'report', kind: 'file', value: 'statement-summary.html' },
+      ],
+      reason: en ? 'Three stores reported settlement differences after local midnight.' : '三家门店在当地零点后结算存在差额。',
+      note: en ? 'Refunds posted after midnight were not included.' : '零点后入账的退款未计入汇总。',
+      attachments: [{ field: 'report', name: 'statement-summary.html', bytes: 4096 }],
+      defects: [
+        { ordinal: 0, title: en ? 'Post-midnight refunds missing from store totals' : '门店汇总漏计零点后入账的退款', severity: 'major', foundStage: 'test' },
+        { ordinal: 1, title: en ? 'Store timezone label uses UTC instead of local time' : '门店时区标签使用 UTC 而非当地时间', severity: 'minor', foundStage: 'test' },
+      ],
+      bugIds: [],
+      bugIdCount: 0,
+    };
+  }
+  if (item.remoteTaskId === 'demo-reconciliation') {
+    return {
+      remoteTaskId: item.remoteTaskId,
+      revision: item.revision,
+      editGeneration: 0,
+      manualOnly: false,
+      operation,
+      conclusion: 'pass',
+      fields: [
+        { key: 'summary', kind: 'text', value: en ? 'Settlement totals reconciled by store and order ID' : '已按门店和订单编号核对结算汇总' },
+        { key: 'matched_store_count', kind: 'number', value: '12' },
+        { key: 'report', kind: 'file', value: 'reconciliation.csv' },
+      ],
+      note: en ? 'All stores now close books at local midnight.' : '各门店已按当地零点划分账期。',
+      attachments: [{ field: 'report', name: 'reconciliation.csv', bytes: 2048 }],
+      defects: [],
+      bugIds: [],
+      bugIdCount: 0,
+    };
+  }
+  if (item.remoteTaskId === 'demo-classify') {
+    return {
+      remoteTaskId: item.remoteTaskId,
+      revision: item.revision,
+      editGeneration: 0,
+      manualOnly: false,
+      operation,
+      conclusion: 'fail',
+      fields: [
+        { key: 'summary', kind: 'text', value: en ? 'Support ticket classification draft' : '客服工单分类初稿' },
+        { key: 'sample_count', kind: 'number', value: '48' },
+        { key: 'report', kind: 'file', value: 'classification.md' },
+      ],
+      reason: en ? 'Ticket samples are missing the resolution field.' : '工单样本缺少处理结果字段。',
+      attachments: [{ field: 'report', name: 'classification.md', bytes: 1024 }],
+      defects: [
+        { ordinal: 0, title: en ? 'Classification report omits resolved tickets' : '分类报告遗漏已解决工单', severity: 'critical', foundStage: 'dev' },
+      ],
+      bugIds: [],
+      bugIdCount: 0,
+    };
+  }
+  return {
+    remoteTaskId: item.remoteTaskId,
+    revision: item.revision,
+    editGeneration: 0,
+    manualOnly: false,
+    operation,
+    conclusion: 'fail',
+    fields: [
+      { key: 'summary', kind: 'text', value: en ? 'Refund retry fix verification' : '退款重试修复验证' },
+      { key: 'defect_count', kind: 'number', value: '2' },
+      { key: 'report', kind: 'file', value: 'refund-retry-report.md' },
+    ],
+    reason: en ? 'Retried requests can still deduct the balance twice.' : '重试请求仍可能重复扣减余额。',
+    attachments: [{ field: 'report', name: 'refund-retry-report.md', bytes: 3072 }],
+    defects: [
+      { ordinal: 0, title: en ? 'Concurrent retries create duplicate refunds' : '并发重试产生重复退款', severity: 'blocker', foundStage: 'dev' },
+      { ordinal: 1, title: en ? 'Retry response returns a new refund ID' : '重试响应返回了新的退款编号', severity: 'major', foundStage: 'dev' },
+    ],
+    bugIds: ['20000000-0000-4000-8000-000000000001', '20000000-0000-4000-8000-000000000002'],
+    bugIdCount: 2,
+  };
 }
 
 function pendingStart(category: LocalPendingCategory, cursor: string | null, rowCount: number) {
@@ -358,6 +482,13 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
         items,
         nextCursor: next < rows.length ? `demo-pending-v1:${query.category}:${next}` : null,
       };
+    },
+    async getLocalPendingDraft(query) {
+      if (query.workspaceId !== workspace.id || query.bindingGeneration !== bindingGeneration) missing();
+      if (query.registrationId !== undefined && query.registrationId !== boardScope.registrationId) missing();
+      const item = findPending(query.remoteTaskId);
+      if (!item || !pendingMatches(item, query)) throw { code: 'delivery.conflict', params: {} };
+      return pendingDraft(item, language() === 'en');
     },
     async getRemoteExecutionSummary(workspaceId) {
       return { bindingGeneration, workspaceId, syncComplete: workspaceId === workspace.id,

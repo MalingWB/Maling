@@ -1215,7 +1215,8 @@
     "delivery": {
       "conflict": "This action conflicts with the current delivery state. Refresh and try again.",
       "invalid_claim": "The current task or authorization is no longer valid. Refresh and try again.",
-      "invalid_request": "The execution parameters are invalid. Check your selections and try again."
+      "invalid_request": "The execution parameters are invalid. Check your selections and try again.",
+      "corrupt": "This delivery record could not be read. Refresh and try again."
     },
     "dynamic": {
       "completion": {
@@ -3567,7 +3568,48 @@
         "create_defect": "Create defect",
         "conclusion": "Submit conclusion"
       },
-      "revision": "Revision {{revision}}"
+      "revision": "Revision {{revision}}",
+      "view": "View",
+      "draftTitle": "Current draft",
+      "draftLoading": "Loading current draft…",
+      "draftFailed": "Could not load the current draft.",
+      "conclusionLabel": "Conclusion",
+      "conclusion": {
+        "pass": "Pass",
+        "fail": "Fail",
+        "blocked": "Blocked"
+      },
+      "reasonLabel": "Reason",
+      "noteLabel": "Note",
+      "blockCategory": {
+        "upstream": "Upstream blocker",
+        "issue": "Linked Issue",
+        "other": "Other"
+      },
+      "fieldsLabel": "Fields",
+      "attachmentsLabel": "Attachments",
+      "defectsLabel": "Defects to create",
+      "referencesLabel": "Existing defect references",
+      "referencesMore": "{{count}} items total, showing the first {{shown}}",
+      "defectSeverity": {
+        "blocker": "Blocker",
+        "critical": "Critical",
+        "major": "Major",
+        "minor": "Minor",
+        "trivial": "Trivial"
+      },
+      "foundStage": {
+        "dev": "Dev",
+        "test": "Test",
+        "regression": "Regression",
+        "production": "Production"
+      },
+      "fieldKind": {
+        "number": "Number",
+        "text": "Text",
+        "file": "Attachment",
+        "material": "Material"
+      }
     },
     "queue": {
       "unavailable": "Task preview is temporarily unavailable.",

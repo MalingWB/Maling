@@ -1,14 +1,14 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ChevronDown, Loader2, MessageSquare } from 'lucide-react';
+import { ChevronDown, Eye, Loader2, MessageSquare } from 'lucide-react';
 import { listLocalPendingSubmissions } from '@/api';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import type {
-  LocalPendingCategory, LocalPendingItemVm, LocalPendingPageVm, LocalPendingQuery, RemoteBoardTaskVm, RemoteTaskGroupVm,
-  RemoteTaskVm,
+  LocalPendingCategory, LocalPendingItemVm, LocalPendingPageVm, LocalPendingQuery, RemoteTaskGroupVm, RemoteTaskVm,
 } from '@/types';
+import { RemotePendingDraftSheet, type SubmissionItem, type TaskIdentity } from './RemotePendingDraftSheet';
 import { readFailure, type AccessLost } from './remoteTaskReads';
 
 const CATEGORIES: readonly LocalPendingCategory[] = ['verify', 'revise', 'continue'];
@@ -29,9 +29,10 @@ interface CategoryPage {
   refreshing: boolean;
 }
 
-interface TaskIdentity {
-  group: RemoteTaskGroupVm;
-  task: RemoteBoardTaskVm;
+interface ViewingDraft {
+  item: SubmissionItem;
+  identity?: TaskIdentity;
+  registrationId: string | null;
 }
 
 export interface RemotePendingSubmissionsProps {
@@ -120,6 +121,7 @@ export function RemotePendingSubmissions({ workspaceId, bindingGeneration, regis
   const [pages, setPages] = useState(initialPages);
   const pagesRef = useRef(pages);
   pagesRef.current = pages;
+  const [viewing, setViewing] = useState<ViewingDraft | null>(null);
   const onAccessLostRef = useRef(onAccessLost);
   useLayoutEffect(() => { onAccessLostRef.current = onAccessLost; });
 
@@ -342,10 +344,14 @@ export function RemotePendingSubmissions({ workspaceId, bindingGeneration, regis
   useEffect(() => {
     // A temporary unavailable board prop is not a new instance. Remember the last
     // real id so R1 -> undefined -> R2 still resets while R1 -> undefined -> R1 does not.
-    if (registrationId === undefined) return;
+    if (registrationId === undefined) {
+      setViewing(null);
+      return;
+    }
     const previous = lastRegistrationId.current;
     lastRegistrationId.current = registrationId;
     if (previous !== undefined && previous !== registrationId) {
+      setViewing(null);
       generationRef.current += 1;
       pendingRef.current.clear();
       tokensRef.current = { verify: 0, revise: 0, continue: 0 };
@@ -381,28 +387,54 @@ export function RemotePendingSubmissions({ workspaceId, bindingGeneration, regis
   }, [groups]);
 
   const page = pages[active];
-  return <section data-testid="local-pending" className="min-w-0 border-b border-border/60 py-3">
-    <h2 className="mb-2 text-xs font-medium text-muted-foreground">{t('remote.pending.title')}</h2>
-    <Tabs value={active} onValueChange={selectCategory} className="min-w-0 gap-2">
-      <TabsList variant="line" className="max-w-full flex-wrap group-data-[orientation=horizontal]/tabs:h-auto">
-        {CATEGORIES.map(category => <TabsTrigger key={category} value={category} data-testid={`local-pending-tab-${category}`}>
-          {t(`remote.pending.tab.${category}`)}
-        </TabsTrigger>)}
-      </TabsList>
-      <TabsContent value={active} className="min-w-0 outline-none">
-        <PendingPageView page={page} taskIndex={taskIndex} runs={runs} onSelectRun={onSelectRun}
-          onRetryFirst={() => void loadFirst(active)} onRefresh={() => void refreshActive()}
-          onMore={cursor => void loadMore(active, cursor)} />
-      </TabsContent>
-    </Tabs>
-  </section>;
+  const openViewing = (item: SubmissionItem, identity?: TaskIdentity) => {
+    setViewing({ item, identity, registrationId: page.registrationId });
+  };
+  const onDraftStale = () => {
+    setViewing(null);
+    generationRef.current += 1;
+    pendingRef.current.clear();
+    tokensRef.current = { verify: 0, revise: 0, continue: 0 };
+    setPages(initialPages());
+    void loadFirst(activeRef.current);
+  };
+  return <>
+    <section data-testid="local-pending" className="min-w-0 border-b border-border/60 py-3">
+      <h2 className="mb-2 text-xs font-medium text-muted-foreground">{t('remote.pending.title')}</h2>
+      <Tabs value={active} onValueChange={selectCategory} className="min-w-0 gap-2">
+        <TabsList variant="line" className="max-w-full flex-wrap group-data-[orientation=horizontal]/tabs:h-auto">
+          {CATEGORIES.map(category => <TabsTrigger key={category} value={category} data-testid={`local-pending-tab-${category}`}>
+            {t(`remote.pending.tab.${category}`)}
+          </TabsTrigger>)}
+        </TabsList>
+        <TabsContent value={active} className="min-w-0 outline-none">
+          <PendingPageView page={page} taskIndex={taskIndex} runs={runs} onSelectRun={onSelectRun}
+            onView={openViewing} onRetryFirst={() => void loadFirst(active)} onRefresh={() => void refreshActive()}
+            onMore={cursor => void loadMore(active, cursor)} />
+        </TabsContent>
+      </Tabs>
+    </section>
+    {viewing && <RemotePendingDraftSheet
+      key={JSON.stringify([workspaceId, bindingGeneration, viewing.registrationId, viewing.item.remoteTaskId,
+        viewing.item.operationId, viewing.item.revision, viewing.item.step, viewing.item.field ?? null, viewing.item.ordinal ?? null])}
+      workspaceId={workspaceId}
+      bindingGeneration={bindingGeneration}
+      registrationId={viewing.registrationId ?? undefined}
+      item={viewing.item}
+      identity={viewing.identity}
+      onClose={() => setViewing(null)}
+      onStale={onDraftStale}
+      onAccessLost={reason => onAccessLostRef.current(reason)}
+    />}
+  </>;
 }
 
-function PendingPageView({ page, taskIndex, runs, onSelectRun, onRetryFirst, onRefresh, onMore }: {
+function PendingPageView({ page, taskIndex, runs, onSelectRun, onView, onRetryFirst, onRefresh, onMore }: {
   page: CategoryPage;
   taskIndex: Map<string, TaskIdentity>;
   runs?: ReadonlyMap<string, RemoteTaskVm>;
   onSelectRun?: (projectId: string, taskId: string, runId: string) => void;
+  onView: (item: SubmissionItem, identity?: TaskIdentity) => void;
   onRetryFirst: () => void;
   onRefresh: () => void;
   onMore: (cursor: string) => void;
@@ -432,7 +464,7 @@ function PendingPageView({ page, taskIndex, runs, onSelectRun, onRetryFirst, onR
       </p>
       <Button size="sm" variant="outline" data-testid="local-pending-refresh-retry" onClick={onRefresh}>{t('common.retry')}</Button>
     </div>}
-    {page.items.length > 0 && <PendingItems items={page.items} taskIndex={taskIndex} runs={runs} onSelectRun={onSelectRun} />}
+    {page.items.length > 0 && <PendingItems items={page.items} taskIndex={taskIndex} runs={runs} onSelectRun={onSelectRun} onView={onView} />}
     {page.items.length === 0 && !page.nextCursor && !page.moreError && !page.refreshError && <p role="status"
       className="py-6 text-center text-sm text-muted-foreground">{t('remote.pending.empty')}</p>}
     {page.moreError && <div className="flex flex-wrap items-center justify-center gap-2 py-3 text-sm">
@@ -453,23 +485,25 @@ function PendingPageView({ page, taskIndex, runs, onSelectRun, onRetryFirst, onR
   </div>;
 }
 
-function PendingItems({ items, taskIndex, runs, onSelectRun }: {
+function PendingItems({ items, taskIndex, runs, onSelectRun, onView }: {
   items: LocalPendingItemVm[];
   taskIndex: Map<string, TaskIdentity>;
   runs?: ReadonlyMap<string, RemoteTaskVm>;
   onSelectRun?: (projectId: string, taskId: string, runId: string) => void;
+  onView: (item: SubmissionItem, identity?: TaskIdentity) => void;
 }) {
   return <ul className="divide-y divide-border/60">
     {items.map(item => <PendingItem key={item.remoteTaskId} item={item} identity={taskIndex.get(item.remoteTaskId)}
-      runs={runs} onSelectRun={onSelectRun} />)}
+      runs={runs} onSelectRun={onSelectRun} onView={onView} />)}
   </ul>;
 }
 
-function PendingItem({ item, identity, runs, onSelectRun }: {
+function PendingItem({ item, identity, runs, onSelectRun, onView }: {
   item: LocalPendingItemVm;
   identity?: TaskIdentity;
   runs?: ReadonlyMap<string, RemoteTaskVm>;
   onSelectRun?: (projectId: string, taskId: string, runId: string) => void;
+  onView: (item: SubmissionItem, identity?: TaskIdentity) => void;
 }) {
   const { t } = useTranslation();
   if (item.kind === 'corrupt') {
@@ -491,11 +525,18 @@ function PendingItem({ item, identity, runs, onSelectRun }: {
       <span className="min-w-0 break-words">{t(`remote.pending.step.${item.step}`)}{field}{ordinal}</span>
       <span className="tabular-nums">{t('remote.pending.revision', { revision: item.revision })}</span>
     </div>
-    {runTarget && onSelectRun && <Button type="button" variant="ghost" size="sm"
-      data-testid={`local-pending-open-${item.remoteTaskId}`}
-      onClick={() => onSelectRun(runTarget.projectId!, runTarget.localTaskId!, runTarget.runId!)}>
-      <MessageSquare />{t('remote.board.openRun')}
-    </Button>}
+    <div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1">
+      {runTarget && onSelectRun && <Button type="button" variant="ghost" size="sm"
+        data-testid={`local-pending-open-${item.remoteTaskId}`}
+        onClick={() => onSelectRun(runTarget.projectId!, runTarget.localTaskId!, runTarget.runId!)}>
+        <MessageSquare />{t('remote.board.openRun')}
+      </Button>}
+      <Button type="button" variant="ghost" size="sm"
+        data-testid={`local-pending-view-${item.remoteTaskId}`}
+        onClick={() => onView(item, identity)}>
+        <Eye />{t('remote.pending.view')}
+      </Button>
+    </div>
   </li>;
 }
 

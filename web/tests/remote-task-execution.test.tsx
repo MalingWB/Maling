@@ -26,7 +26,8 @@ function pendingPage(query: LocalPendingQuery, items: SubmissionItem[], nextCurs
 
 function pendingItem(remoteTaskId: string): SubmissionItem {
   return {
-    kind: 'submission', remoteTaskId, updatedAt: 1, revision: 2, mode: 'automatic', state: 'accepted', step: 'conclusion',
+    kind: 'submission', remoteTaskId, operationId: '00000000-0000-4000-8000-000000000002', updatedAt: 1, revision: 2,
+    mode: 'automatic', state: 'accepted', step: 'conclusion',
   };
 }
 const locator = { ...scope, runtimeId: page.runtimeId, registrationId: page.registrationId, remoteTaskId: 'two' };

@@ -1211,7 +1211,8 @@
     "delivery": {
       "conflict": "この操作は現在の納品状態と競合しています。更新してもう一度お試しください。",
       "invalid_claim": "現在のタスクまたは認可が無効になりました。更新してもう一度お試しください。",
-      "invalid_request": "実行パラメータが無効です。選択内容を確認して、もう一度お試しください。"
+      "invalid_request": "実行パラメータが無効です。選択内容を確認して、もう一度お試しください。",
+      "corrupt": "この納品レコードを読み取れません。更新してもう一度お試しください。"
     },
     "remote": {
       "source-not-configured": "タスクソースが構成されていません。先に接続してください。",
@@ -3567,7 +3568,48 @@
         "create_defect": "不具合を作成",
         "conclusion": "結論を送信"
       },
-      "revision": "第{{revision}}版"
+      "revision": "第{{revision}}版",
+      "view": "表示",
+      "draftTitle": "現在の納品用の下書き",
+      "draftLoading": "現在の納品用の下書きを読み込み中…",
+      "draftFailed": "現在の納品用の下書きを読み込めませんでした。",
+      "conclusionLabel": "結論",
+      "conclusion": {
+        "pass": "合格",
+        "fail": "不合格",
+        "blocked": "ブロック"
+      },
+      "reasonLabel": "理由",
+      "noteLabel": "備考",
+      "blockCategory": {
+        "upstream": "上流ブロック",
+        "issue": "関連 Issue",
+        "other": "その他"
+      },
+      "fieldsLabel": "フィールド",
+      "attachmentsLabel": "添付ファイル",
+      "defectsLabel": "作成予定の不具合",
+      "referencesLabel": "既存の不具合参照",
+      "referencesMore": "全 {{count}} 件中、先頭 {{shown}} 件を表示",
+      "defectSeverity": {
+        "blocker": "ブロッカー",
+        "critical": "重大",
+        "major": "主要",
+        "minor": "軽度",
+        "trivial": "軽微"
+      },
+      "foundStage": {
+        "dev": "開発",
+        "test": "テスト",
+        "regression": "回帰",
+        "production": "本番"
+      },
+      "fieldKind": {
+        "number": "数値",
+        "text": "テキスト",
+        "file": "添付ファイル",
+        "material": "資料"
+      }
     },
     "queue": {
       "unavailable": "現在、タスクをプレビューできません。",

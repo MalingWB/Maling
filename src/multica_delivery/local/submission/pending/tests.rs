@@ -9,11 +9,12 @@ use uuid::Uuid;
 
 use super::*;
 use crate::config::RemoteRetryOwner;
-use crate::multica_delivery::MAX_NEW_DEFECTS;
 use crate::multica_delivery::local::{
-    DeliveryVersion, SubmissionAuthority, SubmissionCommand, SubmissionMode, SubmissionReply,
-    SubmissionState, SubmissionStep, source::DirectFixture, tests::setup,
+    DeliveryTask, DeliveryVersion, ReviewAttachment, SubmissionAuthority, SubmissionCommand,
+    SubmissionMode, SubmissionReply, SubmissionState, SubmissionStep, files, source::DirectFixture,
+    tests::setup,
 };
+use crate::multica_delivery::{MAX_NEW_DEFECTS, parse_delivery_v1};
 use PendingCategory::{Continue, Revise, Verify};
 
 fn scope(owner: &RemoteRetryOwner) -> PendingScope {
@@ -21,6 +22,65 @@ fn scope(owner: &RemoteRetryOwner) -> PendingScope {
         origin: owner.origin.clone(),
         workspace_id: owner.workspace_id.clone(),
         runtime_id: owner.runtime_id.clone(),
+    }
+}
+
+// Publish a minimal pass draft and occupy its conclusion with the given reply.
+fn submit_pass(
+    store: &DeliveryStore,
+    task: &DeliveryTask,
+    reply: SubmissionReply,
+) -> (Submission, u64) {
+    let fixture = DirectFixture::new(&task.owner, "prompt-1", 0);
+    let schema = br#"[{"key":"pr","type":"link","required":true}]"#;
+    let turn = store
+        .begin(
+            task,
+            Some(schema),
+            fixture.source.clone(),
+            DeliveryVersion::unedited(0),
+        )
+        .unwrap();
+    std::fs::write(
+        turn.path().join("result.json"),
+        br#"{"conclusion":"pass","note":"ready","fields":{"pr":"https://git.test/42"}}"#,
+    )
+    .unwrap();
+    let revision = store.promote(turn, &fixture.finish()).unwrap();
+    let live = SubmissionAuthority {
+        task: task.clone(),
+        source: fixture.source,
+        output_schema: Some(schema.to_vec()),
+        start_confirmed: true,
+    };
+    let submission = store
+        .submit(
+            SubmissionCommand {
+                task,
+                expected: DeliveryVersion::unedited(revision),
+                mode: SubmissionMode::Automatic,
+                confirmation: None,
+            },
+            || Some(live.clone()),
+            |_| panic!("a link is not a resource reference"),
+            |_| panic!("a link has no local attachment"),
+            |_| panic!("a pass has no proposed defect"),
+            |_| reply,
+        )
+        .unwrap();
+    (submission, revision)
+}
+
+fn draft_command<'a>(
+    task: &'a DeliveryTask,
+    submission: &'a Submission,
+    revision: u64,
+) -> PendingDraftCommand<'a> {
+    PendingDraftCommand {
+        remote_task_id: &task.remote_task_id,
+        operation_id: submission.operation_id,
+        revision,
+        expected_step: &submission.step,
     }
 }
 
@@ -678,4 +738,294 @@ fn invalid_encoded_cursor_is_rejected_as_conflict() {
             Err(StoreError::Conflict)
         ));
     }
+}
+
+#[test]
+fn pending_draft_review_returns_current_published_draft_without_writing() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let (submission, revision) = submit_pass(&store, &task, SubmissionReply::Unknown);
+    assert_eq!(submission.step, SubmissionStep::Conclusion);
+    assert_eq!(submission.state, SubmissionState::Unknown);
+
+    // Only SELECT and column reads are authorized while reviewing.
+    let selects = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&selects);
+    store
+        .connection()
+        .unwrap()
+        .authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Select => {
+                count.fetch_add(1, Ordering::Relaxed);
+                Authorization::Allow
+            }
+            AuthAction::Read { .. } => Authorization::Allow,
+            _ => Authorization::Deny,
+        }));
+    let changes = store.connection().unwrap().total_changes();
+    let review = store
+        .review_pending_draft(
+            || Some(scope(&task.owner)),
+            draft_command(&task, &submission, revision),
+        )
+        .unwrap();
+    assert!(selects.load(Ordering::Relaxed) > 0);
+    assert_eq!(
+        review,
+        PendingDraftReview {
+            remote_task_id: task.remote_task_id.clone(),
+            operation: submission.clone(),
+            edit_generation: 0,
+            manual_only: false,
+            draft: parse_delivery_v1(
+                br#"{"conclusion":"pass","note":"ready","fields":{"pr":"https://git.test/42"}}"#
+            )
+            .unwrap(),
+            attachments: Vec::new(),
+        }
+    );
+    assert_eq!(store.connection().unwrap().total_changes(), changes);
+
+    let repeated = store
+        .review_pending_draft(
+            || Some(scope(&task.owner)),
+            draft_command(&task, &submission, revision),
+        )
+        .unwrap();
+    assert_eq!(repeated, review);
+    assert_eq!(store.connection().unwrap().total_changes(), changes);
+}
+
+#[test]
+fn pending_draft_review_rejects_stale_or_accepted_bindings() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let (submission, revision) = submit_pass(&store, &task, SubmissionReply::Unknown);
+
+    assert!(matches!(
+        store.review_pending_draft(
+            || Some(scope(&task.owner)),
+            PendingDraftCommand {
+                operation_id: Uuid::new_v4(),
+                ..draft_command(&task, &submission, revision)
+            },
+        ),
+        Err(StoreError::Conflict)
+    ));
+    assert!(matches!(
+        store.review_pending_draft(
+            || Some(scope(&task.owner)),
+            draft_command(&task, &submission, revision + 1),
+        ),
+        Err(StoreError::Conflict)
+    ));
+    let other_step = SubmissionStep::Upload { field: "pr".into() };
+    assert!(matches!(
+        store.review_pending_draft(
+            || Some(scope(&task.owner)),
+            PendingDraftCommand {
+                expected_step: &other_step,
+                ..draft_command(&task, &submission, revision)
+            },
+        ),
+        Err(StoreError::Conflict)
+    ));
+    assert!(matches!(
+        store.review_pending_draft(
+            || Some(scope(&task.owner)),
+            PendingDraftCommand {
+                remote_task_id: "missing-task",
+                ..draft_command(&task, &submission, revision)
+            },
+        ),
+        Err(StoreError::NotFound)
+    ));
+    assert!(matches!(
+        store.review_pending_draft(
+            || Some(scope(&task.owner)),
+            PendingDraftCommand {
+                remote_task_id: "",
+                ..draft_command(&task, &submission, revision)
+            },
+        ),
+        Err(StoreError::NotFound)
+    ));
+
+    let (_tmp2, paths2, task2) = setup();
+    let accepted_store = DeliveryStore::open(&paths2).unwrap();
+    let (accepted, accepted_revision) =
+        submit_pass(&accepted_store, &task2, SubmissionReply::Accepted);
+    assert_eq!(accepted.state, SubmissionState::Accepted);
+    let result = accepted_store.review_pending_draft(
+        || Some(scope(&task2.owner)),
+        draft_command(&task2, &accepted, accepted_revision),
+    );
+    assert!(matches!(result, Err(StoreError::Conflict)), "{result:?}");
+
+    // A released/replaced operation leaves the published delivery behind. That
+    // is a stale pending view, not a corrupt record.
+    let (_tmp3, paths3, task3) = setup();
+    let stale_store = DeliveryStore::open(&paths3).unwrap();
+    let (stale_submission, stale_revision) =
+        submit_pass(&stale_store, &task3, SubmissionReply::Unknown);
+    let key = store::key(&task3.owner, &task3.remote_task_id).unwrap();
+    stale_store
+        .connection()
+        .unwrap()
+        .execute("DELETE FROM delivery_operations WHERE task_key=?1", [&key])
+        .unwrap();
+    let stale = stale_store.review_pending_draft(
+        || Some(scope(&task3.owner)),
+        draft_command(&task3, &stale_submission, stale_revision),
+    );
+    assert!(matches!(stale, Err(StoreError::Conflict)), "{stale:?}");
+    stale_store
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE deliveries SET result=NULL, revision=revision+1, attachments=X'5b5d' WHERE task_key=?1",
+            [&key],
+        )
+        .unwrap();
+    let replaced = stale_store.review_pending_draft(
+        || Some(scope(&task3.owner)),
+        draft_command(&task3, &stale_submission, stale_revision),
+    );
+    assert!(
+        matches!(replaced, Err(StoreError::Conflict)),
+        "{replaced:?}"
+    );
+}
+
+#[test]
+fn pending_draft_review_is_scoped_and_rechecks_authorization() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let (submission, revision) = submit_pass(&store, &task, SubmissionReply::Unknown);
+    let base = scope(&task.owner);
+
+    let mut others = vec![base.clone(), base.clone(), base.clone(), base.clone()];
+    others[0].origin.server = "https://other.test".into();
+    others[1].origin.account = "other@test".into();
+    others[2].workspace_id = "workspace-2".into();
+    others[3].runtime_id = "runtime-2".into();
+    for other in others {
+        let result = store.review_pending_draft(
+            || Some(other.clone()),
+            draft_command(&task, &submission, revision),
+        );
+        assert!(matches!(result, Err(StoreError::NotFound)), "{result:?}");
+    }
+
+    let mut invalid = base.clone();
+    invalid.runtime_id.clear();
+    let result = store.review_pending_draft(
+        || Some(invalid.clone()),
+        draft_command(&task, &submission, revision),
+    );
+    assert!(
+        matches!(result, Err(StoreError::InvalidClaim)),
+        "{result:?}"
+    );
+
+    let mut calls = 0;
+    let result = store.review_pending_draft(
+        || {
+            calls += 1;
+            (calls == 1).then(|| base.clone())
+        },
+        draft_command(&task, &submission, revision),
+    );
+    assert!(
+        matches!(result, Err(StoreError::InvalidClaim)),
+        "{result:?}"
+    );
+    assert_eq!(calls, 2);
+
+    let result = store.review_pending_draft(|| None, draft_command(&task, &submission, revision));
+    assert!(
+        matches!(result, Err(StoreError::InvalidClaim)),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn pending_draft_review_rejects_corrupt_result() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let (submission, revision) = submit_pass(&store, &task, SubmissionReply::Unknown);
+    let key = store::key(&task.owner, &task.remote_task_id).unwrap();
+    let changed = store
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE deliveries SET result=X'7b' WHERE task_key=?1",
+            params![key],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+
+    let result = store.review_pending_draft(
+        || Some(scope(&task.owner)),
+        draft_command(&task, &submission, revision),
+    );
+    assert!(matches!(result, Err(StoreError::Corrupt)), "{result:?}");
+}
+
+#[test]
+fn pending_draft_review_decodes_attachment_manifest_without_opening_snapshot() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let (submission, revision) = submit_pass(&store, &task, SubmissionReply::Unknown);
+    let entries = vec![files::Attachment {
+        field: "report".into(),
+        name: "report.html".into(),
+        bytes: 12,
+        digest: [7; 32],
+    }];
+    let raw = store::encode(&entries).unwrap();
+    let key = store::key(&task.owner, &task.remote_task_id).unwrap();
+    let snapshot = Uuid::new_v4().to_string();
+    let changed = store
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE deliveries SET attachments=?1, snapshot_id=?2 WHERE task_key=?3",
+            params![raw, snapshot, key],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    assert!(!store.root.join(format!("snapshot-{snapshot}")).exists());
+
+    let review = store
+        .review_pending_draft(
+            || Some(scope(&task.owner)),
+            draft_command(&task, &submission, revision),
+        )
+        .unwrap();
+    assert_eq!(
+        review.attachments,
+        vec![ReviewAttachment {
+            field: "report".into(),
+            name: "report.html".into(),
+            bytes: 12,
+        }]
+    );
+
+    let mut noncanonical = raw;
+    noncanonical.push(b' ');
+    let changed = store
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE deliveries SET attachments=?1 WHERE task_key=?2",
+            params![noncanonical, key],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let result = store.review_pending_draft(
+        || Some(scope(&task.owner)),
+        draft_command(&task, &submission, revision),
+    );
+    assert!(matches!(result, Err(StoreError::Corrupt)), "{result:?}");
 }

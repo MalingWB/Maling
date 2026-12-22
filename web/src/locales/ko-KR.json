@@ -1211,7 +1211,8 @@
     "delivery": {
       "conflict": "이 작업은 현재 전달 상태와 충돌합니다. 새로 고친 후 다시 시도하세요.",
       "invalid_claim": "현재 작업 또는 권한이 더 이상 유효하지 않습니다. 새로 고친 후 다시 시도하세요.",
-      "invalid_request": "실행 매개변수가 유효하지 않습니다. 선택 항목을 확인한 후 다시 시도하세요."
+      "invalid_request": "실행 매개변수가 유효하지 않습니다. 선택 항목을 확인한 후 다시 시도하세요.",
+      "corrupt": "이 전달 레코드를 읽을 수 없습니다. 새로 고친 후 다시 시도하세요."
     },
     "dynamic": {
       "completion": {
@@ -3567,7 +3568,48 @@
         "create_defect": "결함 생성",
         "conclusion": "결론 제출"
       },
-      "revision": "버전 {{revision}}"
+      "revision": "버전 {{revision}}",
+      "view": "보기",
+      "draftTitle": "현재 결과물 초안",
+      "draftLoading": "현재 결과물 초안을 불러오는 중…",
+      "draftFailed": "현재 결과물 초안을 불러오지 못했습니다.",
+      "conclusionLabel": "결론",
+      "conclusion": {
+        "pass": "통과",
+        "fail": "미통과",
+        "blocked": "차단"
+      },
+      "reasonLabel": "사유",
+      "noteLabel": "비고",
+      "blockCategory": {
+        "upstream": "업스트림 차단",
+        "issue": "연결된 Issue",
+        "other": "기타"
+      },
+      "fieldsLabel": "필드",
+      "attachmentsLabel": "첨부 파일",
+      "defectsLabel": "추가 예정 결함",
+      "referencesLabel": "기존 결함 참조",
+      "referencesMore": "총 {{count}}개 중 처음 {{shown}}개 표시",
+      "defectSeverity": {
+        "blocker": "블로커",
+        "critical": "치명적",
+        "major": "주요",
+        "minor": "보통",
+        "trivial": "경미"
+      },
+      "foundStage": {
+        "dev": "개발",
+        "test": "테스트",
+        "regression": "회귀",
+        "production": "운영"
+      },
+      "fieldKind": {
+        "number": "숫자",
+        "text": "텍스트",
+        "file": "첨부 파일",
+        "material": "자료"
+      }
     },
     "queue": {
       "unavailable": "현재 작업을 미리 볼 수 없습니다.",
