@@ -7,8 +7,8 @@ use rusqlite::{TransactionBehavior, params};
 use uuid::Uuid;
 
 use super::super::{
-    DeliveryRecord, DeliverySource, DeliveryStore, DeliveryTask, StoreError, checked_schema, files,
-    resources, revision_proof, store,
+    DEFECT_REVIEW_SQL, DeliveryRecord, DeliverySource, DeliveryStore, DeliveryTask, StoreError,
+    checked_schema, files, resources, revision_proof, store,
 };
 use super::{
     ReviewAttachment, Submission, SubmissionAuthority, SubmissionState, SubmissionStep,
@@ -22,6 +22,8 @@ pub use edit::{EditCommand, EditReview, EditTicket};
 mod evidence;
 pub(super) use evidence::Anchor;
 pub(in crate::multica_delivery::local) use evidence::RevisionBasis;
+mod supplement;
+pub use supplement::{SupplementReview, SupplementTicket};
 
 pub struct RevisionCommand<'a> {
     pub task: &'a DeliveryTask,
@@ -156,7 +158,7 @@ impl DeliveryStore {
         live: impl FnOnce() -> Option<SubmissionAuthority>,
     ) -> Result<ManualReview, StoreError> {
         let (claim, record, metadata) =
-            self.load_review(task, revision, live, |row, published| {
+            self.load_review(task, revision, live, DEFECT_REVIEW_SQL, |row, published| {
                 if !published {
                     return Ok(None);
                 }

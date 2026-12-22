@@ -360,6 +360,9 @@ fn revision_proof(row: &rusqlite::Row<'_>) -> Result<Option<[u8; blake3::OUT_LEN
 const DEFECT_REVIEW_SQL: &str = delivery_detail_sql!(
     ", confirmation_generation, defects_confirmed, snapshot_id, attachments, attachment_bytes"
 );
+const SUPPLEMENT_REVIEW_SQL: &str = delivery_detail_sql!(
+    ", defects_confirmed, EXISTS(SELECT 1 FROM delivery_defects WHERE task_key=?1) AS has_created"
+);
 
 pub struct DeliveryStore {
     root: PathBuf,

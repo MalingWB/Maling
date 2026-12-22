@@ -192,6 +192,7 @@ impl DeliveryStore {
         task: &DeliveryTask,
         expected_revision: u64,
         live: impl FnOnce() -> Option<SubmissionAuthority>,
+        sql: &str,
         extra: impl FnOnce(&Row<'_>, bool) -> Result<T, StoreError>,
     ) -> Result<(SubmissionAuthority, DeliveryRecord, T), StoreError> {
         task.validate()?;
@@ -206,7 +207,7 @@ impl DeliveryStore {
                 &task.owner,
                 &task.remote_task_id,
                 None,
-                DEFECT_REVIEW_SQL,
+                sql,
                 |row, published| {
                     // Compare the full identity before copying any draft or manifest bytes.
                     if row.get_ref("task")? != ValueRef::Blob(&binding) {
@@ -242,8 +243,13 @@ impl DeliveryStore {
         expected_revision: u64,
         mut live: impl FnMut() -> Option<SubmissionAuthority>,
     ) -> Result<DraftReview, StoreError> {
-        let (_, record, (generation, confirmed, manifest)) =
-            self.load_review(task, expected_revision, &mut live, read_preview)?;
+        let (_, record, (generation, confirmed, manifest)) = self.load_review(
+            task,
+            expected_revision,
+            &mut live,
+            DEFECT_REVIEW_SQL,
+            read_preview,
+        )?;
         validate_submission(&record, generation, confirmed)?;
         let (local, _) = references::checked_draft(&record, references::DraftUse::Observe)?;
         let attachments = review_attachments(&record, local, manifest)?;
@@ -270,8 +276,13 @@ impl DeliveryStore {
         expected_revision: u64,
         mut live: impl FnMut() -> Option<SubmissionAuthority>,
     ) -> Result<DefectReview, StoreError> {
-        let (claim, record, (generation, confirmed, manifest)) =
-            self.load_review(task, expected_revision, &mut live, read_preview)?;
+        let (claim, record, (generation, confirmed, manifest)) = self.load_review(
+            task,
+            expected_revision,
+            &mut live,
+            DEFECT_REVIEW_SQL,
+            read_preview,
+        )?;
         if record.is_editing() {
             return Err(StoreError::Conflict);
         }

@@ -81,7 +81,11 @@ pub(super) fn apply(
     if !changed || !changes.proposals.is_empty() {
         return Err(StoreError::InvalidRevision);
     }
-    let document = match original {
+    encode(original, schema)
+}
+
+pub(super) fn encode(delivery: Delivery, schema: &OutputSchema) -> Result<Vec<u8>, StoreError> {
+    let document = match delivery {
         Delivery::Pass { fields, note } => Document::Pass {
             fields: wire_fields(fields),
             note,

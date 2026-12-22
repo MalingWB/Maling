@@ -14,6 +14,7 @@ mod preview;
 pub(super) use legacy::{MIGRATED_VERSION, reopen_upgraded, restore as restore_legacy};
 mod references;
 mod revision;
+mod supplement;
 mod uploads;
 
 const WATCHDOG: Duration = Duration::from_secs(5);

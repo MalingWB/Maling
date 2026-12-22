@@ -226,10 +226,48 @@ impl RevisionBasis {
         history: &[(u64, usize, [u8; 16])],
         edited: bool,
     ) -> Result<Proof, StoreError> {
+        Self::resource_digest(
+            task,
+            revision,
+            body,
+            &self.manifest,
+            &self.uploads,
+            history,
+            edited,
+        )
+    }
+
+    // No previous draft or Anchor exists. The first manual version has neither
+    // frozen files nor inherited receipts, even if older turns uploaded files.
+    pub(super) fn supplement_proof(
+        task: &DeliveryTask,
+        revision: u64,
+        body: &[u8],
+        manifest: &[u8],
+    ) -> Result<Proof, StoreError> {
+        Self::resource_digest(
+            task,
+            revision,
+            blake3::hash(body),
+            manifest,
+            &BTreeMap::new(),
+            &[],
+            true,
+        )
+    }
+
+    fn resource_digest(
+        task: &DeliveryTask,
+        revision: u64,
+        body: blake3::Hash,
+        manifest: &[u8],
+        receipts: &BTreeMap<String, Receipt>,
+        history: &[(u64, usize, [u8; 16])],
+        edited: bool,
+    ) -> Result<Proof, StoreError> {
         // In v9 the difference between the complete manifest and the inherited
         // receipts is exactly the set that still had to be uploaded on entry.
-        let uploads: Vec<_> = self
-            .uploads
+        let uploads: Vec<_> = receipts
             .iter()
             .filter(|(_, receipt)| !edited || receipt.revision < revision)
             .map(|(field, receipt)| (field, receipt.revision, receipt.id.as_bytes()))
@@ -244,7 +282,7 @@ impl RevisionBasis {
             task,
             revision,
             body.as_bytes(),
-            blake3::hash(&self.manifest).as_bytes(),
+            blake3::hash(manifest).as_bytes(),
             uploads,
             history,
         ))?)

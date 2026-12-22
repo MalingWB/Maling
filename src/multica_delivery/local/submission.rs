@@ -25,7 +25,7 @@ mod revision;
 pub(super) use revision::RevisionBasis;
 pub use revision::{
     EditCommand, EditReview, EditTicket, RevisionChanges, RevisionCommand, RevisionNote,
-    RevisionProposal, RevisionReview, RevisionTicket,
+    RevisionProposal, RevisionReview, RevisionTicket, SupplementReview, SupplementTicket,
 };
 mod steps;
 mod uploads;

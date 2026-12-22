@@ -70,6 +70,15 @@ pub(super) enum DraftUse {
     ReviewDefects,
 }
 
+// A claim may carry an opaque Issue ID. When it is a UUID, compare identities
+// rather than spellings, both during authoring and before requesting evidence.
+pub(super) fn blocks_self(task: &DeliveryTask, id: Uuid) -> bool {
+    task.owner
+        .issue_id
+        .as_deref()
+        .is_some_and(|issue| Uuid::try_parse(issue).is_ok_and(|issue| issue == id))
+}
+
 pub(super) fn checked_draft(
     record: &DeliveryRecord,
     purpose: DraftUse,
@@ -105,11 +114,7 @@ pub(super) fn checked_draft(
             category: BlockCategory::Issue(id),
             ..
         } => {
-            // A claim may carry an opaque Issue ID. When it is a UUID, compare
-            // identities rather than spellings before requesting any evidence.
-            if let Some(issue) = record.task.owner.issue_id.as_deref()
-                && Uuid::try_parse(issue).is_ok_and(|issue| issue == *id)
-            {
+            if blocks_self(&record.task, *id) {
                 return Err(VerificationError::Unverified.into());
             }
             required.insert(ResourceRef::BlockingIssue(*id));
