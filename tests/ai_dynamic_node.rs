@@ -1,3 +1,6 @@
+#[path = "fixtures/git_environment.rs"]
+mod git_environment;
+
 use camino::Utf8PathBuf;
 use gold_band::app::App;
 use gold_band::config::ProviderDiagnosticSnapshot;
@@ -2570,6 +2573,9 @@ fn ai_dynamic_foreground_continue_resumes_every_paused_leaf_until_run_settles() 
 
 #[test]
 fn ai_dynamic_run_rejects_non_git_workspace_before_provider() {
+    if git_environment::rerun_if_needed() {
+        return;
+    }
     let temp = tempdir().unwrap();
     let repo_root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
     let task_id = "task-ai-dynamic-non-git-prompt";
@@ -2586,6 +2592,9 @@ fn ai_dynamic_run_rejects_non_git_workspace_before_provider() {
 
 #[test]
 fn ai_dynamic_worktree_fanout_is_rejected_before_provider_in_non_git_workspace() {
+    if git_environment::rerun_if_needed() {
+        return;
+    }
     let temp = tempdir().unwrap();
     let repo_root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
     let task_id = "task-ai-dynamic-non-git-worktree-fanout";

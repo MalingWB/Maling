@@ -1512,6 +1512,9 @@ mod tests {
 
     #[test]
     fn non_repository_has_repository_required_capability() {
+        if crate::git_environment::rerun_if_needed() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let path = Utf8Path::from_path(dir.path()).unwrap();
         let capability = GitRepositoryService::default().probe(path);

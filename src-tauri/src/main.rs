@@ -19,6 +19,9 @@ mod conversation_workspace;
 mod desktop_lifecycle;
 mod detached_window;
 mod feedback;
+#[cfg(test)]
+#[path = "../../tests/fixtures/git_environment.rs"]
+mod git_environment;
 mod git_state_monitor;
 mod i18n;
 mod im_runtime;

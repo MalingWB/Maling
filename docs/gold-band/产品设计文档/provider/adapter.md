@@ -26,6 +26,12 @@ provider adapter 是 provider-specific 差异的隔离层。
 - 提供 worker reference 与外部 CLI handoff
 - 暴露能力信息
 
+### 准入拒绝与 Provider 隔离
+
+AUTO 和包含 AI-DYNAMIC 的工作流在需要工作树时，必须在创建任务或启动 Run 前完成 Git 准入。非仓库路径应返回 `run.git-repository-required`，不得调用 Agent。AUTO 前台创建失败时还应确认没有留下任务。
+
+覆盖这些入口的拒绝测试必须在调用前注入测试 Provider。即使 Git 准入回归，也只能到达可观测的测试替身。AUTO 夹具使用内存凭据，核对实际选中的适配器、结构化 Git 错误、零调用和零任务。验证不能依赖开发机未安装 Agent 或没有登录。
+
 ## 2. 最小接口
 
 ### `describeProvider()`

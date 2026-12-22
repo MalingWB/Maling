@@ -7981,7 +7981,11 @@ pub(crate) mod tests {
 
     #[test]
     fn worktree_validation_preserves_the_non_git_preflight_error_code() {
-        let app = App::new(temp_repo_root());
+        if crate::git_environment::rerun_if_needed() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let app = App::new(Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap());
         let input = ConversationCreateInputVm {
             connection_id: None,
             forge_source_task_id: None,

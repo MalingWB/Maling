@@ -28558,6 +28558,9 @@ mod tests {
 
     #[test]
     fn fanout_workspace_git_failure_is_runtime_error_without_accepted_proposal() {
+        if crate::git_environment::rerun_if_needed() {
+            return;
+        }
         let (_temp, repo_root) = init_repo();
         let app = App::with_config(repo_root.clone(), RuntimeConfig::default());
         write_test_outer_run(&app);

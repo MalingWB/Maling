@@ -619,6 +619,9 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use camino::Utf8PathBuf;
     use serde_json::json;
     use tempfile::tempdir;
@@ -630,7 +633,12 @@ mod tests {
     use crate::app::App;
     use crate::app::credentials::test_in_memory_store;
     use crate::config::{ConversationAutoConfig, ConversationRunMode, RuntimeConfig};
+    use crate::git::{GitCapabilityStatus, GitPreflightError};
     use crate::process::background_command;
+    use crate::provider::{
+        DoctorResult, ProviderAdapter, ProviderInfo, ProviderRunResult, SessionRef,
+        WorkerInvocation,
+    };
     use crate::storage::read_json;
 
     fn git(repo: &Utf8PathBuf, args: &[&str]) {
@@ -973,18 +981,68 @@ mod tests {
         assert!(!task_dir.exists());
     }
 
+    // A preflight regression must never fall through to the user's installed Agent.
+    struct UnexpectedProvider(Arc<AtomicBool>);
+
+    impl UnexpectedProvider {
+        fn unexpected(&self) -> ! {
+            // A panic on a worker thread can be caught by the runtime.
+            self.0.store(true, Ordering::SeqCst);
+            panic!("provider reached before Git admission")
+        }
+    }
+
+    impl ProviderAdapter for UnexpectedProvider {
+        fn describe_provider(&self) -> ProviderInfo {
+            self.unexpected()
+        }
+        fn doctor(&self) -> DoctorResult {
+            self.unexpected()
+        }
+        fn run_worker(&self, _: WorkerInvocation) -> anyhow::Result<ProviderRunResult> {
+            self.unexpected()
+        }
+        fn open_session(&self, _: &SessionRef) -> anyhow::Result<()> {
+            self.unexpected()
+        }
+        fn build_continue_command(&self, _: &SessionRef) -> anyhow::Result<Option<String>> {
+            self.unexpected()
+        }
+    }
+
     #[test]
     fn auto_conversation_requires_git_before_creating_task() {
+        if crate::git_environment::rerun_if_needed() {
+            return;
+        }
         let temp = tempdir().unwrap();
         let repo = Utf8PathBuf::from_path_buf(temp.path().join("plain")).unwrap();
         std::fs::create_dir_all(repo.as_std_path()).unwrap();
-        let app = App::with_config(repo, RuntimeConfig::default());
+        let called = Arc::new(AtomicBool::new(false));
+        let app = App::with_provider(repo, Box::new(UnexpectedProvider(called.clone())))
+            .with_credential_store(test_in_memory_store());
+        let command = auto_command();
+        let agent = &command.auto_config.as_ref().unwrap().agent_type;
+        let injected = app
+            .provider_override
+            .as_ref()
+            .expect("isolated AUTO provider");
+        assert!(Arc::ptr_eq(injected, &app.provider_for_id(agent).unwrap()));
 
-        let result =
-            app.create_conversation_run(&auto_command(), ConversationRunLaunch::Foreground);
-
-        assert!(result.is_err());
-        assert!(app.task_summaries().unwrap_or_default().is_empty());
+        let error = app
+            .create_conversation_run(&command, ConversationRunLaunch::Foreground)
+            .err()
+            .expect("non-repository AUTO launch must fail");
+        assert!(!called.load(Ordering::SeqCst));
+        assert_eq!(
+            error
+                .downcast_ref::<GitPreflightError>()
+                .unwrap()
+                .capability
+                .status,
+            GitCapabilityStatus::RepositoryRequired
+        );
+        assert!(app.task_summaries().unwrap().is_empty());
     }
 
     #[test]
