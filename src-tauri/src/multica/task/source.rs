@@ -1,8 +1,9 @@
 //! Production read-only task-board source backed by the Multica daemon HTTP
 //! endpoints (2026-12-22 contract reply section 2).
 //!
-//! Every trait call reads the current desktop configuration and performs
-//! exactly one HTTP request. No token or board result is cached.
+//! Every trait call reads the current desktop configuration without caching
+//! tokens or board results. Regular pages use one HTTP request; the
+//! unscheduled-plan filter pages until one matching group or exhaustion.
 
 use gold_band::app::multica_task::Target;
 use gold_band::config::RuntimeConfig;
@@ -86,14 +87,32 @@ impl TaskBoardSource for HttpTaskBoardSource {
         binding: &ReadBinding,
         query: &RemoteTaskBoardQuery,
     ) -> Result<(ReadBinding, BoardPage), MulticaError> {
-        let wire = board_wire_query(query)?;
+        let (wire, unscheduled_only) = board_wire_query(query)?;
         let client = self.client()?;
         // Called from board::read's blocking worker, never from an async
         // runtime or event thread.
-        let response = tauri::async_runtime::block_on(
-            client.daemon_task_board(&binding.scope.runtime_id, &wire),
-        )?;
-        let page = map_board_page(binding, query, response)?;
+        if !unscheduled_only {
+            let response = tauri::async_runtime::block_on(
+                client.daemon_task_board(&binding.scope.runtime_id, &wire),
+            )?;
+            let page = map_board_page(binding, query, response)?;
+            return Ok((binding.clone(), page));
+        }
+        if query.issue_id.is_some() {
+            let response = tauri::async_runtime::block_on(
+                client.daemon_task_board(&binding.scope.runtime_id, &wire),
+            )?;
+            let page = map_unscheduled_issue_page(binding, query, response)?;
+            return Ok((binding.clone(), page));
+        }
+        // Contract reply 二.1: B1 has no unscheduled filter parameter; filter
+        // group pages locally and keep paging while a page has no match and a
+        // continuation cursor exists. A page advances or fails, never loops.
+        let page = collect_unscheduled_groups(binding, &wire, |page_wire| {
+            tauri::async_runtime::block_on(
+                client.daemon_task_board(&binding.scope.runtime_id, page_wire),
+            )
+        })?;
         Ok((binding.clone(), page))
     }
 
@@ -156,24 +175,19 @@ fn non_empty(value: Option<String>) -> Option<String> {
 
 pub(super) fn board_wire_query(
     query: &RemoteTaskBoardQuery,
-) -> Result<DaemonTaskBoardQuery, MulticaError> {
+) -> Result<(DaemonTaskBoardQuery, bool), MulticaError> {
     let status_group = match query.filter {
         RemoteBoardFilter::All => None,
         RemoteBoardFilter::Queued => Some("queued".to_owned()),
         RemoteBoardFilter::Running => Some("active".to_owned()),
         RemoteBoardFilter::Finished => Some("done".to_owned()),
     };
-    let release_plan_id = match &query.plan_id {
-        None => None,
-        Some(Some(id)) => Some(id.clone()),
-        Some(None) => {
-            // The B1 contract has no "unscheduled" filter parameter (contract
-            // reply 2.3). Fail explicitly instead of silently returning
-            // filtered data; revisit once Multica confirms a wire parameter.
-            return Err(MulticaError::NetworkFailed(
-                "unscheduled plan filter is not supported by task-board contract".into(),
-            ));
-        }
+    let (release_plan_id, unscheduled_only) = match &query.plan_id {
+        None => (None, false),
+        Some(Some(id)) => (Some(id.clone()), false),
+        // Contract reply 二.1: no B1 wire parameter for unscheduled; the
+        // source filters response groups by `release_plan_id == null` locally.
+        Some(None) => (None, true),
     };
     let (cursor, task_cursor) = match query.issue_id.as_deref() {
         Some(_) => {
@@ -185,22 +199,24 @@ pub(super) fn board_wire_query(
         }
         None => (query.cursor.clone(), None),
     };
-    Ok(DaemonTaskBoardQuery {
-        status_group,
-        project_id: non_empty(query.project_id.clone()),
-        release_plan_id,
-        q: non_empty(Some(query.search.clone())),
-        limit: Some(GROUP_LIMIT as u32),
-        cursor,
-        task_cursor,
-    })
+    Ok((
+        DaemonTaskBoardQuery {
+            status_group,
+            project_id: non_empty(query.project_id.clone()),
+            release_plan_id,
+            q: non_empty(Some(query.search.clone())),
+            limit: Some(GROUP_LIMIT as u32),
+            cursor,
+            task_cursor,
+        },
+        unscheduled_only,
+    ))
 }
 
-pub(super) fn map_board_page(
+fn ensure_board_runtime(
     binding: &ReadBinding,
-    query: &RemoteTaskBoardQuery,
-    response: DaemonTaskBoardResponse,
-) -> Result<BoardPage, MulticaError> {
+    response: &DaemonTaskBoardResponse,
+) -> Result<(), MulticaError> {
     if response
         .runtime_id
         .as_deref()
@@ -210,6 +226,85 @@ pub(super) fn map_board_page(
             "task-board runtime does not match registration".into(),
         ));
     }
+    Ok(())
+}
+
+/// Keep only unscheduled groups (`release_plan_id` absent/blank) and preserve
+/// the server continuation cursor.
+pub(super) fn filter_unscheduled_page(
+    response: DaemonTaskBoardResponse,
+) -> (Vec<RemoteTaskGroupVm>, Option<String>) {
+    let groups = response
+        .issues
+        .into_iter()
+        .filter(|issue| {
+            issue
+                .release_plan_id
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty())
+        })
+        .map(map_group)
+        .collect();
+    (groups, non_empty(response.next_cursor))
+}
+
+/// Follow server group pages while the unscheduled filter yields no group,
+/// stopping at the first matching page or at cursor exhaustion.
+pub(super) fn collect_unscheduled_groups(
+    binding: &ReadBinding,
+    wire: &DaemonTaskBoardQuery,
+    mut fetch: impl FnMut(&DaemonTaskBoardQuery) -> Result<DaemonTaskBoardResponse, MulticaError>,
+) -> Result<BoardPage, MulticaError> {
+    let mut cursor = wire.cursor.clone();
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        let mut page_wire = wire.clone();
+        page_wire.cursor = cursor.clone();
+        let response = fetch(&page_wire)?;
+        ensure_board_runtime(binding, &response)?;
+        let (groups, next_cursor) = filter_unscheduled_page(response);
+        if !groups.is_empty() || next_cursor.is_none() {
+            return Ok(BoardPage {
+                groups,
+                next_cursor,
+            });
+        }
+        let next_cursor = next_cursor.expect("checked some cursor");
+        if cursor.as_deref() == Some(next_cursor.as_str()) || !seen.insert(next_cursor.clone()) {
+            return Err(MulticaError::NetworkFailed(
+                "task-board cursor did not advance".into(),
+            ));
+        }
+        cursor = Some(next_cursor);
+    }
+}
+
+/// Deep task-page continuation under the unscheduled filter must still name an
+/// unscheduled group.
+pub(super) fn map_unscheduled_issue_page(
+    binding: &ReadBinding,
+    query: &RemoteTaskBoardQuery,
+    response: DaemonTaskBoardResponse,
+) -> Result<BoardPage, MulticaError> {
+    let page = map_board_page(binding, query, response)?;
+    if page
+        .groups
+        .first()
+        .is_some_and(|group| group.plan_name != Some(None))
+    {
+        return Err(MulticaError::NetworkFailed(
+            "task-board issue is no longer unscheduled".into(),
+        ));
+    }
+    Ok(page)
+}
+
+pub(super) fn map_board_page(
+    binding: &ReadBinding,
+    query: &RemoteTaskBoardQuery,
+    response: DaemonTaskBoardResponse,
+) -> Result<BoardPage, MulticaError> {
+    ensure_board_runtime(binding, &response)?;
     if let Some(issue_id) = query.issue_id.as_deref() {
         let mut issues = response.issues;
         if issues.len() != 1 || issues[0].issue_id.as_str() != issue_id {

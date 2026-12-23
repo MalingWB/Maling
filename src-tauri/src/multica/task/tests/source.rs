@@ -8,8 +8,9 @@ use crate::multica::{
     task::{
         board::{ReadBinding, RemoteBoardFilter, RemoteTaskBoardQuery, RemoteTaskOptionsQuery},
         source::{
-            OptionsRequest, board_wire_query, map_board_page, map_preview, map_project_options,
-            map_release_plan_options, options_request,
+            OptionsRequest, board_wire_query, collect_unscheduled_groups, filter_unscheduled_page,
+            map_board_page, map_preview, map_project_options, map_release_plan_options,
+            map_unscheduled_issue_page, options_request,
         },
     },
 };
@@ -73,7 +74,9 @@ fn board_query_maps_filters_and_limits() {
         (RemoteBoardFilter::Running, Some("active")),
         (RemoteBoardFilter::Finished, Some("done")),
     ] {
-        let wire = board_wire_query(&board_query(filter)).expect("valid board query");
+        let wire = board_wire_query(&board_query(filter))
+            .expect("valid board query")
+            .0;
         assert_eq!(wire.status_group.as_deref(), expected);
         assert_eq!(wire.limit, Some(20));
         assert!(wire.project_id.is_none());
@@ -91,7 +94,7 @@ fn board_query_forwards_filters_and_selects_cursor_layers() {
     query.plan_id = Some(Some(PLAN.into()));
     query.search = " GB-201 ".into();
 
-    let group_page = board_wire_query(&query).expect("valid group query");
+    let group_page = board_wire_query(&query).expect("valid group query").0;
     assert_eq!(group_page.status_group.as_deref(), Some("active"));
     assert_eq!(
         group_page.project_id.as_deref(),
@@ -104,12 +107,14 @@ fn board_query_forwards_filters_and_selects_cursor_layers() {
     assert_eq!(group_page.task_cursor, None);
 
     query.cursor = Some("group-cursor".into());
-    let group_next = board_wire_query(&query).expect("valid group cursor query");
+    let group_next = board_wire_query(&query)
+        .expect("valid group cursor query")
+        .0;
     assert_eq!(group_next.cursor.as_deref(), Some("group-cursor"));
     assert_eq!(group_next.task_cursor, None);
 
     query.issue_id = Some("issue-1".into());
-    let issue_page = board_wire_query(&query).expect("valid issue task query");
+    let issue_page = board_wire_query(&query).expect("valid issue task query").0;
     assert_eq!(issue_page.cursor, None);
     assert_eq!(issue_page.task_cursor.as_deref(), Some("group-cursor"));
     assert_eq!(issue_page.status_group.as_deref(), Some("active"));
@@ -134,21 +139,171 @@ fn board_query_drops_empty_search_and_project() {
     let mut query = board_query(RemoteBoardFilter::All);
     query.project_id = Some("  ".into());
     query.search = " \t ".into();
-    let wire = board_wire_query(&query).expect("valid query");
+    let wire = board_wire_query(&query).expect("valid query").0;
     assert!(wire.project_id.is_none());
     assert!(wire.q.is_none());
 }
 
 #[test]
-fn board_query_rejects_unscheduled_plan_filter() {
+fn board_query_filters_unscheduled_locally_and_keeps_plan_filter_wire() {
     let mut query = board_query(RemoteBoardFilter::All);
     query.plan_id = Some(None);
-    let Err(error) = board_wire_query(&query) else {
-        panic!("unscheduled plan filter has no B1 wire parameter");
+    let (wire, unscheduled) = board_wire_query(&query).expect("unscheduled query is valid");
+    assert!(unscheduled);
+    assert_eq!(wire.release_plan_id, None);
+
+    let mut scheduled = board_query(RemoteBoardFilter::All);
+    scheduled.plan_id = Some(Some("42".into()));
+    let (wire, unscheduled) = board_wire_query(&scheduled).expect("plan filter is valid");
+    assert!(!unscheduled);
+    assert_eq!(wire.release_plan_id.as_deref(), Some("42"));
+}
+
+#[test]
+fn unscheduled_filter_keeps_null_plan_groups_and_continuation() {
+    let mut scheduled = issue("scheduled");
+    scheduled.release_plan_id = Some("42".into());
+    let mut blank = issue("blank");
+    blank.release_plan_id = Some(" ".into());
+    let response = DaemonTaskBoardResponse {
+        runtime_id: Some("runtime".into()),
+        issues: vec![scheduled, issue("unscheduled"), blank],
+        next_cursor: Some("next".into()),
+        ..Default::default()
     };
-    assert!(
-        matches!(error, MulticaError::NetworkFailed(message) if message.contains("unscheduled"))
+    let (groups, next) = filter_unscheduled_page(response);
+    assert_eq!(
+        groups
+            .iter()
+            .map(|g| g.issue_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["unscheduled", "blank"]
     );
+    assert!(groups.iter().all(|g| g.plan_name == Some(None)));
+    assert_eq!(next.as_deref(), Some("next"));
+
+    let mut planned = issue("only-scheduled");
+    planned.release_plan_id = Some("9".into());
+    let (groups, next) = filter_unscheduled_page(DaemonTaskBoardResponse {
+        runtime_id: Some("runtime".into()),
+        issues: vec![planned],
+        next_cursor: Some("more".into()),
+        ..Default::default()
+    });
+    assert!(groups.is_empty());
+    assert_eq!(next.as_deref(), Some("more"));
+}
+
+#[test]
+fn unscheduled_group_loop_follows_empty_pages_and_rejects_stalled_cursors() {
+    let binding = binding();
+    let (wire, unscheduled) = board_wire_query(&{
+        let mut query = board_query(RemoteBoardFilter::All);
+        query.plan_id = Some(None);
+        query.cursor = Some("start".into());
+        query
+    })
+    .expect("valid unscheduled query");
+    assert!(unscheduled);
+    let planned = || {
+        let mut issue = issue("planned");
+        issue.release_plan_id = Some(PLAN.into());
+        issue
+    };
+    let mut cursors = Vec::new();
+    let page = collect_unscheduled_groups(&binding, &wire, |page_wire| {
+        cursors.push(page_wire.cursor.clone());
+        match cursors.len() {
+            1 => Ok(DaemonTaskBoardResponse {
+                runtime_id: Some("runtime".into()),
+                issues: vec![planned()],
+                next_cursor: Some("page-2".into()),
+                ..Default::default()
+            }),
+            _ => Ok(DaemonTaskBoardResponse {
+                runtime_id: Some("runtime".into()),
+                issues: vec![issue("unscheduled")],
+                next_cursor: Some("page-3".into()),
+                ..Default::default()
+            }),
+        }
+    })
+    .expect("second page matches");
+    assert_eq!(cursors, vec![Some("start".into()), Some("page-2".into())]);
+    assert_eq!(
+        page.groups
+            .iter()
+            .map(|g| g.issue_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["unscheduled"]
+    );
+    assert_eq!(page.next_cursor.as_deref(), Some("page-3"));
+
+    // Cursor exhaustion returns an empty page without another request.
+    let mut calls = 0;
+    let page = collect_unscheduled_groups(&binding, &wire, |_| {
+        calls += 1;
+        Ok(DaemonTaskBoardResponse {
+            runtime_id: Some("runtime".into()),
+            issues: vec![planned()],
+            next_cursor: None,
+            ..Default::default()
+        })
+    })
+    .expect("exhausted pages are valid");
+    assert_eq!(calls, 1);
+    assert!(page.groups.is_empty() && page.next_cursor.is_none());
+
+    // A repeated cursor fails instead of looping forever.
+    let mut calls = 0;
+    let Err(error) = collect_unscheduled_groups(&binding, &wire, |_| {
+        calls += 1;
+        Ok(DaemonTaskBoardResponse {
+            runtime_id: Some("runtime".into()),
+            issues: vec![planned()],
+            next_cursor: Some("same".into()),
+            ..Default::default()
+        })
+    }) else {
+        panic!("stalled cursor must fail");
+    };
+    assert!(matches!(error, MulticaError::NetworkFailed(_)));
+    assert_eq!(calls, 2);
+}
+
+#[test]
+fn unscheduled_issue_deep_page_rejects_a_group_that_became_scheduled() {
+    let binding = binding();
+    let mut query = board_query(RemoteBoardFilter::All);
+    query.plan_id = Some(None);
+    query.issue_id = Some("issue-1".into());
+    query.cursor = Some("task-cursor".into());
+    let mut planned = issue("issue-1");
+    planned.release_plan_id = Some(PLAN.into());
+    let Err(error) = map_unscheduled_issue_page(
+        &binding,
+        &query,
+        DaemonTaskBoardResponse {
+            runtime_id: Some("runtime".into()),
+            issues: vec![planned],
+            ..Default::default()
+        },
+    ) else {
+        panic!("scheduled group must be rejected under unscheduled deep page");
+    };
+    assert!(matches!(error, MulticaError::NetworkFailed(_)));
+    let page = map_unscheduled_issue_page(
+        &binding,
+        &query,
+        DaemonTaskBoardResponse {
+            runtime_id: Some("runtime".into()),
+            issues: vec![issue("issue-1")],
+            ..Default::default()
+        },
+    )
+    .expect("unscheduled group is valid");
+    assert_eq!(page.groups.len(), 1);
+    assert_eq!(page.groups[0].plan_name, Some(None));
 }
 
 #[test]

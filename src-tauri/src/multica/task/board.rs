@@ -33,7 +33,9 @@ pub(crate) trait TaskBoardSource: Send + Sync + 'static {
     fn ready(&self, binding: &ReadBinding) -> bool;
     /// Filter tasks before grouping. Active tasks have no age limit; terminal
     /// tasks are limited to 30 days from the original page's reference time.
-    /// One page only, bounded by GROUP_LIMIT and TASK_LIMIT, without detail reads.
+    /// One page only (bounded by GROUP_LIMIT and TASK_LIMIT, without detail
+    /// reads); the unscheduled-plan filter may follow empty matching pages
+    /// internally while preserving the server continuation cursor.
     fn board(
         &self,
         binding: &ReadBinding,
