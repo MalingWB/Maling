@@ -48,6 +48,14 @@ export default defineConfig({
     },
     react(), tailwindcss(),
   ],
-  resolve: { alias: { '@': resolve('web/src') }, dedupe: [...identitySensitiveDependencies] },
+  resolve: {
+    // DEMO_PERF_PROFILING=1 swaps in React's profiling reconciler, the only
+    // production build where <Profiler onRender> fires and fibers carry actualDuration.
+    alias: [
+      ...(env.DEMO_PERF_PROFILING === '1' ? [{ find: /^react-dom\/client$/, replacement: 'react-dom/profiling' }] : []),
+      { find: '@', replacement: resolve('web/src') },
+    ],
+    dedupe: [...identitySensitiveDependencies],
+  },
   build: { target: 'safari15.4', outDir: process.env.DEMO_DIST ?? '../../.codex-temp/demo-dist', emptyOutDir: true },
 });

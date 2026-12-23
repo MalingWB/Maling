@@ -17,10 +17,10 @@ import { DEMO_PROJECT_ID, DEMO_RUN_ID, demoTitle } from './fixtures';
 import { missing } from './history-query';
 
 const reviewTaskId = 'demo-review';
-const workspace = { id: 'demo-team', name: 'MALING', slug: 'maling', provider: 'claude-acp' };
-const bindingGeneration = 0;
-const optionsScope = { workspaceId: workspace.id, bindingGeneration, registrationId: 'demo-registration' };
-const boardScope = { ...optionsScope, runtimeId: 'demo-runtime' };
+export const workspace = { id: 'demo-team', name: 'MALING', slug: 'maling', provider: 'claude-acp' };
+export const bindingGeneration = 0;
+export const optionsScope = { workspaceId: workspace.id, bindingGeneration, registrationId: 'demo-registration' };
+export const boardScope = { ...optionsScope, runtimeId: 'demo-runtime' };
 const statementId = 'demo-statement';
 const structureReviewId = 'demo-structure-review';
 // 演示时间固定；所有终态都在此参考时间前 30 天内。
@@ -34,7 +34,7 @@ type DemoTask = {
   preview?: () => Omit<RemoteQueuePreviewVm, keyof RemoteQueueLocator | 'canExecute'>;
 };
 
-function checkScope(scope: RemoteTaskBoardQuery | RemoteTaskOptionsQuery | RemoteQueueLocator) {
+export function checkScope(scope: RemoteTaskBoardQuery | RemoteTaskOptionsQuery | RemoteQueueLocator) {
   if (scope.workspaceId !== workspace.id || scope.bindingGeneration !== bindingGeneration) missing();
   if ('remoteTaskId' in scope) {
     if (scope.runtimeId !== boardScope.runtimeId || scope.registrationId !== boardScope.registrationId) missing();
@@ -44,7 +44,7 @@ function checkScope(scope: RemoteTaskBoardQuery | RemoteTaskOptionsQuery | Remot
   if ((continuing || scope.registrationId !== undefined) && scope.registrationId !== boardScope.registrationId) missing();
 }
 
-const boardStatuses = {
+export const boardStatuses = {
   queued: ['queued'],
   running: ['dispatched', 'running', 'waiting_local_directory'],
   finished: ['completed', 'failed', 'cancelled'],

@@ -3452,6 +3452,131 @@ pub(crate) mod tests {
         request.split_once("\r\n\r\n").expect("request split").1
     }
 
+    /// `GB_PERF_BOARD_TASKS=5000` runs the board baseline: three group pages
+    /// and two task pages of one large issue, decoded by the real client from
+    /// a loopback server holding that many tasks. Prints the bytes and the
+    /// client time of every call. Nothing but the board endpoint is requested.
+    #[tokio::test]
+    async fn board_baseline_decodes_bounded_pages_of_a_large_workspace() {
+        let Ok(total) = std::env::var("GB_PERF_BOARD_TASKS") else {
+            return;
+        };
+        let total: usize = total.parse().unwrap();
+        const BIG: usize = 60;
+        assert!(total > BIG + 3 * 20);
+        let groups = 1 + (total - BIG) / 20;
+        assert_eq!(BIG + (groups - 1) * 20, total);
+        let task = |issue: usize, index: usize| {
+            json!({
+                "task_id": format!("{}{:06}", 9_000_000_000_000_u64 + issue as u64, index),
+                "status": "queued", "status_group": "queued",
+                "agent_id": "agent-1", "agent_name": "后端工程师",
+                "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-20T08:30:00Z",
+                "run_id": null, "node_id": "node-1", "node_key": "dev",
+                "node_name": "修订退款接口并补充并发重试测试",
+                "round": index % 4, "parent_task_id": null, "retry_of_task_id": null,
+                "rerun_of_task_id": null, "result": null
+            })
+        };
+        let group = |issue: usize, tasks: std::ops::Range<usize>, more: Option<usize>| {
+            let size = if issue == 0 { BIG } else { 20 };
+            json!({
+                "issue_id": format!("issue-{issue:04}"),
+                "issue_key": format!("GB-{}", issue + 100),
+                "title": format!("支持订单部分退款并确保重试请求不会重复扣减余额（需求 {issue}）"),
+                "status": "in_progress", "status_category": "started", "status_name": "In Progress",
+                "project_id": "proj-1", "project_name": "交易平台的订单与售后系统",
+                "release_plan_id": if issue % 5 == 0 { serde_json::Value::Null } else { json!("-90071992547409931234") },
+                "release_plan_name": if issue % 5 == 0 { serde_json::Value::Null } else { json!("v1.7.0 退款改造") },
+                "tasks": tasks.clone().map(|index| task(issue, index)).collect::<Vec<_>>(),
+                "tasks_total": size,
+                "tasks_has_more": more.is_some(),
+                "tasks_remaining": more.map_or(0, |next| size - next),
+                "next_tasks_cursor": more.map(|next| format!("tasks-{issue:04}-{next}"))
+            })
+        };
+        let page = |issues: std::ops::Range<usize>, next: Option<usize>| {
+            let body = json!({
+                "runtime_id": "rt-1",
+                "done_window_floor": "2026-11-22T00:00:00Z",
+                "issues": issues.clone().map(|issue| group(issue, 0..20, (issue == 0).then_some(20))).collect::<Vec<_>>(),
+                "next_cursor": next.map(|cursor| format!("groups-{cursor}"))
+            });
+            body.to_string()
+        };
+        let task_page = |tasks: std::ops::Range<usize>, more: Option<usize>| {
+            json!({
+                "runtime_id": "rt-1",
+                "done_window_floor": "2026-11-22T00:00:00Z",
+                "issues": [group(0, tasks, more)],
+                "next_cursor": null
+            })
+            .to_string()
+        };
+        let bodies = [
+            page(0..20, Some(20)),
+            page(20..40, Some(40)),
+            page(40..60, None),
+            task_page(20..40, Some(40)),
+            task_page(40..60, None),
+        ];
+        let (base, handle) = mock_http_responses(bodies.iter().cloned().map(|body| (200u16, body)).collect());
+        let client = test_client(base);
+        let mut results = Vec::new();
+        for (cursor, task_cursor) in [
+            (None, None),
+            (Some("groups-20"), None),
+            (Some("groups-40"), None),
+            (None, Some("tasks-0000-20")),
+            (None, Some("tasks-0000-40")),
+        ] {
+            let query = DaemonTaskBoardQuery {
+                status_group: Some("queued,active,done".into()),
+                limit: Some(20),
+                cursor: cursor.map(str::to_owned),
+                task_cursor: task_cursor.map(str::to_owned),
+                ..Default::default()
+            };
+            let started = std::time::Instant::now();
+            let response = client
+                .daemon_task_board("rt-1", &query)
+                .await
+                .expect("board page must parse");
+            let elapsed = started.elapsed();
+            let tasks: usize = response.issues.iter().map(|issue| issue.tasks.len()).sum();
+            assert!(response.issues.len() <= 20);
+            assert!(response.issues.iter().all(|issue| issue.tasks.len() <= 20));
+            let decode = std::time::Instant::now();
+            let decoded: DaemonTaskBoardResponse = serde_json::from_str(&bodies[results.len()]).unwrap();
+            let decode = decode.elapsed();
+            assert_eq!(
+                decoded.issues.iter().map(|issue| issue.tasks.len()).sum::<usize>(),
+                tasks
+            );
+            results.push((bodies[results.len()].len(), tasks, elapsed, decode));
+        }
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), bodies.len(), "one board request per page, nothing else");
+        for request in &requests {
+            assert!(
+                request.starts_with("GET /api/daemon/runtimes/rt-1/task-board?"),
+                "{request}"
+            );
+        }
+        let (bytes, tasks): (usize, usize) = results.iter().map(|item| (item.0, item.1)).fold((0, 0), |(a, b), item| (a + item.0, b + item.1));
+        let first = &results[0];
+        eprintln!(
+            "perf board tasks={total} groups={groups} first_screen: requests=1 bytes={} rows={} client_call={:?} decode={:?}",
+            first.0, first.1, first.2, first.3
+        );
+        for (index, item) in results.iter().enumerate() {
+            eprintln!(
+                "perf board page={} bytes={} rows={} client_call={:?} decode={:?}",
+                index + 1, item.0, item.1, item.2, item.3
+            );
+        }
+        eprintln!("perf board three_group_pages_plus_two_task_pages: requests={} bytes={bytes} rows={tasks}", results.len());
+    }
     #[tokio::test]
     async fn daemon_task_board_encodes_query_and_parses_full_response() {
         let body = r#"{

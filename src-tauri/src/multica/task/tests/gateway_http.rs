@@ -24,6 +24,7 @@ use serde_json::json;
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 use tauri::test::MockRuntime;
 use uuid::Uuid;
@@ -623,8 +624,31 @@ fn claim_pass_gateway(
     home: camino::Utf8PathBuf,
     base: String,
 ) -> (HttpGateway<MockRuntime>, Target, DeliveryTask, Delivery) {
+    let (gateway, target, task, _) = claimed_gateway(home, base);
+    let delivery = Delivery::Pass {
+        fields: Default::default(),
+        note: None,
+    };
+    (gateway, target, task, delivery)
+}
+
+/// A claimed, registered task on a real gateway speaking to `base`, plus
+/// the desktop paths that own its delivery store.
+fn claimed_gateway(
+    home: camino::Utf8PathBuf,
+    base: String,
+) -> (
+    HttpGateway<MockRuntime>,
+    Target,
+    DeliveryTask,
+    gold_band::storage::GoldBandPaths,
+) {
     let adapter = offline_adapter(&home);
     let (app, _, target) = configured_desktop(home, adapter, base);
+    let paths = app
+        .try_state::<crate::state::DesktopState>()
+        .and_then(|state| state.app().map(|context| context.paths.clone()).ok())
+        .expect("desktop context with storage paths");
     let gateway = HttpGateway::<MockRuntime>::new(app.handle().clone());
     let claim = gateway.claim_queued(&target).expect("claim over HTTP");
     let task = DeliveryTask {
@@ -650,11 +674,7 @@ fn claim_pass_gateway(
             .expect("claimed token stored");
         assert!(apply_registration(stored, &target, &task));
     }
-    let delivery = Delivery::Pass {
-        fields: Default::default(),
-        note: None,
-    };
-    (gateway, target, task, delivery)
+    (gateway, target, task, paths)
 }
 
 #[test]
@@ -822,4 +842,279 @@ fn http_gateway_upload_early_response_does_not_wait_for_producer() {
         started.elapsed()
     );
     server.join().unwrap();
+}
+
+#[cfg(windows)]
+mod process_memory {
+    use std::time::Duration;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        safe fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        safe fn K32GetProcessMemoryInfo(
+            process: *mut core::ffi::c_void,
+            counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+
+    /// (working set, private committed bytes) of the running test process.
+    pub(super) fn sample() -> (usize, usize) {
+        let mut counters = ProcessMemoryCounters {
+            cb: size_of::<ProcessMemoryCounters>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the handle is the pseudo-handle of this process and the
+        // struct pointer stays valid with its declared size for the call.
+        let ok = unsafe {
+            K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb)
+        };
+        assert_ne!(ok, 0, "K32GetProcessMemoryInfo failed");
+        (counters.working_set_size, counters.pagefile_usage)
+    }
+
+    pub(super) fn baseline() -> (usize, usize) {
+        let mut peak = (0, 0);
+        for _ in 0..20 {
+            let current = sample();
+            peak = (peak.0.max(current.0), peak.1.max(current.1));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        peak
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Fnv(u64);
+
+impl Fnv {
+    fn update(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 ^= *byte as u64;
+            self.0 = self.0.wrapping_mul(0x100_0000_01b3);
+        }
+    }
+}
+
+/// Reads one request head and returns it with any body bytes read past it.
+fn read_request_head(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+    let mut raw = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    let end = loop {
+        if let Some(at) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+            break at + 4;
+        }
+        let n = stream.read(&mut buffer).unwrap();
+        assert!(n > 0, "connection closed before the request head");
+        raw.extend_from_slice(&buffer[..n]);
+    };
+    (
+        String::from_utf8_lossy(&raw[..end]).to_string(),
+        raw[end..].to_vec(),
+    )
+}
+
+/// `GB_PERF_UPLOAD_MIB=100` baseline. A real file of that size streams through
+/// the production gateway into a loopback server that reads at about
+/// 16 MiB/s. Reports the private and working-set growth of this process and
+/// checks that another task's database writer is not delayed meanwhile.
+#[test]
+fn gateway_upload_streams_a_large_attachment_with_bounded_memory() {
+    let Ok(mib) = std::env::var("GB_PERF_UPLOAD_MIB") else {
+        return;
+    };
+    let mib: usize = mib.parse().unwrap();
+    assert!(mib > 0);
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    const MIB: usize = 1024 * 1024;
+    const CHUNK: usize = 64 * 1024;
+    const RATE_MIB: f64 = 16.0;
+    let bytes = mib * MIB;
+    let attachment = tempfile::tempdir().unwrap();
+    let path = attachment.path().join("perf-attachment.bin");
+    let magic = b"GB-PERF-START-00";
+    let mut expected = Fnv(0xcbf2_9ce4_8422_2325);
+    {
+        let mut file = std::fs::File::create(&path).unwrap();
+        let mut block = vec![0_u8; CHUNK];
+        block[..16].copy_from_slice(magic);
+        for index in 0..bytes / CHUNK {
+            for (offset, byte) in block.iter_mut().enumerate().skip(16) {
+                *byte = ((index * 31 + offset / 4096) % 251) as u8;
+            }
+            if index + 1 == bytes / CHUNK {
+                block[CHUNK - 16..].copy_from_slice(b"GB-PERF-END---ff");
+            }
+            file.write_all(&block).unwrap();
+            expected.update(&block);
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (progress, progress_rx) = mpsc::sync_channel::<usize>(1);
+    let (finished, finished_rx) = mpsc::channel::<(usize, u64, Duration)>();
+    let server = std::thread::spawn(move || {
+        let (mut claim, _) = listener.accept().unwrap();
+        let _ = read_request_head(&mut claim);
+        let body = claim_response("direct fixture request");
+        write!(
+            claim,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        drop(claim);
+
+        let (mut upload, _) = listener.accept().unwrap();
+        upload
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .unwrap();
+        let (head, leftover) = read_request_head(&mut upload);
+        let content_length = head
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+            .unwrap();
+        let begin = Instant::now();
+        // Body bytes that arrived together with the request head count too.
+        let mut received = leftover.len();
+        let mut file_bytes = 0usize;
+        let mut in_file = false;
+        let mut pending = leftover;
+        let mut consumed = Vec::new();
+        let mut buffer = vec![0_u8; CHUNK];
+        let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
+        while received < content_length {
+            let n = upload.read(&mut buffer).unwrap();
+            assert!(n > 0, "connection closed inside the upload body");
+            received += n;
+            let mut chunk: &[u8] = &buffer[..n];
+            if !in_file {
+                pending.extend_from_slice(chunk);
+                if let Some(at) = pending.windows(magic.len()).position(|w| w == magic) {
+                    in_file = true;
+                    consumed = pending.split_off(at);
+                    pending.clear();
+                    chunk = &consumed;
+                } else {
+                    // Keep only enough to match a marker cut by the read.
+                    let keep = pending.len().min(magic.len() - 1);
+                    pending.drain(..pending.len() - keep);
+                    chunk = &[];
+                }
+            }
+            let take = chunk.len().min(bytes - file_bytes);
+            hash.update(&chunk[..take]);
+            file_bytes += take;
+            // Throttle the reader so the producer has to wait on its queue.
+            let due = received as f64 / (RATE_MIB * MIB as f64);
+            let behind = due - begin.elapsed().as_secs_f64();
+            if behind > 0.0 {
+                std::thread::sleep(Duration::from_secs_f64(behind.min(0.05)));
+            }
+            let _ = progress.try_send(file_bytes);
+        }
+        let reply = r#"{"id":"44444444-4444-4444-8444-444444444444","filename":"perf-attachment.bin"}"#;
+        write!(
+            upload,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+            reply.len()
+        )
+        .unwrap();
+        finished
+            .send((file_bytes, hash.0, begin.elapsed()))
+            .unwrap();
+    });
+
+    let (gateway, target, task, paths) = claimed_gateway(home, base);
+    let mut file = std::fs::File::open(&path).unwrap();
+    let baseline = process_memory::baseline();
+    let stop = Arc::new(AtomicBool::new(false));
+    let peak = Mutex::new((0usize, 0usize));
+    let (reply, writer) = std::thread::scope(|scope| {
+        let sampler = {
+            let stop = Arc::clone(&stop);
+            let peak = &peak;
+            scope.spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let current = process_memory::sample();
+                    {
+                        let mut peak = peak.lock().unwrap();
+                        *peak = (peak.0.max(current.0), peak.1.max(current.1));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        let upload = scope.spawn(|| {
+            gateway.upload(
+                &target,
+                UploadRequest {
+                    task: &task,
+                    revision: 2,
+                    operation_id: Uuid::new_v4(),
+                    field: "report",
+                    name: "perf-attachment.bin",
+                    bytes: bytes as u64,
+                    reader: &mut file,
+                },
+            )
+        });
+        // The upload is stalled by the slow reader; another task still writes.
+        let mut started = 0;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while started < CHUNK {
+            started = progress_rx.recv_timeout(deadline - Instant::now()).unwrap();
+        }
+        // Opening the store takes the delivery database writer first.
+        let before = Instant::now();
+        let _peer = gold_band::multica_delivery::local::DeliveryStore::open(&paths).unwrap();
+        let writer = before.elapsed();
+        let reply = upload.join().unwrap();
+        stop.store(true, Ordering::SeqCst);
+        sampler.join().unwrap();
+        (reply, writer)
+    });
+    let (file_bytes, hash, elapsed) = finished_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    server.join().unwrap();
+    assert!(matches!(reply, UploadReply::Confirmed(confirmation) if confirmation.attachment_id == Uuid::parse_str("44444444-4444-4444-8444-444444444444").unwrap() && confirmation.field == "report"));
+    assert_eq!(file_bytes, bytes);
+    assert_eq!(hash, expected.0, "the streamed bytes differ from the file");
+    assert!(writer < Duration::from_secs(2), "writer waited {writer:?}");
+    let peak = peak.into_inner().unwrap();
+    let private = peak.1.saturating_sub(baseline.1);
+    let working_set = peak.0.saturating_sub(baseline.0);
+    eprintln!(
+        "perf upload mib={mib} elapsed_ms={:.0} throughput_mib_s={:.1} private_baseline_mib={:.2} private_peak_mib={:.2} private_growth_mib={:.2} working_set_growth_mib={:.2} peer_writer_wait={writer:?}",
+        elapsed.as_millis(),
+        mib as f64 / elapsed.as_secs_f64(),
+        baseline.1 as f64 / MIB as f64,
+        peak.1 as f64 / MIB as f64,
+        private as f64 / MIB as f64,
+        working_set as f64 / MIB as f64,
+    );
+    assert!(
+        private < bytes / 4,
+        "the upload buffered {} private bytes for a {bytes} byte file",
+        private
+    );
 }

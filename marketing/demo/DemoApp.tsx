@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Profiler, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { WorkspaceShell } from '@/components/workspace/WorkspaceShell';
 import { ConversationSidebar } from '@/components/conversation/ConversationSidebar';
@@ -24,6 +24,7 @@ import { demoSidebar, demoTitle, DEMO_PROJECT_ID } from './fixtures';
 import { demoPageFromHash, demoLinkParameters, demoRunModeFromHash, demoHashForPage, publishEmbeddedDemoHash } from './routes';
 import { createDatasetReader, type DemoDataset } from './dataset';
 import { missing } from './history-query';
+import { perfOnRender, perfProbe, PerfMountMark, subscribePerfParentRedraw } from './perfProbe';
 
 const ContextManagementPage = lazy(() => import('@/pages/ContextManagementPage').then((m) => ({ default: m.ContextManagementPage })));
 const SettingsPage = lazy(() => import('@/pages/SettingsPage').then((m) => ({ default: m.SettingsPage })));
@@ -131,7 +132,7 @@ export function DemoApp({ bootstrap, layoutPreferences }: { bootstrap: AppBootst
         {historyState.status === 'error' ? <Alert variant="destructive" className="rounded-none border-0"><AlertCircle /><AlertDescription className="flex flex-wrap items-center gap-2">{t('demo.historyLoadFailed')}<Button variant="ghost" size="sm" onClick={() => setHistoryRequest((value) => value + 1)}><RotateCw className="size-4" />{t('common.retry')}</Button></AlertDescription></Alert> : null}
         {page.kind === 'contexts' ? <ContextManagementPage key={linkParameters.get('tab')} initialTab={linkParameters.get('tab') === 'mcp' ? 'mcp' : linkParameters.get('tab') === 'skills' ? 'skills' : 'profiles'} agentRegistry={demoAgentRegistry} onAgentRegistryChange={noop} />
           : page.kind === 'agents' ? <AgentManagementPage vm={demoAgentRegistry} loading={false} onRefresh={noop} onRegistryChange={noop} />
-          : page.kind === 'remote-tasks' ? <RemoteTaskManagementPage key={preferences.language} onSelectRun={(projectId, taskId, runId) => navigate({ kind: 'conversation-run', projectId, taskId, runId })} />
+          : page.kind === 'remote-tasks' ? <PerfRemoteTaskPage language={preferences.language} onSelectRun={(projectId, taskId, runId) => navigate({ kind: 'conversation-run', projectId, taskId, runId })} />
           : page.kind === 'scheduled-tasks' ? <ScheduledTaskManagementPage key={preferences.language} onCreate={() => navigate({ kind: 'scheduled-task-create' })} onOpenDetail={(task) => navigate({ kind: 'scheduled-task-detail', projectId: task.projectId, scheduledTaskId: task.id })} />
           : page.kind === 'scheduled-task-detail' ? <ScheduledTaskDetailPage key={`${page.scheduledTaskId}:${preferences.language}`} projectId={page.projectId} scheduledTaskId={page.scheduledTaskId} onBack={() => navigate({ kind: 'scheduled-tasks' })} onOpenOccurrence={navigate} />
           : page.kind === 'conversation-home' || page.kind === 'scheduled-task-create' ? <ConversationHomePage
@@ -178,6 +179,17 @@ export function DemoApp({ bootstrap, layoutPreferences }: { bootstrap: AppBootst
       </SheetContent>
     </Sheet>
   </AvatarPreferencesProvider>;
+}
+
+/** Outside perf mode this is exactly the page element the demo rendered before. */
+function PerfRemoteTaskPage({ language, onSelectRun }: { language: PreferencesVm['language']; onSelectRun: (projectId: string, taskId: string, runId: string) => void }) {
+  const [, redraw] = useState(0);
+  // Each task update also re-renders the application, which hands the page a
+  // new callback; the demo page mirrors that on the same event.
+  useEffect(() => perfProbe ? subscribePerfParentRedraw(() => redraw(value => value + 1)) : undefined, []);
+  const page = <RemoteTaskManagementPage key={language} onSelectRun={(projectId, taskId, runId) => onSelectRun(projectId, taskId, runId)} />;
+  const probe = perfProbe;
+  return probe ? <Profiler id="remote-board" onRender={perfOnRender}><PerfMountMark />{page}</Profiler> : page;
 }
 
 function DemoConversation({ page, parameters, bootstrap, title }: { page: Extract<ConversationPage, { kind: 'conversation-run' }>; parameters: URLSearchParams; bootstrap: AppBootstrapVm; language: PreferencesVm['language']; title: string }) {
