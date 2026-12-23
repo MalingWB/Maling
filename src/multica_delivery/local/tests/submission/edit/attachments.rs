@@ -805,3 +805,86 @@ fn save_edit_freezes_an_independent_snapshot_at_the_aggregate_limit() {
         cfg!(debug_assertions)
     );
 }
+
+#[test]
+fn edit_and_save_freeze_failure_leaves_the_draft_and_its_approval_untouched() {
+    type Facts = (u64, u64, i64, i64, i64, Option<Vec<u8>>);
+    let (_tmp, paths, task) = setup();
+    let key = store::key(&task.owner, &task.remote_task_id).unwrap();
+    let facts = |store: &DeliveryStore| -> Facts {
+        let key = key.as_slice();
+        store
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT revision, edit_generation, manual_only, confirmation_generation,
+                        defects_confirmed, revision_proof
+                 FROM deliveries WHERE task_key=?1",
+                [&key],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .unwrap()
+    };
+    let store = DeliveryStore::open(&paths).unwrap();
+    let (live, revision, origin, a) = replacement(&store, &task);
+    let claim = || Some(live.clone());
+    let before = record(&store, &task);
+    let facts_before = facts(&store);
+    assert_eq!((facts_before.0, facts_before.1), (revision, 0));
+    let dir = snapshot(&store);
+    let baseline = proof(&store);
+
+    // The read-only preview accepted the metadata; a frozen blob then changes.
+    let last = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| fs::read(path).unwrap() == Z)
+        .unwrap();
+    fs::write(&last, [b'!'; Z.len()]).unwrap();
+    let result = store.edit_and_save(edit_cmd(&task, revision, 0), reason("edited"), claim);
+    assert!(
+        matches!(
+            result,
+            Err(
+                StoreError::File(FileError::Changed | FileError::InvalidSnapshot)
+                    | StoreError::Corrupt
+            )
+        ),
+        "{result:?}"
+    );
+
+    // A failed save is not a takeover: no occupation, no revoked approval,
+    // no manual flag and no new generation, so the same identity can retry.
+    assert_eq!(facts(&store), facts_before);
+    let after = record(&store, &task);
+    assert_eq!(after.draft, before.draft);
+    assert_eq!(after.submission, None);
+    assert_eq!(proof(&store), baseline);
+    assert_eq!(snapshot(&store), dir);
+    assert_uploads(&store, &[("a", origin, a)]);
+    let dirs = fs::read_dir(&store.root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_dir())
+        .collect::<Vec<_>>();
+    assert_eq!(dirs, [dir]);
+
+    // Once the frozen file is intact again the identical request succeeds.
+    fs::write(&last, Z).unwrap();
+    let next = store
+        .edit_and_save(edit_cmd(&task, revision, 0), reason("edited"), claim)
+        .unwrap();
+    let saved = record(&store, &task);
+    assert_eq!(saved.revision, next);
+    assert!(saved.manual_only && !saved.is_editing());
+    assert_eq!(saved.edit_generation, 2);
+}

@@ -9,7 +9,7 @@ use uuid::Uuid;
 use super::{
     DeliveryRecord, DeliveryStore, DeliveryTask, ManualReview, ReviewAttachment, ReviewBinding,
     ReviewTarget, RevisionBasis, RevisionChanges, StoreError, SubmissionAuthority, attachments,
-    changes, confirmation, store,
+    confirmation, store,
 };
 
 pub struct EditCommand<'a> {
@@ -72,6 +72,19 @@ impl EditTicket {
     }
 }
 
+/// Which manual transition a save performs on the edit occupation. The
+/// entry point fixes it, so neither an editor nor a takeover can be derived
+/// from whatever state the draft happens to have when the writer runs.
+#[derive(Clone, Copy)]
+pub(super) enum ManualSave {
+    /// A refused operation is corrected; its occupation stays as it is.
+    Correction,
+    /// The occupying editor publishes and releases.
+    EditorExit,
+    /// An unoccupied draft is taken over and released by the same commit.
+    Takeover,
+}
+
 pub(super) enum Transition {
     Take,
     Retake,
@@ -130,16 +143,19 @@ impl DeliveryStore {
         })
     }
 
-    /// Validate changes without occupying, then take over and save in one call.
-    /// Invalid changes leave the draft unoccupied; a takeover whose later save
-    /// fails is released best-effort so the draft cannot become permanently locked.
+    /// Validate, freeze and publish an edited draft in one writer.
+    ///
+    /// The unoccupied draft is taken over and released by the same commit, so
+    /// no failure can leave it occupied, mark it manual-only or revoke an
+    /// approval without publishing the new revision. The previewed identity
+    /// (revision and edit generation) stays valid for a retry after any error.
     pub fn edit_and_save(
         &self,
         cmd: EditCommand<'_>,
         changes: RevisionChanges,
         mut live: impl FnMut() -> Option<SubmissionAuthority>,
     ) -> Result<u64, StoreError> {
-        let preview = self.read_manual(
+        let review = self.read_manual(
             cmd.task,
             cmd.expected_revision,
             ReviewTarget::Unoccupied {
@@ -147,31 +163,7 @@ impl DeliveryStore {
             },
             &mut live,
         )?;
-        if preview.record.is_editing() {
-            return Err(StoreError::Conflict);
-        }
-        let draft = preview.record.draft.clone().ok_or(StoreError::Conflict)?;
-        // Validate the exact change set before any occupation or confirmation
-        // mutation, including schema/encoded-document checks. save_edit
-        // revalidates under its writer below.
-        let revised = changes::apply(draft, changes.clone(), &preview.schema, &preview.basis)?;
-        let _ = changes::encode(&preview.record.task, revised, &preview.schema)?;
-        let taken = self.enter_edit(
-            EditCommand {
-                task: cmd.task,
-                expected_revision: cmd.expected_revision,
-                expected_edit_generation: cmd.expected_edit_generation,
-            },
-            Transition::Take,
-            &mut live,
-        )?;
-        match self.save_edit(&taken.ticket, changes, &mut live) {
-            Ok(revision) => Ok(revision),
-            Err(error) => {
-                let _ = self.discard_edit(&taken.ticket, &mut live);
-                Err(error)
-            }
-        }
+        self.save_manual(review, ManualSave::Takeover, changes, live)
     }
 
     /// Reserve the published draft and revoke any approval in the same writer.
@@ -245,7 +237,7 @@ impl DeliveryStore {
         mut live: impl FnMut() -> Option<SubmissionAuthority>,
     ) -> Result<u64, StoreError> {
         let review = ticket.reread(self, &mut live)?;
-        self.save_manual(review, changes, live)
+        self.save_manual(review, ManualSave::EditorExit, changes, live)
     }
 
     fn change_edit(

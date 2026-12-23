@@ -384,3 +384,164 @@ fn edit_and_save_validates_changes_before_occupying_and_commits_new_revision() {
         || Some(live.clone()),
     ));
 }
+
+#[test]
+fn edit_and_save_never_leaves_an_occupation_when_authority_disappears_after_its_write() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let (live, revision) = publish(
+        &store,
+        &task,
+        None,
+        br#"{"conclusion":"pass","note":"keep"}"#,
+    );
+    let before = record(&store, &task);
+    assert_eq!(before.edit_generation, 0);
+    // The claim turns unavailable as soon as this edit has written once, as a
+    // lost claim or shared-state contention would between two writers.
+    let written = Arc::new(AtomicBool::new(false));
+    let hook = Arc::clone(&written);
+    store
+        .connection()
+        .unwrap()
+        .update_hook(Some(move |action: Action, _: &str, table: &str, _: i64| {
+            if action == Action::SQLITE_UPDATE && table == "deliveries" {
+                hook.store(true, Ordering::SeqCst);
+            }
+        }));
+    let result = store.edit_and_save(
+        edit_cmd(&task, revision, 0),
+        RevisionChanges {
+            note: RevisionNote::Set("changed".into()),
+            ..Default::default()
+        },
+        || (!written.load(Ordering::SeqCst)).then(|| live.clone()),
+    );
+    store
+        .connection()
+        .unwrap()
+        .update_hook(None::<fn(Action, &str, &str, i64)>);
+
+    // Whatever the outcome, a returned edit never stays occupied.
+    let after = record(&store, &task);
+    assert_eq!(
+        after.edit_generation % 2,
+        0,
+        "a returned edit must not keep the draft occupied: {:?} / {result:?}",
+        after.edit_generation
+    );
+    // Both authority lookups precede the single writer, so a claim lost only
+    // after our own commit cannot fail the save or strand an occupation.
+    let next = result.expect("the single writer already authorized the save");
+    assert_eq!((after.revision, after.edit_generation), (next, 2));
+    assert!(after.manual_only);
+    assert_eq!(after.draft.map(|draft| matches!(draft, Delivery::Pass { .. })), Some(true));
+
+    // The draft stays usable with the same identity once the claim is back.
+    written.store(false, Ordering::SeqCst);
+    let current = record(&store, &task);
+    let preview = store
+        .preview_edit(
+            edit_cmd(&task, current.revision, current.edit_generation),
+            || Some(live.clone()),
+        )
+        .unwrap();
+    assert_eq!(preview.record.revision, current.revision);
+    let next = store
+        .edit_and_save(
+            edit_cmd(&task, current.revision, current.edit_generation),
+            RevisionChanges {
+                note: RevisionNote::Set("again".into()),
+                ..Default::default()
+            },
+            || Some(live.clone()),
+        )
+        .unwrap();
+    assert_eq!(record(&store, &task).edit_generation % 2, 0);
+    assert!(next > current.revision);
+}
+
+#[test]
+fn edit_and_save_refuses_an_occupied_draft_without_superseding_its_editor() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let (live, revision) = publish(
+        &store,
+        &task,
+        None,
+        br#"{"conclusion":"pass","note":"keep"}"#,
+    );
+    let taken = take_plain(&store, &live, revision, 0);
+    let supersede = || {
+        RevisionChanges {
+            note: RevisionNote::Set("supersede".into()),
+            ..Default::default()
+        }
+    };
+
+    // Naming the current odd generation would be an implicit retake. Only the
+    // explicit retake may supersede the editor; the save is a plain conflict.
+    conflict(store.edit_and_save(
+        edit_cmd(&task, revision, 1),
+        supersede(),
+        || Some(live.clone()),
+    ));
+    let after = record(&store, &task);
+    assert_eq!((after.revision, after.edit_generation), (revision, 1));
+    assert!(after.is_editing() && after.manual_only);
+
+    // The editor's own ticket still publishes and leaves the draft unoccupied.
+    let next = store
+        .save_edit(&taken.ticket, supersede(), || Some(live.clone()))
+        .unwrap();
+    let saved = record(&store, &task);
+    assert_eq!((saved.revision, saved.edit_generation), (next, 2));
+    assert!(saved.manual_only && !saved.is_editing());
+    conflict(store.edit_and_save(edit_cmd(&task, next, 1), supersede(), || {
+        Some(live.clone())
+    }));
+    assert_eq!(record(&store, &task).edit_generation, 2);
+}
+
+#[test]
+fn edit_and_save_conflicts_without_residue_when_a_peer_takes_over_after_the_preview() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let peer = DeliveryStore::open(&paths).unwrap();
+    let (live, revision) = publish(
+        &store,
+        &task,
+        None,
+        br#"{"conclusion":"pass","note":"keep"}"#,
+    );
+    let mut taken = None;
+    let result = store.edit_and_save(
+        edit_cmd(&task, revision, 0),
+        RevisionChanges {
+            note: RevisionNote::Set("late".into()),
+            ..Default::default()
+        },
+        || {
+            // Inside the first read: before this save holds any writer.
+            if taken.is_none() {
+                taken = Some(take_plain(&peer, &live, revision, 0));
+            }
+            Some(live.clone())
+        },
+    );
+    conflict(result);
+    let after = record(&store, &task);
+    assert_eq!((after.revision, after.edit_generation), (revision, 1));
+    assert!(after.is_editing() && after.manual_only);
+    assert_eq!(after.draft.map(|draft| matches!(draft, Delivery::Pass { .. })), Some(true));
+
+    // Only the peer's occupation remains and it ends through its own ticket.
+    let taken = taken.expect("the peer took over");
+    assert_eq!(
+        peer.discard_edit(&taken.ticket, || Some(live.clone())).unwrap(),
+        2
+    );
+    let released = record(&store, &task);
+    assert_eq!((released.revision, released.edit_generation), (revision, 2));
+    assert!(!released.is_editing());
+}

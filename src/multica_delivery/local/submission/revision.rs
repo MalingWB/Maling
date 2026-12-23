@@ -75,7 +75,7 @@ impl RevisionConclusion {
     }
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default)]
 pub struct RevisionChanges {
     pub conclusion: Option<RevisionConclusion>,
     /// Set or remove a declared field, never a frozen local reference.
@@ -89,7 +89,7 @@ pub struct RevisionChanges {
     pub append_proposals: Vec<NewDefect>,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default)]
 pub enum RevisionNote {
     #[default]
     Keep,
@@ -331,12 +331,13 @@ impl DeliveryStore {
         {
             return Err(StoreError::Conflict);
         }
-        self.save_manual(review, changes, live)
+        self.save_manual(review, edit::ManualSave::Correction, changes, live)
     }
 
     fn save_manual(
         &self,
         review: ManualReview,
+        save: edit::ManualSave,
         changes: RevisionChanges,
         live: impl FnOnce() -> Option<SubmissionAuthority>,
     ) -> Result<u64, StoreError> {
@@ -351,14 +352,27 @@ impl DeliveryStore {
         let revision = store::next_revision(old)?;
         let draft = record.draft.ok_or(StoreError::Corrupt)?;
         let revised = changes::apply(draft, changes, &schema, &basis)?;
-        let edit_generation = if record.submission.is_none() {
-            edit::Transition::Exit.next(record.edit_generation)?
-        } else if record.edit_generation == 0 && !matches!(revised, Delivery::Fail { .. }) {
-            // A v8 manual proof is legal only for Fail. Publish a non-Fail
-            // correction as a completed takeover, without exposing an occupation.
-            edit::Transition::take_and_exit(record.edit_generation)?
-        } else {
-            record.edit_generation
+        // The entry point fixes the transition. A wrong occupation, such as
+        // naming the odd generation of a current editor, is a conflict here
+        // rather than an implicit retake.
+        let edit_generation = match save {
+            // A v8 manual proof is legal only for Fail. Publish the first
+            // non-Fail correction as a completed takeover, without exposing
+            // an occupation.
+            edit::ManualSave::Correction
+                if record.edit_generation == 0 && !matches!(revised, Delivery::Fail { .. }) =>
+            {
+                edit::Transition::take_and_exit(record.edit_generation)?
+            }
+            edit::ManualSave::Correction => record.edit_generation,
+            // An occupying editor exits its occupation.
+            edit::ManualSave::EditorExit => edit::Transition::Exit.next(record.edit_generation)?,
+            // An unoccupied draft is taken over and released by this same
+            // commit, so a failed save can leave neither an occupation nor a
+            // revoked approval behind.
+            edit::ManualSave::Takeover => {
+                edit::Transition::take_and_exit(record.edit_generation)?
+            }
         };
         let body = changes::encode(task, revised, &schema)?;
         let proof = basis.next_proof(task, revision, edit_generation, &body)?;
@@ -406,10 +420,12 @@ impl DeliveryStore {
             let mut db = self.connection()?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             binding.authorize(live())?;
-            basis.recheck(&tx, &key, old)?;
+            // An intent that won after our read may already have produced
+            // receipts. It is a conflict, not a damaged basis.
             if current(&tx, &key, &scope, &task.remote_task_id, Some(old))? != record.submission {
                 return Err(StoreError::Conflict);
             }
+            basis.recheck(&tx, &key, old)?;
             if let Some(operation) = &record.submission {
                 release_operation(&tx, &key, operation)?;
             }
@@ -419,8 +435,22 @@ impl DeliveryStore {
                     confirmation_generation=0, defects_confirmed=0, manual_only=1, revision_proof=?9,
                     edit_generation=?10
                  WHERE task_key=?1 AND revision=?2 AND task=?3 AND source=?4 AND output_schema IS ?5
+                   AND edit_generation=?11 AND confirmation_generation=?12
                    AND result IS NOT NULL AND missing_result=0",
-                params![key, old, raw_task, source, binding.output_schema, revision, candidate.result, candidate.id(), proof, edit_generation],
+                params![
+                    key,
+                    old,
+                    raw_task,
+                    source,
+                    binding.output_schema,
+                    revision,
+                    candidate.result,
+                    candidate.id(),
+                    proof,
+                    edit_generation,
+                    binding.edit_generation,
+                    binding.confirmation_generation
+                ],
             )? != 1 {
                 return Err(StoreError::Conflict);
             }

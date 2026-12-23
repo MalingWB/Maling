@@ -2318,9 +2318,10 @@ pub(crate) async fn save_local_delivery_edit<R: Runtime>(
                     start_confirmed: true,
                 })
         };
-        // Validate first, then take over and save in one root operation. Invalid
-        // changes leave the draft unoccupied; opening/closing the sheet never
-        // persists an edit occupation.
+        // The root operation validates, freezes and publishes in one writer; the
+        // takeover and its release share that commit. Any failure leaves the
+        // draft and its previewed identity untouched for a retry, and
+        // opening/closing the sheet never persists an edit occupation.
         let new_revision = store
             .edit_and_save(
                 EditCommand {
