@@ -104,6 +104,7 @@ describe('GraphView node density', () => {
   const latestSpec = () => layoutSpecs[layoutSpecs.length - 1];
 
   beforeEach(async () => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     await i18nInitialized;
     if (!i18n.hasResourceBundle('en', 'translation')) {
       i18n.addResourceBundle('en', 'translation', en, true, true);
@@ -124,14 +125,17 @@ describe('GraphView node density', () => {
   afterEach(async () => {
     await act(async () => root.unmount());
     host.remove();
+    vi.unstubAllGlobals();
   });
 
   it('keeps the runtime status card by default', async () => {
     await render({});
 
     expect(host.querySelector('[data-graph-density]')).toBeNull();
-    expect(host.querySelector('.h-\\[138px\\]')).not.toBeNull();
-    expect(latestSpec().nodes.find((node) => node.id === 'plan-1')).toMatchObject({ width: 220, height: 138 });
+    const cards = [...host.querySelectorAll<HTMLElement>('[data-testid="react-flow"] > div')];
+    expect(cards.map(c => [c.style.width, c.style.height])).toEqual(latestSpec().nodes.map(n => [`${n.width}px`, `${n.height}px`]));
+    expect(cards[0].textContent).toContain('发布范围清单');
+    expect(cards.at(-1)?.querySelector('[data-handle="source"]')).toBeNull();
   });
 
   it('renders two-line cards and terminal markers in the compact density', async () => {
@@ -150,7 +154,7 @@ describe('GraphView node density', () => {
     expect(end!.textContent).toBe(en.workflowEditor.nodeLabels.end);
     expect(end!.querySelector('[data-handle="source"]')).toBeNull();
     expect(end!.querySelector('[data-handle="target"][data-connectable="false"]')).not.toBeNull();
-    expect(end!.className).toContain('h-[44px]');
+    expect((end as HTMLElement).style.height).toBe('44px');
     expect((end as HTMLElement).style.width).toBe('140px');
     expect(host.querySelector('.h-\\[138px\\]')).toBeNull();
     // 边照常投影（失败边与成功边都保留）。

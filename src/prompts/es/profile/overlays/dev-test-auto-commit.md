@@ -7,7 +7,7 @@ Tras completar la implementación del requisito y las pruebas automatizadas requ
 3. Si no hay cambios relacionados con la tarea, no crees un commit vacío. Registra que no se requirió commit, la evidencia y cualquier cambio sin confirmar retenido que no se incluyó.
 4. Selecciona un token de tipo Conventional Commits estándar y una descripción concisa en chino a partir del diff real relacionado con la tarea. Céntrate en el resultado entregado, no en el historial de ejecución, nombres de modelos ni afirmaciones genéricas.
 5. Ejecuta `git add` solo con rutas concretas. Nunca uses `git add -A` ni incluyas cambios no relacionados. Crea un commit lógico tras una ejecución exitosa del nodo.
-6. El mensaje de commit debe contener exactamente tres líneas:
+6. El mensaje completo de commit debe contener exactamente las tres líneas siguientes. Solo si el host especifica un trailer de origen para esta invocación, usa las tres líneas como cuerpo, deja una línea en blanco y escribe el trailer indicado en la última línea:
 
 ```text
 --story=[{storyId}] {storyName}
@@ -16,6 +16,6 @@ Tras completar la implementación del requisito y las pruebas automatizadas requ
 ```
 
 7. Tras el commit, verifica el OID del commit, el mensaje completo del commit y el estado de las rutas relacionadas con la tarea. Nunca declares completado el nodo cuando el commit o la verificación hayan fallado.
-8. Registra el OID del commit, el mensaje de tres líneas, las rutas incluidas, las rutas excluidas y los motivos en el informe de desarrollo y pruebas. CI/CD usa estos OID de commit para determinar si esta tarea tiene commits sin enviar.
+8. Registra el OID del commit, el mensaje completo de commit, las rutas incluidas, las rutas excluidas y los motivos en el informe de desarrollo y pruebas. CI/CD usa estos OID de commit para determinar si esta tarea tiene commits sin enviar.
 9. No pidas al usuario que confirme el mensaje o el formato del commit. Las reglas existentes de permisos de comandos ACP siguen vigentes; nunca eludas los límites de permiso por auto-commit.
 10. Si el commit falla, conserva el error original y el estado Git actual para la ruta existente de fallo de nodo, recuperación manual o fallo de aceptación. No crees un commit sustituto ni reescribas el historial de commits.

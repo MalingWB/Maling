@@ -1,9 +1,17 @@
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { Check, ChevronDown, FlaskConical, Loader2, Pencil, Square, TriangleAlert } from 'lucide-react';
-import { forgeCompile, forgeGetSpec, forgeSetStageFailure, forgeStartTrial, forgeLaunchTrial, subscribeForgeTurnSettled } from '../../api';
-import type { ForgeTurnSettledEventVm } from '../../api/client';
+import { forgeConfirmGeneration, forgeReviewDependencies, forgeSetGroupFailure, forgeSetStageFailure } from '../../api';
+import { ForgeDependencyReview } from './ForgeDependencyReview';
+import { useForgePreviewSession, type ForgePreviewSession } from './forge-preview-session';
+import { ForgePublicationStatus } from './ForgePublicationStatus';
+import { forgeMemberPublications } from '@/lib/forge-publication';
+import { Markdown } from '@/components/prompt-kit/markdown';
+import { ACP_SESSION_COMPOSER_LAYOUT } from '@/lib/conversation-composer-layout';
+import { DependencyCaption } from '@/components/DependencyFields';
+import { dependencyReview, type ReviewEdits } from '@/lib/workflow-dependency';
 import { GraphView } from '../GraphView';
 import type { GraphVm, WorkflowGraphDirectionPreference } from '../../types';
 import { WorkflowGraphDirectionProvider } from '@/components/workflow-direction-preference';
@@ -18,16 +26,17 @@ import {
 } from '@/components/workflowGraph';
 import type { ConversationRunLocator, ForgePreviewWorkspaceResource } from './right-workspace-context';
 import type {
-  ForgeCompileOutcomeVm,
   ForgeErrorVm,
   ForgeOnFailureVm,
+  ForgeParallelGroupVm,
+  ForgeWorkflowVm,
   ForgeQuestionVm,
   ForgeSpecVm,
   ForgeStageVm,
   ForgeTrialInfo,
   WorkflowTemplateStore,
 } from '../../types';
-import type { AcpPromptSubmitResult } from '@/components/acp/ACPChatDialog';
+import type { AcpDraftPrefillResult, AcpPromptSubmitResult } from '@/components/acp/ACPChatDialog';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Checkbox } from '@/components/ui/checkbox';
@@ -37,7 +46,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/comp
 import { displayAppError } from '@/i18n';
 import { forgeCommandErrorText, forgeErrorText, forgeRepairText } from '@/lib/forge-errors';
 import { createAcpPromptId } from '@/lib/acp-event-normalization';
-import { forgeRepairActive, forgeRepairReducer, initialForgeRepairState } from '@/lib/forge-repair-loop';
+import { forgeRepairActive } from '@/lib/forge-repair-loop';
 import {
   changedForgeStageIds,
   forgeFailureTargets,
@@ -53,18 +62,18 @@ import {
 } from '@/lib/forge-spec';
 import { cn } from '@/lib/utils';
 
-type ForgeCompileSaved = Extract<ForgeCompileOutcomeVm, { status: 'saved' }>;
-
 interface ForgePreviewPanelProps {
   resource: ForgePreviewWorkspaceResource;
-  /// 编译落库后刷新持有方的模板库(工作流模板管理/选择器共用)。
+  /** 会话宿主注入的回路/存档状态（ConversationRunPage 持有）。缺省时面板自建一份。 */
+  session?: ForgePreviewSession | null;
+  /// 编译落库后刷新持有方的模板库(工作流模板管理/选择器共用)。仅自建 session 时使用。
   onWorkflowTemplatesChange?: (store: WorkflowTemplateStore) => void;
   /// 试运行任务创建并启动后,由持有方导航到该会话(方案 §5.6)。
   onTrialSessionStarted?: (locator: ConversationRunLocator) => void;
-  /// 经当前会话的对话栏发出一条消息：自动修正轮与「采用推荐」共用这条提交路径。缺省时只展示、不发送。
+  /// 经当前会话的对话栏发出一条消息：自动修正轮与「采用推荐」共用这条提交路径。缺省时只展示、不发送。仅自建 session 时使用。
   onSubmitPrompt?: (prompt: string, promptId?: string) => Promise<AcpPromptSubmitResult>;
   /// 把一段文字带进对话输入框（不发送）。缺省时阶段卡片上没有「改这一步」。
-  onPrefillPrompt?: (text: string) => void;
+  onPrefillPrompt?: (text: string) => AcpDraftPrefillResult;
   /// 打开已保存的工作流查看。缺省时完成态里没有「查看工作流」。
   onViewWorkflow?: (templateId: string) => void;
   /// 对话正在回复：会写草稿的操作（改失败策略、采用推荐）等回复结束再做，避免被这一轮的增量覆盖。
@@ -73,339 +82,202 @@ interface ForgePreviewPanelProps {
   agentRegistry?: { agents: { diagnostic?: { available: boolean } | null }[] } | null;
 }
 
-type AdoptionState = { pending: ReadonlySet<string>; notice: 'busy' | 'unavailable' | null };
-const NO_ADOPTION: AdoptionState = { pending: new Set(), notice: null };
+type AdoptionState = ForgePreviewSession['adoption'];
 
 /** 失败策略的可选项，按常见程度排列。 */
 const FAILURE_KINDS: ForgeOnFailureKind[] = ['retry', 'manual-check', 'jump', 'new-round', 'new-round-from', 'end'];
 
-/**
- * 工作流预览（方案 §5.2）：生成会话的草稿与操作入口。
- *
- * Spec 是会话唯一事实源,Tab 只是其投影——打开/重开时从 task 级存档全量读取
- * (≤10 节点,成本可忽略),之后只在后端发出"轮次收口"事件时重读(该事件在增量
- * 提取并落档之后发出,读到的就是这一轮之后的存档)。
- *
- * 自上而下：标题与主操作 → 待澄清（每题可「采用推荐」）→ 保存后的去向 → 蓝图 →
- * 阶段卡片。待澄清是保存的前提,所以排在最前面;蓝图紧跟其后,位置不随上面的区块
- * 出现而移动太多。阶段卡片上可以直接改失败策略（经后端同一个合并入口落档）。
- *
- * 保存未通过时由这里驱动自动修正回路(`lib/forge-repair-loop`):修正提示词经对话
- * 栏发出,回路按轮次收口事件与重新保存的结果推进,最多三轮。宿主以 resource.key
- * 作为本组件的 key,切换会话时状态整体重建。
- */
-function ForgePreviewPanelComponent({
-  resource,
-  onWorkflowTemplatesChange,
-  onTrialSessionStarted,
-  onSubmitPrompt,
-  onPrefillPrompt,
-  onViewWorkflow,
-  conversationActive = false,
-  agentRegistry,
-}: ForgePreviewPanelProps) {
+/** In a conversation the page owns the save operation; a standalone preview owns its session. */
+function ForgePreviewPanelComponent(props: ForgePreviewPanelProps) {
+  return props.session
+    ? <ForgePreviewView {...props} session={props.session} />
+    : <StandaloneForgePreview key={props.resource.key} {...props} />;
+}
+
+function StandaloneForgePreview(props: ForgePreviewPanelProps) {
+  const { resource, onSubmitPrompt, onWorkflowTemplatesChange } = props;
+  const input = useMemo(() => ({ projectId: resource.projectId, taskId: resource.taskId,
+    taskUuid: resource.taskUuid, key: resource.key, submitPrompt: onSubmitPrompt, onWorkflowTemplatesChange,
+  }), [resource.projectId, resource.taskId, resource.taskUuid, resource.key, onSubmitPrompt, onWorkflowTemplatesChange]);
+  const session = useForgePreviewSession(input, { keyedScope: resource.key, active: true });
+  return <ForgePreviewView {...props} session={session} />;
+}
+
+function ForgePreviewView({
+  resource, session, onTrialSessionStarted, onPrefillPrompt, onViewWorkflow, conversationActive = false, agentRegistry,
+}: ForgePreviewPanelProps & { session: ForgePreviewSession }) {
   const { t } = useTranslation();
   const cardIdPrefix = useId();
-  /** undefined = 尚未读到;null = 会话还没有存档。 */
-  const [spec, setSpec] = useState<ForgeSpecVm | null | undefined>(undefined);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [compileResult, setCompileResult] = useState<ForgeCompileSaved | null>(null);
-  /** 上一次保存成功时草稿的内容指纹：草稿之后变过，上一次保存就不再代表当前草稿。 */
-  const [compiledSpecKey, setCompiledSpecKey] = useState<string | null>(null);
-  const [busy, setBusy] = useState<'compile' | 'trial' | null>(null);
-  const [copyTarget, setCopyTarget] = useState<string | null>(null);
+  const questionSection = useRef<HTMLElement>(null);
+  const materialTrigger = useRef<HTMLButtonElement>(null);
+  const [materialsOpen, setMaterialsOpen] = useState(false);
+  const { spec, needsPreview } = session.snapshotRef.current;
+  const loadError = session.loadError != null ? forgeCommandErrorText(t, session.loadError) ?? t('forge.preview.loadFailed') : null;
+  const compileResult = session.compileResult;
+  const compiledSpecKey = session.compiledSpecKey;
+  const busy = session.busy;
+  const setBusy = session.setBusy;
+  const setActionError = session.setActionError;
+  const actionError = Array.isArray(session.actionError) ? session.actionError.map(error => forgeErrorText(t, error, spec ?? null)).join(' ')
+    : session.actionError != null ? forgeCommandErrorText(t, session.actionError) ?? displayAppError(t, session.actionError) : null;
+  const deltaNotice = session.deltaNotice;
+  const setDeltaNotice = session.setDeltaNotice;
+  const repair = session.repair;
+  const dispatchRepair = session.dispatchRepair;
+  const changedStageIds = session.changedStageIds;
+  const setChangedStageIds = session.setChangedStageIds;
+  const adoption = session.adoption;
+  const setAdoption = session.setAdoption;
+  const pendingAdoption = session.pendingAdoption;
+  const confirmingPrompt = session.confirmingPrompt;
+  const snapshotRef = session.snapshotRef;
+  // 面板统一使用 session 派生的 submitTurn（受 turnSync 门禁）：不回退到裸
+  // onSubmitPrompt，否则收口通知不可用时仍能发出不可观察的修正轮/推荐。
+  const submitTurn = session.submitTurn;
+  const loadSpec = session.loadSpec;
+  const acceptSpec = session.acceptSpec;
+  const acceptDefinition = session.acceptDefinition;
+  const { copyTarget, setCopyTarget } = session;
+  const onStageConflict = session.onStageConflict;
+  const [edits, setEdits] = useState<ReviewEdits | null>(null);
+  const review = useMemo(() => spec && (spec.dependencyCandidates?.length || spec.dependencyPlan?.length)
+    ? dependencyReview(spec, edits) : null, [spec, edits]);
+  const reviewBlocked = needsPreview || (!!review && (!review.ready || (spec?.consensus === undefined && review.dirty)));
+  const issues = useMemo(() => {
+    const stages = new Set(spec?.workflows?.flatMap(w => w.stages.map(s => s.id)));
+    const groups = new Map<string, ForgeErrorVm[]>();
+    for (const issue of spec?.diagnostics ?? []) {
+      const id = issue.context?.stage;
+      const key = typeof id === 'string' && stages.has(id) ? id : '';
+      const group = groups.get(key);
+      if (group) group.push(issue); else groups.set(key, [issue]);
+    }
+    return groups;
+  }, [spec]);
+  const pendingReview = useRef(false);
   /** 反投影草稿没有样例需求（intent 为空）时，试运行前先向用户收集一次样例。 */
   const [sampleTemplateId, setSampleTemplateId] = useState<string | null>(null);
-  const pendingTrial = useRef<symbol | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
-  /** 最近一轮回复里有 Spec 增量但无法应用（与修正回路无关的普通对话轮）。 */
-  const [deltaNotice, setDeltaNotice] = useState<'titleSyncPending' | 'baselineTooLarge' | 'deltaUnconfirmed' | 'deltaInvalid' | 'turnFailed' | 'turnCancelled' | null>(null);
-  const [repair, dispatchRepair] = useReducer(forgeRepairReducer, initialForgeRepairState);
-  /** 上一轮对话改动的阶段：蓝图与卡片上标出，直到下一轮。 */
-  const [changedStageIds, setChangedStageIds] = useState<ReadonlySet<string>>(() => new Set());
   /** 蓝图与卡片之间联动的选中阶段。 */
   const [focusedStageId, setFocusedStageId] = useState<string | null>(null);
   /** 已经发给对话的「采用推荐」：在草稿更新前保持等待态，避免重复发送。 */
-  const [adoption, setAdoption] = useState<AdoptionState>(NO_ADOPTION);
 
-  const specRef = useRef(spec);
-  const acceptSpec = useCallback((next: ForgeSpecVm | null) => {
-    if ((next?.revision ?? 0) < (specRef.current?.revision ?? 0)) return false;
-    specRef.current = next;
-    setSpec(next);
-    return true;
-  }, []);
-  const loadGenerationRef = useRef(0);
-  /** 读取存档;失败时保留已有内容并返回 undefined(由调用方决定如何收口)。 */
-  const loadSpec = useCallback(async (): Promise<ForgeSpecVm | null | undefined> => {
-    const generation = ++loadGenerationRef.current;
-    try {
-      const next = await forgeGetSpec(resource.projectId, resource.taskId, resource.taskUuid);
-      // 迟到的响应不覆盖更新的读取结果。
-      if (generation !== loadGenerationRef.current) return undefined;
-      if (!acceptSpec(next)) return undefined;
-      setLoadError(null);
-      return next;
-    } catch (error) {
-      if (generation !== loadGenerationRef.current) return undefined;
-      setLoadError(forgeCommandErrorText(t, error) ?? displayAppError(t, error));
-      return undefined;
-    }
-  }, [resource.projectId, resource.taskId, resource.taskUuid, t, acceptSpec]);
-
-  const onStageConflict = useCallback(async (error: unknown) => {
-    if (!previewMounted.current) return;
-    setActionError(forgeCommandErrorText(t, error) ?? displayAppError(t, error));
-    await loadSpec();
-  }, [loadSpec, t]);
+  const turnSync = session.turnSync;
+  const shouldListen = turnSync !== 'failed';
+  const ownerMounted = session.ownerMounted;
   const onStageChange = useCallback((next: ForgeSpecVm) => {
-    if (acceptSpec(next)) setActionError(null);
-  }, [acceptSpec]);
-
-  const compileSpec = useCallback(
-    (target: ForgeSpecVm, repairAttempt: number) =>
-      forgeCompile(resource.projectId, target, { taskId: resource.taskId, taskUuid: resource.taskUuid }, repairAttempt),
-    [resource.projectId, resource.taskId, resource.taskUuid],
-  );
-
-  // 订阅与回路步骤在挂载后只读最新值,不因回调身份变化重新订阅或重复执行。
-  const onWorkflowTemplatesChangeRef = useRef(onWorkflowTemplatesChange);
-  const onSubmitPromptRef = useRef(onSubmitPrompt);
-  const loadSpecRef = useRef(loadSpec);
-  const compileSpecRef = useRef(compileSpec);
-  onWorkflowTemplatesChangeRef.current = onWorkflowTemplatesChange;
-  onSubmitPromptRef.current = onSubmitPrompt;
-  loadSpecRef.current = loadSpec;
-  compileSpecRef.current = compileSpec;
-
-  const showSaved = useCallback((saved: ForgeCompileSaved, specKey: string) => {
-    if (saved.spec && !acceptSpec(saved.spec)) return;
-    setCopyTarget(null);
-    setCompileResult(saved);
-    setCompiledSpecKey(saved.spec ? forgeSpecContentKey(saved.spec) : specKey);
-    setActionError(null);
-    onWorkflowTemplatesChangeRef.current?.(saved.templates);
-  }, [acceptSpec]);
-  const showSavedRef = useRef(showSaved);
-  showSavedRef.current = showSaved;
-
-  useEffect(() => {
-    void loadSpec();
-  }, [loadSpec]);
-
-  // 轮次收口:重读存档刷新投影,标出这一轮改动的阶段,并把结果交给修正回路(只在回路
-  // 等待这一轮时生效)。
-  const handleTurnSettledRef = useRef((_event: ForgeTurnSettledEventVm) => {});
-  handleTurnSettledRef.current = (event) => {
-    // Active repair owns its one post-settlement archive read. Ordinary refreshes must
-    // not invalidate that read when a previous turn or duplicate notification arrives.
-    const titlePending = event.specUpdated && event.error?.code === 'forge/title-sync-pending';
-    if (titlePending) setDeltaNotice('titleSyncPending');
-    if (!forgeRepairActive(repair)) {
-      const before = specRef.current;
-      void loadSpecRef.current().then((next) => {
-        if (next) setChangedStageIds(changedForgeStageIds(before, next));
-      });
-      setAdoption(NO_ADOPTION);
-      if (event.outcome === 'cancelled') setDeltaNotice('turnCancelled');
-      else if (event.outcome === 'failed') setDeltaNotice('turnFailed');
-      else if (titlePending) setDeltaNotice('titleSyncPending');
-      else if (event.error?.code === 'forge/baseline-too-large') setDeltaNotice('baselineTooLarge');
-      else if (event.error) setDeltaNotice(event.error.code === 'forge/turn-unconfirmed' ? 'deltaUnconfirmed' : 'deltaInvalid');
-      else if (event.specUpdated) setDeltaNotice(null);
-      return;
-    }
-    dispatchRepair({
-      type: 'turn-settled',
-      promptId: event.promptId,
-      unconfirmed: event.error?.code === 'forge/turn-unconfirmed',
-      outcome: event.outcome,
-      specUpdated: event.specUpdated,
-      invalidDelta: !event.specUpdated && Boolean(event.error),
-    });
-  };
-  useEffect(() => {
-    let active = true;
-    let dispose: (() => void) | null = null;
-    void subscribeForgeTurnSettled((event) => {
-      if (!active || event.projectId !== resource.projectId || event.taskId !== resource.taskId || event.taskUuid !== resource.taskUuid) return;
-      handleTurnSettledRef.current(event);
-    }).then(
-      (unlisten) => {
-        if (active) dispose = unlisten;
-        else unlisten();
-      },
-      () => {},
-    );
-    return () => {
-      active = false;
-      dispose?.();
-    };
-  }, [resource.projectId, resource.taskId, resource.taskUuid]);
-
-  // 回路的两个异步环节(发出修正轮、重新保存)由状态推进触发,结果再交回状态机。
-  const repairStepRef = useRef<string | null>(null);
-  const previewMounted = useRef(false);
-  useLayoutEffect(() => {
-    previewMounted.current = true;
-    return () => {
-      previewMounted.current = false;
-      ++loadGenerationRef.current;
-      repairStepRef.current = null;
-    };
-  }, []);
-  useEffect(() => {
-    if (repair.status !== 'submitting' && repair.status !== 'recompiling') {
-      // 离开异步环节后清掉标记:下一次回路可以复用同样的轮次编号。
-      repairStepRef.current = null;
-      return;
-    }
-    const step = `${repair.status}:${repair.promptId}`;
-    // 同一步只执行一次(开发态 StrictMode 会把 effect 跑两遍)。
-    if (repairStepRef.current === step) return;
-    repairStepRef.current = step;
-    if (repair.status === 'submitting') {
-      const submit = onSubmitPromptRef.current;
-      if (!submit) {
-        dispatchRepair({ type: 'submit-settled', promptId: repair.promptId, result: 'unavailable' });
-        return;
-      }
-      submit(repair.prompt, repair.promptId).then(
-        (result) => dispatchRepair({ type: 'submit-settled', promptId: repair.promptId, result }),
-        () => dispatchRepair({ type: 'submit-settled', promptId: repair.promptId, result: 'unavailable' }),
-      );
-      return;
-    }
-    void (async () => {
-      // 修正轮的增量已落档:重新保存前重读,用这一轮之后的存档。
-      const before = specRef.current;
-      const latest = await loadSpecRef.current();
-      if (repairStepRef.current !== step) return;
-      if (!latest) {
-        dispatchRepair({ type: 'recompiled', promptId: repair.promptId, outcome: 'failed' });
-        return;
-      }
-      try {
-        setChangedStageIds(changedForgeStageIds(before, latest));
-        const outcome = await compileSpecRef.current(latest, repair.nextAttempt);
-        if (repairStepRef.current !== step) return;
-        if (outcome.status === 'saved') {
-          showSavedRef.current(outcome, forgeSpecContentKey(latest));
-          dispatchRepair({ type: 'recompiled', promptId: repair.promptId, outcome: 'saved' });
-        } else {
-          setCompileResult(null);
-          setCompiledSpecKey(null);
-          dispatchRepair({
-            type: 'recompiled',
-            promptId: repair.promptId,
-            nextPromptId: createAcpPromptId(),
-            outcome: 'repairable',
-            errors: outcome.errors,
-            prompt: outcome.repairPrompt,
-          });
-        }
-      } catch {
-        dispatchRepair({ type: 'recompiled', promptId: repair.promptId, outcome: 'failed' });
-      }
-    })();
-  }, [repair]);
+    if (ownerMounted.current && acceptDefinition(next)) setActionError(null);
+  }, [acceptDefinition, ownerMounted, setActionError]);
 
   const questions = useMemo(() => (spec?.openQuestions ?? []).map(forgeQuestion), [spec]);
-  const converged = spec !== null && spec !== undefined && questions.length === 0;
-  /** 草稿已收敛，但与上一次保存的内容不同（或还没保存过）。 */
-  const needsSave = converged && compiledSpecKey !== forgeSpecContentKey(spec);
-  // The host keys this panel by project/task. Within it the form and its request
-  // belong to the displayed template, not the revision the user is reviewing.
-  const trialTemplateId = converged && !needsSave ? compileResult?.trial?.templateId : undefined;
-  useLayoutEffect(() => () => {
-    setSampleTemplateId(null);
-    if (pendingTrial.current !== null) {
-      pendingTrial.current = null;
+  // 头部/图标的定位请求：每次显式请求只定位一次。草稿未就绪（预览刚打开、
+  // 问题清单还没投影）时请求保持待定，就绪后补一次，不随刷新或切回页面重抢焦点。
+  const { questionFocusNonce, consumeQuestionFocus } = session;
+  useEffect(() => {
+    const first = questionSection.current?.querySelector<HTMLElement>('[data-forge-question]');
+    if (first && consumeQuestionFocus(questionFocusNonce)) focusReviewSection(first);
+  }, [questions, questionFocusNonce, consumeQuestionFocus]);
+  const converged = spec !== null && spec !== undefined && spec.consensus === undefined && questions.length === 0;
+  /** 逐成员发布状态：后端投影 + 最近一次保存结果的合并（见 lib/forge-publication）。 */
+  const memberPublications = useMemo(() => forgeMemberPublications(spec, compileResult), [spec, compileResult]);
+  const confirmGeneration = async () => {
+    const current = snapshotRef.current.spec;
+    if (!current?.consensus?.trim() || !current.revision || current.openQuestions?.length || !submitTurn
+      || conversationActive || confirmingPrompt.current || busy || loadError || reviewBlocked || current !== spec) return;
+    const id = createAcpPromptId();
+    confirmingPrompt.current = id;
+    setBusy('confirm');
+    setActionError(null);
+    setDeltaNotice(null);
+    try {
+      // A confirmation is only valid for the reviewed revision and this one ACP prompt.
+      const confirmed = review
+        ? await forgeConfirmGeneration(resource.projectId, resource.taskId, resource.taskUuid, current.revision, id, review.decisions)
+        : await forgeConfirmGeneration(resource.projectId, resource.taskId, resource.taskUuid, current.revision, id);
+      if (!ownerMounted.current || confirmingPrompt.current !== id) return;
+      if (acceptSpec(confirmed)) {
+        const result = await submitTurn(t('forge.preview.confirmMessage'), id);
+        if (result === 'accepted' || !ownerMounted.current || confirmingPrompt.current !== id) return;
+        setActionError(t(result === 'busy' ? 'forge.repair.busy' : 'forge.preview.confirmFailed'));
+      }
+    } catch (error) {
+      if (!ownerMounted.current || confirmingPrompt.current !== id) return;
+      setActionError(forgeCommandErrorText(t, error) ?? displayAppError(t, error));
+      await loadSpec();
+    }
+    if (confirmingPrompt.current === id) {
+      confirmingPrompt.current = null;
       setBusy(null);
     }
-  }, [trialTemplateId]);
+  };
+
+  /** 草稿已收敛，但与上一次保存的内容不同（或还没保存过）。 */
+  const fullyPublished = !!spec?.workflows?.length && spec.workflows.every(w => w.id && memberPublications?.[w.id]?.state === 'published');
+  const needsSave = converged && !fullyPublished && (spec?.publications !== undefined || compiledSpecKey !== forgeSpecContentKey(spec));
+  const firstMemberId = spec?.workflows?.[0]?.id;
+  const firstPublished = firstMemberId && fullyPublished ? memberPublications?.[firstMemberId] : undefined;
+  const initialTrial = firstPublished?.trial ?? (!needsSave ? compileResult?.trial : undefined);
+  const [reconfirmedTrial, setReconfirmedTrial] = useState<{ original: string; current: ForgeTrialInfo } | null>(null);
+  const reviewedTrial = initialTrial && reconfirmedTrial?.original === initialTrial.revision ? reconfirmedTrial.current : initialTrial;
+  // The host keys this panel by project/task. Within it the form and its request
+  // belong to the displayed template, not the revision the user is reviewing.
+  const trialTemplateId = converged && !needsSave && !reviewBlocked ? reviewedTrial?.templateId : undefined;
+  // A sample form belongs to one template. When the reviewed template changes, drop the
+  // half-entered sample; it is not input for the replacement. This never touches a trial
+  // request already in flight, which the session owns until it settles.
+  useLayoutEffect(() => setSampleTemplateId(null), [trialTemplateId]);
+  // A trial this session already started may finish while this panel is unmounted. On return,
+  // collect its result so the navigation or the reason is never silently dropped.
+  useEffect(() => {
+    if (session.trialPending) return;
+    const result = session.takeTrialResult();
+    if (!result) return;
+    if (result.status === 'started') {
+      setSampleTemplateId(null);
+      onTrialSessionStarted?.(result.locator);
+    } else if (result.status === 'stale') {
+      if (initialTrial) setReconfirmedTrial({ original: initialTrial.revision, current: result.current });
+      setActionError(t('forge.preview.trialChanged'));
+    } else setActionError(displayAppError(t, result.error));
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- collect once per pending transition
+  }, [session.trialPending]);
   const repairActive = forgeRepairActive(repair);
   const repairErrors: ForgeErrorVm[] = 'errors' in repair ? repair.errors : [];
   const repairText = forgeRepairText(t, repair);
 
-  const handleCompile = async (copy?: { workflowId: string; name: string }) => {
-    const current = specRef.current;
-    if (!current || busy) return;
-    setBusy('compile');
+  const applyDependencies = async () => {
+    if (!spec?.revision || spec !== snapshotRef.current.spec || !review?.ready || !review.dirty || busy || pendingReview.current
+      || repairActive || conversationActive || loadError || spec.consensus !== undefined) return;
+    pendingReview.current = true;
+    setBusy('dependencies');
     setActionError(null);
-    if (!copy) {
-      setCompileResult(null);
-      setCompiledSpecKey(null);
-    }
-    setDeltaNotice(null);
-    // 重新发起保存即回到回路起点(上一轮的停止状态不再保留)。
-    dispatchRepair({ type: 'reset' });
     try {
-      const outcome = copy
-        ? await forgeCompile(resource.projectId, current, { taskId: resource.taskId, taskUuid: resource.taskUuid }, 1, copy)
-        : await compileSpec(current, 1);
-      if (!previewMounted.current) return;
-      if (outcome.status === 'saved') {
-        if (copy && (current.workflows?.length ?? 0) > 1) {
-          // Only the selected workflow was saved. The batch still needs an explicit save.
-          if (outcome.spec) acceptSpec(outcome.spec);
-          setCompileResult(null);
-          setCompiledSpecKey(null);
-          onWorkflowTemplatesChangeRef.current?.(outcome.templates);
-          setCopyTarget(null);
-        } else showSaved(outcome, forgeSpecContentKey(current));
-      } else if (copy) {
-        setActionError(outcome.errors.map(error => forgeErrorText(t, error, current)).join(' '));
-      } else {
-        dispatchRepair({ type: 'repair-needed', promptId: createAcpPromptId(), prompt: outcome.repairPrompt, errors: outcome.errors });
-      }
+      const next = await forgeReviewDependencies(resource.projectId, resource.taskId, resource.taskUuid, spec.revision, review.decisions);
+      if (!ownerMounted.current || !acceptSpec(next)) return;
+      setEdits(null);
+      setChangedStageIds(changedForgeStageIds(spec, next));
+      session.setCompileResult(null);
+      session.setCompiledSpecKey(null);
+      dispatchRepair({ type: 'reset' });
     } catch (error) {
-      if (!previewMounted.current) return;
-      const failure = error as { code?: string; params?: { workflow?: string } } | null;
-      if ((failure?.code === 'forge/target-unavailable' || failure?.code === 'forge/role-revision-conflict') && failure.params?.workflow) {
-        setCopyTarget(failure.params.workflow);
-      }
-      setActionError(forgeCommandErrorText(t, error) ?? displayAppError(t, error));
-      // A batch may have checkpointed earlier members before the failure.
-      await loadSpec();
+      if (!ownerMounted.current || snapshotRef.current.spec?.revision !== spec.revision) return;
+      if ((error as { code?: string } | null)?.code === 'forge/revision-conflict') await onStageConflict(error);
+      else setActionError(forgeCommandErrorText(t, error) ?? displayAppError(t, error));
     } finally {
-      setBusy(null);
+      pendingReview.current = false;
+      if (ownerMounted.current) setBusy(null);
     }
+  };
+
+  const handleCompile = (copy?: { workflowId: string; name: string }) => {
+    if (spec && !reviewBlocked && !conversationActive) return session.save(spec, copy);
   };
 
   /** 启动试运行。样例需求 = 草稿里的 intent；反投影草稿没有样例时由表单收集。 */
-  const startTrial = async (review: ForgeTrialInfo, intent: string) => {
-    if (busy || pendingTrial.current !== null) return;
-    const request = Symbol();
-    pendingTrial.current = request;
-    setBusy('trial');
-    setActionError(null);
-    try {
-      const trial = await forgeStartTrial(resource.projectId, review.templateId, review.revision, intent);
-      // 创建回执确认了本次用户操作；即使原预览已离开，也要启动原项目中的这个任务。
-      const run = await forgeLaunchTrial(trial.projectId, trial.taskId, trial.taskUuid);
-      if (pendingTrial.current !== request) return;
-      setSampleTemplateId(null);
-      onTrialSessionStarted?.({ projectId: trial.projectId, taskId: trial.taskId, taskUuid: trial.taskUuid, runId: run.id });
-    } catch (error) {
-      if (pendingTrial.current !== request) return;
-      const stale = error as { code?: string; params?: { current?: ForgeTrialInfo } } | null;
-      const current = stale?.params?.current;
-      if (stale?.code === 'forge/stale-trial' && current?.templateId === review.templateId) {
-        setCompileResult(saved => saved?.trial === review ? { ...saved, trial: current } : saved);
-        setActionError(t('forge.preview.trialChanged'));
-      } else setActionError(displayAppError(t, error));
-    } finally {
-      if (pendingTrial.current === request) {
-        pendingTrial.current = null;
-        setBusy(null);
-      }
-    }
-  };
+  const startTrial = (review: ForgeTrialInfo, intent: string) => session.startTrial(review, intent);
 
   /** 试运行入口：草稿有样例需求时一键直达；没有时先收集，空白样例不发起。 */
   const handleStartTrial = () => {
-    const review = compileResult?.trial;
+    const review = reviewedTrial;
     if (!spec || !review || busy) return;
     const intent = spec.intent.trim();
     if (intent) void startTrial(review, intent);
@@ -414,8 +286,8 @@ function ForgePreviewPanelComponent({
 
   /** 把待澄清项的推荐答案交给对话落实：一条消息说清采用哪几项。 */
   const adoptRecommendations = async (items: ForgeQuestionVm[]) => {
-    const submit = onSubmitPromptRef.current;
-    const pending = new Set(items.map((item) => item.question));
+    if (pendingAdoption.current) return;
+    const submit = submitTurn;
     if (!submit) {
       setAdoption({ pending: new Set(), notice: 'unavailable' });
       return;
@@ -427,12 +299,19 @@ function ForgePreviewPanelComponent({
           .map((item, index) => t('forge.preview.adoptAllItem', { index: index + 1, question: item.question, recommendation: item.recommendation }))
           .join('\n'),
       });
+    // 用本次展示的同一个集合拦住重入；收口后到达的旧回执不能清掉新的采用请求。
+    const pending = new Set(items.map((item) => item.question));
+    pendingAdoption.current = pending;
     setAdoption({ pending, notice: null });
+    let result: AcpPromptSubmitResult;
     try {
-      const result = await submit(prompt);
-      if (result !== 'accepted') setAdoption({ pending: new Set(), notice: result === 'busy' ? 'busy' : 'unavailable' });
+      result = await submit(prompt);
     } catch {
-      setAdoption({ pending: new Set(), notice: 'unavailable' });
+      result = 'unavailable';
+    }
+    if (result !== 'accepted' && pendingAdoption.current === pending) {
+      pendingAdoption.current = null;
+      setAdoption({ pending: new Set(), notice: result === 'busy' ? 'busy' : 'unavailable' });
     }
   };
 
@@ -447,14 +326,22 @@ function ForgePreviewPanelComponent({
       return (
         <PanelMessage
           icon={<TriangleAlert className="size-4" />}
-          text={t('forge.preview.loadFailed')}
-          action={<Button variant="outline" size="sm" onClick={() => void loadSpec()}>{t('common.retry')}</Button>}
+          text={loadError}
+          action={<Button variant="outline" size="sm" onClick={() => void loadSpec(false)}>{t('common.retry')}</Button>}
         />
       );
     }
     return <PanelMessage icon={<Loader2 className="size-4 animate-spin" />} text={t('forge.preview.loading')} />;
   }
-  const turnNotice = deltaNotice && !repairText ? (
+  const turnNotice = turnSync !== 'ready' && !(turnSync === 'registered' && loadError) ? (
+    <div role={shouldListen ? 'status' : 'alert'} className="flex shrink-0 items-center gap-2 border-b border-border/40 px-3 py-1.5 text-xs text-muted-foreground">
+      {shouldListen ? <><Loader2 className="size-3 shrink-0 animate-spin" />{t('common.loading')}</> : <>
+        <TriangleAlert className="size-3 shrink-0" />
+        <span className="min-w-0 flex-1 break-words">{t('forge.preview.syncUnavailable')}</span>
+        <Button variant="ghost" size="sm" className="h-6 px-2 text-xs" onClick={session.retryTurnSync}>{t('common.retry')}</Button>
+      </>}
+    </div>
+  ) : deltaNotice && !repairText ? (
     <div role="alert" data-forge-delta-notice className="flex shrink-0 items-start gap-1.5 border-b border-border/40 px-3 py-2 text-xs text-foreground">
       <TriangleAlert className="mt-0.5 size-3 shrink-0" aria-hidden="true" />
       <span className="min-w-0 break-words">{t(`forge.preview.${deltaNotice}`)}</span>
@@ -464,8 +351,8 @@ function ForgePreviewPanelComponent({
     if (loadError || turnNotice) return (
       <div className="flex min-h-0 flex-1 flex-col" data-right-workspace-resource="forge-preview">
         {turnNotice}
-        {loadError && <PanelMessage icon={<TriangleAlert className="size-4" />} text={t('forge.preview.loadFailed')}
-          action={<Button variant="outline" size="sm" onClick={() => void loadSpec()}>{t('common.retry')}</Button>} />}
+        {loadError && <PanelMessage icon={<TriangleAlert className="size-4" />} text={loadError}
+          action={<Button variant="outline" size="sm" onClick={() => void loadSpec(false)}>{t('common.retry')}</Button>} />}
       </div>
     );
     return (
@@ -476,9 +363,8 @@ function ForgePreviewPanelComponent({
   }
 
   const workflowName = spec.name?.trim() || spec.workflows?.[0]?.name?.trim() || t('forge.preview.untitled');
-  const savedTemplateId = compileResult?.templateIds[0];
-  const savedTemplate = compileResult?.templates.templates.find((template) => template.id === savedTemplateId);
-  const reviewedTrial = compileResult?.trial;
+  const savedTemplateId = firstPublished?.templateId ?? compileResult?.templateIds[0];
+  const savedTemplate = compileResult?.templates?.templates.find((template) => template.id === savedTemplateId);
   const trialGroup = reviewedTrial?.group;
   const savedMessage = compileResult
     ? compileResult.createdCount > 0 && compileResult.updatedCount > 0
@@ -490,13 +376,82 @@ function ForgePreviewPanelComponent({
           : compileResult.updatedCount > 0
             ? t('forge.preview.compiledUpdated', { count: compileResult.updatedCount })
             : t('forge.preview.compiledCount', { count: compileResult.createdCount })
-    : null;
+    : t('forge.preview.publication.published');
   const bindingMissing = Boolean(
     agentRegistry
     && agentRegistry.agents.length > 0
     && agentRegistry.agents.every((agent) => agent.diagnostic && !agent.diagnostic.available),
   );
+  const prefillFromPreview = (text: string) => {
+    const result = onPrefillPrompt?.(text) ?? 'unavailable';
+    setActionError(result === 'prefilled' ? null : t(prefillErrorKey(result)));
+  };
   const adoptable = questions.filter((item) => item.recommendation);
+  const questionList = questions.length > 0 ? (
+    <ForgeOpenQuestions
+      sectionRef={questionSection}
+      questions={questions}
+      editing={spec.consensus === undefined}
+      pending={adoption.pending}
+      notice={adoption.notice}
+      disabled={!submitTurn || !!busy || needsPreview || conversationActive || repairActive || adoption.pending.size > 0}
+      onCustomAnswer={onPrefillPrompt}
+      onAdopt={(item) => void adoptRecommendations([item])}
+      onAdoptAll={() => void adoptRecommendations(adoptable)}
+    />
+  ) : null;
+  const dependencies = needsPreview ? !loadError && (
+    <p role="status" data-forge-dependency-refresh className="my-2 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+      <Loader2 className="size-3 shrink-0 animate-spin" />{t('workflowDependency.title')} · {t('common.loading')}
+    </p>
+  ) : review && <ForgeDependencyReview key={spec.revision} review={review}
+    triggerRef={materialTrigger} open={spec.consensus !== undefined ? materialsOpen : undefined}
+    onOpenChange={spec.consensus !== undefined ? setMaterialsOpen : undefined}
+    disabled={!!busy || conversationActive || repairActive || !!loadError || !spec.revision}
+    saving={busy === 'dependencies'} onEdit={setEdits} onApply={() => void applyDependencies()} />;
+  if (spec.consensus !== undefined) {
+    return (
+      <div data-right-workspace-resource="forge-preview" className="flex min-h-0 min-w-0 flex-1 flex-col">
+        <header className="shrink-0 border-b border-border/50 px-4 py-3">
+          <p className="text-xs text-muted-foreground">{t('forge.preview.consensus')}</p>
+          {spec.name && <h3 className="mt-1 break-words text-sm font-semibold text-foreground [overflow-wrap:anywhere]">{spec.name}</h3>}
+        </header>
+        {turnNotice}
+        <div data-forge-plan-scroll className="min-h-0 min-w-0 flex-1 space-y-4 overflow-y-auto px-4 py-4 text-sm">
+          <section data-forge-plan className="min-w-0 space-y-3">
+            {spec.intent && <p className="border-s-2 border-accent ps-3 leading-relaxed text-foreground [overflow-wrap:anywhere]">{spec.intent}</p>}
+            {spec.consensus.trim() ? <Markdown className="[&_p]:whitespace-pre-line [&_ol]:space-y-2">{spec.consensus}</Markdown>
+              : <p className="text-xs text-muted-foreground">{t('forge.preview.clarifying')}</p>}
+          </section>
+          {questionList}
+          {dependencies}
+          {actionError && <p role="alert" className="mt-2 break-words text-xs text-destructive">{actionError}</p>}
+          {loadError && <PanelMessage icon={<TriangleAlert className="size-4" />} text={loadError}
+            action={<Button variant="outline" size="sm" onClick={() => void loadSpec(false)}>{t('common.retry')}</Button>} />}
+        </div>
+        <footer className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-t border-border/50 px-4 py-2">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1">
+            {questions.length > 0 && <Button type="button" variant="link" size="sm" className="h-auto max-w-full whitespace-normal px-0 text-start text-xs" onClick={() => focusReviewSection(questionSection.current)}>
+              {t('forge.preview.decisionsPending', { count: questions.length })}
+            </Button>}
+            {!needsPreview && review && !review.ready && <Button data-forge-review-materials type="button" variant="link" size="sm" className="h-auto max-w-full whitespace-normal px-0 text-start text-xs" onClick={() => {
+              // Reveal after mounting the rows: a collapsed section at the end cannot scroll to the top.
+              flushSync(() => setMaterialsOpen(true));
+              focusReviewSection(materialTrigger.current);
+            }}>
+              {review.pending ? t('forge.preview.materialsPending', { count: review.pending }) : t('forge.preview.materials')}
+            </Button>}
+          </div>
+          <Button data-forge-confirm size="sm" className={cn(ACP_SESSION_COMPOSER_LAYOUT.actionButtonClassName, 'ms-auto max-w-full shrink-0')}
+            disabled={reviewBlocked || !spec.consensus.trim() || !spec.revision || questions.length > 0 || !submitTurn || conversationActive || !!busy || !!loadError}
+            onClick={() => void confirmGeneration()}>
+            {busy === 'confirm' && <Loader2 className="size-3 animate-spin" />}
+            <span className="truncate">{t('forge.preview.confirmGeneration')}</span>
+          </Button>
+        </footer>
+      </div>
+    );
+  }
 
   return (
     <TooltipProvider>
@@ -512,17 +467,24 @@ function ForgePreviewPanelComponent({
                 variant="outline"
                 size="sm"
                 className="h-6 gap-1 px-2 text-xs"
-                onClick={() => dispatchRepair({ type: 'abort' })}
+                onClick={session.stopRepair}
               >
                 <Square className="size-3" />
                 {t('forge.repair.stop')}
+              </Button>
+            ) : issues.size > 0 ? (
+              <Button data-forge-repair-draft size="sm" variant="outline" className="h-6 gap-1 px-2 text-xs"
+                disabled={!submitTurn || !spec.draftRepairPrompt || busy !== null || reviewBlocked || conversationActive || !!loadError}
+                onClick={() => session.repairDraft(spec)}>
+                {busy === 'draft-repair' && <Loader2 className="size-3 animate-spin" />}
+                {t('forge.preview.repairDraft')}
               </Button>
             ) : needsSave ? (
               <Button
                 data-forge-save
                 size="sm"
                 className="h-6 gap-1 px-2 text-xs"
-                disabled={busy !== null || conversationActive}
+                disabled={reviewBlocked || busy !== null || conversationActive}
                 onClick={() => void handleCompile()}
               >
                 {busy === 'compile' ? <Loader2 className="size-3 animate-spin" /> : null}
@@ -567,21 +529,13 @@ function ForgePreviewPanelComponent({
           <div role="alert" className="flex shrink-0 items-center gap-2 border-b border-border/40 px-3 py-1.5 text-xs text-muted-foreground">
             <TriangleAlert className="size-3 shrink-0" />
             <span className="min-w-0 flex-1 break-words">{loadError}</span>
-            <Button variant="ghost" size="sm" className="h-6 px-2 text-xs" onClick={() => void loadSpec()}>{t('common.retry')}</Button>
+            <Button variant="ghost" size="sm" className="h-6 px-2 text-xs" onClick={() => void loadSpec(false)}>{t('common.retry')}</Button>
           </div>
         ) : null}
         <div className="min-h-0 flex-1 overflow-y-auto p-3">
-          {questions.length > 0 ? (
-            <ForgeOpenQuestions
-              questions={questions}
-              pending={adoption.pending}
-              notice={adoption.notice}
-              disabled={conversationActive || repairActive || adoption.pending.size > 0}
-              onAdopt={(item) => void adoptRecommendations([item])}
-              onAdoptAll={() => void adoptRecommendations(adoptable)}
-            />
-          ) : null}
-          {compileResult && converged && !needsSave ? (
+          {questionList}
+          {dependencies}
+          {(compileResult || fullyPublished) && converged && !needsSave && !reviewBlocked ? (
             <section data-forge-saved className="mb-3 rounded-lg border border-border/60 bg-card px-3 py-2.5">
               <div className="flex min-w-0 items-start gap-2">
                 <Check className="mt-0.5 size-4 shrink-0 text-accent-foreground/80" aria-hidden="true" />
@@ -597,14 +551,14 @@ function ForgePreviewPanelComponent({
                 {reviewedTrial && reviewedTrial.templateId === sampleTemplateId ? (
                 <ForgeTrialSampleForm
                   key={sampleTemplateId}
-                  disabled={busy !== null}
+                  disabled={busy !== null || session.trialPending === reviewedTrial.templateId}
                   actionLabel={t(trialGroup ? 'forge.preview.startGroupTrial' : 'forge.preview.startTrial')}
                   onCancel={() => { setSampleTemplateId(null); setActionError(null); }}
                   onStart={sample => void startTrial(reviewedTrial, sample)}
                 />
               ) : (
-                <Button size="sm" className="h-7 gap-1 px-2.5 text-xs" disabled={!compileResult.trial || busy !== null} onClick={handleStartTrial}>
-                  {busy === 'trial' ? <Loader2 className="size-3 animate-spin" /> : <FlaskConical className="size-3" />}
+                <Button data-forge-trial size="sm" className="h-7 gap-1 px-2.5 text-xs" disabled={!reviewedTrial || busy !== null || session.trialPending === reviewedTrial?.templateId} onClick={handleStartTrial}>
+                  {reviewedTrial && session.trialPending === reviewedTrial.templateId ? <Loader2 className="size-3 animate-spin" /> : <FlaskConical className="size-3" />}
                   {t(trialGroup ? 'forge.preview.startGroupTrial' : 'forge.preview.startTrial')}
                 </Button>
                 )}
@@ -614,13 +568,14 @@ function ForgePreviewPanelComponent({
                   </Button>
                 ) : null}
                 {onPrefillPrompt ? (
-                  <Button size="sm" variant="ghost" className="h-7 px-2.5 text-xs" onClick={() => onPrefillPrompt(t('forge.preview.keepAdjustingPrompt'))}>
+                  <Button size="sm" variant="ghost" className="h-7 px-2.5 text-xs" onClick={() => prefillFromPreview(t('forge.preview.keepAdjustingPrompt'))}>
                     {t('forge.preview.keepAdjusting')}
                   </Button>
                 ) : null}
               </div>
             </section>
           ) : null}
+          <DraftIssues errors={issues.get('')} spec={spec} />
           <ForgeSpecGraph
             spec={spec}
             changedStageIds={changedStageIds}
@@ -628,21 +583,32 @@ function ForgePreviewPanelComponent({
             onFocusStage={setFocusedStageId}
           />
           {(spec.workflows ?? []).map((workflow, index) => (
-            <section key={workflow.id} className="mt-3">
+            <section key={workflow.id ?? `stage:${workflow.stages[0]?.id ?? index}`} className="mt-3">
               <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-                <h3 className="min-w-0 break-words text-sm font-medium">{workflow.name}</h3>
-                {workflow.id && !copyTarget && converged && compileResult?.spec?.workflows?.some(saved => saved.id === workflow.id) && (
+                <div className="flex min-w-0 flex-col gap-0.5">
+                  <h3 className="min-w-0 break-words text-sm font-medium">{workflow.name}</h3>
+                  <ForgePublicationStatus publication={workflow.id ? memberPublications?.[workflow.id] : undefined} />
+                </div>
+                {workflow.id && !copyTarget && converged && (memberPublications?.[workflow.id]?.templateId || compileResult?.spec?.workflows?.some(saved => saved.id === workflow.id)) && (
                   <Button type="button" variant="outline" size="sm" className="h-7 px-2 text-xs"
-                    disabled={busy !== null || repairActive || conversationActive}
+                    disabled={reviewBlocked || busy !== null || repairActive || conversationActive}
                     onClick={() => { setActionError(null); setCopyTarget(workflow.id!); }}>
                     {t('forge.preview.saveCopy')}
                   </Button>
                 )}
               </div>
               {copyTarget && copyTarget === workflow.id && <ForgeCopyForm key={copyTarget} workflowName={workflow.name}
-                disabled={busy !== null || repairActive || conversationActive}
+                disabled={reviewBlocked || busy !== null || repairActive || conversationActive}
                 onCancel={() => { setCopyTarget(null); setActionError(null); }}
                 onSave={name => void handleCompile({ workflowId: copyTarget, name })} />}
+              {workflow.parallelGroups?.map(group => <section key={group.id} data-forge-group-card={group.id}
+                className="mt-2 min-w-0 space-y-2 border-l-2 border-border pl-3">
+                <h4 className="break-all text-xs font-semibold">{groupTargetLabel(t, group)}</h4>
+                <FailureStrategyControl resource={resource} spec={spec} group={group} workflowIndex={index}
+                  editable={Boolean(workflow.id && spec.revision) && !busy && !reviewBlocked && !conversationActive && !repairActive}
+                  conversationActive={conversationActive} onStagePending={pending => setBusy(pending ? 'stage' : null)}
+                  onSpecChange={onStageChange} onConflict={onStageConflict} />
+              </section>)}
               <ol className="mt-1.5 space-y-2">
                 {forgeIndexedStages(spec).filter((entry) => entry.workflowIndex === index).map((entry) => (
                   <ForgeStageCard
@@ -651,14 +617,16 @@ function ForgePreviewPanelComponent({
                     resource={resource}
                     spec={spec}
                     entry={entry}
+                    issues={issues.get(entry.id)}
                     changed={changedStageIds.has(entry.id)}
                     focused={focusedStageId === entry.id}
-                    editable={Boolean(entry.stage.id) && !conversationActive && !repairActive}
+                    editable={Boolean(entry.stage.id) && !busy && !reviewBlocked && !conversationActive && !repairActive}
+                    onStagePending={pending => setBusy(pending ? 'stage' : null)}
                     conversationActive={conversationActive}
                     canPrefill={Boolean(onPrefillPrompt)}
                     onPrefill={() => {
                       setFocusedStageId(entry.id);
-                      onPrefillPrompt?.(t('forge.preview.modifyStagePrompt', { index: entry.ordinal, name: stageTitle(t, entry.stage) }));
+                      prefillFromPreview(t('forge.preview.modifyStagePrompt', { index: entry.ordinal, name: stageTitle(t, entry.stage) }));
                     }}
                     onSpecChange={onStageChange}
                     onConflict={onStageConflict}
@@ -671,6 +639,13 @@ function ForgePreviewPanelComponent({
       </div>
     </TooltipProvider>
   );
+}
+
+function DraftIssues({ errors, spec }: { errors?: ForgeErrorVm[]; spec: ForgeSpecVm }) {
+  const { t } = useTranslation();
+  return errors?.length ? <ul className="mt-2 space-y-1 text-xs text-destructive">
+    {errors.map((error, index) => <li data-forge-diagnostic key={`${error.code}:${index}`} className="break-words">{forgeErrorText(t, error, spec)}</li>)}
+  </ul> : null;
 }
 
 /** 反投影草稿缺少样例需求时，试运行前收集本次执行的样例；空白样例不发起。 */
@@ -717,30 +692,46 @@ function PanelMessage({ icon, text, action }: { icon: React.ReactNode; text: str
 
 export const ForgePreviewPanel = memo(ForgePreviewPanelComponent);
 
+function prefillErrorKey(reason: Exclude<AcpDraftPrefillResult, 'prefilled'>) {
+  return reason === 'command-draft' ? 'forge.preview.commandDraftPending' : 'forge.preview.composerUnavailable';
+}
+
+function focusReviewSection(element: HTMLElement | null) {
+  element?.focus({ preventScroll: true });
+  element?.scrollIntoView?.({ block: 'start' });
+}
+
 /** 待澄清：真正影响流程走向、需要用户拍板的事项。有推荐答案的可以一键采用。 */
 function ForgeOpenQuestions({
+  sectionRef,
+  editing,
   questions,
   pending,
   notice,
   disabled,
   onAdopt,
   onAdoptAll,
+  onCustomAnswer,
 }: {
+  sectionRef: React.Ref<HTMLElement>;
+  editing: boolean;
   questions: ForgeQuestionVm[];
   pending: ReadonlySet<string>;
   notice: AdoptionState['notice'];
   disabled: boolean;
   onAdopt: (item: ForgeQuestionVm) => void;
   onAdoptAll: () => void;
+  onCustomAnswer?: ForgePreviewPanelProps['onPrefillPrompt'];
 }) {
   const { t } = useTranslation();
+  const [prefillProblem, setPrefillProblem] = useState<{ item: ForgeQuestionVm; reason: Exclude<AcpDraftPrefillResult, 'prefilled'> } | null>(null);
   const adoptable = questions.filter((item) => item.recommendation);
   return (
-    <section data-forge-open-questions className="mb-3 rounded-lg border border-border/60 bg-card px-3 py-2.5">
-      <div className="flex items-center justify-between gap-2">
-        <h3 className="text-sm font-medium text-foreground">
-          {t('forge.preview.openQuestions')}
-          {questions.length > 1 ? <span className="ml-1.5 font-normal text-muted-foreground">{questions.length}</span> : null}
+    <section data-forge-open-questions ref={sectionRef} tabIndex={-1} className="mb-3 min-w-0 scroll-mt-3 border-t border-border/50 pt-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="inline-flex items-baseline gap-2 text-sm font-medium text-foreground">
+          {t(editing ? 'forge.preview.openQuestions' : 'forge.preview.decisions')}
+          <span className="text-xs font-normal tabular-nums text-muted-foreground">{questions.length}</span>
         </h3>
         {adoptable.length > 1 ? (
           <Button
@@ -751,42 +742,43 @@ function ForgeOpenQuestions({
             disabled={disabled}
             onClick={onAdoptAll}
           >
-            {t('forge.preview.adoptAll')}
+            {t('forge.preview.adoptAll', { count: adoptable.length })}
           </Button>
         ) : null}
       </div>
-      <ol className="mt-1.5 space-y-2">
+      <ol className="mt-1 divide-y divide-border/35">
         {questions.map((item, index) => (
-          <li key={`${index}:${item.question}`} data-forge-question className="flex items-start gap-2 text-xs">
-            <span className="mt-px inline-flex size-4.5 shrink-0 items-center justify-center rounded-full bg-foreground/10 text-[0.65rem] font-medium tabular-nums text-foreground">
+          <li key={`${index}:${item.question}`} data-forge-question tabIndex={-1} className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-start gap-x-2.5 gap-y-1.5 py-2.5 text-xs">
+            <span className="mt-0.5 inline-flex min-w-4 justify-center text-xs font-medium tabular-nums text-muted-foreground">
               {index + 1}
             </span>
             <div className="min-w-0 flex-1">
-              <p className="break-words text-foreground">{item.question}</p>
+              <p className="text-sm font-medium leading-5 text-foreground [overflow-wrap:anywhere]">{item.question}</p>
               {item.recommendation ? (
                 <p className="mt-0.5 break-words text-muted-foreground" data-forge-recommendation>
                   {t('forge.preview.recommendationLabel')}: {item.recommendation}
                 </p>
               ) : null}
             </div>
-            {item.recommendation ? (
-              pending.has(item.question) ? (
-                <span className="inline-flex shrink-0 items-center gap-1 text-muted-foreground" data-forge-adopt-pending>
-                  <Loader2 className="size-3 animate-spin" />
-                  {t('forge.preview.adoptSent')}
+            {(item.recommendation || onCustomAnswer) && <div className="col-start-2 flex min-w-0 flex-wrap items-center gap-1.5">
+              {item.recommendation && (pending.has(item.question) ? (
+                <span className="inline-flex items-center gap-1 text-muted-foreground" data-forge-adopt-pending>
+                  <Loader2 className="size-3 animate-spin" />{t('forge.preview.adoptSent')}
                 </span>
               ) : (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="h-6 shrink-0 px-2 text-xs"
-                  disabled={disabled}
-                  onClick={() => onAdopt(item)}
-                >
-                  {t('forge.preview.adoptRecommendation')}
-                </Button>
-              )
-            ) : null}
+                <Button type="button" size="sm" variant="outline" className="h-6 max-w-full px-2 text-xs"
+                  disabled={disabled} onClick={() => onAdopt(item)}>{t('forge.preview.adoptRecommendation')}</Button>
+              ))}
+              {onCustomAnswer && <Button type="button" data-forge-custom-answer size="sm" variant="ghost" className="h-6 max-w-full px-2 text-xs"
+                aria-label={t('forge.preview.customAnswerFor', { question: item.question })}
+                disabled={disabled} onClick={() => {
+                  const result = onCustomAnswer(t('forge.preview.customAnswerDraft', { question: item.question }));
+                  setPrefillProblem(result === 'prefilled' ? null : { item, reason: result });
+                }}>{t('forge.preview.customAnswer')}</Button>}
+            </div>}
+            {prefillProblem?.item === item && <p role="alert" className="col-start-2 text-xs text-destructive">
+              {t(prefillErrorKey(prefillProblem.reason))}
+            </p>}
           </li>
         ))}
       </ol>
@@ -795,7 +787,7 @@ function ForgeOpenQuestions({
           {t(notice === 'busy' ? 'forge.repair.busy' : 'forge.preview.adoptUnavailable')}
         </p>
       ) : null}
-      <p className="mt-1.5 text-xs text-muted-foreground">{t('forge.preview.compileBlocked')}</p>
+      {editing && <p className="mt-1.5 text-xs text-muted-foreground">{t('forge.preview.compileBlocked')}</p>}
     </section>
   );
 }
@@ -860,13 +852,23 @@ function stageOptionLabel(t: TFunction, entry: ForgeIndexedStage): string {
   return `${entry.ordinal}. ${stageTitle(t, entry.stage)}`;
 }
 
-/// 失败去向的白话说明；跳转与“从指定阶段重开”带上目标阶段。
-function failureLabel(t: TFunction, stage: ForgeStageVm, stages: ForgeIndexedStage[]): string {
+function groupTargetLabel(t: TFunction, group: ForgeParallelGroupVm): string {
+  return t('forge.preview.groupTarget', {
+    group: group.id, steps: group.branches.map(branch => branch.stages.join(' → ')).join(' / '),
+  });
+}
+
+function failureLabel(t: TFunction, stage: ForgeStageVm, workflow?: ForgeWorkflowVm): string {
   const kind = forgeOnFailureKind(stage.onFailure);
   const target = forgeOnFailureTarget(stage.onFailure);
+  if (kind === 'retry') return t('forge.preview.retryOnly', { stage: stageTitle(t, stage) });
+  if (kind === 'end' && workflow?.parallelGroups?.some(g => g.branches.some(b => b.stages.includes(stage.id ?? '')))) {
+    return t('forge.preview.endBranch');
+  }
   if (target) {
-    const targetStage = stages.find((entry) => entry.stage.id === target)?.stage;
-    const name = targetStage ? stageTitle(t, targetStage) : target;
+    const group = workflow?.parallelGroups?.find(g => g.id === target);
+    const name = group ? groupTargetLabel(t, group) : target;
+    if (group && kind === 'jump') return t('forge.preview.repeatGroup', { target: name });
     return kind === 'jump'
       ? t(forgeOnFailureContinuesSession(stage.onFailure) ? 'forge.preview.onFailure.jump-continue-detail' : 'forge.preview.onFailure.jump-detail', { stage: name })
       : t('forge.preview.onFailure.new-round-from-detail', { stage: name });
@@ -877,6 +879,7 @@ function failureLabel(t: TFunction, stage: ForgeStageVm, stages: ForgeIndexedSta
 /// 阶段卡片：目标四要素 + 可直接修改的失败策略；技术字段默认折叠。
 function ForgeStageCard({
   domId,
+  issues,
   resource,
   spec,
   entry,
@@ -886,10 +889,12 @@ function ForgeStageCard({
   conversationActive,
   canPrefill,
   onPrefill,
+  onStagePending,
   onSpecChange,
   onConflict,
 }: {
   domId: string;
+  issues?: ForgeErrorVm[];
   resource: ForgePreviewWorkspaceResource;
   spec: ForgeSpecVm;
   entry: ForgeIndexedStage;
@@ -900,6 +905,7 @@ function ForgeStageCard({
   conversationActive: boolean;
   canPrefill: boolean;
   onPrefill: () => void;
+  onStagePending: (pending: boolean) => void;
   onSpecChange: (spec: ForgeSpecVm) => void;
   onConflict: (error: unknown) => Promise<void>;
 }) {
@@ -960,6 +966,7 @@ function ForgeStageCard({
           </Tooltip>
         ) : null}
       </div>
+      <DraftIssues errors={issues} spec={spec} />
       {branch && <p className="mt-1 break-all text-xs text-muted-foreground">{t('forge.preview.parallelBranch', branch)}</p>}
       {elements ? (
         <dl className="mt-2 space-y-1">
@@ -975,8 +982,26 @@ function ForgeStageCard({
       ) : (
         <p className="mt-2 whitespace-pre-wrap break-words text-xs leading-relaxed text-foreground/85">{typeof stage.goal === 'string' ? stage.goal : 'original' in stage.goal ? stage.goal.original : null}</p>
       )}
-      <div className="mt-2 border-t border-border/40 pt-2">
+      {!!stage.dependencies?.length && <Collapsible className="mt-2 min-w-0 text-xs" data-stage-dependencies>
+        <CollapsibleTrigger asChild>
+          <Button size="sm" variant="ghost" className="h-auto max-w-full whitespace-normal px-0 py-1 text-xs">
+            {t('workflowDependency.title')} · {stage.dependencies.length} <ChevronDown className="size-3" />
+          </Button>
+        </CollapsibleTrigger>
+        <CollapsibleContent>
+          <ul className="divide-y divide-border/40">{stage.dependencies.map(item => <li key={item.id} className="min-w-0 py-1.5">
+            <DependencyCaption item={item} />
+            <p className="break-all">{t(`workflowDependency.usage.${item.usage}`)} · {item.purpose}</p>
+          </li>)}</ul>
+        </CollapsibleContent>
+      </Collapsible>}
+      <div className="mt-2 space-y-1.5 border-t border-border/40 pt-2">
+        {stage.manualCheck || stage.onFailure === 'manual-check' ? <p className="text-xs text-muted-foreground">{t('workflowEditor.manualCheck')}</p>
+          : stage.outputKind === 'json' && stage.successCondition ? <p className="break-all text-xs text-muted-foreground">
+            {t('forge.preview.successCondition')} · <code>{stage.successCondition}</code>
+          </p> : null}
         <FailureStrategyControl
+          onStagePending={onStagePending}
           resource={resource}
           spec={spec}
           entry={entry}
@@ -1003,12 +1028,6 @@ function ForgeStageCard({
               <dt className="w-14 shrink-0">{t('forge.preview.outputKindLabel')}</dt>
               <dd>{t(`forge.preview.outputKind.${stage.outputKind}`)}{stage.artifact ? ` · ${stage.artifact}` : ''}</dd>
             </div>
-            {stage.successCondition ? (
-              <div className="flex gap-2">
-                <dt className="w-14 shrink-0">{t('forge.preview.successCondition')}</dt>
-                <dd><code className="break-all rounded bg-muted/40 px-1 py-px font-mono text-[0.65rem]">{stage.successCondition}</code></dd>
-              </div>
-            ) : null}
             {stage.roleDefinition ? (
               <div className="flex gap-2">
                 <dt className="w-14 shrink-0">{t('forge.preview.roleDefinition')}</dt>
@@ -1028,56 +1047,64 @@ function FailureStrategyControl({
   resource,
   spec,
   entry,
+  group,
+  workflowIndex = entry?.workflowIndex,
   editable,
   conversationActive,
+  onStagePending,
   onSpecChange,
   onConflict,
 }: {
   resource: ForgePreviewWorkspaceResource;
   spec: ForgeSpecVm;
-  entry: ForgeIndexedStage;
   editable: boolean;
   conversationActive: boolean;
+  onStagePending: (pending: boolean) => void;
   onSpecChange: (spec: ForgeSpecVm) => void;
   onConflict: (error: unknown) => Promise<void>;
-}) {
+} & ({ entry: ForgeIndexedStage; group?: never; workflowIndex?: never } | { group: ForgeParallelGroupVm; workflowIndex: number; entry?: never })) {
   const { t } = useTranslation();
-  const kind = forgeOnFailureKind(entry.stage.onFailure);
-  const currentTarget = forgeOnFailureTarget(entry.stage.onFailure);
-  const continuesSession = forgeOnFailureContinuesSession(entry.stage.onFailure);
-  const targets = useMemo(() => forgeFailureTargets(spec, entry.id), [spec, entry.id]);
-  const groups = spec.workflows?.[entry.workflowIndex]?.parallelGroups ?? [];
-  const member = groups.some(g => g.branches.some(b => b.stages.includes(entry.id)));
+  const workflow = spec.workflows?.[workflowIndex!];
+  const subject = group ?? entry!.stage;
+  const kind = forgeOnFailureKind(subject.onFailure);
+  const currentTarget = forgeOnFailureTarget(subject.onFailure);
+  const continuesSession = forgeOnFailureContinuesSession(subject.onFailure);
+  const targets = forgeFailureTargets(spec, (group ?? entry!).id, workflowIndex!);
+  const groups = workflow?.parallelGroups ?? [];
+  const member = !!entry && groups.some(g => g.branches.some(b => b.stages.includes(entry.id)));
   const groupTargets = member ? [] : groups;
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const apply = async (nextKind: ForgeOnFailureKind, options: { target: string | null; continueSession: boolean }) => {
-    const value = forgeOnFailureValue(nextKind, { ...options, continueSession: options.continueSession && !groupTargets.some(g => g.id === options.target) });
-    if (!value || !entry.stage.id) return;
+    const value = forgeOnFailureValue(nextKind, { ...options, continueSession: !group && options.continueSession && !groupTargets.some(g => g.id === options.target) });
+    if (!value || !subject.id || !editable || saving || (group && !workflow?.id)) return;
+    onStagePending(true);
     setSaving(true);
     setError(null);
     try {
-      onSpecChange(await forgeSetStageFailure(resource.projectId, resource.taskId, entry.stage.id, value, resource.taskUuid, {
-        revision: spec.revision ?? 0, onFailure: entry.stage.onFailure, manualCheck: entry.stage.manualCheck,
-      }));
+      const baseline = { revision: spec.revision ?? 0, onFailure: subject.onFailure };
+      onSpecChange(group
+        ? await forgeSetGroupFailure(resource.projectId, resource.taskId, resource.taskUuid, group.id, value, { ...baseline, workflowId: workflow!.id! })
+        : await forgeSetStageFailure(resource.projectId, resource.taskId, subject.id, value, resource.taskUuid, { ...baseline, manualCheck: entry!.stage.manualCheck }));
     } catch (failure) {
       if ((failure as { code?: string } | null)?.code === 'forge/revision-conflict') await onConflict(failure);
       else setError(forgeCommandErrorText(t, failure) ?? displayAppError(t, failure));
     } finally {
       setSaving(false);
+      onStagePending(false);
     }
   };
 
   // 默认目标：紧邻的上一个阶段；已经是第一阶段时取下一个阶段。
-  const defaultTarget = [...targets].reverse().find((candidate) => candidate.ordinal < entry.ordinal)?.id
+  const defaultTarget = [...targets].reverse().find((candidate) => entry && candidate.ordinal < entry.ordinal)?.id
     ?? targets[0]?.id ?? groupTargets[0]?.id
     ?? null;
   const needsTarget = kind === 'jump' || kind === 'new-round-from';
   const disabled = !editable || saving;
 
   return (
-    <div data-forge-stage-failure={entry.id}>
+    <div data-forge-stage-failure={entry?.id}>
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 text-xs">
         <span className="shrink-0 text-muted-foreground">{t('forge.preview.onFailureLabel')}</span>
         <Select
@@ -1096,13 +1123,13 @@ function FailureStrategyControl({
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            {FAILURE_KINDS.filter(k => !member || ['end', 'retry', 'jump'].includes(k)).map((candidate) => (
+            {FAILURE_KINDS.filter(k => group ? k !== 'manual-check' : !member || ['end', 'retry', 'jump'].includes(k)).map((candidate) => (
               <SelectItem
                 key={candidate}
                 value={candidate}
                 disabled={(candidate === 'jump' || candidate === 'new-round-from') && targets.length + groupTargets.length === 0}
               >
-                {t(`forge.preview.onFailure.${candidate}`)}
+                {group && candidate === 'retry' ? t('forge.preview.repeatGroup', { target: group.id }) : t(`forge.preview.onFailure.${candidate}`)}
               </SelectItem>
             ))}
           </SelectContent>
@@ -1124,11 +1151,11 @@ function FailureStrategyControl({
               {targets.map((candidate) => (
                 <SelectItem key={candidate.id} value={candidate.id}>{stageOptionLabel(t, candidate)}</SelectItem>
               ))}
-              {groupTargets.map(g => <SelectItem key={g.id} value={g.id}>{g.id}</SelectItem>)}
+              {groupTargets.map(g => <SelectItem key={g.id} value={g.id}>{groupTargetLabel(t, g)}</SelectItem>)}
             </SelectContent>
           </Select>
         ) : null}
-        {kind === 'jump' && !groupTargets.some(g => g.id === currentTarget) ? (
+        {kind === 'jump' && !group && !groupTargets.some(g => g.id === currentTarget) ? (
           <label className="inline-flex items-center gap-1.5 text-muted-foreground">
             <Checkbox
               className="size-3.5"
@@ -1142,7 +1169,10 @@ function FailureStrategyControl({
         {saving ? <Loader2 className="size-3 animate-spin text-muted-foreground" aria-label={t('common.loading')} /> : null}
       </div>
       {error ? <p role="alert" className="mt-1 text-xs text-destructive">{error}</p> : null}
-      {!editable && entry.stage.id && conversationActive ? (
+      {entry && (kind === 'retry' || needsTarget || (member && kind === 'end')) && (
+        <p className="mt-1 break-words text-xs text-muted-foreground">{failureLabel(t, entry.stage, workflow)}</p>
+      )}
+      {!editable && subject.id && conversationActive ? (
         <p className="mt-1 text-[0.7rem] text-muted-foreground">{t('forge.preview.conversationActiveHint')}</p>
       ) : null}
     </div>
@@ -1155,7 +1185,7 @@ function FailureStrategyControl({
 ///
 /// 阶段名是卡片标题，「角色 · 失败去向」是第二行；链尾接「结束」端点。失败即终止的
 /// 阶段有一条失败边指向「结束」，开启新一轮的指向「新一轮」端点，跳回前面阶段的连回
-/// 那个阶段。原阶段重试与人工复核没有边，只在第二行与阶段卡片上体现。
+/// 那个阶段。重试原阶段是失败自环；人工复核是判定方式，而不是失败边。
 function specToGraph(spec: ForgeSpecVm, t: TFunction): GraphVm {
   const nodes: GraphVm['nodes'] = [];
   const edges: GraphVm['edges'] = [];
@@ -1176,7 +1206,7 @@ function specToGraph(spec: ForgeSpecVm, t: TFunction): GraphVm {
       retryable: false,
       attemptCount: 0,
       attempts: [],
-      detail: `${role} · ${failureLabel(t, stage, entries)}`,
+      detail: `${role} · ${failureLabel(t, stage, spec.workflows?.[entry.workflowIndex])}`,
     });
   };
   // Marker appearance does not imply a sink: start, fork and join have outgoing links.
@@ -1203,11 +1233,12 @@ function specToGraph(spec: ForgeSpecVm, t: TFunction): GraphVm {
     const connect = (from: string, to: string, label = 'success') => edges.push({from, to, label});
     const failure = (from: string, strategy: ForgeOnFailureVm, end: string) => {
       const kind = forgeOnFailureKind(strategy);
+      if (kind === 'retry') connect(from, from, 'failure');
       if (kind === 'end') connect(from, end, 'failure');
       if (kind === 'new-round' || kind === 'new-round-from') connect(from, NEW_ROUND_NODE, 'failure');
       if (kind === 'jump') {
         const target = forgeOnFailureTarget(strategy);
-        if (target && inlet(target) !== from) connect(from, inlet(target), 'failure');
+        if (target) connect(from, inlet(target), 'failure');
       }
     };
     for (const group of groups.values()) {

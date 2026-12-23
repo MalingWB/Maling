@@ -11,22 +11,28 @@ use std::io::Read;
 
 const MANUAL: &str = "workbuddy";
 const CLI: &str = "codebuddy-code";
-const CLI_PREFIX: &str = "buddy-cli-";
+pub(super) const CLI_PREFIX: &str = "buddy-cli-";
 const MANUAL_PREFIX: &str = "buddy-manual-";
 pub(super) const BUNDLED_PREFIX: &str = "buddy-bundled-";
 pub(super) const REGISTERED_PREFIX: &str = "buddy-registered-";
 
 #[derive(Clone, Copy)]
 pub(super) enum Origin<'a> {
-    Manual,
+    /// Fresh selection or a specific existing grant, checked before reading any asset.
+    Manual(Option<&'a str>),
     Cli,
-    Registered { name: &'a str, version: &'a str },
-    Bundled { version: &'a str },
+    Registered {
+        name: &'a str,
+        version: &'a str,
+    },
+    Bundled {
+        version: &'a str,
+    },
 }
 impl Origin<'_> {
     fn identity(self) -> (&'static str, &'static str, PluginProvenance) {
         match self {
-            Self::Manual => (MANUAL, MANUAL_PREFIX, PluginProvenance::ManualDirectory),
+            Self::Manual(_) => (MANUAL, MANUAL_PREFIX, PluginProvenance::ManualDirectory),
             Self::Cli => (CLI, CLI_PREFIX, PluginProvenance::HostInventory),
             Self::Registered { .. } => {
                 (MANUAL, REGISTERED_PREFIX, PluginProvenance::DesktopRegistry)
@@ -97,7 +103,7 @@ fn owner_file(paths: &GoldBandPaths, scope: SkillSource) -> Option<Utf8PathBuf> 
 
 /// Reopen a canonical absolute directory without following a replaced ancestor.
 /// Pin each directory handle before moving to its child (junctions are reparse points).
-pub(super) fn open_canonical_dir(path: &Utf8Path) -> Option<Dir> {
+pub(crate) fn open_canonical_dir(path: &Utf8Path) -> Option<Dir> {
     use cap_std::fs::{OpenOptions, OpenOptionsExt};
     if !path.is_absolute() {
         return None;
@@ -182,7 +188,7 @@ pub fn select_workbuddy_directory(
     let mut plugin = if super::workbuddy_desktop::is_install_candidate(&root) {
         super::workbuddy_desktop::bundled(&root, scope, owner, None)
     } else {
-        read_source(&root, Origin::Manual, scope, owner, None)
+        read_source(&root, Origin::Manual(None), scope, owner, None)
     }
     .ok_or_else(unavailable)?;
     plugin.can_forget = true;
@@ -219,7 +225,13 @@ fn selected_manual(
         let current = if grant.plugin_id.starts_with(BUNDLED_PREFIX) {
             super::workbuddy_desktop::bundled(&grant.root, scope, owner, filter)
         } else {
-            read_source(&grant.root, Origin::Manual, scope, owner, filter)
+            read_source(
+                &grant.root,
+                Origin::Manual(Some(&grant.plugin_id)),
+                scope,
+                owner,
+                filter,
+            )
         };
         if let Some(mut p) = current.filter(|p| p.plugin_id == grant.plugin_id) {
             p.can_forget = true;
@@ -244,6 +256,7 @@ fn selected_manual(
         version: String::new(),
         source: scope,
         assets: vec![],
+        material_manifest: None,
         has_hooks: false,
         has_mcp_servers: false,
     })
@@ -266,32 +279,68 @@ pub fn resolve_plugin_assets<'a>(
     scope: SkillSource,
     ids: impl IntoIterator<Item = &'a str>,
 ) -> Vec<InstalledPlugin> {
-    if scope == SkillSource::BuiltIn {
+    resolve_installations(paths, scope, selected_assets(ids))
+}
+
+/// Package and single-asset selections share the same installation lookup and scope checks.
+/// Mixing both representations for an installation is invalid even if the asset was excluded.
+pub(crate) fn resolve_plugin_materials<'a>(
+    paths: &GoldBandPaths,
+    scope: SkillSource,
+    ids: impl IntoIterator<Item = &'a str>,
+    packages: impl IntoIterator<Item = (&'a str, &'a BTreeSet<&'a str>)>,
+    budget: &'a PackageBudget,
+) -> Option<Vec<InstalledPlugin>> {
+    let mut installations = selected_assets(ids);
+    for filter in installations.values_mut() {
+        if let AssetSelection::Ids(ids) = filter {
+            *filter = AssetSelection::Material {
+                selected: MaterialSelection::Assets(std::mem::take(ids)),
+                budget,
+            };
+        }
+    }
+    for (id, excluded) in packages {
+        let selection = AssetSelection::Material {
+            selected: MaterialSelection::Package { excluded },
+            budget,
+        };
+        if installations.insert(id, selection).is_some() {
+            return None;
+        }
+    }
+    Some(resolve_installations(paths, scope, installations))
+}
+
+fn resolve_installations(
+    paths: &GoldBandPaths,
+    scope: SkillSource,
+    installations: BTreeMap<&str, AssetSelection<'_>>,
+) -> Vec<InstalledPlugin> {
+    if scope == SkillSource::BuiltIn || installations.is_empty() {
         return vec![];
     }
     let project = (scope == SkillSource::Project).then_some(paths.repo_root.as_path());
-    let mut manual = BTreeMap::<_, BTreeSet<_>>::new();
-    let mut cli = BTreeMap::<_, BTreeSet<_>>::new();
-    let mut registered = BTreeMap::<_, BTreeSet<_>>::new();
-    let mut bundled = BTreeMap::<_, BTreeSet<_>>::new();
-    let mut others = Vec::new();
-    for id in ids {
-        let Some((installation, _)) = id.split_once(':') else {
-            continue;
-        };
-        if installation.starts_with(MANUAL_PREFIX) {
-            manual.entry(installation).or_default().insert(id);
+    let mut manual = BTreeMap::new();
+    let mut cli = BTreeMap::new();
+    let mut registered = BTreeMap::new();
+    let mut bundled = BTreeMap::new();
+    let mut others = BTreeMap::new();
+    for (installation, selection) in installations {
+        let target = if installation.starts_with(MANUAL_PREFIX) {
+            &mut manual
         } else if installation.starts_with(REGISTERED_PREFIX) {
-            registered.entry(installation).or_default().insert(id);
+            &mut registered
         } else if installation.starts_with(BUNDLED_PREFIX) {
-            bundled.entry(installation).or_default().insert(id);
+            &mut bundled
         } else if installation.starts_with(CLI_PREFIX) {
-            cli.entry(installation).or_default().insert(id);
+            &mut cli
         } else {
-            others.push(id);
-        }
+            &mut others
+        };
+        target.insert(installation, selection);
     }
-    let mut plugins = scan_selected_plugins(project, others);
+    let mut plugins = scan_selected_installations(project, &others);
     if !manual.is_empty() {
         plugins.extend(selected_manual(paths, scope, Some(&manual)));
     }
@@ -365,8 +414,13 @@ pub(super) fn scan_cli_cache(
             .map(crate::storage::project_id_for_workspace);
         let mut seen = BTreeSet::new();
         let mut result = Vec::new();
+        let budget = request_budget(filter);
         for (idx, rec) in registry_records(&registry).enumerate() {
-            if idx >= SKILL_BUNDLE_MAX_FILES {
+            if let Some(budget) = budget {
+                if !budget.index_entry() {
+                    return None;
+                }
+            } else if idx >= SKILL_BUNDLE_MAX_FILES {
                 return None;
             }
             let (scope, project_id) = match rec["scope"].as_str() {
@@ -433,17 +487,25 @@ pub(super) fn relative_path(value: &str) -> Option<Utf8PathBuf> {
 
 /// Strict string/array overrides replace (never augment) defaults. Traverse only
 /// immediate documented component directories; budget includes unrelated entries.
-fn targets(manifest: &Value, key: &str) -> Option<Vec<Utf8PathBuf>> {
-    match manifest.get(key) {
+fn targets(
+    manifest: &Value,
+    key: &str,
+    selection: Option<&AssetSelection<'_>>,
+) -> Option<Vec<Utf8PathBuf>> {
+    let value = manifest.get(key);
+    match value {
         None => Some(vec![key.into()]),
-        Some(Value::String(p)) => Some(relative_path(p).into_iter().collect()),
-        Some(Value::Array(v)) if v.len() <= SKILL_BUNDLE_MAX_FILES => Some(
-            v.iter()
-                .filter_map(|p| relative_path(p.as_str()?))
+        Some(Value::Array(v))
+            if v.len() > SKILL_BUNDLE_MAX_FILES
+                && !matches!(selection, Some(AssetSelection::Material { .. })) =>
+        {
+            None
+        }
+        _ => Some(
+            declared_paths(value, selection)
+                .filter_map(relative_path)
                 .collect(),
         ),
-        Some(Value::Array(_)) => None, // declaration budget exceeded
-        _ => Some(vec![]),             // malformed override cannot grant default components
     }
 }
 
@@ -473,18 +535,38 @@ pub(super) fn read_source_with_budget(
     total_bytes_left: &mut u64,
 ) -> Option<InstalledPlugin> {
     let (provider, prefix, provenance) = origin.identity();
-    let dir = open_canonical_dir(root)?;
-    let manual = matches!(origin, Origin::Manual);
-    let installation = blake3::hash(
-        &serde_json::to_vec(&(provider, scope, owner, normalize_workspace_path(root))).ok()?,
-    );
-    let plugin_id = format!("{prefix}{}", installation.to_hex());
-    let wanted = match filter {
-        Some(f) => Some(f.get(plugin_id.as_str())?),
-        None => None,
-    };
-    let mut manifest = None;
+    let manual = matches!(origin, Origin::Manual(_));
     let bundle = matches!(origin, Origin::Bundled { .. });
+    let installation =
+        serde_json::to_vec(&(provider, scope, owner, normalize_workspace_path(root))).ok()?;
+    // A native directory can change between two different manifests and a loose
+    // SKILL.md. Its path alone cannot carry an existing selection across that change.
+    // Bundled distributions have only one authority and keep their original locator.
+    let locator = |source: &str| {
+        let mut hash = blake3::Hasher::new();
+        hash.update(&installation);
+        hash.update(source.as_bytes());
+        format!("{prefix}{}", hash.finalize().to_hex())
+    };
+    if request_budget(filter).is_some_and(PackageBudget::exceeded) {
+        return None;
+    }
+    if let Some(ids) = filter {
+        let requested = |source| ids.contains_key(locator(source).as_str());
+        let matches = if bundle {
+            requested("")
+        } else {
+            BUDDY_MANIFESTS
+                .into_iter()
+                .chain([CLAUDE_MANIFEST, SKILL_FILE])
+                .any(requested)
+        };
+        if !matches {
+            return None;
+        }
+    }
+    let dir = open_canonical_dir(root)?;
+    let mut manifest_path = None;
     for name in BUDDY_MANIFESTS
         .into_iter()
         .chain([CLAUDE_MANIFEST])
@@ -497,9 +579,25 @@ pub(super) fn read_source_with_budget(
             Ok(meta) if meta.is_dir() => (),
             _ => return None,
         }
-        if manifest.is_some() || (!matches!(origin, Origin::Cli) && name == CLAUDE_MANIFEST) {
+        if manifest_path.is_some() || (!matches!(origin, Origin::Cli) && name == CLAUDE_MANIFEST) {
             return None;
         }
+        manifest_path = Some(name);
+    }
+    let plugin_id = locator(manifest_path.unwrap_or(if bundle { "" } else { SKILL_FILE }));
+    if let Origin::Manual(Some(grant)) = origin
+        && grant != plugin_id
+    {
+        return None;
+    }
+    let selection = match filter {
+        Some(f) => Some(f.get(plugin_id.as_str())?),
+        None => None,
+    };
+    let budget = selection.and_then(AssetSelection::budget);
+    let wanted = selection.and_then(AssetSelection::ids);
+    let mut manifest = None;
+    if let Some(name) = manifest_path {
         let raw = bounded_file(
             &dir,
             Utf8Path::new(name),
@@ -557,6 +655,7 @@ pub(super) fn read_source_with_budget(
         (Value::Null, blake3::hash(identity))
     });
     let mut docs = BTreeSet::new();
+    let material = matches!(selection, Some(AssetSelection::Material { .. }));
     let mut entries_left = SKILL_BUNDLE_MAX_FILES;
     if standalone {
         docs.insert((ClaudePluginAssetKind::Skill, Utf8PathBuf::from(SKILL_FILE)));
@@ -569,7 +668,12 @@ pub(super) fn read_source_with_budget(
             if bundle && kind != ClaudePluginAssetKind::Skill {
                 continue;
             }
-            for rel in targets(&manifest, key)? {
+            let dirs = targets(&manifest, key, selection)?;
+            if matches!(selection, Some(AssetSelection::Material { budget, .. }) if budget.exceeded())
+            {
+                return None;
+            }
+            for rel in dirs {
                 let Ok(meta) = dir.symlink_metadata(&rel) else {
                     continue;
                 };
@@ -591,10 +695,16 @@ pub(super) fn read_source_with_budget(
                     continue;
                 }
                 for entry in dir.read_dir(&rel).ok()? {
-                    if entries_left == 0 && bundle {
-                        break;
+                    if material {
+                        if !index_entry(selection) {
+                            return None;
+                        }
+                    } else {
+                        if entries_left == 0 && bundle {
+                            break;
+                        }
+                        entries_left = entries_left.checked_sub(1)?;
                     }
-                    entries_left = entries_left.checked_sub(1)?;
                     let entry = entry.ok()?;
                     let Some(child) = entry.file_name().to_str().and_then(relative_path) else {
                         continue;
@@ -616,7 +726,12 @@ pub(super) fn read_source_with_budget(
             }
         }
     }
-    if docs.len() > SKILL_BUNDLE_MAX_FILES {
+    // A Buddy package verifies every definition revision, even excluded IDs. A single
+    // selection checks only requested revisions; the remaining entries are locators.
+    if docs.len() > SKILL_BUNDLE_MAX_FILES && (!material || wanted.is_none()) {
+        if let Some(AssetSelection::Material { budget, .. }) = selection {
+            budget.remaining.set(None);
+        }
         return None;
     }
     let mut bytes_left = SKILL_BUNDLE_MAX_BUNDLE_BYTES.min(*total_bytes_left);
@@ -626,16 +741,60 @@ pub(super) fn read_source_with_budget(
         let locator =
             blake3::hash(&serde_json::to_vec(&(kind, rel.as_str().replace('\\', "/"))).ok()?);
         let prefix = format!("{plugin_id}:{}:", locator.to_hex());
+        let skill_dir = rel.parent().unwrap_or(Utf8Path::new(""));
+        let fallback = if kind == ClaudePluginAssetKind::Skill {
+            skill_dir.file_name().or(root.file_name())?
+        } else {
+            rel.file_stem()?
+        };
+        let path = root.join(if kind == ClaudePluginAssetKind::Skill {
+            skill_dir
+        } else {
+            &rel
+        });
         if wanted.is_some_and(|w| {
             !w.range(prefix.as_str()..)
                 .next()
                 .is_some_and(|id| id.starts_with(&prefix))
         }) {
+            if selection.is_some_and(AssetSelection::send) {
+                // A private locator only: it has no validated revision and is never selectable.
+                assets.push(ClaudePluginAsset {
+                    asset_id: prefix,
+                    reference_name: fallback.to_owned(),
+                    kind,
+                    name: fallback.to_owned(),
+                    description: String::new(),
+                    path: Some(path.to_string()),
+                    content: None,
+                    importable: false,
+                    support_revision: None,
+                    import_blocker: None,
+                });
+            }
             continue;
         }
-        let Some(raw) = bounded_file(&dir, &rel, SKILL_BUNDLE_MAX_FILE_BYTES.min(bytes_left))
-        else {
-            continue;
+        let limit = SKILL_BUNDLE_MAX_FILE_BYTES.min(bytes_left);
+        let raw = if let Some(budget) = budget {
+            let file = crate::skill::runtime::open_relative(&dir, &rel).ok()?;
+            let len = file.metadata().ok()?.len();
+            // Revision IDs include raw bytes. Reserve actual work before decoding, even
+            // for an excluded, stale or invalid definition. Never refund failed reads.
+            if len > limit || !budget.charge(len) {
+                budget.remaining.set(None);
+                return None;
+            }
+            let mut raw = String::new();
+            file.take(len + 1).read_to_string(&mut raw).ok()?;
+            if raw.len() as u64 != len {
+                return None;
+            }
+            raw
+        } else {
+            let Some(raw) = bounded_file(&dir, &rel, limit) else {
+                continue;
+            };
+            raw
         };
         bytes_left -= raw.len() as u64;
         *total_bytes_left -= raw.len() as u64;
@@ -645,12 +804,6 @@ pub(super) fn read_source_with_budget(
             crate::frontmatter::parse_optional_frontmatter_document(&raw)
         }) else {
             continue;
-        };
-        let skill_dir = rel.parent().unwrap_or(Utf8Path::new(""));
-        let fallback = if kind == ClaudePluginAssetKind::Skill {
-            skill_dir.file_name().or(root.file_name())?
-        } else {
-            rel.file_stem()?
         };
         let name = doc
             .fields
@@ -675,19 +828,28 @@ pub(super) fn read_source_with_budget(
         }
         let (support_revision, import_blocker) = if kind == ClaudePluginAssetKind::Skill {
             use super::buddy_support::{InspectionError, inspect};
-            match inspect(&dir, skill_dir, raw.len(), &mut support_entries_left, false) {
+            match inspect(
+                &dir,
+                skill_dir,
+                raw.len(),
+                &mut support_entries_left,
+                budget,
+                false,
+            ) {
                 Ok(support) => (Some(support.revision), None),
                 Err(InspectionError::Blocked(reason)) => (None, Some(reason)),
-                Err(InspectionError::SharedBudgetExhausted) => (None, None),
+                Err(InspectionError::SharedBudgetExhausted) => {
+                    // The last permitted entry may finish a complete inspection.
+                    // Reject the entire installation only on an actual overrun.
+                    if let Some(budget) = budget {
+                        budget.remaining.set(None);
+                    }
+                    return None;
+                }
             }
         } else {
             (None, None)
         };
-        // A large bundled collection may exhaust the aggregate sidecar budget. Keep
-        // already verified definitions; do not issue an identity for a partial inspection.
-        if bundle && support_entries_left == 0 {
-            break;
-        }
         let mut revision = blake3::Hasher::new();
         revision.update(manifest_rev.as_bytes());
         revision.update(raw.as_bytes());
@@ -698,28 +860,27 @@ pub(super) fn read_source_with_budget(
         if wanted.is_some_and(|w| !w.contains(asset_id.as_str())) {
             continue;
         }
+        // The current revision includes the raw bytes. Reuse those same bytes for
+        // material preparation, where all aliases of an excluded path are removed.
+        let content = selection.is_some().then_some(raw);
         assets.push(ClaudePluginAsset {
             asset_id,
+            reference_name: if selection.is_some_and(AssetSelection::send) {
+                fallback.to_owned()
+            } else {
+                String::new()
+            },
             kind,
             support_revision,
             import_blocker,
             importable: kind == ClaudePluginAssetKind::Agent || support_revision.is_some(),
             name: name.to_owned(),
             description: description.to_owned(),
-            path: Some(
-                root.join(if kind == ClaudePluginAssetKind::Skill {
-                    skill_dir
-                } else {
-                    &rel
-                })
-                .to_string(),
-            ),
-            content: wanted.map(|_| raw),
+            path: Some(path.to_string()),
+            content,
         });
     }
-    if (!bundle && support_entries_left == 0)
-        || ((!matches!(origin, Origin::Cli) || wanted.is_some()) && assets.is_empty())
-    {
+    if (!matches!(origin, Origin::Cli) || wanted.is_some()) && assets.is_empty() {
         return None;
     }
     let name = if bundle {
@@ -758,6 +919,7 @@ pub(super) fn read_source_with_budget(
         assets,
         has_hooks: manifest.get("hooks").is_some(),
         has_mcp_servers: manifest.get("mcpServers").is_some(),
+        material_manifest: material_manifest(selection, Some(&manifest)),
     })
 }
 
@@ -768,6 +930,55 @@ pub(super) fn definition_only(plugin: &InstalledPlugin) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cli_selection_reserves_shared_bytes_before_decoding_any_definition() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Utf8PathBuf::from_path_buf(temp.path().canonicalize().unwrap()).unwrap();
+        let mut records = Vec::new();
+        for name in ["a", "b"] {
+            let root = store.join("cache").join(name);
+            std::fs::create_dir_all(root.join(".codebuddy-plugin")).unwrap();
+            std::fs::create_dir_all(root.join("commands")).unwrap();
+            std::fs::write(
+                root.join(".codebuddy-plugin/plugin.json"),
+                r#"{"name":"same"}"#,
+            )
+            .unwrap();
+            std::fs::write(root.join("commands/check.md"), "123").unwrap();
+            records.push(serde_json::json!({"scope":"user", "installPath":root}));
+        }
+        std::fs::write(
+            store.join(INSTALLED_PLUGINS_FILE),
+            serde_json::json!({"version":2,"plugins":{"same":records}}).to_string(),
+        )
+        .unwrap();
+        let listed = scan_cli_cache(None, &store, None, true);
+        assert_eq!(listed.len(), 2);
+        let budget = PackageBudget::new(true);
+        assert!(budget.charge(SKILL_BUNDLE_MAX_BUNDLE_BYTES - 3));
+        let excluded = BTreeSet::new();
+        let selections = listed
+            .iter()
+            .map(|p| {
+                (
+                    p.plugin_id.as_str(),
+                    AssetSelection::Material {
+                        selected: MaterialSelection::Package {
+                            excluded: &excluded,
+                        },
+                        budget: &budget,
+                    },
+                )
+            })
+            .collect();
+        // If the second file were decoded before checking its length, invalid UTF-8
+        // would hide the quota error. No partial list may consume more than three bytes.
+        std::fs::write(store.join("cache/b/commands/check.md"), [0xffu8; 3]).unwrap();
+        let loaded = scan_cli_cache(Some(&selections), &store, None, true);
+        assert!(budget.exceeded());
+        assert!(loaded.len() <= 1);
+    }
+
     #[test]
     fn workbuddy_definition_and_support_are_independently_bounded() {
         let temp = tempfile::tempdir().unwrap();
@@ -795,7 +1006,7 @@ mod tests {
         let list = || {
             read_source(
                 &root,
-                Origin::Manual,
+                Origin::Manual(None),
                 SkillSource::Project,
                 Some("project-a"),
                 None,
@@ -806,11 +1017,11 @@ mod tests {
         assert_eq!(row.assets.len(), 2);
         assert!(row.assets[0].importable && !row.assets[1].importable);
         let id = row.assets[0].asset_id.as_str();
-        let filter = BTreeMap::from([(row.plugin_id.as_str(), BTreeSet::from([id]))]);
+        let filter = selected_assets([id]);
         let selected = || {
             read_source(
                 &root,
-                Origin::Manual,
+                Origin::Manual(None),
                 SkillSource::Project,
                 Some("project-a"),
                 Some(&filter),

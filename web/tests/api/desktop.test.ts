@@ -47,6 +47,31 @@ describe('desktopApi', () => {
     expect(invokeCommand).toHaveBeenCalledWith('resolve_right_workspace_file_target', { source });
     expect(invokeCommand).toHaveBeenCalledWith('reveal_right_workspace_file', { source });
   });
+  it('binds Forge confirmation to the reviewed revision, task instance and one prompt', async () => {
+    await desktopApi.forgeConfirmGeneration('project-a', 'task-002', 'original', 4, 'prompt-5');
+    expect(invokeCommand).toHaveBeenCalledWith('forge_confirm_generation', {
+      projectId: 'project-a', taskId: 'task-002', taskUuid: 'original', revision: 4, promptId: 'prompt-5',
+    });
+  });
+  it('sends reviewed decisions only on explicit confirmation and routes grants by saved template and project', async () => {
+    const decisions = [{ candidateId: 'lint', stageId: 'check', action: 'external', purpose: 'Check', usage: 'required' }] as const;
+    await desktopApi.forgeConfirmGeneration('atlas', 'task-1', 'instance', 9, 'prompt', [...decisions]);
+    expect(invokeCommand).toHaveBeenLastCalledWith('forge_confirm_generation', {
+      projectId: 'atlas', taskId: 'task-1', taskUuid: 'instance', revision: 9, promptId: 'prompt', decisions,
+    });
+    await desktopApi.forgeReviewDependencies('atlas', 'task-1', 'instance', 10, [...decisions]);
+    expect(invokeCommand).toHaveBeenLastCalledWith('forge_review_dependencies', {
+      projectId: 'atlas', taskId: 'task-1', taskUuid: 'instance', revision: 10, decisions,
+    });
+    const target = { templateId: 'tmpl', updatedAt: 'revision-A', workerId: 'check', dependencyId: 'lint' };
+    const grant = { kind: 'cli' as const, args: ['--check'] };
+    await desktopApi.pickWorkflowDependency('atlas', 'document');
+    expect(invokeCommand).toHaveBeenLastCalledWith('pick_workflow_dependency', { projectId: 'atlas', kind: 'document' });
+    await desktopApi.grantWorkflowDependency('atlas', target, grant);
+    expect(invokeCommand).toHaveBeenLastCalledWith('grant_workflow_dependency', { projectId: 'atlas', target, grant });
+    await desktopApi.revokeWorkflowDependency('atlas', target);
+    expect(invokeCommand).toHaveBeenLastCalledWith('revoke_workflow_dependency', { projectId: 'atlas', target });
+  });
   it('binds a pending draft save to the original forge task generation', async () => {
     const spec = { specVersion: '0.1', intent: 'fixture', workflows: [], sourceSkills: [], openQuestions: [] };
     await desktopApi.forgeSaveSpec('project-a', 'task-002', spec, 'old-forge-generation');

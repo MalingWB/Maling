@@ -20,6 +20,7 @@ import {
   type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
+import { flushSync } from 'react-dom';
 import {
   Bot,
   Check,
@@ -199,7 +200,7 @@ import { ComposerAddMenu, ComposerRunConnections, type OpenComposerManagement } 
 import type { ComposerConnectionBinding } from '@/components/conversation/ComposerConnectionMenu';
 import { useComposerConnectionContext } from '@/components/conversation/ComposerConnectionContext';
 import { ComposerRoleChip } from '@/components/conversation/ComposerRoleChip';
-import { unavailableSkill } from '@/lib/inline-skill';
+import { skillLabelText, unavailableSkill } from '@/lib/inline-skill';
 import { catalogRoleSnapshot, composerShortcutKey } from '@/lib/slash-command';
 import { useReadOnlyExperience } from "@/components/ReadOnlyExperience";
 import { ComposerDraftBox, type CapturedComposerDraft } from "@/components/conversation/ComposerDraftBox";
@@ -209,7 +210,7 @@ import { ConversationPromptQueue } from "@/components/conversation/ConversationP
 import { UserMessageMeta } from "@/components/conversation/UserMessageMeta";
 import { UserMessageWorkspaceFiles } from "@/components/conversation/UserMessageWorkspaceFiles";
 import { UserMessageDisclosure } from "@/components/conversation/UserMessageDisclosure";
-import { buildSlashCatalog, leadingNativeCommand, CONNECTION_TOOLS_MISSING_MARKER, parseModelSlashInput } from "@/lib/slash-command";
+import { buildSlashCatalog, leadingNativeCommand, matchSlashCommandQuery, CONNECTION_TOOLS_MISSING_MARKER, parseModelSlashInput } from "@/lib/slash-command";
 import { useAgentCommands } from "@/hooks/useAgentCommands";
 import { useSlashCommandController } from "@/hooks/useSlashCommandController";
 import { useMentionMenuLabels } from "@/hooks/useMentionWorkspaceFiles";
@@ -373,6 +374,7 @@ import type {
   AgentRegistryVm,
   ConversationAttemptLifecycleVm,
   ConversationQueuedPromptDraftVm,
+  ForgeSourceSessionVm,
 } from "@/types";
 
 export type AcpLifecycleSnapshot = import('@/lib/conversation-run-snapshot').ConversationSessionRuntimeSnapshot & {
@@ -403,13 +405,15 @@ export interface AcpDirectSessionHeaderProps {
   onTitleChange?: (title: string) => void;
   /** Absent while the conversation's residency is unknown or not editable. */
   resident?: ResidentPinToggleProps;
-  /** 工作流铸造会话:打开铸造预览 Tab(方案 §5.2,Forge 会话常驻入口)。 */
+  /** 工作流铸造会话:打开铸造预览 Tab(方案 §5.2,Forge 会话常驻入口)。
+   * `pendingCount` 为头部摘要投影的待决定数量；null 表示未加载，不显示为 0。 */
   forgePreview?: {
     onOpen: () => void;
+    pendingCount?: number | null;
   };
   /** 普通直接会话:铸造为工作流入口 A(方案 §5,G3:Forge 会话不显示)。 */
   forgeWorkflow?: {
-    onOpen: (session?: import('@/types').ForgeSourceSessionVm) => void;
+    onOpen: (session?: ForgeSourceSessionVm) => void;
   };
 }
 
@@ -438,12 +442,13 @@ interface PendingPromptDraft {
 
 /** 程序化提交的结果：已接受；会话回复中（未排队，调用方稍后再试）；未能发出。 */
 export type AcpPromptSubmitResult = "accepted" | "busy" | "unavailable" | "unconfirmed";
+export type AcpDraftPrefillResult = 'prefilled' | 'unavailable' | 'command-draft';
 
 /** 页面级入口向对话程序化提交一条消息（铸造预览的自动修正轮）。 */
 export interface AcpChatDialogHandle {
   submitPrompt: (submission: ConversationPromptInput, promptId?: string) => Promise<AcpPromptSubmitResult>;
   /** 把一段文字带进输入框并聚焦，不发送：输入框已有内容时另起一行接在后面。 */
-  prefillPrompt: (text: string) => void;
+  prefillPrompt: (text: string, focus: (target: HTMLTextAreaElement) => void) => AcpDraftPrefillResult;
 }
 
 interface ACPChatDialogProps {
@@ -497,7 +502,7 @@ interface ACPChatDialogProps {
   managedWorktreeBranch?: string | null;
   /** Direct 会话入口 A 变体(§5.1):消息操作区"从此处铸造",入参为该消息
    *  时间戳(后端据此截断其后上下文)。 */
-  onForgeFromHere?: (session: import('@/types').ForgeSourceSessionVm) => void;
+  onForgeFromReply?: (session: ForgeSourceSessionVm) => void;
 }
 
 type AcpCanvasMode = "chat" | "raw";
@@ -567,6 +572,12 @@ type AcpAgentLink = {
 };
 
 const AcpBranchLocatorContext = createContext<AgentTranscriptLocator | null>(null);
+
+// Project and task scope are supplied separately by the source run, not by the nested IPC locator.
+function forgeSourceBranch(locator: AgentTranscriptLocator): ForgeSourceSessionVm {
+  const { taskUuid, runId, roundId, nodeId, attemptId, outerNodeId, outerAttemptId, branchId } = locator;
+  return { taskUuid, runId, roundId, nodeId, attemptId, outerNodeId, outerAttemptId, branchId };
+}
 
 type AcpTimelineWindowOwner = {
   eventWindowKey: string;
@@ -1545,7 +1556,7 @@ export function ACPChatDialog(
     roleSelectionEnabled = false,
     onOpenComposerManagement,
     connectionBinding,
-    onForgeFromHere,
+    onForgeFromReply,
     ref,
   }: ACPChatDialogProps,
 ) {
@@ -6427,8 +6438,8 @@ export function ACPChatDialog(
 
   // 程序化提交只走直接提交：会话回复中不排队（调用方按返回值决定稍后再试还是停止），
   // 也不经过 composer 草稿——消息正文由调用方给全。
-  const externalSubmitRef = useRef({ composerState, submitPrompt });
-  externalSubmitRef.current = { composerState, submitPrompt };
+  const externalSubmitRef = useRef({ composerState, submitPrompt, committedSlashCommand, readOnly });
+  externalSubmitRef.current = { composerState, submitPrompt, committedSlashCommand, readOnly };
   useImperativeHandle(ref, () => ({
     submitPrompt: async (submission, promptId) => {
       const latest = externalSubmitRef.current;
@@ -6439,9 +6450,23 @@ export function ACPChatDialog(
       const accepted = await latest.submitPrompt(submission, undefined, "conversation", promptId);
       return accepted === "unconfirmed" ? accepted : accepted ? "accepted" : "unavailable";
     },
-    prefillPrompt: (text) => {
-      composerDraftRef.current.setContent((current) => current.trim() ? `${current}\n${text}` : text);
-      requestAnimationFrame(() => composerTextareaRef.current?.focus());
+    prefillPrompt: (text, focus) => {
+      const target = composerTextareaRef.current;
+      if (!target?.isConnected || target.disabled || target.readOnly || target.dataset.historyPreview || externalSubmitRef.current.readOnly) return 'unavailable';
+      const draft = composerDraftRef.current;
+      const firstToken = draft.draft.content.trimStart().split(/\s/u, 1)[0];
+      if (externalSubmitRef.current.committedSlashCommand || matchSlashCommandQuery(firstToken) !== null) return 'command-draft';
+      // A quoted question is text, not a request to attach a Skill to the user's draft.
+      const insertion = skillLabelText(text);
+      // Commit the controlled value before placing the caret; do not capture a later session's ref in a RAF.
+      flushSync(() => draft.setContent(current => {
+        if (!current) return insertion;
+        const suffix = `\n\n${insertion}`;
+        return current === insertion || current.endsWith(suffix) ? current : current + suffix;
+      }));
+      if (composerTextareaRef.current !== target || !target.isConnected || target.disabled || target.readOnly) return 'unavailable';
+      focus(target);
+      return 'prefilled';
     },
   }), []);
 
@@ -7480,7 +7505,7 @@ export function ACPChatDialog(
                           streamingMarkdownItemKey={liveOutputActive ? streamingMarkdownItemKey : null}
                           messageAttachmentLocator={messageAttachmentLocator}
                           onMessageAttachmentClick={handleOpenMessageAttachment}
-                          onForgeFromHere={onForgeFromHere}
+                          onForgeFromReply={onForgeFromReply}
                         />
                       </div>
                     ))}
@@ -8494,8 +8519,8 @@ export function ACPSessionHeader({
         </div>
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
           {directSessionHeader?.resident ? <ResidentPinToggle {...directSessionHeader.resident} /> : null}
-          {directSessionHeader?.forgePreview && <ForgeConversationAction preview onClick={directSessionHeader.forgePreview.onOpen} />}
-          {directSessionHeader?.forgeWorkflow && <ForgeConversationAction onClick={() => directSessionHeader.forgeWorkflow?.onOpen(forgeSourceSession)} />}
+          {directSessionHeader?.forgePreview && <ForgeConversationAction preview count={directSessionHeader.forgePreview.pendingCount} onClick={directSessionHeader.forgePreview.onOpen} />}
+          {directSessionHeader?.forgeWorkflow && <ForgeConversationAction onClick={() => directSessionHeader.forgeWorkflow?.onOpen(forgeSourceSession && forgeSourceBranch(forgeSourceSession))} />}
           {showSystemPromptAction ? (
             <Button
               size="sm"
@@ -8897,14 +8922,14 @@ const ACPTimelineItemRenderer = memo(function ACPTimelineItemRenderer({
   streamingMarkdownItemKey,
   messageAttachmentLocator,
   onMessageAttachmentClick,
-  onForgeFromHere,
+  onForgeFromReply,
   nested = false,
 }: {
   event: AcpTimelineItem;
   streamingMarkdownItemKey?: string | null;
   messageAttachmentLocator?: MessageAttachmentLocator;
   onMessageAttachmentClick?: (att: MessageAttachmentPreview) => void;
-  onForgeFromHere?: (session: import('@/types').ForgeSourceSessionVm) => void;
+  onForgeFromReply?: (session: ForgeSourceSessionVm) => void;
   nested?: boolean;
 }) {
   const branchLocator = useContext(AcpBranchLocatorContext);
@@ -8952,7 +8977,7 @@ const ACPTimelineItemRenderer = memo(function ACPTimelineItemRenderer({
       />
     );
   if (event.kind === "textDelta" || event.kind === "userTextDelta")
-    return <MessageBubble event={event} streamingMarkdownItemKey={streamingMarkdownItemKey} messageAttachmentLocator={messageAttachmentLocator} onMessageAttachmentClick={onMessageAttachmentClick} onForgeFromHere={onForgeFromHere} nested={nested} />;
+    return <MessageBubble event={event} streamingMarkdownItemKey={streamingMarkdownItemKey} messageAttachmentLocator={messageAttachmentLocator} onMessageAttachmentClick={onMessageAttachmentClick} onForgeFromReply={onForgeFromReply} nested={nested} />;
   if (event.kind === "thoughtDelta")
     return <ThoughtBlock event={event} streamingMarkdownItemKey={streamingMarkdownItemKey} nested={nested} />;
   if (event.kind === "toolCall" || event.kind === "toolCallUpdate")
@@ -9946,12 +9971,12 @@ const MessageBubble = memo(function MessageBubble({
   streamingMarkdownItemKey,
   messageAttachmentLocator,
   onMessageAttachmentClick,
-  onForgeFromHere,
+  onForgeFromReply,
   nested = false,
 }: {
   event: AcpTimelineEvent;
   streamingMarkdownItemKey?: string | null;
-  onForgeFromHere?: (session: import('@/types').ForgeSourceSessionVm) => void;
+  onForgeFromReply?: (session: ForgeSourceSessionVm) => void;
   messageAttachmentLocator?: MessageAttachmentLocator;
   onMessageAttachmentClick?: (att: MessageAttachmentPreview) => void;
   nested?: boolean;
@@ -10090,11 +10115,22 @@ const MessageBubble = memo(function MessageBubble({
             )}
           </MessageContent>
         ) : null}
+        {isUser && rawObject(event.raw)?.commitOriginWarning === 'acp.commit-origin-slash-unmarked' ? (
+          <p role="status" className="max-w-full break-words text-ui-caption text-muted-foreground">
+            {t('errors.acp.commit-origin-slash-unmarked')}
+          </p>
+        ) : null}
         {quotableAgentMessage ? (
           <AgentMessageCopyAction
             markdown={messageText}
             timestamp={event.timestamp}
-            onForgeFromHere={onForgeFromHere && branchLocator && !event.optimistic && !streamingDraft ? () => onForgeFromHere({ ...branchLocator, after: { eventId: event.id, eventSeq: event.endedSeq ?? event.seq } }) : undefined}
+            onForgeFromReply={onForgeFromReply && branchLocator && !event.optimistic
+              && (event.status == null || isSessionCompletedStatus(event.status))
+              ? () => onForgeFromReply({
+                  ...forgeSourceBranch(branchLocator),
+                  selected: { eventId: event.id, eventSeq: event.endedSeq ?? event.seq },
+                })
+              : undefined}
           />
         ) : null}
         {runtimeControlParts.display ? (
@@ -10181,11 +10217,11 @@ const MessageBubble = memo(function MessageBubble({
 const AgentMessageCopyAction = memo(function AgentMessageCopyAction({
   markdown,
   timestamp,
-  onForgeFromHere,
+  onForgeFromReply,
 }: {
   markdown: string;
   timestamp?: string | null;
-  onForgeFromHere?: () => void;
+  onForgeFromReply?: () => void;
 }) {
   const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
@@ -10230,7 +10266,7 @@ const AgentMessageCopyAction = memo(function AgentMessageCopyAction({
           )}
         </Button>
       </MessageAction>
-      {onForgeFromHere ? (
+      {onForgeFromReply ? (
         <MessageAction tooltip={t("forge.entry.fromHere")} side="bottom">
           <Button
             type="button"
@@ -10239,7 +10275,7 @@ const AgentMessageCopyAction = memo(function AgentMessageCopyAction({
             className="size-5 text-muted-foreground hover:bg-muted/45 hover:text-foreground"
             aria-label={t("forge.entry.fromHere")}
             data-agent-message-forge="true"
-            onClick={onForgeFromHere}
+            onClick={onForgeFromReply}
           >
             <Hammer className="size-3" aria-hidden="true" />
           </Button>

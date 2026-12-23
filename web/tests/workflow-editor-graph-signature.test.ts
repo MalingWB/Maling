@@ -47,7 +47,7 @@ describe('authoringWorkflowGraphSignature', () => {
     expect(authoringWorkflowGraphSignature(after)).toBe(authoringWorkflowGraphSignature(before));
   });
 
-  it('refreshes the lightweight canvas projection when failure outcome capability changes', () => {
+  it('does not relayout worker ports when only the source of its verdict changes', () => {
     const before = workflow();
     const manualCheck = workflow({
       nodes: [worker('dev', { manual_check: true }), worker('test')],
@@ -62,10 +62,10 @@ describe('authoringWorkflowGraphSignature', () => {
       ],
     });
 
-    expect(authoringWorkflowGraphSignature(manualCheck)).not.toBe(authoringWorkflowGraphSignature(before));
+    expect(authoringWorkflowGraphSignature(manualCheck)).toBe(authoringWorkflowGraphSignature(before));
     expect(authoringWorkflowGraphSignature(aiValidation)).toBe(authoringWorkflowGraphSignature(manualCheck));
-    // A failure handle adds a source port, so the layout must be recomputed too.
-    expect(authoringWorkflowTopologySignature(manualCheck)).not.toBe(authoringWorkflowTopologySignature(before));
+    // The failure port already exists for an ordinary worker execution failure.
+    expect(authoringWorkflowTopologySignature(manualCheck)).toBe(authoringWorkflowTopologySignature(before));
     expect(authoringWorkflowTopologySignature(aiValidation)).toBe(authoringWorkflowTopologySignature(manualCheck));
   });
 

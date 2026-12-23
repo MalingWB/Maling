@@ -37,6 +37,12 @@ pub struct SpecDelta {
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub intent: Option<String>,
+    /// Reviewable business plan, never execution authority.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consensus: Option<String>,
+    /// A complete suggestion during clarification only; omission preserves the last proposal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dependency_plan: Option<Vec<crate::workflow_dependency::DependencyDecision>>,
     /// 增量 stage：仅按 id 对齐基线，未匹配则追加。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stages: Vec<crate::forge::spec::ForgeStage>,
@@ -57,19 +63,47 @@ impl SpecDelta {
     /// EOF）。围栏闭合说明模型认为已经输出完，只差结尾括号——按括号配平补全是
     /// 确定性的，在这里补上；其它解析错误（截断在字符串里、括号不配对等）原样返回。
     pub fn parse(json: &str) -> Result<Self, ForgeError> {
-        let invalid = |error: serde_json::Error| ForgeError::InvalidSpec {
-            detail: error.to_string(),
-        };
-        match serde_json::from_str(json) {
-            Ok(delta) => Ok(delta),
-            Err(error) if error.classify() == serde_json::error::Category::Eof => {
-                let Some(closed) = close_unbalanced_json(json) else {
-                    return Err(invalid(error));
-                };
-                serde_json::from_str(&closed).map_err(invalid)
-            }
-            Err(error) => Err(invalid(error)),
+        // A model may omit a binding, never write one (even an explicit empty array).
+        // Capture these keys before the authoring DTO defaults an omitted Vec to [].
+        fn supplied<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+            let _: serde::de::IgnoredAny = serde::Deserialize::deserialize(d)?;
+            Ok(true)
         }
+        #[derive(serde::Deserialize)]
+        struct ModelStage {
+            #[serde(default, deserialize_with = "supplied")]
+            dependencies: bool,
+            #[serde(flatten)]
+            stage: crate::forge::spec::ForgeStage,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ModelDelta {
+            #[serde(
+                default,
+                alias = "dependencyCandidates",
+                alias = "internalizedSources",
+                deserialize_with = "supplied"
+            )]
+            dependencies: bool,
+            #[serde(default)]
+            stages: Vec<ModelStage>,
+            #[serde(flatten)]
+            delta: SpecDelta,
+        }
+        let mut wire: ModelDelta = match serde_json::from_str(json) {
+            Ok(delta) => delta,
+            Err(error) if error.classify() == serde_json::error::Category::Eof => {
+                let closed = close_unbalanced_json(json).ok_or(error)?;
+                serde_json::from_str(&closed)?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if wire.dependencies || wire.stages.iter().any(|s| s.dependencies) {
+            return Err(ForgeError::DependencyReviewRequired);
+        }
+        wire.delta.stages = wire.stages.into_iter().map(|s| s.stage).collect();
+        Ok(wire.delta)
     }
 }
 
@@ -122,12 +156,63 @@ fn close_unbalanced_json(json: &str) -> Option<String> {
 ///   stage 都带系统 id（见 [`assign_stage_ids`]），模型据基线对齐，不按序号
 ///   猜测——序号对齐在“只输出变更 stage”的协议下会把修改落到错误的 stage 上；
 /// - `open_questions` 整体替换；顶层 `name`/`intent` 覆盖；
-/// - 角色以名字为身份：增量没带 `profileId` 时沿用基线值；改了角色名的 stage 如果
-///   是原角色唯一的（或全体一起改名的）使用者就保留 `profileId`（给角色改名），
-///   否则断开关联（只给这个 stage 换角色），见 [`reconcile_workflow_authority`]；
+/// - 角色绑定由基线决定，与模型提交的 `profileId` 无关。角色不变时沿用原阶段的绑定；
+///   切换已有角色必须无歧义，整组改为新名字时保留绑定，见 [`reconcile_workflow_authority`]；
 /// - 合并结果不在此校验（对话中间态允许未收敛，`is_converged` 判定
 ///   编译时机）。
 pub fn merge_delta(base: &ForgeSpec, delta: &SpecDelta) -> Result<ForgeSpec, ForgeError> {
+    if delta.dependency_plan.is_some() {
+        return Err(ForgeError::DependencyReviewRequired);
+    }
+    let merged = merge_content(base, delta)?;
+    check_dependency_authority(Some(base), &merged)?;
+    Ok(merged)
+}
+
+/// Full writes and turn edits must preserve the same stage in the same workflow,
+/// including purpose, usage and version. Check before assigning anonymous IDs; a
+/// duplicate must not acquire a reviewed binding and then be renamed by the allocator.
+pub(crate) fn check_dependency_authority(
+    base: Option<&ForgeSpec>,
+    next: &ForgeSpec,
+) -> Result<(), ForgeError> {
+    let mut bound = std::collections::BTreeMap::new();
+    for workflow in base.into_iter().flat_map(|spec| &spec.workflows) {
+        for stage in &workflow.stages {
+            if !stage.dependencies.is_empty() {
+                let id = stage
+                    .id
+                    .as_deref()
+                    .ok_or(ForgeError::DependencyReviewRequired)?;
+                if bound
+                    .insert(id, (workflow.id.as_str(), &stage.dependencies, false))
+                    .is_some()
+                {
+                    return Err(ForgeError::DependencyReviewRequired);
+                }
+            }
+        }
+    }
+    for workflow in &next.workflows {
+        for stage in &workflow.stages {
+            match stage.id.as_deref().and_then(|id| bound.get_mut(id)) {
+                Some((owner, dependencies, seen))
+                    if !*seen && *owner == workflow.id && *dependencies == &stage.dependencies =>
+                {
+                    *seen = true
+                }
+                None if stage.dependencies.is_empty() => (),
+                _ => return Err(ForgeError::DependencyReviewRequired),
+            }
+        }
+    }
+    if bound.values().any(|(_, _, seen)| !seen) {
+        return Err(ForgeError::DependencyReviewRequired);
+    }
+    Ok(())
+}
+
+fn merge_content(base: &ForgeSpec, delta: &SpecDelta) -> Result<ForgeSpec, ForgeError> {
     let mut merged = base.clone();
     if base.workflows.is_empty() {
         return Err(ForgeError::EmptyStages {
@@ -273,7 +358,11 @@ pub fn merge_delta(base: &ForgeSpec, delta: &SpecDelta) -> Result<ForgeSpec, For
                 .iter_mut()
                 .find(|s| s.id.as_deref() == Some(id))
         }) {
-            *existing = stage.clone();
+            let mut replacement = stage.clone();
+            if replacement.dependencies.is_empty() {
+                replacement.dependencies = std::mem::take(&mut existing.dependencies);
+            }
+            *existing = replacement;
         } else {
             workflow.stages.push(stage.clone());
         }
@@ -299,21 +388,29 @@ pub fn reconcile_workflow_authority(
         .iter()
         .filter_map(|s| Some((s.id.as_deref()?, s)))
         .collect();
-    let by_name: BTreeMap<_, _> = old
-        .iter()
-        .filter(|s| s.profile_id.is_some())
-        .filter_map(|s| Some((s.custom_role_name()?, s)))
-        .collect();
+    // None means the label identifies multiple groups, not that the label is unknown.
+    let mut by_name = BTreeMap::new();
+    for stage in old {
+        if let Some(name) = stage.custom_role_name() {
+            let candidate = by_name.entry(name).or_insert(Some(stage));
+            if candidate.is_some_and(|s| s.profile_id != stage.profile_id) {
+                *candidate = None;
+            }
+        }
+    }
     // For each authorized persona, record whether *all remaining* stages select the same
     // destination. This distinguishes a group rename from a split in one linear traversal.
     let mut destinations = BTreeMap::new();
+    let mut claimed = std::collections::BTreeSet::new();
     for next in &revised.stages {
-        if let Some(id) = next
-            .id
-            .as_deref()
-            .and_then(|id| by_id.get(id))
-            .and_then(|s| s.profile_id.as_deref())
+        if let Some(stage_id) = next.id.as_deref()
+            && let Some(id) = by_id.get(stage_id).and_then(|s| s.profile_id.as_deref())
         {
+            if !claimed.insert(stage_id) {
+                return Err(ForgeError::InvalidSpec {
+                    detail: "duplicate bound stage id".into(),
+                });
+            }
             let name = next.custom_role_name();
             let destination = destinations.entry(id).or_insert(name);
             if *destination != name {
@@ -339,7 +436,22 @@ pub fn reconcile_workflow_authority(
             });
         }
         let name = stage.custom_role_name();
-        let named = name.and_then(|name| by_name.get(name).copied());
+        let unchanged = previous.filter(|s| name.is_some() && s.custom_role_name() == name);
+        let named = match (unchanged, name) {
+            (None, Some(label)) => match by_name.get(label) {
+                Some(None) => {
+                    return Err(ForgeError::RoleIdConflict {
+                        role: label.into(),
+                        stages: stage.id.clone().unwrap_or_default(),
+                    });
+                }
+                candidate => candidate
+                    .copied()
+                    .flatten()
+                    .filter(|s| s.profile_id.is_some()),
+            },
+            _ => None,
+        };
         let whole_group = previous.filter(|s| {
             name.is_some()
                 && s.profile_id
@@ -349,13 +461,16 @@ pub fn reconcile_workflow_authority(
                     .flatten()
                     == name
         });
-        let authorized = named.or(whole_group);
+        let authorized = unchanged
+            .filter(|s| s.profile_id.is_some())
+            .or(named)
+            .or(whole_group);
         let binding = authorized.and_then(|s| s.profile_id.clone());
         // Joining another persona adopts its charter, not the previous stage's charter.
         let definition = if name.is_none() {
             None
-        } else if named.is_some() && previous.and_then(|s| s.custom_role_name()) != name {
-            named.and_then(|s| s.role_definition.clone())
+        } else if let Some(target) = named {
+            target.role_definition.clone()
         } else {
             stage
                 .role_definition
@@ -466,6 +581,7 @@ mod tests {
 
     fn stage_with(id: Option<&str>, goal: &str) -> ForgeStage {
         ForgeStage {
+            dependencies: Vec::new(),
             id: id.map(str::to_string),
             role: StageRole::Dev,
 
@@ -690,6 +806,113 @@ mod tests {
             .map(|stage| stage.profile_id.as_deref())
             .collect();
         assert_eq!(bindings, [Some("fixture-baseline"), None]);
+    }
+
+    #[test]
+    fn unchanged_stage_uses_its_own_baseline_binding_not_a_namesake() {
+        let mut base = base_spec();
+        let mut manual = custom_stage_with("manual", "Reviewer", Some("pf-manual"));
+        manual.role_definition = None;
+        let forged = custom_stage_with("forged", "Reviewer", Some("pf-forged"));
+        for stages in [
+            [manual.clone(), forged.clone()],
+            [forged.clone(), manual.clone()],
+        ] {
+            base.workflows[0].stages = Vec::from(stages);
+            let mut changed = manual.clone();
+            changed.manual_check = true;
+            changed.profile_id = forged.profile_id.clone(); // untrusted, even if the ID exists
+            let delta = SpecDelta {
+                stages: vec![changed.clone()],
+                ..Default::default()
+            };
+            let merged = merge_delta(&base, &delta).unwrap();
+            for (stage, old) in merged.workflows[0]
+                .stages
+                .iter()
+                .zip(&base.workflows[0].stages)
+            {
+                assert_eq!(stage.profile_id, old.profile_id, "stage {:?}", stage.id);
+                assert_eq!(stage.role_definition, old.role_definition);
+            }
+            changed.role_definition = Some("Cannot edit a manual role".into());
+            assert!(matches!(
+                merge_delta(
+                    &base,
+                    &SpecDelta {
+                        stages: vec![changed],
+                        ..Default::default()
+                    }
+                ),
+                Err(ForgeError::ReadonlyRole { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn a_full_write_cannot_duplicate_an_authorized_stage_to_disambiguate_namesakes() {
+        let mut base = base_spec().workflows.remove(0);
+        base.stages = vec![
+            custom_stage_with("a", "Reviewer", Some("pf-a")),
+            custom_stage_with("b", "Reviewer", Some("pf-b")),
+        ];
+        let mut revised = base.clone();
+        revised.stages.push(base.stages[0].clone());
+        assert!(reconcile_workflow_authority(Some(&base), &mut revised).is_err());
+    }
+
+    #[test]
+    fn joining_an_ambiguous_role_by_name_rejects_even_a_matching_submitted_id() {
+        let mut base = base_spec();
+        base.workflows[0].stages = vec![
+            custom_stage_with("a", "Reviewer", Some("pf-a")),
+            custom_stage_with("b", "Reviewer", Some("pf-b")),
+            custom_stage_with("other", "Author", Some("pf-author")),
+        ];
+        for stage_id in ["new", "other"] {
+            let delta = SpecDelta {
+                stages: vec![custom_stage_with(stage_id, "Reviewer", Some("pf-b"))],
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    merge_delta(&base, &delta),
+                    Err(ForgeError::RoleIdConflict { .. })
+                ),
+                "{stage_id}"
+            );
+        }
+    }
+
+    #[test]
+    fn rename_membership_is_per_binding_even_when_another_group_has_the_same_name() {
+        let mut base = base_spec();
+        base.workflows[0].stages = vec![
+            custom_stage_with("a1", "Reviewer", Some("pf-a")),
+            custom_stage_with("a2", "Reviewer", Some("pf-a")),
+            custom_stage_with("b", "Reviewer", Some("pf-b")),
+        ];
+        for (ids, expected) in [
+            (vec!["a1"], [None, Some("pf-a"), Some("pf-b")]),
+            (vec!["a1", "a2"], [Some("pf-a"), Some("pf-a"), Some("pf-b")]),
+        ] {
+            let delta = SpecDelta {
+                stages: ids
+                    .into_iter()
+                    .map(|s| custom_stage_with(s, "Auditor", None))
+                    .collect(),
+                ..Default::default()
+            };
+            let merged = merge_delta(&base, &delta).unwrap();
+            assert_eq!(
+                merged.workflows[0]
+                    .stages
+                    .iter()
+                    .map(|s| s.profile_id.as_deref())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
     }
 
     #[test]

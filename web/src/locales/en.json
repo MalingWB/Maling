@@ -864,6 +864,8 @@
       "push-branch-not-current": "The current branch changed. Reopen the push confirmation.",
       "push-remote-required": "Select a remote to publish to.",
       "push-confirmation-required": "Confirm the source branch and push target first.",
+      "invalid-commit-subject": "Enter a single-line commit subject.",
+      "commit-message-changed": "The source marker setting or message changed. Nothing was committed. Review the message again.",
       "push-target-changed": "The source branch or push target changed. Confirm again.",
       "repository-locked": "Another repository write operation is running.",
       "workspace-locked": "Another workspace write operation is running.",
@@ -971,6 +973,8 @@
       "composer-history-stale": "Input history has changed. Clear the input and try again.",
       "composer-history-not-found": "This history entry is no longer available.",
       "composer-history-query-failed": "Could not load input history. Please try again.",
+      "commit-origin-slash-unmarked": "Message sent unchanged, without the commit source rule for this turn.",
+      "commit-origin-command-unavailable": "Command not sent. This Agent cannot receive the commit source rule without changing the command. Describe the action in plain text or choose an Agent that accepts separate context.",
       "turn-execution-failed": "This message could not be processed. Try again.",
       "session-request-failed": "The session could not be prepared. Try again.",
       "session-restore-reference-missing": "This ACP session is missing its Provider session reference, so the original session cannot be resumed. Start a new session and send the message again.",
@@ -1131,6 +1135,20 @@
       },
       "session-restore-reference-missing": "This session is missing its Provider session reference."
     },
+    "workflow-dependency": {
+      "invalid": "Invalid execution dependency definition. Check the dependency and the nodes that use it.",
+      "unavailable": "The dependency is unavailable. Check the resource or target environment.",
+      "unsupported": "This usage is not yet supported. Make the dependency optional or replace it.",
+      "unauthorized": "Local permission is required. Grant it in the corresponding workflow node.",
+      "changed": "The dependency or workflow has changed. Review it again before retrying.",
+      "excluded": "This resource was excluded. Select a source again or change how the resource is handled.",
+      "limit": "Dependency limits exceeded. Reduce the number of dependencies or the file sizes.",
+      "unverified": "Could not verify the result of using the dependency. Check it manually.",
+      "execution-failed": "The dependency call failed. Check the tool and its arguments.",
+      "unknown-result": "The outcome of the dependency call is unknown. Check what happened before deciding whether to retry.",
+      "review-required": "Review and confirm the execution dependencies first.",
+      "share-unsupported": "The current sharing protocol cannot preserve execution dependencies. This workflow was not shared or installed."
+    },
     "workflow": {
       "retry": {
         "run-active": "The Workflow is running, so the current node cannot be retried.",
@@ -1242,11 +1260,14 @@
       "missing-goal": "Stage \"{{stage}}\" has no goal yet",
       "missing-goal-element": "The goal of stage \"{{stage}}\" is missing: {{element}}",
       "missing-success-condition": "The JSON output of stage \"{{stage}}\" has no success condition yet",
+      "invalid-success-expression": "The success condition for {{stage}} is not a valid comparison expression",
+      "unknown-success-path": "The success condition for {{stage}} references a path not declared in the output schema",
       "empty-stages": "Workflow \"{{workflow}}\" has no stages yet",
       "too-many-stages": "Workflow \"{{workflow}}\" has {{count}} stages, above the limit of {{limit}}",
       "missing-name": "The workflow has no name yet",
       "compile-failed": "The workflow structure did not pass validation: {{detail}}",
       "unresolved-questions": "Some questions still need confirmation in the conversation",
+      "draft-missing": "This conversation’s draft is missing. Restore it or start again from the original materials.",
       "invalid-spec": "The workflow draft is malformed: {{detail}}",
       "unknown-failure-target": "Stage “{{stage}}” has no failure target named “{{target}}”",
       "role-id-conflict": "Stages {{stages}} reference different roles for “{{role}}”",
@@ -1266,7 +1287,8 @@
     "plugin": {
       "asset-unavailable": "This material changed or cannot be read. Refresh and retry.",
       "bundle-unreadable": "Cannot import the complete Skill. Check file encoding, count and sizes.",
-      "role-exists": "Role “{{name}}” already exists and was not overwritten."
+      "role-exists": "Role “{{name}}” already exists and was not overwritten.",
+      "package-limit": "The plugin exceeds the limit for features, catalog length, or total size. Select fewer materials."
     }
   },
   "status": {
@@ -1628,12 +1650,12 @@
       "forgeSelect": "Select {{name}}",
       "forgeAnchorTitle": "Choose the anchor project",
       "forgeAnchorInfo": "The generation session and its trial run attach to the chosen project; the generated workflow templates are available to every project.",
-      "forgeAnchorConfirm": "Generate workflow",
+      "forgeAnchorConfirm": "Next",
       "plugins": {
-        "tab": "Plugin",
+        "tab": "Plugins",
         "loading": "Loading plugin sources…",
         "empty": "No plugins or manual sources in this scope.",
-        "noAssets": "No skills, commands, or agents to use as material"
+        "noAssets": "No Skills, commands, or Agents available as materials"
       }
     },
     "importProfile": "Import Roles",
@@ -1738,6 +1760,80 @@
       "failed": "Failed",
       "invalid": "Config Issues"
     }
+  },
+  "workflowDependency": {
+    "title": "Execution Dependencies",
+    "kind": {
+      "skill": "Skill",
+      "command": "Command",
+      "agent": "Agent",
+      "document": "Document",
+      "template": "Template",
+      "script": "Script",
+      "cli": "CLI",
+      "mcp": "MCP",
+      "hook": "Hook"
+    },
+    "status": {
+      "available": "Resource found",
+      "external": "External resource needed",
+      "excluded": "Excluded",
+      "unavailable": "Unavailable",
+      "ambiguous": "Ambiguous reference",
+      "unsupported": "Not yet supported"
+    },
+    "action": {
+      "internalize": "Incorporate into node logic",
+      "retain": "Keep resource",
+      "external": "Provide externally",
+      "omit": "Do not use"
+    },
+    "usage": {
+      "optional": "Optional",
+      "required": "Required"
+    },
+    "reviewHint": "Confirm how to handle each dependency. Generating a workflow does not grant execution permission.",
+    "internalizeHint": "Generating the workflow will send the contents of this resource to the model.",
+    "deliveryOnly": "Provided as reference material only. There is no guarantee the model will understand or act on it.",
+    "problems": "Sources needing attention",
+    "unplanned": "No suggestion yet",
+    "pending": "Pending confirmation: {{count}}",
+    "approve": "Confirm Item",
+    "approved": "Confirmed",
+    "edit": "Edit",
+    "apply": "Apply Dependency Changes",
+    "noSource": "To keep this resource, select a specific source again. You can also choose not to use it.",
+    "type": "Dependency Type",
+    "method": "How to Handle",
+    "purpose": "Purpose or Reason",
+    "stage": "Node Using This Dependency",
+    "stageHint": "Node identifiers can contain only letters, numbers, underscores, and hyphens, up to 64 characters.",
+    "limits": "Check how many nodes use this dependency and look for duplicates.",
+    "addStage": "Add Node Using This Dependency",
+    "name": "Dependency Name",
+    "add": "Add Dependency",
+    "replace": "Replace",
+    "pick": "Choose File",
+    "invalid": "Invalid execution dependencies for node “{{node}}”. Check the types, names, and purposes, and look for duplicates.",
+    "saveFirst": "Save the workflow to check dependencies and manage local permissions here.",
+    "check": "Check Availability",
+    "verified": "Check passed",
+    "grant": "Permission for This Session",
+    "grantScope": "Permission lasts only for the current app session. Working directories can include this project’s managed worktrees.",
+    "invalidGrant": "Check the argument format and size. Tool names can contain only letters, numbers, periods, hyphens, and underscores.",
+    "granted": "Permission granted",
+    "nativeTitle": "Confirm Execution Permission",
+    "nativeWarning": "Review the node, program, and arguments below. Each time this node runs, it may perform this action in the project and its managed worktrees. Grant permission only for actions you trust. Permission expires when you quit the app.",
+    "authorize": "Grant Permission",
+    "revoke": "Revoke Permission",
+    "revoked": "Permission revoked",
+    "executable": "Choose the program to run. Enter one fixed argument per line. Do not include credentials.",
+    "interpreter": "Choose a script interpreter. Enter one fixed argument per line. Do not include credentials.",
+    "args": "Fixed Arguments",
+    "server": "MCP Service",
+    "tool": "Tool Name",
+    "arguments": "Tool Arguments (JSON object, no credentials)",
+    "noServers": "No MCP services are available in this workspace."
   },
   "workflow": {
     "moduleTitle": "Task Orchestration / Workflow",
@@ -1863,6 +1959,9 @@
     "syncOverwriteCount": "Overwrite",
     "syncSkipCount": "Skip",
     "syncConfirm": "Apply sync",
+    "inspectRoute": "Inspect a route",
+    "routeExecutionResult": "Based on the node execution result",
+    "routeGroupResult": "Based on the joined branch results",
     "edgeConfig": "Edge Config",
     "nodeId": "Node ID",
     "agent": "Agent",
@@ -2200,6 +2299,7 @@
     "stageAll": "Stage all",
     "unstageAll": "Unstage all",
     "clean": "No changes in the workspace",
+    "commitMessagePreview": "Confirm commit message",
     "commitSubject": "Commit subject",
     "commitBody": "Commit body (optional)",
     "stagedCount": "{{count}} staged files",
@@ -3173,6 +3273,10 @@
         "goToSettings": "Go to Settings"
       }
     },
+    "commitSourceMarker": {
+      "label": "Mark Git commits made through Maling",
+      "description": "Add Submitted-via: Maling to the end of commit messages for new desktop tasks and commits made in Source Control. Existing tasks are not affected."
+    },
     "remoteImages": {
       "title": "Trusted image domains",
       "description": "Web images in Markdown from these domains load automatically. Other web images load after you click \"Load\".",
@@ -3884,14 +3988,16 @@
   "forge": {
     "entry": {
       "action": "Generate workflow",
-      "fromHere": "Generate workflow from here"
+      "fromHere": "Generate workflow from this reply"
     },
     "prefill": {
       "intro": "Generate a workflow from the source conversation below — add any requirements, then send:"
     },
     "preview": {
       "title": "Workflow preview",
+      "syncUnavailable": "Draft sync is temporarily unavailable",
       "open": "Open workflow preview",
+      "openPending": "Open workflow preview ({{count}} pending)",
       "loading": "Loading workflow draft…",
       "empty": "As the conversation outlines the process, each stage shows up here.",
       "openQuestions": "Open questions",
@@ -3954,8 +4060,13 @@
       "turnCancelled": "This turn was cancelled. The draft was not changed. You can continue in the conversation.",
       "deltaInvalid": "The Spec delta in the last reply is malformed and was not applied. Ask the agent to output it again.",
       "untitled": "Untitled workflow",
+      "customAnswer": "Custom answer",
+      "customAnswerFor": "Custom answer in chat: {{question}}",
+      "customAnswerDraft": "Question: {{question}}\nMy answer: ",
+      "composerUnavailable": "The chat input is not editable right now. Return to an editable conversation and try again.",
+      "commandDraftPending": "The input contains a slash command. Save or move that draft before writing a custom answer.",
       "adoptRecommendation": "Use recommendation",
-      "adoptAll": "Use all recommendations",
+      "adoptAll": "Use all {{count}} recommendations",
       "adoptSent": "Sent",
       "adoptUnavailable": "Could not send. Reply in the conversation.",
       "recommendationLabel": "Recommendation",
@@ -3975,11 +4086,40 @@
       "roleDefinition": "Role responsibilities",
       "failureTargetLabel": "Return to stage",
       "restartTargetLabel": "Start next round at",
-      "failureTargetPlaceholder": "Select a stage",
+      "historyInstruction": "Historical instructions",
+      "returnToPreview": "Back to workflow preview",
+      "failureTargetPlaceholder": "Select a target",
+      "retryOnly": "Retry only: {{stage}}",
+      "groupTarget": "Parallel group {{group}} ({{steps}})",
+      "repeatGroup": "Run the whole group again: {{target}}",
+      "endBranch": "End this branch and let the group collect the results",
       "continueSessionLabel": "Continue previous session",
       "conversationActiveHint": "Edit after the current reply finishes.",
       "trialSampleLabel": "Trial sample requirement",
-      "trialSamplePlaceholder": "Enter the sample requirement for this run"
+      "trialSamplePlaceholder": "Enter the sample requirement for this run",
+      "consensus": "Workflow plan",
+      "decisions": "Decisions",
+      "materials": "Materials and tools",
+      "decisionsPending": "Pending decisions: {{count}}",
+      "materialsPending": "Materials to review: {{count}}",
+      "sourceDetails": "Source and version",
+      "sourceLabel": "Source",
+      "referencedBy": "Referenced by",
+      "contentDigest": "Content digest",
+      "clarifying": "Add requirements in the chat, then review the plan before generating.",
+      "repairDraft": "Fix draft",
+      "draftRepairUnavailable": "Could not send the correction request. Try again.",
+      "draftUnchanged": "This turn did not change the draft.",
+      "confirmGeneration": "Confirm and generate",
+      "confirmMessage": "I confirm this plan. Generate the workflow as agreed.",
+      "confirmFailed": "No workflow was generated. Review the plan and try again.",
+      "publication": {
+        "published": "This version is saved as a workflow template",
+        "modified": "This version changed after saving and is not saved again yet",
+        "pending": "Save outcome pending verification",
+        "unverified": "Cannot confirm whether this version was saved",
+        "unpublished": "This version is not saved yet"
+      }
     },
     "modifyPrefill": {
       "intro": "Workflow \"{{name}}\" loaded ({{count}} stages). Describe the changes you want, then send to start the guided adjustment:",
@@ -3999,6 +4139,7 @@
       "turnFailed": "The repair round failed to run — you can compile again.",
       "noChange": "This repair round produced no usable change — say in the conversation what should change.",
       "compileFailed": "Recompiling failed — you can retry.",
+      "superseded": "The draft changed while this repair ran, so it was stopped. Review the latest draft before saving.",
       "aborted": "Automatic repair stopped.",
       "invalidDelta": "The Spec delta the model produced this round is malformed and was not applied. Compile again to retry."
     },
@@ -4018,13 +4159,14 @@
       "lastActivity": "Last activity: {{time}}"
     },
     "itemsPrefill": {
-      "intro": "Generate a workflow from these items:",
+      "intro": "First, clarify how to use these materials and how the workflow should run:",
       "title": "Generate workflow from {{count}} items",
       "kind": {
         "role": "role",
-        "skill": "skill",
-        "command": "command",
-        "agent": "agent"
+        "skill": "Skill",
+        "command": "Command",
+        "agent": "Agent",
+        "pluginPackage": "Entire plugin"
       },
       "scope": {
         "built-in": "Built-in",
@@ -4079,9 +4221,24 @@
     "replaceDirectory": "Change folder",
     "directoryHint": "Choose the WorkBuddy installation folder, a folder with SKILL.md, or an unpacked expert package. This lists its assets; it does not install the plugin.",
     "assetCount": "Features: {{count}}",
-    "showRemaining": "Show {{count}} more",
-    "collapse": "Show less",
     "workBuddyCompatible": "Readable in WorkBuddy code development mode",
-    "roleImported": "Added to your role library."
+    "roleImported": "Added to your role library.",
+    "selectPackage": "Select entire plugin: {{name}}",
+    "packageSelection": "Features selected: {{selected}} of {{total}}",
+    "packageUnavailable": "The plugin or an excluded feature is no longer available. The entire plugin was deselected. Review your selection.",
+    "showNext": "Show {{count}} more",
+    "details": "View details",
+    "openDetails": "View plugin details: {{name}}",
+    "search": "Search by feature name or description",
+    "all": "All",
+    "noMatches": "No matching features",
+    "selectAll": "Select entire plugin",
+    "done": "Done",
+    "summaryTotal": "Total features: {{count}}",
+    "type": {
+      "skill": "Skill",
+      "agent": "Agent",
+      "command": "Command"
+    }
   }
 }

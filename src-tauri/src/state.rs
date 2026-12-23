@@ -121,7 +121,7 @@ impl DesktopContext {
     }
 
     pub fn app(&self) -> App {
-        App::with_config(self.repo_root.clone(), self.config.clone())
+        App::for_desktop(self.repo_root.clone(), self.config.clone())
             .with_connection_mcp_endpoint(self.connection_mcp_endpoint.clone())
     }
 }
@@ -603,7 +603,7 @@ impl DesktopState {
         let diagnostics = self.agent_diagnostics.clone();
         let model_catalogs = self.agent_model_catalogs.clone();
         let metrics_enabled = crate::metrics::core_metrics_collection_enabled(&context.config);
-        let app = App::with_config(context.repo_root, context.config)
+        let app = App::for_desktop(context.repo_root, context.config)
             .with_connection_mcp_endpoint(context.connection_mcp_endpoint)
             .with_lifecycle_bus(self.lifecycle_bus.clone())
             .with_observability_states(self.observability_states.clone())
@@ -1990,6 +1990,54 @@ mod tests {
                 .join(crate::channel::storage_path_config().config_dir_name)
         );
         test(&paths);
+    }
+
+    #[test]
+    fn delayed_unrelated_settings_publication_cannot_change_new_task_marker() {
+        with_daemon_startup_home(|paths| {
+            let state = DesktopState::new(DesktopContext {
+                repo_root: paths.repo_root.clone(),
+                config: RuntimeConfig::default(),
+                recent_workspaces: vec![],
+                needs_workspace: false,
+                connection_mcp_endpoint: None,
+            });
+            let app = state.app().unwrap();
+            app.set_commit_source_marker_enabled(true).unwrap();
+            // Another preference was successfully written while ON. Pause before publication.
+            let mut other = app.load_settings().unwrap();
+            other.desktop_language = Some(gold_band::config::DesktopLanguage::En);
+            app.save_settings(&other).unwrap();
+            state.update_settings_config(&other).unwrap();
+            let registered = state.app().unwrap(); // long-lived scheduler workspace
+            app.set_commit_source_marker_enabled(false).unwrap();
+            state
+                .update_settings_config(&app.load_settings().unwrap())
+                .unwrap();
+            state.update_settings_config(&other).unwrap(); // late old publisher
+
+            let disk = app.load_settings().unwrap();
+            assert!(!disk.commit_source_marker_enabled);
+            assert_eq!(disk.desktop_language, other.desktop_language);
+            let mut create = gold_band::app::CreateConversationTaskCommand::new(
+                gold_band::app::CONVERSATION_SOURCE_DESKTOP,
+                "test source policy".into(),
+                gold_band::config::ConversationRunMode::Direct,
+            );
+            create.direct_config = Some(
+                serde_json::from_value(serde_json::json!({"agentType":"claude-acp"})).unwrap(),
+            );
+            for host in [state.app().unwrap(), registered] {
+                assert!(!host.commit_source_marker_enabled().unwrap());
+                let task = host.prepare_conversation_task(&create).unwrap();
+                assert!(
+                    !host
+                        .task_show(task.task_id())
+                        .unwrap()
+                        .commit_source_marker_enabled
+                );
+            }
+        });
     }
 
     fn seed_daemon_settings(paths: &GoldBandPaths, id: Option<&str>, pat: Option<&str>) {

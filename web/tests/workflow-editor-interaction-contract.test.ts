@@ -93,7 +93,8 @@ describe('workflow editor interaction contracts', () => {
     const after = workflow({
       control: { max_attempts: 4, max_rounds: 2 },
       nodes: [
-        worker('plan', { goal: 'A long edited goal', model: 'gpt-5.6' }),
+        worker('plan', { goal: 'A long edited goal', model: 'gpt-5.6',
+          dependencies: [{ id: 'verify', kind: 'cli', name: 'checker', purpose: 'check status', usage: 'required' }] }),
         worker('build'),
         worker('review', {
           output: { kind: 'json', artifact: 'review-result' },
@@ -194,7 +195,7 @@ describe('workflow editor interaction contracts', () => {
     expect(projection.nodes.find(n => n.id === graph.startId)?.data).toMatchObject({ start: true, selected: false });
   });
 
-  it('derives failure handles from AI output validation or manual check instead of node kind', () => {
+  it('preserves routes for provider failures as well as AI and manual outcomes', () => {
     const value = workflow({
       nodes: [
         worker('plan', { manual_check: true }),
@@ -208,10 +209,10 @@ describe('workflow editor interaction contracts', () => {
     const projection = createAuthoringFlowProjection(value, createAuthoringGraph(value, new Set(), t), null, null, null, new Set(), new Map(), t);
 
     expect(nodeSupportsFailureOutcome(value.nodes.find((node) => node.id === 'plan'))).toBe(true);
-    expect(nodeSupportsFailureOutcome(value.nodes.find((node) => node.id === 'build'))).toBe(false);
+    expect(nodeSupportsFailureOutcome(value.nodes.find((node) => node.id === 'build'))).toBe(true);
     expect(nodeSupportsFailureOutcome(value.nodes.find((node) => node.id === 'review'))).toBe(true);
     expect(projection.nodes.find((node) => node.id === 'plan')?.data.supportsFailureOutcome).toBe(true);
-    expect(projection.nodes.find((node) => node.id === 'build')?.data.supportsFailureOutcome).toBe(false);
+    expect(projection.nodes.find((node) => node.id === 'build')?.data.supportsFailureOutcome).toBe(true);
     expect(projection.nodes.find((node) => node.id === 'review')?.data.supportsFailureOutcome).toBe(true);
 
     const manualFailure = workflow({
@@ -221,9 +222,24 @@ describe('workflow editor interaction contracts', () => {
     const manualValidation = validateWorkflowForSave(manualFailure, readyWorkflowProfileCatalog([]), [], t);
     expect(manualValidation.issues.some((issue) => issue.message === 'workflowEditor.validationFailureOutcomeRequiresResultDecision')).toBe(false);
 
-    const invalid = workflow({ edges: [...value.edges, { from: 'build', to: 'plan', on: 'failure' }] });
+    const invalid = workflow({ nodes: value.nodes, edges: [...value.edges, { from: 'build', to: 'plan', on: 'failure' }] });
     const validation = validateWorkflowForSave(invalid, readyWorkflowProfileCatalog([]), [], t);
-    expect(validation.issues.some((issue) => issue.message === 'workflowEditor.validationFailureOutcomeRequiresResultDecision')).toBe(true);
+    expect(validation.issues.some((issue) => issue.message === 'workflowEditor.validationFailureOutcomeRequiresResultDecision')).toBe(false);
+  });
+
+  it('round-trips a schema-only worker and a typed condition when editing an unrelated goal', () => {
+    const shape = { receipt: { ready: 'boolean' } };
+    const predicate = { path: 'receipt.ready', equals: true };
+    const value = workflow({ nodes: [worker('plan', { executionSlotId: 'slot-plan', output: { kind: 'json', artifact: 'receipt', schema: shape } }),
+      worker('build', { executionSlotId: 'slot-build', goal: 'Updated report title only' }),
+      worker('review', { executionSlotId: 'slot-review', output: { kind: 'json', artifact: 'check', schema: shape }, success_condition: predicate })],
+      edges: [...workflow().edges, { from: 'build', to: 'build', on: 'failure' }] });
+    const check = validateWorkflowForSave(value, {status:'loading', profiles:[]}, [], t, null, null, null, false, undefined, false);
+    expect(check.issues).toEqual([]);
+    const reopened = JSON.parse(JSON.stringify(check.sanitizedWorkflow)) as WorkflowDsl;
+    expect(reopened.nodes[0]).not.toHaveProperty('success_condition');
+    expect(reopened.nodes[2]).toMatchObject({ success_condition: predicate });
+    expect(reopened.edges).toEqual(value.edges);
   });
 
   it('defers only profile reference validation while the profile catalog is loading', () => {

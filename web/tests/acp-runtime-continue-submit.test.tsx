@@ -34,6 +34,7 @@ import { ACPChatDialog, createAcpEventWindowCacheKey, type AcpChatDialogHandle }
 import { useAcpComposerDraft, type AcpComposerDraft } from '@/lib/acp-composer-draft';
 import { getRuntimeApi } from '@/api/client';
 import i18n from '@/i18n';
+import { focusComposerEnd } from '@/components/workspace/workspace-composer-focus';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { RightWorkspaceProvider, useRightWorkspace } from '@/components/workspace/right-workspace-context';
 import { RightWorkspaceDock, RightWorkspaceIconRail } from '@/components/workspace/RightWorkspaceDock';
@@ -682,6 +683,39 @@ describe('ACP runtime continue submission', () => {
     quotes: [{ id: 'quote', source: { kind: 'agentMessage', messageKey: 'original-message' }, text: 'quoted message' }],
     workspaceFiles: [],
   });
+  it('hands the existing draft and chosen question to the real editor exactly once without sending', async () => {
+    const dialogRef = React.createRef<AcpChatDialogHandle>();
+    const draft = contextDraft();
+    const { container, root } = await renderPausedDialog({ dialogRef, initialDraft: draft });
+    const question = 'Question: Is HTML from review required?\nMy answer: ';
+    try {
+      for (let click = 0; click < 2; click++) {
+        await act(async () => { expect(dialogRef.current!.prefillPrompt(question.replace('review', '〔✦review〕'), focusComposerEnd)).toBe('prefilled'); });
+      }
+      const textarea = container.querySelector('textarea')!;
+      expect(document.activeElement).toBe(textarea);
+      expect(textarea.value).toBe(`${draft.content}\n\n${question}`);
+      expect(textarea.selectionStart).toBe(textarea.value.length);
+      expect(textarea.selectionEnd).toBe(textarea.value.length);
+      expectContext(container, true);
+      expect(apiMocks.submitConversationPrompt).not.toHaveBeenCalled();
+      expect(apiMocks.continueConversationRuntime).not.toHaveBeenCalled();
+    } finally { await unmount(root); }
+  });
+
+  it('does not append an answer to a slash-command draft', async () => {
+    const dialogRef = React.createRef<AcpChatDialogHandle>();
+    const { container, root } = await renderPausedDialog({ dialogRef, initialDraft: { ...contextDraft(), content: '/help' } });
+    try {
+      const focus = vi.fn();
+      expect(dialogRef.current!.prefillPrompt('My answer: ', focus)).toBe('command-draft');
+      expect(container.querySelector('textarea')!.value).toBe('/help');
+      expect(focus).not.toHaveBeenCalled();
+      expectContext(container, true);
+      expect(apiMocks.submitConversationPrompt).not.toHaveBeenCalled();
+    } finally { await unmount(root); }
+  });
+
   function mockHistory(text = 'history text') {
     const cursor = { generation: 1, position: 1, messageId: 'history' };
     vi.spyOn(getRuntimeApi(), 'listComposerHistory').mockImplementation(async (_, query) => ({

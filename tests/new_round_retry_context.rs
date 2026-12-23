@@ -129,6 +129,8 @@ fn write_fixture(app: &App, completed: bool, current_attempt: &str) {
     write_json(
         &app.paths.task_file(TASK),
         &TaskState {
+            commit_source_marker_enabled: false,
+
             forge_naming: None,
             version: VERSION.to_string(),
             id: TASK.to_string(),

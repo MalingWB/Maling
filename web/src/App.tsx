@@ -354,13 +354,17 @@ import type {
 
 export function workflowRepairTargetFromMissingItems(
   missingItems: Array<{ params: Record<string, unknown> }>,
+  projectId?: string,
 ): WorkflowRepairTarget | null {
   for (const item of missingItems) {
     const workflowTemplateId = item.params.workflowTemplateId;
     const nodeId = item.params.nodeId;
     if (typeof workflowTemplateId === 'string' && workflowTemplateId.trim()
       && typeof nodeId === 'string' && nodeId.trim()) {
-      return { workflowTemplateId, nodeId };
+      const dependencyId = item.params.dependencyId;
+      return typeof dependencyId === 'string' && dependencyId && projectId
+        ? { workflowTemplateId, nodeId, projectId, dependencyId }
+        : { workflowTemplateId, nodeId };
     }
   }
   return null;
@@ -1187,8 +1191,7 @@ export function App() {
     composerDraftRef.current?.changeWorkspace(projectId);
     setDraftConversationWorkspaceId(projectId);
   }, []);
-  // Roles, Skills and Plugin assets are materials, never execution authority. Only an
-  // explicit Direct configuration from the anchor project may take the automatic run path.
+  // A saved Direct Agent selects the provider, never authorizes a send.
   const forgeItemsPending = useRef(false);
   const forgeSourcePendingNavigation = useRef<number | null>(null);
   async function handleForgeItems(items: ForgeSourceItemVm[], anchorProjectId: string) {
@@ -1205,19 +1208,12 @@ export function App() {
       const content = `${t('forge.itemsPrefill.intro')}
 
 ${forgeItemsPrefillMarkdown(t, summary)}`;
-      // Without an explicit Direct agent selection, let the person choose one rather than spending a different provider's quota.
-      if (!mode.directConfig?.agentType) {
-        const draft = composerDraftRef.current;
-        if (!draft) return false;
-        if (draft.occupied) { setError(t('acp.promptQueue.editDraftOccupied')); return false; }
-        selectDraftConversationWorkspace(anchorProjectId);
-        draft.prefillForge(content, { sourceItems: items, sourceProjectId: anchorProjectId, title: t('forge.itemsPrefill.title', { count: items.length }) });
-        onSelectConversation({ kind: 'conversation-home' });
-        return true;
-      }
-      const error = await submitConversationInput({ projectId: anchorProjectId, runMode: 'direct', directConfig: mode.directConfig,
-        content, forgeSourceItems: items, workLocation: 'main' }, null, [], true);
-      if (error !== null) { setError(error); return false; }
+      const draft = composerDraftRef.current;
+      if (!draft) return false;
+      if (draft.occupied) { setError(t('acp.promptQueue.editDraftOccupied')); return false; }
+      selectDraftConversationWorkspace(anchorProjectId);
+      draft.prefillForge(content, { sourceItems: items, sourceProjectId: anchorProjectId, title: t('forge.itemsPrefill.title', { count: items.length }) });
+      onSelectConversation({ kind: 'conversation-home' });
       return true;
     } catch (err) { if (stillAtSource()) setError(displayAppError(t, err)); return false; }
     finally { forgeItemsPending.current = false; setBusy(false); }
@@ -3357,7 +3353,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     </WorkflowGraphDirectionProvider>
   );
 
-  async function submitConversationInput(input: ConversationCreateInput, remote?: ConversationComposerRemoteBinding | null, sentAttachments?: readonly { id: string; name: string }[], assetEntry = false) {
+  async function submitConversationInput(input: ConversationCreateInput, remote?: ConversationComposerRemoteBinding | null, sentAttachments?: readonly { id: string; name: string }[]) {
     const nextMode: ConversationRunModeVm = input.runMode === 'direct'
       ? { mode: 'direct' }
       : input.runMode === 'auto'
@@ -3371,12 +3367,15 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     const ownsView = () => !remote || (conversationPageRef.current === origin && composerDraftRef.current?.remote === remote);
     // The composer shows progress for its own remote send. A different draft can be edited or sent independently.
     if (!remote) setBusy(true);
-    if (!assetEntry && ownsView()) void updateConversationRunMode(nextMode, input.projectId);
+    const forge = input.forgeSourceTaskId || input.forgeSourceTemplateId || input.forgeSourceItems?.length;
+    if (!forge && ownsView()) void updateConversationRunMode(nextMode, input.projectId);
     try {
       const validation = await validateConversationCreate(input);
       if (!validation.valid) {
-        if (ownsView()) setWorkflowRepairTarget(workflowRepairTargetFromMissingItems(validation.missingItems));
-        return validation.missingItems.map((m) => t(`conversation.validation.${m.code}`, { defaultValue: m.label || m.code })).join('\n');
+        if (ownsView()) setWorkflowRepairTarget(workflowRepairTargetFromMissingItems(validation.missingItems, input.projectId));
+        return validation.missingItems.map((m) => m.code.startsWith('workflow-dependency.')
+          ? displayAppError(t, m)
+          : t(`conversation.validation.${m.code}`, { defaultValue: m.label || m.code })).join('\n');
       }
       if (ownsView()) setWorkflowRepairTarget(null);
       let locator: ConversationRunLocatorVm;
@@ -3393,7 +3392,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
         }
         locator = receipt.locator;
       } else {
-        const { task, run } = await createConversationRun(!assetEntry && homeConnection
+        const { task, run } = await createConversationRun(!forge && homeConnection
           ? { ...input, connectionId: homeConnection.id }
           : input);
         applyConversationTask(task);
@@ -3403,7 +3402,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
       }
       const { projectId, taskId, taskUuid, runId } = locator;
       const conversationScope = createConversationWorkspaceScope({ projectId, taskId, taskUuid, runId });
-      if (!assetEntry) conversationWorkspaceStore.promoteDraft(
+      conversationWorkspaceStore.promoteDraft(
         createDraftConversationWorkspaceScope(input.projectId),
         conversationScope,
       );
@@ -3425,10 +3424,8 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
         );
       }
       rememberConversationWorkspace(projectId);
-      if (!assetEntry) {
-        if (!remote) resetConversationComposerDraft(composerDraftRef.current);
-        setHomeConnection(null);
-      }
+      if (!remote) resetConversationComposerDraft(composerDraftRef.current);
+      setHomeConnection(null);
       const page = { kind: 'conversation-run', projectId, taskId, taskUuid, runId } as const;
       setConversationPage(page);
       pushRoute('task-orchestration', taskListPage, page);
@@ -3755,7 +3752,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
                 `${t('forge.prefill.intro')}\n\n${digest.markdown || digest.title}`,
                 {
                   sourceTaskId: sourceRun.taskId,
-                  // 截断点随绑定一起走：隐藏材料与用户看到的预填摘要范围一致。
+                  // 随绑定传递同一分支和所选回复，使预填摘要与隐藏材料同源。
                   sourceSession,
                   sourceProjectId: sourceRun.projectId,
                   title: digest.title || taskTitle,
@@ -3900,6 +3897,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     if (taskPage.kind === 'task-list') {
       return (
         <TaskListPage
+          dependencyProjects={conversationSidebar.workspaces}
           vm={taskList}
           loading={loading}
           breadcrumbs={pageBreadcrumbs}
@@ -3915,6 +3913,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     return (
         <>
         <WorkflowPage
+          dependencyProjects={conversationSidebar.workspaces}
           vm={workflow}
           busy={busy}
           refreshing={loading === 'manual'}

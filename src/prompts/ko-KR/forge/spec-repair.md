@@ -1,7 +1,7 @@
-저장 미통과, 수정 진행 중 {{ attempt }}/{{ max_attempts }}
+{% if draft_only %}게시하지 않고 초안을 수정하세요.{% else %}저장 미통과, 수정 진행 중 {{ attempt }}/{{ max_attempts }}{% endif %}
 
 <hidden data-gold-band-hidden="true" title="Forge Spec 수복">
-최근 라운드에서 출력한 Forge Spec 증분이 병합 후 저장 전 검증을 통과하지 못했습니다. 증분을 수복해 다시 출력하세요. 사용자가 이미 확인한 결론은 바꾸지 마세요.
+{% if draft_only %}현재 초안의 다음 문제를 수정하세요. 승인된 계획은 그대로 두고 Spec 변경분을 반환하세요.{% else %}최근 라운드에서 출력한 Forge Spec 증분이 병합 후 저장 전 검증을 통과하지 못했습니다. 증분을 수복해 다시 출력하세요. 사용자가 이미 확인한 결론은 바꾸지 마세요.{% endif %}
 
 구조화 오류(오류 코드 → 세부 내용, 전부 일괄 게재):
 

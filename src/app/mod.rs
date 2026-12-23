@@ -52,7 +52,7 @@ use crate::config::{
     McpServerHealthResult, PersonalizationPreference, ProviderDiagnosticSnapshot, RuntimeConfig,
     RuntimeLogLevel, SettingsConfig, SkillMeta, SkillSource, StateConfig,
 };
-use crate::control::{ControlDecision, decide_next_step};
+use crate::control::{ControlDecision, decide_runtime_step};
 use crate::domain::{NodeOutcome, RunOutcome};
 use crate::domain::{PauseReason, RunStatus, SessionMode, VERSION};
 use crate::dsl::{
@@ -552,6 +552,7 @@ fn default_workflow_dsl(profiles: &DefaultProfileIds, language: DesktopLanguage)
     ) -> NodeDsl {
         let artifact = validation.then(|| format!("{id}-result"));
         NodeDsl::Worker(WorkerNode {
+            dependencies: Vec::new(),
             id: id.to_string(),
             execution_slot_id: None,
             provider: None,
@@ -737,6 +738,7 @@ fn default_lightweight_workflow_dsl(
     ) -> NodeDsl {
         let artifact = validation.then(|| format!("{id}-result"));
         NodeDsl::Worker(WorkerNode {
+            dependencies: Vec::new(),
             id: id.to_string(),
             execution_slot_id: None,
             provider: None,
@@ -1419,6 +1421,8 @@ impl RuntimeLifecycleEvent {
 }
 
 pub struct App {
+    /// Selected by the desktop host, never by an IPC payload or a user preference alone.
+    desktop_host: bool,
     pub paths: GoldBandPaths,
     pub config: RuntimeConfig,
     credential_store: Arc<dyn CredentialStore>,
@@ -1471,8 +1475,10 @@ struct AttemptPauseCleanup {
 #[derive(Debug, Clone, Copy)]
 enum AttemptRuntimePausePolicy<'a> {
     CurrentAttempt,
-    ActiveExecution(&'a str),
-    ActiveAttemptWithoutExecution,
+    ActiveExecution {
+        id: Option<&'a str>,
+        completed_revision: Option<u64>,
+    },
     PausedManualCheck,
 }
 
@@ -1521,14 +1527,39 @@ pub fn is_run_continuable(run: &RunState) -> bool {
         && run.current_attempt.is_some()
 }
 
+// Host-only attempt metadata, not a Workflow option. state_factory constructs
+// the map from fixed keys; never merge user, model or script output into it.
+// The source distinguishes an actual review from a configured review or a
+// provider failure. The decision itself lives only in NodeState::outcome.
+const OUTCOME_SOURCE: &str = "outcomeSource";
+const MANUAL_CHECK_SOURCE: &str = "manualCheck";
+
+fn is_manual_check_checkpoint(run: &RunState) -> bool {
+    !run.is_sealed()
+        && run.status == RunStatus::Paused
+        && run.outcome.is_none()
+        && run.pause_reason == Some(PauseReason::WaitingForUserInput)
+        && run.execution.phase == RuntimeExecutionPhase::AwaitingManualCheck
+}
+
 pub fn is_completed_attempt_recoverable(run: &RunState, node: &NodeState) -> bool {
-    is_run_continuable(run)
+    let reviewed = node.node_type == crate::domain::NodeType::Worker
+        && node
+            .resolved_config
+            .get(OUTCOME_SOURCE)
+            .and_then(|v| v.as_str())
+            == Some(MANUAL_CHECK_SOURCE);
+    // node.json commits before round.json and run.json. If either later write
+    // fails, recover that exact decision, never solicit another review.
+    (is_run_continuable(run) || (reviewed && is_manual_check_checkpoint(run)))
+        && node.run_id == run.id
         && run.current_round.as_deref() == Some(node.round_id.as_str())
         && run.current_node.as_deref() == Some(node.node_id.as_str())
         && run.current_attempt.as_deref() == Some(node.attempt_id.as_str())
         && node.status == RunStatus::Completed
-        && node.outcome == Some(NodeOutcome::Success)
         && !node.manual_check_pending
+        && (node.outcome == Some(NodeOutcome::Success)
+            || (reviewed && node.outcome == Some(NodeOutcome::Failure)))
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -1793,6 +1824,14 @@ impl App {
         Self::with_config(repo_root, RuntimeConfig::default())
     }
 
+    /// Use only when constructing an App for the real desktop host. CLI and other hosts
+    /// keep using `with_config` even when they share the desktop's settings file.
+    pub fn for_desktop(repo_root: Utf8PathBuf, config: RuntimeConfig) -> Self {
+        let mut app = Self::with_config(repo_root, config);
+        app.desktop_host = true;
+        app
+    }
+
     pub fn clone_for_background(&self) -> Self {
         Self {
             paths: self.paths.clone(),
@@ -1808,6 +1847,7 @@ impl App {
             prompt_turn_lifecycle: self.prompt_turn_lifecycle.clone(),
             lifecycle_bus: self.lifecycle_bus.clone(),
             observability_states: self.observability_states.clone(),
+            desktop_host: self.desktop_host,
             metrics_collection_enabled: self.metrics_collection_enabled,
             active_metric_turns: self.active_metric_turns.clone(),
             scheduled_occurrence_id: self.scheduled_occurrence_id.clone(),
@@ -1928,6 +1968,7 @@ impl App {
             prompt_turn_lifecycle: self.prompt_turn_lifecycle.clone(),
             lifecycle_bus: self.lifecycle_bus.clone(),
             observability_states: self.observability_states.clone(),
+            desktop_host: self.desktop_host,
             metrics_collection_enabled: self.metrics_collection_enabled,
             active_metric_turns: self.active_metric_turns.clone(),
             scheduled_occurrence_id: self.scheduled_occurrence_id.clone(),
@@ -3596,6 +3637,18 @@ impl App {
         });
     }
 
+    /// Settings on disk are authoritative for both manual Git and new desktop tasks.
+    /// Do not publish this preference through a per-host RuntimeConfig snapshot.
+    pub fn commit_source_marker_enabled(&self) -> Result<bool> {
+        Ok(self.load_settings()?.commit_source_marker_enabled)
+    }
+
+    pub fn set_commit_source_marker_enabled(&self, enabled: bool) -> Result<()> {
+        let mut settings = self.load_settings()?;
+        settings.commit_source_marker_enabled = enabled;
+        self.save_settings(&settings)
+    }
+
     pub fn load_settings(&self) -> Result<SettingsConfig> {
         load_settings_file(&self.paths.user_settings_file())
     }
@@ -4296,7 +4349,16 @@ impl App {
         }
         template.workflow = validated.raw;
         template.model_bindings = model_bindings;
-        template.updated_at = now_rfc3339_like();
+        // An edit followed by a restore must not revive a local execution grant.
+        // The old second-resolution display timestamp could repeat within one save cycle.
+        let now = chrono::Utc::now();
+        let next = template
+            .updated_at
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .ok()
+            .and_then(|old| old.checked_add_signed(chrono::Duration::nanoseconds(1)))
+            .map_or(now, |minimum| now.max(minimum));
+        template.updated_at = next.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
         store.last_used_template_id = Some(template_id.to_string());
         self.save_workflow_template_store(&mut store)?;
         let dropped = previous_profile_refs
@@ -4913,6 +4975,7 @@ impl App {
             prompt_turn_lifecycle: None,
             lifecycle_bus: observability::RuntimeLifecycleBus::new(),
             observability_states: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            desktop_host: false,
             metrics_collection_enabled: false,
             active_metric_turns: Arc::new(std::sync::Mutex::new(HashMap::new())),
             scheduled_occurrence_id: None,
@@ -4941,6 +5004,20 @@ impl App {
         let task: TaskState = read_json(&self.paths.task_file(task_id))?;
         validate_task_state(&task)?;
         Ok(task)
+    }
+
+    /// The run's task generation, not the driving host or a reused task directory,
+    /// selects the immutable opt-in. Legacy runs without this identity predate marking.
+    fn task_commit_origin_enabled(&self, task_id: &str, task_uuid: Option<&str>) -> Result<bool> {
+        let Some(uuid) = task_uuid else {
+            return Ok(false);
+        };
+        let task = self.task_show(task_id)?;
+        anyhow::ensure!(
+            !uuid.is_empty() && task.id == task_id && task.uuid.as_deref() == Some(uuid),
+            ConversationTaskNotFound
+        );
+        Ok(task.commit_source_marker_enabled)
     }
 
     /// Pin the canonical task generation against deletion and numeric ID reuse.
@@ -5054,7 +5131,7 @@ impl App {
         workflow: WorkflowDsl,
         model_bindings: WorkflowModelBindings,
     ) -> Result<TaskSummary> {
-        self.create_task_from_payload_with_bindings(input, workflow, model_bindings, true)
+        self.create_task_from_payload_with_bindings(input, workflow, model_bindings, true, None)
     }
 
     pub fn create_conversation_task_from_payload_with_bindings(
@@ -5063,7 +5140,7 @@ impl App {
         workflow: WorkflowDsl,
         model_bindings: WorkflowModelBindings,
     ) -> Result<TaskSummary> {
-        self.create_task_from_payload_with_bindings(input, workflow, model_bindings, false)
+        self.create_task_from_payload_with_bindings(input, workflow, model_bindings, false, None)
     }
 
     fn create_task_from_payload_with_bindings(
@@ -5072,6 +5149,7 @@ impl App {
         mut workflow: WorkflowDsl,
         mut model_bindings: WorkflowModelBindings,
         require_text: bool,
+        trial_source: Option<&WorkflowTemplate>,
     ) -> Result<TaskSummary> {
         if require_text && input.requirement_content.trim().is_empty() {
             bail!("requirement content cannot be empty");
@@ -5099,6 +5177,10 @@ impl App {
         }
         validate_ai_dynamic_allowed_workflows(&validated.raw, &store)?;
 
+        // Capture the creator's decision once, before reserving/locking the task. CLI creation
+        // must not consult this desktop preference even if it shares the same settings file.
+        let commit_source_marker_enabled =
+            self.desktop_host && self.commit_source_marker_enabled()?;
         let (task_id, task_dir) = reserve_next_task_dir(&self.paths.tasks_dir())?;
         // Reserving a previously used ID must not carry over a deleted task's grant.
         if let Some(endpoint) = &self.connection_mcp_endpoint {
@@ -5109,6 +5191,7 @@ impl App {
         let _creation_guard = crate::execution_plan::acquire_plan_write_wait(&key)?;
         let title = input.title.filter(|value| !value.trim().is_empty());
         let task = TaskState {
+            commit_source_marker_enabled,
             version: VERSION.to_string(),
             id: task_id.clone(),
             forge_naming: (input.origin == Some(crate::runtime::TaskOrigin::Forge)).then(|| {
@@ -5135,6 +5218,11 @@ impl App {
                 model_bindings,
             },
         )?;
+        // Only forge_trial supplies the reviewed source, never a caller-provided
+        // origin tag. The proof is covered by the same task rollback guard.
+        if let Some(template) = trial_source {
+            crate::workflow_dependency::runner::bind_trial(self, &task, template, &validated.raw)?;
+        }
         self.record_created_task_workflow(validated.raw, input.workflow_template_id)?;
         let summary = self.task_summary(&task_id)?;
         owned_task_dir.disarm();
@@ -5997,25 +6085,28 @@ impl App {
         execution_id: &str,
         reason: PauseReason,
     ) -> Result<AttemptRuntimePauseResult> {
-        self.pause_attempt_runtime_state_with_policy(
+        self.pause_attempt_runtime_state_if_active_driver(
             task_id,
             run_id,
             round_id,
             node_id,
             attempt_id,
+            Some(execution_id),
+            None,
             reason,
-            AttemptRuntimePausePolicy::ActiveExecution(execution_id),
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn pause_attempt_runtime_state_if_active_without_execution(
+    pub(crate) fn pause_attempt_runtime_state_if_active_driver(
         &self,
         task_id: &str,
         run_id: &str,
         round_id: &str,
         node_id: &str,
         attempt_id: &str,
+        id: Option<&str>,
+        completed_revision: Option<u64>,
         reason: PauseReason,
     ) -> Result<AttemptRuntimePauseResult> {
         self.pause_attempt_runtime_state_with_policy(
@@ -6025,7 +6116,10 @@ impl App {
             node_id,
             attempt_id,
             reason,
-            AttemptRuntimePausePolicy::ActiveAttemptWithoutExecution,
+            AttemptRuntimePausePolicy::ActiveExecution {
+                id,
+                completed_revision,
+            },
         )
     }
 
@@ -6099,18 +6193,24 @@ impl App {
                 .is_some_and(|node| node.status == RunStatus::Paused && node.manual_check_pending);
         let policy_matches = match policy {
             AttemptRuntimePausePolicy::CurrentAttempt => true,
-            AttemptRuntimePausePolicy::ActiveExecution(expected_execution_id) => {
+            AttemptRuntimePausePolicy::ActiveExecution {
+                id,
+                completed_revision,
+            } => {
+                // Live provider callbacks may move the phase within one execution.
+                // Once completed, the ID belongs to the receipt, not the driver:
+                // a newer admission must also fence late error convergence.
                 active_attempt
-                    && node
-                        .as_ref()
-                        .and_then(|node| node.runtime_execution_id.as_deref())
-                        == Some(expected_execution_id)
-            }
-            AttemptRuntimePausePolicy::ActiveAttemptWithoutExecution => {
-                active_attempt
-                    && node
-                        .as_ref()
-                        .is_some_and(|node| node.runtime_execution_id.is_none())
+                    && node.as_ref().is_some_and(|node| {
+                        node.runtime_execution_id.as_deref() == id
+                            && (node.status != RunStatus::Completed
+                                || run.as_ref().is_some_and(|run| match completed_revision {
+                                    Some(revision) => run.execution.revision <= revision,
+                                    None => {
+                                        run.execution.phase != RuntimeExecutionPhase::Transitioning
+                                    }
+                                }))
+                    })
             }
             AttemptRuntimePausePolicy::PausedManualCheck => paused_manual_check,
         };
@@ -6140,15 +6240,18 @@ impl App {
             }
         }
 
-        if let Some(node) = node.as_mut() {
-            if node.status != RunStatus::Completed {
-                node.status = RunStatus::Paused;
-                node.outcome = None;
-                node.runtime_execution_id = None;
-                node.finished_at = Some(now.clone());
-                validate_node_state(&node)?;
-                write_node_state(&node_path, &node)?;
-            }
+        // Pending review, like a completed result, still owns the signed
+        // receipt. A failed submission pauses the run, not the worker again.
+        if let Some(node) = node.as_mut()
+            && node.status != RunStatus::Completed
+            && !node.manual_check_pending
+        {
+            node.status = RunStatus::Paused;
+            node.outcome = None;
+            node.runtime_execution_id = None;
+            node.finished_at = Some(now.clone());
+            validate_node_state(&node)?;
+            write_node_state(&node_path, &node)?;
         }
 
         let run_became_inactive =
@@ -6557,7 +6660,7 @@ impl App {
         let mut invocation = self::node_executor::build_worker_invocation(
             self,
             task_id,
-            run_id,
+            &run,
             &round,
             attempt_id,
             &validated,
@@ -7094,7 +7197,7 @@ impl App {
         node: &NodeState,
     ) -> Result<ControlDecision> {
         let validated = validate_workflow(workflow)?;
-        Ok(decide_next_step(&validated, run, round, node))
+        Ok(decide_runtime_step(self, &validated, run, round, node))
     }
 
     fn profile_usage_counts(&self, profile_id: &str) -> Result<ProfileUsageCounts> {
@@ -7471,7 +7574,7 @@ mod tests {
         AppearancePreference, ColorSchemePreference, DesktopLanguage, DesktopUpdateBadgeState,
         FontSizePreference, FontStackPreference, ManagedAgentId, PersonalizationPreference,
         ProviderDiagnosticSnapshot, RemoteCompletedTask, RuntimeConfig, RuntimeLogLevel,
-        StateConfig, catalog_agent_default_config,
+        SettingsConfig, StateConfig, catalog_agent_default_config,
     };
     use crate::domain::{
         NodeOutcome, NodeType, PauseReason, RoundTrigger, RunOutcome, RunStatus, SessionMode,
@@ -7739,6 +7842,8 @@ mod tests {
                 title: None,
                 description: None,
                 uuid: Some("task-instance-a".into()),
+                commit_source_marker_enabled: false,
+
                 forge_naming: None,
                 origin: None,
             },
@@ -8663,12 +8768,30 @@ mod tests {
             None,
         );
 
+        // Admission needs a valid plan. A missing role then fails the background
+        // launch, after admission, so this exercises convergence rather than preflight.
+        let workflow = serde_json::from_value(serde_json::json!({
+            "version": VERSION, "id": "continue-fixture", "entry": "worker",
+            "nodes": [{"type": "worker", "id": "worker", "provider": "claude-acp", "profile": "missing-fixture-role"}],
+            "edges": [{"from": "worker", "to": crate::dsl::END_NODE, "on": "success"}]
+        })).unwrap();
+        crate::execution_plan::publish_initial_workflow(
+            &app.paths,
+            "task-001",
+            "run-001",
+            workflow,
+            Default::default(),
+        )
+        .unwrap();
+
         let error = app
             .run_continue_background("task-001", "run-001", None, None)
             .unwrap_err();
         let runtime_error = error
             .downcast_ref::<crate::runtime_error::RuntimeError>()
-            .expect("background continue returns a structured launch error");
+            .unwrap_or_else(|| {
+                panic!("background continue must return a structured launch error: {error:#}")
+            });
         assert_eq!(
             runtime_error.info.code_str(),
             "runtime.continue-launch-failed"
@@ -9123,6 +9246,7 @@ mod tests {
             id: "workflow-test".to_string(),
             entry: "dev".to_string(),
             nodes: vec![NodeDsl::Worker(WorkerNode {
+                dependencies: Vec::new(),
                 id: "dev".to_string(),
                 execution_slot_id: None,
                 provider: Some("claude-acp".to_string()),
@@ -9788,6 +9912,7 @@ mod tests {
             entry: "dev".to_string(),
             control: Default::default(),
             nodes: vec![NodeDsl::Worker(WorkerNode {
+                dependencies: Vec::new(),
                 id: "dev".to_string(),
                 execution_slot_id: Some("slot-dev".to_string()),
                 provider: Some("claude-acp".to_string()),
@@ -10517,6 +10642,7 @@ body")})
             entry: "dev".to_string(),
             control: WorkflowControl::default(),
             nodes: vec![NodeDsl::Worker(WorkerNode {
+                dependencies: Vec::new(),
                 id: "dev".to_string(),
                 execution_slot_id: Some("slot-dev".to_string()),
                 provider: None,
@@ -12474,6 +12600,30 @@ body")})
         touch_log_file_best_effort(&app.paths);
 
         assert!(app.paths.runtime_log_file().as_std_path().exists());
+    }
+
+    #[test]
+    fn commit_source_marker_is_opt_in_and_persists_without_replacing_other_preferences() {
+        let _guard = env_guard();
+        let temp = tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let app = test_app(root);
+        let mut legacy = serde_json::to_value(SettingsConfig::default()).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("commitSourceMarkerEnabled");
+        legacy["desktopLanguage"] = serde_json::json!(DesktopLanguage::En);
+        crate::storage::write_json(&app.paths.user_settings_file(), &legacy).unwrap();
+        assert!(!app.commit_source_marker_enabled().unwrap());
+        for enabled in [true, false] {
+            app.set_commit_source_marker_enabled(enabled).unwrap();
+            assert_eq!(app.commit_source_marker_enabled().unwrap(), enabled);
+            assert_eq!(
+                app.load_settings().unwrap().desktop_language,
+                Some(DesktopLanguage::En)
+            );
+        }
     }
 
     #[test]

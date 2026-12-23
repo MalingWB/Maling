@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { App } from '@/App';
+import { App, workflowRepairTargetFromMissingItems } from '@/App';
 import { browserApi } from '@/api/browser';
 import { AppProviders } from '@/components/AppProviders';
 import i18n from '@/i18n';
@@ -157,6 +157,12 @@ async function openForge() {
   await click(labelledButton(i18n.t('runMode.forgeModifyTemplate', { name })));
   return name;
 }
+
+it('uses the submitted project, template, worker and dependency when locating a preflight issue', () => {
+  const item = { params: { workflowTemplateId: 'template', nodeId: 'verify', dependencyId: 'script', projectId: 'untrusted' } };
+  expect(workflowRepairTargetFromMissingItems([item], 'ledger')).toEqual({ ...item.params, projectId: 'ledger' });
+  expect(workflowRepairTargetFromMissingItems([{ params: { workflowTemplateId: 'template', dependencyId: 'script' } }], 'atlas')).toBeNull();
+});
 
 it.each([['zero projects', []], ['registered projects', workspaces]] as const)('browses shared templates with %s and no project mode I/O', async (_case, projects) => {
   const { read, save } = await mount(management, [...projects]);
@@ -392,6 +398,38 @@ it('discards a late Forge result after cancel and reopen, even for the same targ
   await navigate('/chat');
   expect(quickWorkspace()).toBe('Atlas');
   expect(save).not.toHaveBeenCalled();
+});
+
+it('does not bind a plain Direct message to a template merely because it names a workflow', async () => {
+  const direct = { agentType: 'claude-acp', modelId: 'glm-5.2-hs' };
+  const create = vi.spyOn(browserApi, 'createConversationRun');
+  const project = vi.spyOn(browserApi, 'forgeFromWorkflow');
+  await mount('/chat', workspaces, { ...initialModes, atlas: { mode: 'direct', directConfig: direct, directDraftDefault: direct } });
+  await typeDraft('把发布工作流的最后一步改为人工复核');
+  await click(labelledButton(i18n.t('acp.send'), element(composer)));
+  expect(create).toHaveBeenCalledTimes(1);
+  expect(create.mock.calls[0][0]).toMatchObject({ projectId: 'atlas', runMode: 'direct' });
+  expect(create.mock.calls[0][0]).not.toHaveProperty('forgeSourceTemplateId');
+  expect(project).not.toHaveBeenCalled();
+});
+
+it('sends a natural-language revision against the explicitly selected template only on manual Send', async () => {
+  const direct = { agentType: 'claude-acp', modelId: 'glm-5.2-hs' };
+  const create = vi.spyOn(browserApi, 'createConversationRun');
+  const project = vi.spyOn(browserApi, 'forgeFromWorkflow').mockResolvedValue(spec);
+  await mount(management, workspaces, { ...initialModes, ledger: { mode: 'direct', directConfig: direct, directDraftDefault: direct } });
+  await openForge();
+  await pickLedger();
+  await confirmForge();
+  expect(project).toHaveBeenCalledTimes(1);
+  expect(create).not.toHaveBeenCalled();
+  const [templateId] = project.mock.calls[0];
+  const instruction = '保留原步骤，在最后增加人工复核';
+  await typeDraft(instruction);
+  await click(labelledButton(i18n.t('acp.send'), element(composer)));
+  expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    projectId: 'ledger', runMode: 'direct', forgeSourceTemplateId: templateId, content: instruction,
+  }));
 });
 
 it('hands off a confirmed Forge draft to the actual Ledger composer without rewriting defaults', async () => {

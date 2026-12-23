@@ -579,6 +579,7 @@ mod tests {
 
     fn worker() -> WorkerNode {
         WorkerNode {
+            dependencies: Vec::new(),
             id: "dev".into(),
             execution_slot_id: None,
             provider: Some("agent-a".into()),

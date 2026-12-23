@@ -46,6 +46,19 @@ pub fn evaluate_current_workflow(
             ));
             return issues;
         };
+        // Never strip a completion gate or swap the identity behind an
+        // in-flight receipt. A future attempt may use a new snapshot.
+        if let (Some(NodeDsl::Worker(before)), NodeDsl::Worker(after)) =
+            (previous_nodes.get(current_node_id).copied(), *next_node)
+            && (!before.dependencies.is_empty() || !after.dependencies.is_empty())
+            && (previous.id != next.id
+                || node_signature(previous_nodes[current_node_id]) != node_signature(next_node))
+        {
+            issues.push(ExecutionPlanError::new(
+                error::CURRENT_NODE_IDENTITY_CHANGED,
+                serde_json::json!({"nodeId":current_node_id,"field":"dependencies"}),
+            ));
+        }
         // A running group's frozen child workflows cannot adopt different
         // membership, worker settings or retry edges halfway through the barrier.
         if let Some(NodeDsl::ParallelGroup(group)) = previous_nodes.get(current_node_id).copied() {

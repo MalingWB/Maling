@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import i18n from 'i18next';
-import { forgeItemKey, forgeItemsPrefillMarkdown, pluginForgeAssets, pluginForgeItems, pruneForgeSelection, profileForgeEntry, skillForgeEntry, pluginForgeEntry, type ForgeSelectionEntry } from '@/lib/forge-items';
+import {
+  forgeItemKey, forgeItemsPrefillMarkdown, MAX_FORGE_ITEMS, pluginForgeAssets, pluginForgeItems,
+  pluginForgeEntry, pluginPackageEntry, profileForgeEntry, pruneForgeSelection, reconcilePluginSelection,
+  sameForgeSelection, skillForgeEntry, toggleForgeSelection, type ForgeSelectionEntry,
+} from '@/lib/forge-items';
 import type { InstalledPluginVm, ForgeSourceItemVm, ForgeSourceSummaryVm, ProfileVm, SkillMetaVm } from '@/types';
 
 const t = i18n.t.bind(i18n);
@@ -42,6 +46,57 @@ describe('forgeItemKey', () => {
     expect(forgeItemKey(skill)).not.toBe(forgeItemKey({ ...skill, assetId: 'fixture-other' }));
     expect(forgeItemKey(skill)).not.toBe(forgeItemKey({ ...skill, source: 'global' }));
     expect(forgeItemKey(skill)).not.toBe(forgeItemKey({ ...skill, catalog: 'plugin' }));
+  });
+});
+
+describe('plugin package identity', () => {
+  it('uses the install ID without folding in exclusions, names or asset IDs', () => {
+    const item: ForgeSourceItemVm = { catalog: 'pluginPackage', source: 'global', pluginId: 'tools', excludedAssetIds: [] };
+    expect(forgeItemKey(item)).toBe('pluginPackage:global:tools');
+    expect(forgeItemKey(item)).toBe(forgeItemKey({ ...item, excludedAssetIds: ['command-1'] }));
+    expect(forgeItemKey(item)).not.toBe(forgeItemKey({ ...item, pluginId: 'other' }));
+    expect(forgeItemKey(item)).not.toBe(forgeItemKey({ ...item, source: 'project' }));
+  });
+
+  it('merges a child before enforcing the cap and never charges exclusions as extra selections', () => {
+    const entries = new Map<string, ForgeSelectionEntry>();
+    for (let i = 0; i < MAX_FORGE_ITEMS - 1; i++) {
+      const entry = profileForgeEntry({ id: `role-${i}`, name: 'Role', scope: 'user' });
+      entries.set(forgeItemKey(entry.item), entry);
+    }
+    const child = pluginForgeEntry(plugin, plugin.assets[0]);
+    const full = toggleForgeSelection(entries, child)!;
+    const bundled = toggleForgeSelection(full, pluginPackageEntry(plugin, 'Host'))!;
+    expect(bundled.size).toBe(MAX_FORGE_ITEMS);
+    expect(bundled.has(forgeItemKey(child.item))).toBe(false);
+    const excluded = toggleForgeSelection(bundled, child)!;
+    expect(excluded.size).toBe(MAX_FORGE_ITEMS);
+    expect(sameForgeSelection(bundled, excluded)).toBe(false);
+    expect(sameForgeSelection(bundled, toggleForgeSelection(excluded, child)!)).toBe(true);
+    expect(toggleForgeSelection(excluded, pluginPackageEntry({ ...plugin, source: 'project' }, 'Host'))).toBeNull();
+  });
+
+  it('distinguishes same-named installs, preserves surviving IDs, and revalidates changed member counts', () => {
+    const project = { ...plugin, source: 'project' as const };
+    const globalChild = pluginForgeEntry(plugin, plugin.assets[0]);
+    const selected = toggleForgeSelection(toggleForgeSelection(new Map(), globalChild)!, pluginPackageEntry(project, 'Host'))!;
+    expect(selected.size).toBe(2);
+    expect(reconcilePluginSelection(selected, [plugin, project]).entries).toBe(selected);
+    const rename = reconcilePluginSelection(selected, [plugin, { ...project, displayName: 'Updated' }]);
+    expect(sameForgeSelection(selected, rename.entries)).toBe(true);
+    const fewer = reconcilePluginSelection(selected, [plugin, { ...project, assets: project.assets.slice(1) }]);
+    expect(sameForgeSelection(selected, fewer.entries)).toBe(false);
+    for (const stale of [{ ...project, unavailable: true }, { ...project, assets: [] }, { ...project, pluginId: 'replaced' }]) {
+      const refreshed = reconcilePluginSelection(selected, [plugin, stale]);
+      expect(refreshed.invalidPackage).toBe(true);
+      expect([...refreshed.entries.values()]).toEqual([globalChild]);
+    }
+  });
+
+  it('prefills a single summary line including the included asset count', () => {
+    const text = forgeItemsPrefillMarkdown(t, [{ name: 'Tools', kind: 'pluginPackage', assetCount: 199, source: 'global', description: 'Tools summary' }]);
+    expect(text).toContain(t('plugin.assetCount', { count: 199 }));
+    expect(text.split('\n')).toHaveLength(1);
   });
 });
 
@@ -101,11 +156,11 @@ describe('forgeItemsPrefillMarkdown', () => {
   it('lists each selected item with its kind, scope, origin and description', () => {
     const items: ForgeSourceSummaryVm[] = [
       { name: 'code-review', source: 'project', kind: 'skill', origin: null, description: '审查代码变更' },
-      { name: 'release', source: 'global', kind: 'command', origin: 'claude-acp · plugin deploy-tools', description: '' },
+      { name: 'release', source: 'global', kind: 'command', origin: 'claude-acp · deploy-tools', description: '' },
     ];
     expect(forgeItemsPrefillMarkdown(t, items)).toBe([
-      '- **code-review**（skill · 项目）：审查代码变更',
-      '- **release**（command · 全局 · claude-acp · plugin deploy-tools）',
+      '- **code-review**（Skill · 项目）：审查代码变更',
+      '- **release**（命令 · 全局 · claude-acp · deploy-tools）',
     ].join('\n'));
   });
 

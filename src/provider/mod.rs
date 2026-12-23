@@ -399,6 +399,9 @@ impl Default for UserPromptRenderMode {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerInvocation {
+    /// Per-invocation projection of the owning task's immutable Git commit marking policy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub commit_origin_enabled: bool,
     pub invocation_kind: InvocationKind,
     #[serde(default)]
     pub turn_control_mode: TurnControlMode,
@@ -846,6 +849,9 @@ struct OutputArtifactEvaluation {
 
 #[derive(Debug, Clone)]
 pub struct PromptBundle {
+    /// Invocation-local host policy, separate from stable system text so fallback
+    /// transports can send it on every turn without replaying the entire role.
+    pub commit_origin_prompt: Option<String>,
     pub system_prompt: String,
     pub user_prompt: String,
     pub display_text: Option<String>,
@@ -2601,7 +2607,12 @@ pub fn render_prompt_bundle(req: &WorkerInvocation) -> Result<PromptBundle> {
     } else {
         String::new()
     };
+    let commit_origin_prompt = crate::prompts::render_commit_origin(
+        req.runtime_context.language,
+        req.commit_origin_enabled,
+    )?;
     Ok(PromptBundle {
+        commit_origin_prompt,
         system_prompt,
         user_prompt,
         display_text,
@@ -3753,6 +3764,7 @@ mod tests {
             task_inputs_dir: None,
         };
         WorkerInvocation {
+            commit_origin_enabled: false,
             invocation_kind: InvocationKind::WorkerGeneric,
             turn_control_mode: TurnControlMode::RuntimeControlled,
             runtime_control_intent: RuntimeControlIntent::Unchanged,
@@ -5932,6 +5944,7 @@ mod tests {
             task_inputs_dir: None,
         };
         let mut req = WorkerInvocation {
+            commit_origin_enabled: false,
             invocation_kind: InvocationKind::WorkerGeneric,
             turn_control_mode: TurnControlMode::RuntimeControlled,
             runtime_control_intent: RuntimeControlIntent::Unchanged,

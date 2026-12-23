@@ -1,5 +1,5 @@
 import {
-  AlarmClock, Bot, Braces, EyeOff, FileClock, FileCode2, FileDiff, FileText, FolderOpen, FolderTree,
+  AlarmClock, Bot, Braces, Eye, EyeOff, FileClock, FileCode2, FileDiff, FileText, FolderOpen, FolderTree,
   GitBranch, Globe, Hammer, Image, ListCollapse, Network, PanelRightClose, Paperclip, PencilLine,
   Settings2, SquareTerminal, TriangleAlert, Workflow, type LucideIcon,
 } from 'lucide-react';
@@ -280,7 +280,7 @@ export const RightWorkspaceIconRail = memo(function RightWorkspaceIconRail({
         const tab = members.reduce((best, item) => rank(item) < rank(best) ? item : best);
         const active = activeTabKey === tab.key;
         const label = tab.title;
-        const Icon = resourceIcons[tab.kind === 'workflow-edit' || tab.kind === 'auto-config' ? 'workflow-view' : tab.kind];
+        const Icon = tab.kind === 'workflow-edit' || tab.kind === 'auto-config' ? Workflow : resourceIcons[tab.kind];
         return (
           <Tooltip key={id}>
             <RightWorkspaceFileMenu key={JSON.stringify([tab.scopeKey, tab.key])} tab={tab} switchItems={members.length > 1 ? <PreviewChoices tabs={members} selected={tab.key} /> : null}>
@@ -416,7 +416,7 @@ function RailAttentionDot({ shown, children }: { shown: boolean; children: React
 const resourceIcons = {
   'file-browser': FolderOpen, 'source-control': GitBranch, browser: Globe, terminal: SquareTerminal,
   'conversation-directory': FolderTree, 'agent-transcript': Bot,
-  'workflow-view': Workflow, 'workflow-edit': PencilLine, 'auto-config': Settings2,
+  'workflow-view': Eye, 'workflow-edit': PencilLine, 'auto-config': Settings2,
   'mermaid-diagram': Network, 'scheduled-task-config': AlarmClock, 'forge-preview': Hammer,
   'system-prompt': FileCode2, 'hidden-prompt-section': EyeOff, 'compaction-summary': ListCollapse,
   'raw-frames': Braces, 'draft-attachment': Paperclip, 'turn-attachment': Paperclip,

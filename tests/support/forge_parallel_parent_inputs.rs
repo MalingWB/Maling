@@ -113,6 +113,10 @@ mod forge_parallel_parent_inputs {
     fn run_case(with_plan: bool) {
         let (_temp, repo, paths, probe, app, profile) = fixture();
         let task = "parallel-inputs";
+        // Exercise both task policies across real child runs, retries and host restart.
+        let mut owner = gold_band::runtime::TaskState::new(task);
+        owner.commit_source_marker_enabled = with_plan;
+        gold_band::storage::write_json(&paths.task_file(task), &owner).unwrap();
         let mut nodes = vec![
             json!({"type":"parallel-group","id":"group","maxParallel":1,"branches":[{"id":"a","stages":["build","verify"]},{"id":"b","stages":["check"]}]}),
         ];
@@ -185,6 +189,7 @@ mod forge_parallel_parent_inputs {
             );
         }
         let calls = probe.0.invocations.lock().unwrap();
+        assert!(calls.iter().all(|req| req.commit_origin_enabled == with_plan));
         let by_id = |id: &str| {
             calls
                 .iter()

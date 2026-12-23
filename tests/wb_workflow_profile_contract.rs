@@ -176,3 +176,32 @@ fn profile_supplements_are_channel_scoped_and_complete() {
         }
     }
 }
+
+#[test]
+fn commit_origin_wb_body_is_three_lines_and_only_the_current_host_can_extend_it() {
+    use gold_band::prompts::PROFILE_OVERLAY_DEV_TEST_AUTO_COMMIT;
+    for language in DesktopLanguage::ALL {
+        let overlay = PROFILE_OVERLAY_DEV_TEST_AUTO_COMMIT.resolve(language);
+        let (instructions, template) = overlay.split_once("```text\n").unwrap();
+        let (body, _) = template.split_once("\n```").unwrap();
+        assert_eq!(
+            body.lines().collect::<Vec<_>>(),
+            [
+                "--story=[{storyId}] {storyName}",
+                "{type}: {中文描述}",
+                "#AI COMMIT#"
+            ]
+        );
+        assert!(
+            instructions
+                .lines()
+                .find(|line| line.starts_with("6. "))
+                .unwrap()
+                .contains("trailer")
+        );
+        assert!(
+            !overlay.contains(gold_band::git::MALING_COMMIT_TRAILER),
+            "disabled tasks must not receive a literal origin trailer from WB"
+        );
+    }
+}

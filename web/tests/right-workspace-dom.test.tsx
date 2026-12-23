@@ -756,6 +756,26 @@ describe('right workspace DOM lifecycle', () => {
     }
   });
 
+  it.each([false, true])('distinguishes workflow view from source control on the rail (expanded=%s)', async expanded => {
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    const locator = { projectId: 'p', taskId: 't', taskUuid: 'uuid', runId: 'r' };
+    const scope = createConversationWorkspaceScope(locator);
+    function OpenWorkflow() {
+      const { openResource } = useRightWorkspace();
+      useEffect(() => { void openResource({ kind: 'workflow-view', key: 'view', scopeKey: scope.key, title: '查看工作流', attention: false, locator }); }, [openResource]);
+      return null;
+    }
+    try {
+      await act(async () => root.render(<TooltipProvider><RightWorkspaceProvider scope={scope}>
+        <OpenWorkflow /><RightWorkspaceIconRail expanded={expanded} />
+      </RightWorkspaceProvider></TooltipProvider>));
+      expect(container.querySelector('[data-right-workspace-rail-option="source-control"] .lucide-git-branch')).not.toBeNull();
+      expect(container.querySelector('[data-right-workspace-rail-dynamic="view"] .lucide-eye')).not.toBeNull();
+    } finally { await act(async () => root.unmount()); }
+  });
+
   it('keeps one source-control tab while following the current workspace identity', async () => {
     const container = document.createElement('div');
     document.body.append(container);

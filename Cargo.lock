@@ -2646,6 +2646,7 @@ dependencies = [
  "gold-band",
  "hmac 0.12.1",
  "iana-time-zone",
+ "icu_normalizer",
  "image",
  "indexmap 2.14.0",
  "jsonschema",

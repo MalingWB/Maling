@@ -23,6 +23,11 @@ import type {
   ForgeSessionCreatedVm,
   ForgeOnFailureVm,
   ForgeSourceDigestVm,
+  DependencyDecision,
+  DependencyGrant,
+  DependencyKind,
+  DependencyTarget,
+  WorkflowDependency,
   ForgeSourceItemVm,
   ForgeSourceSummaryVm,
   ForgeSpecVm,
@@ -237,6 +242,12 @@ export interface ForgeTurnSettledEventVm {
   specUpdated: boolean;
   /** 回复里有增量但无法应用（如 JSON 不合法）。普通对话轮没有增量，不带错误。 */
   error?: { code: string; detail: string } | null;
+}
+
+/** 铸造草稿的轻量摘要：会话头部待办数投影，不含草稿正文/历史/材料正文。 */
+export interface ForgeSpecSummaryVm {
+  revision: number;
+  openQuestionCount: number;
 }
 
 export interface ConversationRunStateUpdatedEventVm {
@@ -470,6 +481,9 @@ export interface RuntimeApi {
   getGitCommitReview(projectId: string, workspacePath: string | null | undefined, query: GitCommitReviewQueryVm): Promise<GitCommitReviewVm>;
   getGitCommitReviewStatistics(projectId: string, workspacePath: string | null | undefined, review: GitCommitReviewVm): Promise<GitCommitReviewVm>;
   getGitCommitReachability(projectId: string, workspacePath: string | null | undefined, query: GitCommitReachabilityQueryVm): Promise<GitCommitReachabilityVm>;
+  getCommitSourceMarkerSettings(): Promise<import('../types').CommitSourceMarkerSettingsVm>;
+  saveCommitSourceMarkerSettings(commitSourceMarkerEnabled: boolean): Promise<import('../types').CommitSourceMarkerSettingsVm>;
+  previewGitCommitMessage(projectId: string, workspacePath: string, subject: string, body: string | null): Promise<import('../types').GitCommitMessagePreviewVm>;
   executeGitMutation(projectId: string, workspacePath: string | null | undefined, input: GitMutationRequestVm): Promise<GitMutationResultVm>;
   getGitComparison(projectId: string, source: GitComparisonSourceVm): Promise<GitFileComparisonVm>;
   prepareGitPush(projectId: string, workspacePath: string | null | undefined, input: GitPushIntentVm): Promise<GitPreparedPushVm>;
@@ -736,6 +750,15 @@ export interface RuntimeApi {
   forgeSourceDigest(projectId: string, taskId: string, session?: import('../types').ForgeSourceSessionVm): Promise<ForgeSourceDigestVm>;
   forgeItemsDigest(projectId: string, items: ForgeSourceItemVm[]): Promise<ForgeSourceSummaryVm[]>;
   forgeGetSpec(projectId: string, taskId: string, taskUuid: string): Promise<ForgeSpecVm | null>;
+  /** 轻量草稿摘要（会话头部待办数）：只取数量与 revision，不读正文。 */
+  forgeGetSpecSummary(projectId: string, taskId: string, taskUuid: string): Promise<import('./client').ForgeSpecSummaryVm | null>;
+  forgeConfirmGeneration(projectId: string, taskId: string, taskUuid: string, revision: number, promptId: string, decisions?: DependencyDecision[]): Promise<ForgeSpecVm>;
+  forgeReviewDependencies(projectId: string, taskId: string, taskUuid: string, revision: number, decisions: DependencyDecision[]): Promise<ForgeSpecVm>;
+  pickWorkflowDependency(projectId: string, kind: DependencyKind): Promise<WorkflowDependency | null>;
+  listWorkflowDependencyServers(projectId: string): Promise<Array<{ id: string; name: string }>>;
+  checkWorkflowDependency(projectId: string, target: DependencyTarget): Promise<void>;
+  grantWorkflowDependency(projectId: string, target: DependencyTarget, grant: DependencyGrant): Promise<boolean>;
+  revokeWorkflowDependency(projectId: string, target: DependencyTarget): Promise<void>;
   forgeSaveSpec(projectId: string, taskId: string, spec: ForgeSpecVm, taskUuid: string): Promise<ForgeSpecVm>;
   /** repairAttempt：若未通过校验，将要发出的修正轮次（只影响修正提示词里的轮次编号）。 */
   forgeCompile(projectId: string, spec: ForgeSpecVm, task?: { taskId: string; taskUuid: string } | null, repairAttempt?: number, copy?: { workflowId: string; name: string }): Promise<ForgeCompileOutcomeVm>;
@@ -748,6 +771,8 @@ export interface RuntimeApi {
   forgeStartTrial(projectId: string, templateId: string, revision: string, intent: string): Promise<ForgeSessionCreatedVm>;
   /** 在预览里直接改某个阶段的失败策略；返回合并后的 Spec，目标无效时以 `forge/unknown-failure-target` 拒绝。 */
   forgeSetStageFailure(projectId: string, taskId: string, stageId: string, onFailure: ForgeOnFailureVm, taskUuid: string, expected: { revision: number; onFailure: ForgeOnFailureVm; manualCheck: boolean }): Promise<ForgeSpecVm>;
+  /** 在预览里改某个并行组自身的失败策略；返回合并后的 Spec，路由破坏以结构化错误拒绝。 */
+  forgeSetGroupFailure(projectId: string, taskId: string, taskUuid: string, groupId: string, onFailure: ForgeOnFailureVm, expected: { workflowId: string; revision: number; onFailure: ForgeOnFailureVm }): Promise<ForgeSpecVm>;
   rerunConversationTask(projectId: string, taskId: string): Promise<ConversationRunVm>;
   updateTaskMetadata(projectId: string, taskId: string, taskUuid: string, title: string, description?: string | null): Promise<ConversationTaskRowVm>;
   deleteConversationTask(projectId: string, taskId: string, taskUuid: string): Promise<ConversationSidebarBootstrapVm>;

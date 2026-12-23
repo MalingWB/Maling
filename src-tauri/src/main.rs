@@ -12,6 +12,7 @@ mod builtin_mcp;
 mod channel;
 mod commands;
 mod commands_conversation;
+mod commands_dependency;
 mod commands_file_references;
 mod commands_forge;
 mod conversation_attention;
@@ -631,7 +632,6 @@ fn run() -> anyhow::Result<()> {
             remote_image_trust::trust_remote_image_hosts,
             remote_image_trust::revoke_remote_image_host,
             get_task_list,
-            commands_forge::forge_create_session,
             commands_forge::forge_items_digest,
             commands_forge::forge_source_digest,
             commands_forge::list_installed_plugins,
@@ -639,12 +639,21 @@ fn run() -> anyhow::Result<()> {
             commands_forge::forget_workbuddy_source,
             commands_forge::import_plugin_asset,
             commands_forge::forge_get_spec,
+            commands_forge::forge_get_spec_summary,
+            commands_forge::forge_confirm_generation,
+            commands_forge::forge_review_dependencies,
+            commands_dependency::pick_workflow_dependency,
+            commands_dependency::list_workflow_dependency_servers,
+            commands_dependency::grant_workflow_dependency,
+            commands_dependency::check_workflow_dependency,
+            commands_dependency::revoke_workflow_dependency,
             commands_forge::forge_save_spec,
             commands_forge::forge_compile,
             commands_forge::forge_from_workflow,
             commands_forge::forge_start_trial,
             commands::forge_launch_trial,
             commands_forge::forge_set_stage_failure,
+            commands_forge::forge_set_group_failure,
             get_profiles,
             get_profile,
             create_profile,
@@ -740,6 +749,7 @@ fn run() -> anyhow::Result<()> {
             get_git_commit_review,
             get_git_commit_review_statistics,
             get_git_commit_reachability,
+            commands::preview_git_commit_message,
             execute_git_mutation,
             get_git_comparison,
             commands::prepare_git_push,
@@ -773,6 +783,8 @@ fn run() -> anyhow::Result<()> {
             save_interface_zoom_percent,
             save_workflow_graph_direction,
             save_desktop_preferences,
+            commands::get_commit_source_marker_settings,
+            commands::save_commit_source_marker_settings,
             save_desktop_avatar,
             select_recent_desktop_avatar,
             save_desktop_avatar_shape,

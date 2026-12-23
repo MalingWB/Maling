@@ -4,7 +4,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use std::io::Read;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ForgeSourceSession {
     pub task_uuid: Option<String>,
     pub run_id: String,
@@ -14,7 +14,8 @@ pub struct ForgeSourceSession {
     pub outer_node_id: Option<String>,
     pub outer_attempt_id: Option<String>,
     pub branch_id: String,
-    pub after: Option<ForgeSourceMessage>,
+    /// Absent for the header action; otherwise the required assistant reply.
+    pub selected: Option<ForgeSourceMessage>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -28,6 +29,7 @@ struct Exchange {
     title: String,
     requirement: String,
     messages: Vec<(&'static str, String)>,
+    selected_reply: Option<String>,
     truncated: bool,
 }
 
@@ -52,6 +54,7 @@ impl App {
         bytes.truncate(REQUIREMENT_BYTES);
         let requirement = visible_text(&String::from_utf8_lossy(&bytes));
         let mut messages = Vec::new();
+        let mut selected_reply = None;
         if let Some(s) = session {
             if s.task_uuid.is_some() && s.task_uuid != task.uuid {
                 bail!(ForgeTaskAccessError::InvalidLocator);
@@ -65,7 +68,9 @@ impl App {
             let (events, clipped) = match crate::acp::timeline::visible_exchange_window(
                 &timeline,
                 &s.branch_id,
-                s.after.as_ref().map(|a| (a.event_id.as_str(), a.event_seq)),
+                s.selected
+                    .as_ref()
+                    .map(|a| (a.event_id.as_str(), a.event_seq)),
             )? {
                 VisibleExchange::Window { events, truncated } => (events, truncated),
                 VisibleExchange::StaleMessage => bail!(ForgeTaskAccessError::StaleMessage),
@@ -100,7 +105,12 @@ impl App {
                     );
                 }
                 let text = visible_text(&text);
-                if !text.trim().is_empty() {
+                if text.trim().is_empty() {
+                    continue;
+                }
+                if s.selected.as_ref().is_some_and(|a| a.event_id == event.id) {
+                    selected_reply = Some(text);
+                } else {
                     messages.push((
                         if event.kind == "userTextDelta" {
                             "User"
@@ -111,11 +121,16 @@ impl App {
                     ));
                 }
             }
+            // A hidden-only or control-only event is not a usable selected reply.
+            if s.selected.is_some() && selected_reply.is_none() {
+                bail!(ForgeTaskAccessError::StaleMessage);
+            }
         }
         Ok(Exchange {
             title,
             requirement,
             messages,
+            selected_reply,
             truncated,
         })
     }
@@ -240,10 +255,17 @@ impl Exchange {
             }
             text.chars().take(n).collect::<String>()
         };
+        // The selected reply gets all unused space, and at least half of either
+        // budget even with a long title, original requirement and direct question.
+        let context_cap = if self.selected_reply.is_some() {
+            limit / 6
+        } else {
+            limit / 3
+        };
         let mut out = format!(
             "# {}\n\n{}",
             clip(&self.title, limit / 8),
-            clip(&self.requirement, limit / 3)
+            clip(&self.requirement, context_cap)
         );
         let mut remaining = limit.saturating_sub(out.chars().count() + NOTE.chars().count());
         let mut rows = Vec::new();
@@ -252,19 +274,24 @@ impl Exchange {
             let cap = remaining
                 .saturating_sub(prefix.len())
                 .min(HIDDEN_PROMPT_CHAR_CAP)
-                .min(limit / 3);
+                .min(context_cap);
             if cap == 0 {
-                clipped = true;
                 break;
             }
             let row = prefix + &clip(text.trim(), cap);
             remaining -= row.chars().count();
             rows.push(row);
         }
+        let omitted_messages = rows.len() < self.messages.len();
         for row in rows.into_iter().rev() {
             out.push_str(&row);
         }
-        if clipped {
+        if let Some(reply) = &self.selected_reply {
+            const PREFIX: &str = "\n\nAssistant: ";
+            out.push_str(PREFIX);
+            out.push_str(&clip(reply.trim(), remaining.saturating_sub(PREFIX.len())));
+        }
+        if clipped || omitted_messages {
             out.push_str(NOTE);
         }
         out

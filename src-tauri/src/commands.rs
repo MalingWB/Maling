@@ -5010,6 +5010,30 @@ pub async fn get_git_commit_reachability(
 }
 
 #[tauri::command]
+pub async fn preview_git_commit_message(
+    state: State<'_, DesktopState>,
+    project_id: String,
+    workspace_path: Option<String>,
+    subject: String,
+    body: Option<String>,
+) -> CommandResult<gold_band::git::GitCommitMessagePreview> {
+    let app = resolve_command_app(state.inner(), Some(&project_id))?;
+    spawn_blocking_command(move || {
+        let enabled = app.commit_source_marker_enabled().map_err(command_error)?;
+        gold_band::git::GitSourceControlService::default()
+            .preview_commit_message(
+                &app.paths.repo_root,
+                workspace_path.as_deref().map(camino::Utf8Path::new),
+                &subject,
+                body.as_deref(),
+                enabled,
+            )
+            .map_err(command_error)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn execute_git_mutation(
     state: State<'_, DesktopState>,
     project_id: String,
@@ -5017,17 +5041,18 @@ pub async fn execute_git_mutation(
     input: gold_band::git::GitMutationRequest,
 ) -> CommandResult<gold_band::git::GitMutationResult> {
     let app = resolve_command_app(state.inner(), Some(&project_id))?;
-    let project_root = app.paths.repo_root;
     spawn_blocking_command(move || {
         let service = gold_band::git::GitSourceControlService::default();
         let workspace = service
             .resolve_scoped_workspace(
-                &project_root,
+                &app.paths.repo_root,
                 workspace_path.as_deref().map(camino::Utf8Path::new),
             )
             .map_err(command_error)?;
         service
-            .execute_mutation(&workspace.workspace_path, &input)
+            .execute_mutation(&workspace.workspace_path, &input, || {
+                app.commit_source_marker_enabled()
+            })
             .map_err(command_error)
     })
     .await
@@ -10891,6 +10916,41 @@ pub fn show_worker_ref(
     })
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitSourceMarkerSettingsVm {
+    commit_source_marker_enabled: bool,
+}
+
+#[tauri::command]
+pub async fn get_commit_source_marker_settings(
+    state: State<'_, DesktopState>,
+) -> CommandResult<CommitSourceMarkerSettingsVm> {
+    let context = state.context().map_err(command_error)?;
+    spawn_blocking_command(move || commit_source_marker_settings_vm(&context.app())).await
+}
+
+fn commit_source_marker_settings_vm(app: &App) -> CommandResult<CommitSourceMarkerSettingsVm> {
+    Ok(CommitSourceMarkerSettingsVm {
+        commit_source_marker_enabled: app.commit_source_marker_enabled().map_err(command_error)?,
+    })
+}
+
+#[tauri::command]
+pub async fn save_commit_source_marker_settings(
+    state: State<'_, DesktopState>,
+    commit_source_marker_enabled: bool,
+) -> CommandResult<CommitSourceMarkerSettingsVm> {
+    let context = state.context().map_err(command_error)?;
+    spawn_blocking_command(move || {
+        let app = context.app();
+        app.set_commit_source_marker_enabled(commit_source_marker_enabled)
+            .map_err(command_error)?;
+        commit_source_marker_settings_vm(&app)
+    })
+    .await
+}
+
 #[tauri::command]
 pub fn save_desktop_preferences(
     app_handle: AppHandle,
@@ -11626,6 +11686,9 @@ fn providers_for_node(node: &NodeDsl) -> Vec<String> {
 }
 
 pub fn command_error(error: anyhow::Error) -> CommandErrorVm {
+    if let Some(reason) = error.downcast_ref::<gold_band::workflow_dependency::DependencyError>() {
+        return CommandErrorVm::new(reason.code(), serde_json::json!({}));
+    }
     if let Some(error) = error.downcast_ref::<gold_band::acp::commands::InlineSkillError>() {
         return CommandErrorVm::new(error.code(), error.params());
     }
@@ -11684,6 +11747,9 @@ pub fn command_error(error: anyhow::Error) -> CommandErrorVm {
     }
     if error.is::<gold_band::app::forge_service::ForgeMaterialUnavailable>() {
         return CommandErrorVm::new("plugin.asset-unavailable", serde_json::json!({}));
+    }
+    if let Some(error) = error.downcast_ref::<gold_band::app::forge_service::ForgePackageLimit>() {
+        return CommandErrorVm::new(error.to_string(), serde_json::json!({}));
     }
     if let Some(error) = error.downcast_ref::<SkillCommandError>() {
         return CommandErrorVm::new(error.code(), error.params());
@@ -14088,6 +14154,8 @@ mod tests {
                 description: None,
                 uuid: Some("task-instance-a".into()),
                 origin: None,
+                commit_source_marker_enabled: false,
+
                 forge_naming: None,
             },
         )
@@ -14816,6 +14884,7 @@ mod tests {
                 entry: "dev".to_string(),
                 control: Default::default(),
                 nodes: vec![NodeDsl::Worker(WorkerNode {
+                    dependencies: Vec::new(),
                     id: "dev".to_string(),
                     execution_slot_id: Some("slot-dev".to_string()),
                     provider: None,
@@ -16058,6 +16127,8 @@ mod tests {
         write_json(
             &indexed_task.join("task.json"),
             &TaskState {
+                commit_source_marker_enabled: false,
+
                 forge_naming: None,
                 version: gold_band::domain::VERSION.to_string(),
                 id: "task-001".to_string(),
@@ -16097,6 +16168,8 @@ mod tests {
         write_json(
             &missing_row_task.join("task.json"),
             &TaskState {
+                commit_source_marker_enabled: false,
+
                 forge_naming: None,
                 version: gold_band::domain::VERSION.to_string(),
                 id: "task-002".to_string(),

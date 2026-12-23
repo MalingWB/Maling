@@ -416,16 +416,23 @@ impl From<Output> for MachineCommandOutput {
 struct GitMachineRunner;
 
 impl GitMachineRunner {
+    /// A raw background Git command rooted at `cwd`, without the runner's
+    /// output capture, for callers that drive the process themselves.
+    fn raw_command(&self, cwd: &Utf8Path) -> Result<std::process::Command> {
+        let mut command = git_background_command()
+            .ok_or_else(|| GitServiceError::new("git.not-installed", serde_json::json!({})))?;
+        command
+            .arg("-C")
+            .arg(cwd.as_str())
+            .env("LC_ALL", "C")
+            .env("GIT_OPTIONAL_LOCKS", "0");
+        Ok(command)
+    }
+
     fn run(&self, cwd: &Utf8Path, args: &[&str]) -> Result<MachineCommandOutput> {
         super::diagnostics::command_output(args, || {
-            let mut command = git_background_command()
-                .ok_or_else(|| GitServiceError::new("git.not-installed", serde_json::json!({})))?;
-            command
-                .arg("-C")
-                .arg(cwd.as_str())
-                .args(args)
-                .env("LC_ALL", "C")
-                .env("GIT_OPTIONAL_LOCKS", "0");
+            let mut command = self.raw_command(cwd)?;
+            command.args(args);
             Ok(command)
         })
         .map(MachineCommandOutput::from)
@@ -462,40 +469,12 @@ impl GitMachineRunner {
                     .arg("-C")
                     .arg(cwd.as_str())
                     .args(args)
-                    .env("LC_ALL", "C")
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
+                    .env("LC_ALL", "C");
                 Ok(command)
             },
-            |mut command| {
-                let mut process = ManagedProcessGroup::spawn(&mut command)
-                    .with_context(|| format!("failed to execute Git in `{cwd}`"))?;
-                let mut stdin = process.take_stdin().ok_or_else(|| {
-                    GitServiceError::new("git.stdin-unavailable", serde_json::json!({}))
-                })?;
-                stdin.write_all(input)?;
-                drop(stdin);
-                let stdout = process.take_stdout().ok_or_else(|| {
-                    GitServiceError::new("git.stdout-unavailable", serde_json::json!({}))
-                })?;
-                let stderr = process.take_stderr().ok_or_else(|| {
-                    GitServiceError::new("git.stderr-unavailable", serde_json::json!({}))
-                })?;
-                let stdout_reader = std::thread::spawn(move || read_command_stream(stdout));
-                let stderr_reader = std::thread::spawn(move || read_command_stream(stderr));
-                let status = process.wait()?;
-                let stdout = stdout_reader.join().map_err(|_| {
-                    GitServiceError::new("git.output-reader-failed", serde_json::json!({}))
-                })??;
-                let stderr = stderr_reader.join().map_err(|_| {
-                    GitServiceError::new("git.output-reader-failed", serde_json::json!({}))
-                })??;
-                Ok(Output {
-                    status,
-                    stdout,
-                    stderr,
-                })
+            |command| {
+                run_git_with_input(command, input)
+                    .with_context(|| format!("failed to execute Git in `{cwd}`"))
             },
         )
         .map(MachineCommandOutput::from)
@@ -515,6 +494,37 @@ impl GitMachineRunner {
             Err(git_command_error(code, &output).into())
         }
     }
+}
+
+pub(super) fn run_git_with_input(
+    mut command: std::process::Command,
+    input: &[u8],
+) -> Result<Output> {
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut process = ManagedProcessGroup::spawn(&mut command)?;
+    let mut stdin = process
+        .take_stdin()
+        .ok_or_else(|| GitServiceError::new("git.stdin-unavailable", serde_json::json!({})))?;
+    let stdout = process
+        .take_stdout()
+        .ok_or_else(|| GitServiceError::new("git.stdout-unavailable", serde_json::json!({})))?;
+    let stderr = process
+        .take_stderr()
+        .ok_or_else(|| GitServiceError::new("git.stderr-unavailable", serde_json::json!({})))?;
+    let stdout = std::thread::spawn(move || read_command_stream(stdout));
+    let stderr = std::thread::spawn(move || read_command_stream(stderr));
+    stdin.write_all(input)?;
+    drop(stdin);
+    let status = process.wait()?;
+    let reader_error = |_| GitServiceError::new("git.output-reader-failed", serde_json::json!({}));
+    Ok(Output {
+        status,
+        stdout: stdout.join().map_err(reader_error)??,
+        stderr: stderr.join().map_err(reader_error)??,
+    })
 }
 
 fn read_command_stream(mut stream: impl Read) -> std::io::Result<Vec<u8>> {
@@ -1003,6 +1013,8 @@ pub enum GitMutation {
     Commit {
         subject: String,
         body: Option<String>,
+        expected_message: Option<String>,
+        expected_staged_revision: Option<String>,
     },
     BranchCreate {
         name: String,
@@ -2861,10 +2873,119 @@ impl GitSourceControlService {
         Ok(files)
     }
 
+    pub fn preview_commit_message(
+        &self,
+        project_root: &Utf8Path,
+        requested_workspace: Option<&Utf8Path>,
+        subject: &str,
+        body: Option<&str>,
+        enabled: bool,
+    ) -> Result<super::GitCommitMessagePreview> {
+        let mut preview = super::GitCommitMessagePreview::from_draft(subject, body, enabled)?;
+        if enabled {
+            let workspace = self.resolve_scoped_workspace(project_root, requested_workspace)?;
+            let head = self.runner.run(
+                &workspace.workspace_path,
+                &["rev-parse", "--verify", "--quiet", "HEAD"],
+            )?;
+            let head_oid = if head.success {
+                Some(head.stdout_text())
+            } else if head.exit_code == Some(1) {
+                None
+            } else {
+                return Err(GitServiceError::command("git.status-failed", &head).into());
+            };
+            let target_ref = self.commit_target_ref(&workspace.workspace_path)?;
+            preview.staged_revision = Some(self.commit_index_revision(
+                &workspace,
+                head_oid.as_deref(),
+                &target_ref,
+                None,
+            )?);
+        }
+        Ok(preview)
+    }
+
+    fn commit_target_ref(&self, cwd: &Utf8Path) -> Result<String> {
+        let target = self.runner.run(cwd, &["symbolic-ref", "--quiet", "HEAD"])?;
+        match target.exit_code {
+            Some(0) if target.stdout_text().starts_with("refs/heads/") => Ok(target.stdout_text()),
+            Some(1) => Ok("HEAD".into()), // detached, not an unborn branch
+            _ => Err(GitServiceError::command("git.status-failed", &target).into()),
+        }
+    }
+
+    fn guarded_commit_command(&self, cwd: &Utf8Path) -> Result<std::process::Command> {
+        const EVENT: &str = "hook.reference-transaction.enabled";
+        let setting = self
+            .runner
+            .run(cwd, &["config", "--bool", "--get", EVENT])?;
+        match setting.exit_code {
+            Some(1) => (), // unset: Git enables the event by default
+            Some(0) if setting.stdout_text() == "true" => (),
+            Some(0) => {
+                return Err(GitServiceError::new(
+                    "git.commit-failed",
+                    serde_json::json!({"reason": format!("{EVENT}=false")}),
+                )
+                .into());
+            }
+            _ => return Err(GitServiceError::command("git.commit-failed", &setting).into()),
+        }
+        let mut git = self.runner.raw_command(cwd)?;
+        git.arg("-c").arg(format!("{EVENT}=true"));
+        Ok(git)
+    }
+
+    fn commit_index_revision(
+        &self,
+        workspace: &GitRepositoryIdentity,
+        head: Option<&str>,
+        target_ref: &str,
+        isolated_index: Option<&str>,
+    ) -> Result<String> {
+        let mut git = self.runner.raw_command(&workspace.workspace_path)?;
+        if let Some(index) = isolated_index {
+            git.env("GIT_INDEX_FILE", index);
+        }
+        super::manual_commit::staged_revision(
+            git,
+            &super::git_canonical_path_key(&workspace.workspace_path),
+            head,
+            target_ref,
+        )
+    }
+
+    /// The hooks directory Git itself resolves for this worktree, honoring a
+    /// configured `core.hooksPath` (relative or absolute) and the shared
+    /// default for linked worktrees.
+    fn resolved_hooks_path(&self, workspace: &GitRepositoryIdentity) -> Result<String> {
+        // In a linked checkout .git is a file. Git's --path-format=absolute
+        // rejects a configured .git/hooks there; ordinary commits treat it as absent.
+        let result = self.runner.require(
+            &workspace.workspace_path,
+            &["rev-parse", "--git-path", "hooks"],
+            "git.status-failed",
+        )?;
+        let path = std::str::from_utf8(&result.stdout)?.trim_end_matches(['\r', '\n']);
+        anyhow::ensure!(
+            !path.is_empty() && !path.contains(['\r', '\n']),
+            GitServiceError::new("git.status-failed", serde_json::json!({}))
+        );
+        let path = workspace.workspace_path.join(path);
+        #[cfg(windows)]
+        return Ok(dunce::simplified(path.as_std_path())
+            .to_string_lossy()
+            .replace('\\', "/"));
+        #[cfg(not(windows))]
+        Ok(path.into_string())
+    }
+
     pub fn execute_mutation(
         &self,
         cwd: &Utf8Path,
         request: &GitMutationRequest,
+        read_commit_marker_setting: impl FnOnce() -> Result<bool>,
     ) -> Result<GitMutationResult> {
         let identity = self.repository_identity(cwd)?;
         if matches!(
@@ -2944,14 +3065,11 @@ impl GitSourceControlService {
                 },
             );
         }
-        if let Some(expected_revision) = request.expected_revision.as_deref() {
+        if !matches!(request.mutation, GitMutation::Commit { .. })
+            && let Some(expected_revision) = request.expected_revision.as_deref()
+        {
             let status = self.status_without_stats(cwd)?;
-            let refs = if matches!(request.mutation, GitMutation::Commit { .. }) {
-                Vec::new()
-            } else {
-                self.refs(cwd)?
-            };
-            let actual_revision = workspace_snapshot_revision(&status, &refs);
+            let actual_revision = workspace_snapshot_revision(&status, &self.refs(cwd)?);
             if expected_revision != actual_revision {
                 return Err(GitServiceError::new(
                     "git.ref-changed",
@@ -2971,10 +3089,77 @@ impl GitSourceControlService {
             | GitMutation::UnstageAll => {
                 unreachable!("workspace mutations return before repository mutations")
             }
-            GitMutation::Commit { subject, body } => GitCoordinationService
-                .try_with_user_workspace_write(&identity.workspace_path, "commit", || {
-                    self.commit(cwd, subject, body.as_deref())
-                })?,
+            GitMutation::Commit {
+                subject,
+                body,
+                expected_message,
+                expected_staged_revision,
+            } => GitCoordinationService.try_with_user_workspace_write(
+                &identity.workspace_path,
+                "commit",
+                || {
+                    let preview = super::GitCommitMessagePreview::from_draft(
+                        subject,
+                        body.as_deref(),
+                        read_commit_marker_setting()?,
+                    )?;
+                    let args = preview.confirmed_git_args(expected_message.as_deref())?;
+                    let status = self.status_without_stats(cwd)?;
+                    if let Some(expected) = request.expected_revision.as_deref() {
+                        let actual = workspace_snapshot_revision(&status, &[]);
+                        if actual != expected {
+                            return Err(GitServiceError::new("git.ref-changed", serde_json::json!({"expectedRevision":expected,"actualRevision":actual})).into());
+                        }
+                    }
+                    if status.staged.is_empty() {
+                        return Err(GitServiceError::new(
+                            "git.nothing-staged",
+                            serde_json::json!({}),
+                        )
+                        .into());
+                    }
+                    if preview.commit_source_marker_enabled {
+                        let head = status.branch.oid.as_deref();
+                        let target_ref = self.commit_target_ref(cwd)?;
+                        let transaction = super::manual_commit::ConfirmedCommitTransaction::capture(
+                            cwd, head, &target_ref,
+                        )?;
+                        let current = self.commit_index_revision(
+                            &identity, head, &target_ref, Some(transaction.index_path()),
+                        )?;
+                        super::manual_commit::check_staged_revision(
+                            expected_staged_revision.as_deref(),
+                            Some(current.as_str()),
+                        )?;
+                        let hooks_path = self.resolved_hooks_path(&identity)?;
+                        let output = transaction.run_guarded_commit(
+                            self.guarded_commit_command(cwd)?,
+                            args,
+                            preview.message.as_bytes(),
+                            &hooks_path,
+                        )?;
+                        if !output.status.success() {
+                            if transaction.guard_rejected() {
+                                return Err(GitServiceError::new("git.ref-changed", serde_json::json!({})).into());
+                            }
+                            return Err(git_command_error(
+                                "git.commit-failed",
+                                &MachineCommandOutput::from(output),
+                            )
+                            .into());
+                        }
+                        return Ok(());
+                    }
+                    super::manual_commit::check_staged_revision(expected_staged_revision.as_deref(), None)?;
+                    self.runner.require_with_input(
+                        cwd,
+                        args,
+                        preview.message.as_bytes(),
+                        "git.commit-failed",
+                    )?;
+                    Ok(())
+                },
+            )?,
             GitMutation::BranchCreate {
                 name,
                 start_point,
@@ -3690,31 +3875,6 @@ impl GitSourceControlService {
             vec!["rm", "--cached", "-r", "--ignore-unmatch", "--", "."]
         };
         self.runner.require(cwd, &args, "git.unstage-failed")?;
-        Ok(())
-    }
-
-    fn commit(&self, cwd: &Utf8Path, subject: &str, body: Option<&str>) -> Result<()> {
-        let subject = subject.trim();
-        if subject.is_empty() || subject.contains('\n') || subject.contains('\r') {
-            return Err(
-                GitServiceError::new("git.invalid-commit-subject", serde_json::json!({})).into(),
-            );
-        }
-        if self.status_without_stats(cwd)?.staged.is_empty() {
-            return Err(GitServiceError::new("git.nothing-staged", serde_json::json!({})).into());
-        }
-        let mut message = subject.to_string();
-        if let Some(body) = body.map(str::trim).filter(|body| !body.is_empty()) {
-            message.push_str("\n\n");
-            message.push_str(body);
-        }
-        message.push('\n');
-        self.runner.require_with_input(
-            cwd,
-            &["commit", "--file=-"],
-            message.as_bytes(),
-            "git.commit-failed",
-        )?;
         Ok(())
     }
 
@@ -6018,6 +6178,7 @@ mod tests {
                         name: "unused".into(),
                     },
                 },
+                || Ok(false),
             )
             .unwrap_err();
         assert_eq!(
@@ -6031,6 +6192,7 @@ mod tests {
                     expected_revision: Some(overview.repository.revision),
                     mutation: GitMutation::StageAll,
                 },
+                || Ok(false),
             )
             .unwrap();
     }
@@ -7392,6 +7554,7 @@ mod tests {
                                 .unwrap(),
                         },
                     },
+                    || Ok(false),
                 )
                 .unwrap()
         };
@@ -7448,7 +7611,11 @@ mod tests {
                 content_revision,
             },
         };
-        assert!(service.execute_mutation(&root, &request).is_err());
+        assert!(
+            service
+                .execute_mutation(&root, &request, || Ok(false))
+                .is_err()
+        );
         assert_eq!(std::fs::read_to_string(root.join(path)).unwrap(), "working");
     }
 
@@ -7467,7 +7634,11 @@ mod tests {
             },
         };
         std::fs::write(root.join(path), "after!").unwrap();
-        assert!(service.execute_mutation(&root, &request).is_err());
+        assert!(
+            service
+                .execute_mutation(&root, &request, || Ok(false))
+                .is_err()
+        );
         assert_eq!(std::fs::read_to_string(root.join(path)).unwrap(), "after!");
     }
 
@@ -7497,7 +7668,8 @@ mod tests {
                             &GitMutationRequest {
                                 expected_revision: Some("stale".into()),
                                 mutation: mutation.clone(),
-                            }
+                            },
+                            || Ok(false),
                         )
                         .is_err()
                 );
@@ -7509,6 +7681,7 @@ mod tests {
                             expected_revision: None,
                             mutation,
                         },
+                        || Ok(false),
                     )
                     .unwrap();
                 assert!(!root.join(path).exists());
@@ -7525,7 +7698,8 @@ mod tests {
                                         path: invalid.into(),
                                         content_revision: String::new()
                                     },
-                                }
+                                },
+                                || Ok(false),
                             )
                             .is_err()
                     );
@@ -7555,6 +7729,7 @@ mod tests {
                         paths: vec![path.to_string()],
                     },
                 },
+                || Ok(false),
             )
             .unwrap();
         let (staged_status, staged_revision) = match staged {
@@ -7575,6 +7750,7 @@ mod tests {
                         paths: vec![path.to_string()],
                     },
                 },
+                || Ok(false),
             )
             .unwrap();
         let GitMutationResult::Workspace { status, .. } = unstaged else {
@@ -7600,6 +7776,7 @@ mod tests {
                         paths: vec!["tracked.txt".to_string()],
                     },
                 },
+                || Ok(false),
             )
             .unwrap();
         let committed = service
@@ -7610,8 +7787,11 @@ mod tests {
                     mutation: GitMutation::Commit {
                         subject: "feat: typed commit".to_string(),
                         body: Some("body from stdin".to_string()),
+                        expected_message: None,
+                        expected_staged_revision: None,
                     },
                 },
+                || Ok(false),
             )
             .unwrap();
         assert_eq!(committed, GitMutationResult::Repository);
@@ -7639,6 +7819,457 @@ mod tests {
     }
 
     #[test]
+    fn manual_commit_synthetic_repository_preserves_approval_hooks_and_recorded_message() {
+        let (_temp, root) = initialized_repository();
+        let service = GitSourceControlService::default();
+        let runner = &service.runner;
+        for (key, value) in [
+            ("commit.cleanup", "strip"),
+            ("commit.gpgSign", "false"),
+            ("core.hooksPath", ".git/fixture-hooks"),
+        ] {
+            runner
+                .require(&root, &["config", "--local", key, value], "fixture")
+                .unwrap();
+        }
+        let config_before = std::fs::read(root.join(".git/config")).unwrap();
+        let hooks = root.join(".git/fixture-hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        let hook = hooks.join("commit-msg");
+        std::fs::write(&hook, "#!/bin/sh\ntest -f .git/approved || exit 1\nif test -f .git/rewrite; then printf 'hook changed the message\\n' > \"$1\"; fi\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(root.join("sample"), "staged content").unwrap();
+        service.stage_paths(&root, &["sample".into()]).unwrap();
+        let subject = "--story=[42] 审批";
+        let body = "feat: 保留公司标记\n#AI COMMIT#\n\nReviewed-by: Reviewer\nSubmitted-via: Maling\nSubmitted-via: Maling";
+        let preview = || {
+            service
+                .preview_commit_message(&root, None, subject, Some(body), true)
+                .unwrap()
+        };
+        let first = preview();
+        let confirmed = first.message;
+        let staged = first.staged_revision.as_deref();
+        let commit = |expected: Option<&str>, setting: bool, revision: Option<&str>| {
+            service.execute_mutation(
+                &root,
+                &GitMutationRequest {
+                    expected_revision: None,
+                    mutation: GitMutation::Commit {
+                        subject: subject.into(),
+                        body: Some(body.into()),
+                        expected_message: expected.map(str::to_owned),
+                        expected_staged_revision: revision.map(str::to_owned),
+                    },
+                },
+                || Ok(setting),
+            )
+        };
+        for (expected, setting) in [
+            (None, true),
+            (Some("changed"), true),
+            (Some(confirmed.as_str()), false),
+        ] {
+            let err = commit(expected, setting, staged).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<GitServiceError>().unwrap().code,
+                "git.commit-message-changed"
+            );
+        }
+        let err = commit(Some(&confirmed), true, staged).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<GitServiceError>().unwrap().code,
+            "git.commit-failed"
+        );
+        assert!(!service.has_head(&root).unwrap());
+        std::fs::write(root.join(".git/approved"), b"").unwrap();
+        commit(Some(&confirmed), true, staged).unwrap();
+        let oid = GitCommandRunner
+            .run(&root, &["rev-parse", "HEAD"])
+            .unwrap()
+            .stdout;
+        let actual = runner
+            .require(&root, &["log", "-1", "--format=format:%B", &oid], "fixture")
+            .unwrap()
+            .stdout;
+        assert_eq!(actual, "--story=[42] 审批\nfeat: 保留公司标记\n#AI COMMIT#\n\nReviewed-by: Reviewer\nSubmitted-via: Maling\n".as_bytes());
+        assert_eq!(actual, confirmed.as_bytes());
+        assert_eq!(
+            GitCommandRunner
+                .run(&root, &["log", "-1", "--format=%an <%ae>", &oid])
+                .unwrap()
+                .stdout,
+            "Gold Band Test <test@gold-band.local>"
+        );
+        std::fs::write(root.join("sample"), "second change").unwrap();
+        service.stage_paths(&root, &["sample".into()]).unwrap();
+        commit(None, false, None).unwrap();
+        let plain = runner
+            .require(&root, &["log", "-1", "--format=format:%B"], "fixture")
+            .unwrap()
+            .stdout;
+        assert_eq!(plain, "--story=[42] 审批\n\nfeat: 保留公司标记\n\nReviewed-by: Reviewer\nSubmitted-via: Maling\nSubmitted-via: Maling\n".as_bytes());
+        std::fs::write(root.join("sample"), "third change").unwrap();
+        service.stage_paths(&root, &["sample".into()]).unwrap();
+        std::fs::write(root.join(".git/rewrite"), b"").unwrap();
+        commit(Some(&confirmed), true, preview().staged_revision.as_deref()).unwrap();
+        assert_eq!(
+            GitCommandRunner
+                .run(&root, &["log", "-1", "--format=%B"])
+                .unwrap()
+                .stdout,
+            "hook changed the message"
+        );
+        assert_eq!(
+            GitCommandRunner
+                .run(&root, &["rev-list", "--count", "HEAD"])
+                .unwrap()
+                .stdout,
+            "3"
+        );
+        assert_eq!(
+            std::fs::read(root.join(".git/config")).unwrap(),
+            config_before
+        );
+    }
+
+    #[test]
+    fn manual_commit_confirmation_tracks_the_ref_not_just_its_oid() {
+        let (_temp, root) = initialized_repository();
+        let service = GitSourceControlService::default();
+        let base = commit_file(&root, "sample", "base", "base");
+        std::fs::write(root.join("sample"), "approved").unwrap();
+        service.stage_paths(&root, &["sample".into()]).unwrap();
+        let request = || {
+            let p = service
+                .preview_commit_message(&root, None, "approved", None, true)
+                .unwrap();
+            GitMutationRequest {
+                expected_revision: None,
+                mutation: GitMutation::Commit {
+                    subject: "approved".into(),
+                    body: None,
+                    expected_message: Some(p.message),
+                    expected_staged_revision: p.staged_revision,
+                },
+            }
+        };
+        let rejected = |req, code| {
+            let err = service
+                .execute_mutation(&root, req, || Ok(true))
+                .unwrap_err();
+            assert_eq!(err.downcast_ref::<GitServiceError>().unwrap().code, code);
+            assert_eq!(
+                service
+                    .runner
+                    .require(&root, &["rev-parse", "HEAD"], "fixture")
+                    .unwrap()
+                    .stdout_text(),
+                base
+            );
+            assert_eq!(
+                service
+                    .runner
+                    .require(&root, &["show", ":sample"], "fixture")
+                    .unwrap()
+                    .stdout_text(),
+                "approved"
+            );
+        };
+        let old = request();
+        service
+            .runner
+            .require(&root, &["switch", "-c", "same-commit"], "fixture")
+            .unwrap();
+        rejected(&old, "git.ref-changed");
+        let current = request();
+        service
+            .runner
+            .require(
+                &root,
+                &[
+                    "config",
+                    "--local",
+                    "hook.reference-transaction.enabled",
+                    "false",
+                ],
+                "fixture",
+            )
+            .unwrap();
+        rejected(&current, "git.commit-failed");
+    }
+
+    #[test]
+    fn manual_commit_confirmation_binds_staged_contents_and_linked_worktree() {
+        let (_temp, root) = initialized_repository();
+        let service = GitSourceControlService::default();
+        for (key, value) in [
+            ("core.hooksPath", ".git/empty-fixture-hooks"),
+            ("commit.gpgSign", "false"),
+        ] {
+            service
+                .runner
+                .require(&root, &["config", "--local", key, value], "fixture")
+                .unwrap();
+        }
+        let base = commit_file(&root, "sample", "base", "base");
+        let temp_link = tempfile::tempdir().unwrap();
+        let linked = Utf8PathBuf::from_path_buf(temp_link.path().join("linked")).unwrap();
+        service
+            .runner
+            .require(
+                &root,
+                &["worktree", "add", "--detach", linked.as_str(), &base],
+                "fixture",
+            )
+            .unwrap();
+        let stage = |cwd: &Utf8Path, text: &str| {
+            std::fs::write(cwd.join("sample"), text).unwrap();
+            service.stage_paths(cwd, &["sample".into()]).unwrap();
+        };
+        stage(&linked, "A");
+        stage(&root, "A");
+        let preview = |cwd: &Utf8Path| {
+            service
+                .preview_commit_message(&root, Some(cwd), "approved", None, true)
+                .unwrap()
+        };
+        let first = preview(&linked);
+        let status_revision =
+            || workspace_snapshot_revision(&service.status_without_stats(&linked).unwrap(), &[]);
+        let paths_only = status_revision();
+        let submit = |staged: Option<&str>, workspace_revision: &str| {
+            service.execute_mutation(
+                &linked,
+                &GitMutationRequest {
+                    expected_revision: Some(workspace_revision.into()),
+                    mutation: GitMutation::Commit {
+                        subject: "approved".into(),
+                        body: None,
+                        expected_message: Some(first.message.clone()),
+                        expected_staged_revision: staged.map(str::to_owned),
+                    },
+                },
+                || Ok(true),
+            )
+        };
+        let rejected = |staged: Option<&str>, rev: &str| {
+            assert_eq!(
+                submit(staged, rev)
+                    .unwrap_err()
+                    .downcast_ref::<GitServiceError>()
+                    .unwrap()
+                    .code,
+                "git.ref-changed"
+            )
+        };
+        rejected(None, &paths_only);
+        rejected(preview(&root).staged_revision.as_deref(), &paths_only);
+        stage(&linked, "B");
+        assert_eq!(paths_only, status_revision());
+        rejected(first.staged_revision.as_deref(), &paths_only);
+        assert_eq!(
+            GitCommandRunner
+                .run(&linked, &["rev-parse", "HEAD"])
+                .unwrap()
+                .stdout,
+            base
+        );
+        let refreshed = preview(&linked);
+        rejected(
+            refreshed.staged_revision.as_deref(),
+            "stale workspace state",
+        );
+        submit(refreshed.staged_revision.as_deref(), &paths_only).unwrap();
+        assert_eq!(
+            GitCommandRunner
+                .run(&linked, &["show", "HEAD:sample"])
+                .unwrap()
+                .stdout,
+            "B"
+        );
+        assert_eq!(
+            GitCommandRunner
+                .run(&root, &["rev-parse", "HEAD"])
+                .unwrap()
+                .stdout,
+            base
+        );
+    }
+
+    /// Install an executable pre-commit hook that stages `content` for `sample`
+    /// through a Git process with `GIT_INDEX_FILE` removed from its
+    /// environment, so it writes only the shared index. This deterministically
+    /// reproduces an external `git add` racing the confirmed commit: on the
+    /// unfixed implementation the newly staged version slips into the commit.
+    fn install_shared_index_racing_hook(
+        root: &Utf8Path,
+        service: &GitSourceControlService,
+        content: &str,
+    ) {
+        service
+            .runner
+            .require(
+                root,
+                &["config", "--local", "core.hooksPath", ".git/fixture-hooks"],
+                "fixture",
+            )
+            .unwrap();
+        let hooks = root.join(".git/fixture-hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        let hook = hooks.join("pre-commit");
+        std::fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\nprintf '%s' '{content}' > sample\n\
+                 env -u GIT_INDEX_FILE git add -- sample\nexit 0\n"
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn manual_commit_commits_confirmed_tree_when_external_staging_races_the_shared_index() {
+        let (_temp, root) = initialized_repository();
+        commit_file(&root, "sample", "base", "base");
+        let service = GitSourceControlService::default();
+        std::fs::write(root.join("sample"), "A").unwrap();
+        service.stage_paths(&root, &["sample".into()]).unwrap();
+        let preview = service
+            .preview_commit_message(&root, None, "approved", None, true)
+            .unwrap();
+        // The hook runs after the confirmation snapshot and before the commit
+        // object is created, staging "B" into the shared index only. The
+        // confirmed commit must publish the confirmed "A" and leave the
+        // external "B" staging intact in the shared index.
+        install_shared_index_racing_hook(&root, &service, "B");
+
+        service
+            .execute_mutation(
+                &root,
+                &GitMutationRequest {
+                    expected_revision: None,
+                    mutation: GitMutation::Commit {
+                        subject: "approved".into(),
+                        body: None,
+                        expected_message: Some(preview.message.clone()),
+                        expected_staged_revision: preview.staged_revision.clone(),
+                    },
+                },
+                || Ok(true),
+            )
+            .unwrap();
+        // The confirmed tree ("A") was published, not the raced content.
+        assert_eq!(
+            GitCommandRunner
+                .run(&root, &["show", "HEAD:sample"])
+                .unwrap()
+                .stdout,
+            "A"
+        );
+        assert_eq!(
+            GitCommandRunner
+                .run(&root, &["log", "-1", "--format=%B"])
+                .unwrap()
+                .stdout,
+            preview.message.trim_end()
+        );
+        // The external staging ("B") survives in the shared index, neither
+        // overwritten nor silently committed.
+        assert_eq!(
+            GitCommandRunner
+                .run(&root, &["show", ":sample"])
+                .unwrap()
+                .stdout,
+            "B"
+        );
+    }
+
+    #[test]
+    fn manual_commit_refuses_silent_inclusion_of_hook_modified_candidate_tree() {
+        let (_temp, root) = initialized_repository();
+        commit_file(&root, "sample", "base", "base");
+        let service = GitSourceControlService::default();
+        std::fs::write(root.join("sample"), "A").unwrap();
+        service.stage_paths(&root, &["sample".into()]).unwrap();
+        let preview = service
+            .preview_commit_message(&root, None, "approved", None, true)
+            .unwrap();
+        let head_before = GitCommandRunner
+            .run(&root, &["rev-parse", "HEAD"])
+            .unwrap()
+            .stdout;
+        // This pre-commit follows GIT_INDEX_FILE like Git itself, so it edits
+        // the very index the commit will use: the candidate tree silently
+        // diverges from the confirmed tree and the guard must reject the
+        // transaction before the reference moves.
+        service
+            .runner
+            .require(
+                &root,
+                &["config", "--local", "core.hooksPath", ".git/fixture-hooks"],
+                "fixture",
+            )
+            .unwrap();
+        let hooks = root.join(".git/fixture-hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        let hook = hooks.join("pre-commit");
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\necho sneaky > sneaky.txt\ngit add -- sneaky.txt\nexit 0\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let error = service
+            .execute_mutation(
+                &root,
+                &GitMutationRequest {
+                    expected_revision: None,
+                    mutation: GitMutation::Commit {
+                        subject: "approved".into(),
+                        body: None,
+                        expected_message: Some(preview.message.clone()),
+                        expected_staged_revision: preview.staged_revision.clone(),
+                    },
+                },
+                || Ok(true),
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<GitServiceError>().unwrap().code,
+            "git.ref-changed"
+        );
+        // The hook-modified tree was never published on the reference.
+        assert_eq!(
+            GitCommandRunner
+                .run(&root, &["rev-parse", "HEAD"])
+                .unwrap()
+                .stdout,
+            head_before
+        );
+        assert!(
+            !GitCommandRunner
+                .run(&root, &["cat-file", "-e", "HEAD:sneaky.txt"])
+                .unwrap()
+                .success
+        );
+    }
+
+    #[test]
     fn typed_branch_tag_and_worktree_creation_use_safe_git_operations() {
         let (_temp, root) = initialized_repository();
         commit_file(&root, "base.txt", "base\n", "base");
@@ -7654,6 +8285,7 @@ mod tests {
                         checkout: false,
                     },
                 },
+                || Ok(false),
             )
             .unwrap();
         service
@@ -7668,6 +8300,7 @@ mod tests {
                         message: Some("test tag".to_string()),
                     },
                 },
+                || Ok(false),
             )
             .unwrap();
         let worktree_parent = tempfile::tempdir().unwrap();
@@ -7684,6 +8317,7 @@ mod tests {
                         new_branch: Some("worktree/test".to_string()),
                     },
                 },
+                || Ok(false),
             )
             .unwrap();
         assert_eq!(result, GitMutationResult::Repository);
@@ -7723,6 +8357,7 @@ mod tests {
                         new_branch: Some("worktree/removable".to_string()),
                     },
                 },
+                || Ok(false),
             )
             .unwrap();
 
@@ -7735,6 +8370,7 @@ mod tests {
                         path: worktree_path.clone(),
                     },
                 },
+                || Ok(false),
             )
             .unwrap();
 
@@ -7799,6 +8435,7 @@ mod tests {
                         new_branch: Some("worktree/dirty".to_string()),
                     },
                 },
+                || Ok(false),
             )
             .unwrap();
         std::fs::write(worktree_path.join("untracked.txt"), "keep\n").unwrap();
@@ -7812,6 +8449,7 @@ mod tests {
                         path: worktree_path.clone(),
                     },
                 },
+                || Ok(false),
             )
             .unwrap_err();
         assert_eq!(
@@ -7827,6 +8465,7 @@ mod tests {
                     expected_revision: None,
                     mutation: GitMutation::WorktreeRemove { path: root.clone() },
                 },
+                || Ok(false),
             )
             .unwrap_err();
         assert_eq!(
@@ -7868,6 +8507,7 @@ mod tests {
                         paths: vec!["tracked.txt".to_string()],
                     },
                 },
+                || Ok(false),
             )
             .unwrap();
         let staged = service

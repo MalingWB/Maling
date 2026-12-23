@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { Loader2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { TargetProjectSelect } from '@/components/DependencyFields';
 import { displayAppError } from '@/i18n';
 import { mergeProjectRunModeDefault, type ProjectRunModeDefault } from '@/lib/conversation-run-mode-config';
 import type { ConversationRunModeVm, ConversationWorkspaceVm } from '@/types';
@@ -33,7 +33,7 @@ export function ProjectRunModeManagement({ homeProjectId, workspaces, load, save
   }
   return <>
     {appliedTo && <p role="status" className="shrink-0 px-6 pt-2 text-xs text-muted-foreground">{appliedTo} · {t('runMode.applyProjectDefaultSuccess')}</p>}
-    <RunModeManagementPage {...page}
+    <RunModeManagementPage {...page} dependencyProjects={workspaces}
       onRequestProjectDefault={workspaces.length ? (selection, label) => open({ kind: 'apply', selection, label }) : undefined}
       onForgeTemplate={workspaces.length && forge ? (templateId, label, copy) => open({ kind: 'forge', templateId, label, copy }) : undefined}
     />
@@ -97,12 +97,8 @@ function TargetProjectDialog({ action, workspaces, homeProjectId, load, save, fo
           ? t('runMode.applyTargetDescription', { mode: action.label })
           : t('runMode.forgeTargetDescription', { name: action.label })}</DialogDescription>
       </DialogHeader>
-      <Select value={target?.projectId ?? ''} disabled={phase !== 'idle'} onValueChange={(next) => { setId(next); setError(undefined); }}>
-        <SelectTrigger aria-label={t('runMode.project')} className="w-full min-w-0"><SelectValue placeholder={t('runMode.project')}>{target?.name}</SelectValue></SelectTrigger>
-        <SelectContent>{workspaces.map(w => <SelectItem key={w.projectId} value={w.projectId} textValue={w.name}>
-          <span className="block truncate">{w.name}</span><span className="block truncate text-xs text-muted-foreground">{w.workspacePath}</span>
-        </SelectItem>)}</SelectContent>
-      </Select>
+      <TargetProjectSelect target={target} workspaces={workspaces} disabled={phase !== 'idle'}
+        onChange={(next) => { setId(next); setError(undefined); }} />
       {error && <p role="alert" className="break-words text-sm text-destructive">{error}</p>}
       <DialogFooter>
         <Button variant="outline" disabled={phase === 'saving'} onClick={close}>{t('common.cancel')}</Button>

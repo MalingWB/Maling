@@ -9,6 +9,14 @@ vi.mock('react-i18next', async (importOriginal) => ({
   useTranslation: () => ({ t: (key: string) => key }),
 }));
 
+const dependencies = vi.hoisted(() => ({
+  checkWorkflowDependency: vi.fn(), grantWorkflowDependency: vi.fn(), revokeWorkflowDependency: vi.fn(),
+  pickWorkflowDependency: vi.fn(), listWorkflowDependencyServers: vi.fn(),
+}));
+vi.mock('../src/api', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/api')>(), ...dependencies,
+}));
+
 vi.mock('@xyflow/react', async () => {
   const { Fragment } = await import('react');
   const PassThrough = ({ children }: { children?: React.ReactNode }) => <Fragment>{children}</Fragment>;
@@ -51,7 +59,7 @@ vi.mock('@/components/ui/resizable', async () => {
   };
 });
 
-import { WorkflowEditor, type WorkflowEditorSessionDraft } from '@/components/WorkflowEditor';
+import { WorkflowEditor, parseWorkflowJson, validateWorkflowForSave, type WorkflowEditorSessionDraft } from '@/components/WorkflowEditor';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { readyWorkflowProfileCatalog } from '@/lib/workflow-profile-catalog';
 import type { AgentRegistryVm, WorkflowDsl, WorkflowModelBindings } from '@/types';
@@ -82,6 +90,7 @@ const agentRegistry = {
   agents: [{
     agentType: 'claude-acp',
     displayName: 'Claude',
+    iconKey: 'claude',
     diagnostic: { available: true },
     supportedModels: [],
     supportedModes: [],
@@ -92,6 +101,7 @@ const agentRegistry = {
 
 let host: HTMLDivElement;
 let root: Root;
+const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
 let originalClientWidth: PropertyDescriptor | undefined;
 
 beforeEach(() => {
@@ -110,6 +120,7 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   document.body.replaceChildren();
+  if (!originalScrollIntoView) Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
   if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, 'clientWidth', originalClientWidth);
   else delete (HTMLElement.prototype as HTMLElement & { clientWidth?: number }).clientWidth;
   vi.unstubAllGlobals();
@@ -123,6 +134,171 @@ describe('WorkflowEditor JSON authoring', () => {
   ));
   const button = (text: string) => Array.from(host.querySelectorAll('button')).find(b => b.textContent === text);
   const json = () => host.querySelector<HTMLTextAreaElement>('textarea')!;
+  const control = (selector: string) => host.querySelector<HTMLButtonElement>(selector)!;
+  const click = (selector: string) => act(async () => control(selector).click());
+  const type = (selector: string, text: string) => act(async () => {
+    const field = host.querySelector<HTMLInputElement | HTMLTextAreaElement>(selector)!;
+    const prototype = field instanceof HTMLInputElement ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+    Object.getOwnPropertyDescriptor(prototype, 'value')!.set!.call(field, text);
+    field.dispatchEvent(new InputEvent('input', { bubbles: true }));
+  });
+  const choose = async (label: string, value: string) => {
+    HTMLElement.prototype.scrollIntoView ??= () => {};
+    await act(async () => activateTab(control(`[data-worker-dependencies] [role="combobox"][aria-label="${label}"]`)));
+    const option = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(el => el.textContent === value)!;
+    await act(async () => option.click());
+  };
+  const profileCatalog = readyWorkflowProfileCatalog([{ id: 'pf-builtin-accept', name: 'Accept' }]);
+  const projects = ['first', 'second'].map(projectId => ({ name: 'Project', workspacePath: `D:/${projectId}`, projectId }));
+  const cli = { id: 'verify', kind: 'cli', name: 'check', usage: 'required', purpose: 'inspect output' } as const;
+  const templateWorkflow = (kind: 'cli' | 'mcp' = 'cli'): WorkflowDsl => ({ ...workflow,
+    nodes: workflow.nodes.map(node => node.type === 'worker' ? { ...node, dependencies: [{ ...cli, kind }] } : node) });
+  const savedEditor = async (value: WorkflowDsl, projectId = 'first', updatedAt = 'updated') => {
+    const template = { id: 'saved', name: 'Template', isBuiltIn: false, workflow: value, modelBindings, createdAt: 'created', updatedAt };
+    await act(async () => root.render(<TooltipProvider><WorkflowEditor value={value} modelBindings={modelBindings}
+      profileCatalog={profileCatalog} agentRegistry={agentRegistry} currentTemplateId={template.id}
+      workflowTemplates={{ version: '1', templates: [template] }} dependencyProjects={projects} dependencyProjectId={projectId}
+      focusNodeId="accept" focusDependencyId={cli.id} /></TooltipProvider>));
+  };
+
+  it('rejects malformed, duplicated and grant-bearing JSON but keeps valid unresolved definitions', () => {
+    const value = templateWorkflow();
+    expect(parseWorkflowJson(JSON.stringify(value))).toEqual(value);
+    for (const items of [[{ ...cli, grant: { args: ['--run'] } }], [{ ...cli, digest: 'a'.repeat(64) }],
+      [{ ...cli, purpose: '' }], [cli, cli], [null], 'bad', [{ ...cli, kind: 'script' }]]) {
+      const malformed = { ...workflow, nodes: [{ ...workflow.nodes[0], dependencies: items }] } as WorkflowDsl;
+      expect(parseWorkflowJson(JSON.stringify(malformed))).toBeNull();
+      const result = validateWorkflowForSave(malformed, profileCatalog, agentRegistry.agents, key => key);
+      expect(result.fieldErrors['node:accept:dependencies']).toContain('workflowDependency.invalid');
+    }
+    expect(parseWorkflowJson(JSON.stringify({ ...workflow, nodes: [{ type: 'ai-dynamic', id: 'plan', dependencies: [cli] }] }))).toBeNull();
+    expect(dependencies.grantWorkflowDependency).not.toHaveBeenCalled();
+  });
+
+  it('commits an added dependency before immediate save, JSON switch and removal', async () => {
+    const onSave = vi.fn();
+    const snapshot: { current: WorkflowEditorSessionDraft | null } = { current: null };
+    await act(async () => root.render(<TooltipProvider><WorkflowEditor value={workflow} modelBindings={modelBindings}
+      agentRegistry={agentRegistry} profileCatalog={profileCatalog} onSave={onSave} sessionSnapshotRef={snapshot} /></TooltipProvider>));
+    await click('[data-node="accept"]');
+    await click('[data-dependency-add]');
+    expect(control('[data-dependency-commit]').disabled).toBe(true);
+    await type('[data-dependency-name]', cli.name);
+    await type('[data-dependency-purpose]', cli.purpose);
+    await click('[data-dependency-definition] [data-dependency-required]');
+    await click('[data-dependency-commit]');
+    const expected = { ...cli, id: expect.any(String) };
+    expect(snapshot.current?.workflow.nodes[0]).toMatchObject({ dependencies: [expected] });
+    await act(async () => button('workflowEditor.saveWorkflow')!.click());
+    expect(onSave.mock.calls[0][0].nodes[0]).toMatchObject({ dependencies: [expected] });
+    await act(async () => activateTab(button('JSON')!));
+    expect(JSON.parse(json().value).nodes[0]).toMatchObject({ dependencies: [expected] });
+    await act(async () => activateTab(button('workflowEditor.canvas')!));
+    await click('[data-dependency-remove]');
+    await act(async () => activateTab(button('JSON')!));
+    expect(JSON.parse(json().value).nodes[0]).not.toHaveProperty('dependencies');
+  });
+
+  it('scopes user-triggered checks, grant and revocation to one saved project and revision', async () => {
+    const value = templateWorkflow();
+    const target = { templateId: 'saved', updatedAt: 'updated', workerId: 'accept', dependencyId: 'verify' };
+    await savedEditor(value);
+    expect(dependencies.checkWorkflowDependency).not.toHaveBeenCalled();
+    expect(dependencies.listWorkflowDependencyServers).not.toHaveBeenCalled();
+    let fail!: (error: unknown) => void;
+    dependencies.checkWorkflowDependency.mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+    const check = control('[data-dependency-operation="check"]');
+    await act(async () => { check.click(); check.click(); });
+    expect(check.disabled).toBe(true);
+    expect(check.querySelector('[role="status"]')).not.toBeNull();
+    expect(dependencies.checkWorkflowDependency).toHaveBeenCalledExactlyOnceWith('first', target);
+    await savedEditor(value, 'second');
+    await act(async () => fail({ code: 'workflow-dependency.changed', params: {} }));
+    expect(host.querySelector('[data-worker-dependencies] [role="alert"]')).toBeNull();
+    await click('[data-dependency-operation="servers"]');
+    await type('[data-dependency-args]', 'one argument\n--strict');
+    dependencies.grantWorkflowDependency.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    await click('[data-dependency-operation="grant"]');
+    expect(control('[data-dependency-operation="grant"]').disabled).toBe(false);
+    await click('[data-dependency-operation="grant"]');
+    expect(dependencies.grantWorkflowDependency).toHaveBeenLastCalledWith('second', target, { kind: 'cli', args: ['one argument', '--strict'] });
+    expect(host.textContent).toContain('workflowDependency.granted');
+    await click('[data-dependency-operation="revoke"]');
+    expect(dependencies.revokeWorkflowDependency).toHaveBeenCalledExactlyOnceWith('second', target);
+    expect(host.textContent).toContain('workflowDependency.revoked');
+    await click('[data-dependency-replace]');
+    await type('[data-dependency-purpose]', 'another verification');
+    await click('[data-dependency-commit]');
+    expect(control('[data-dependency-operation="check"]')).toBeNull();
+    expect(host.textContent).toContain('workflowDependency.saveFirst');
+    await act(async () => activateTab(button('JSON')!));
+    expect(json().value).not.toContain('--strict');
+    expect(JSON.parse(json().value).nodes[0].dependencies).toEqual([{ ...cli, purpose: 'another verification' }]);
+  });
+
+  it('never discovers MCP servers on render and recovers from a failed lookup without granting', async () => {
+    await savedEditor(templateWorkflow('mcp'));
+    expect(dependencies.listWorkflowDependencyServers).not.toHaveBeenCalled();
+    dependencies.listWorkflowDependencyServers.mockRejectedValueOnce({ code: 'workflow-dependency.unavailable', params: {} })
+      .mockResolvedValueOnce([{ id: 'mcp-a', name: 'Verifier' }]);
+    await click('[data-dependency-operation="servers"]');
+    expect(host.querySelector('[data-worker-dependencies] [role="alert"]')).not.toBeNull();
+    await click('[data-dependency-operation="servers"]');
+    expect(dependencies.listWorkflowDependencyServers).toHaveBeenLastCalledWith('first');
+    expect(host.querySelector('[data-worker-dependencies] [role="alert"]')).toBeNull();
+    expect(control('[data-dependency-operation="grant"]').disabled).toBe(true);
+    expect(dependencies.grantWorkflowDependency).not.toHaveBeenCalled();
+  });
+
+  it('accepts an MCP grant only after selecting a configured server, tool and structured parameters', async () => {
+    const value = templateWorkflow('mcp');
+    await savedEditor(value);
+    dependencies.listWorkflowDependencyServers.mockResolvedValueOnce([{ id: 'mcp-a', name: 'Verifier' }]);
+    dependencies.grantWorkflowDependency.mockResolvedValueOnce(true);
+    await click('[data-dependency-operation="servers"]');
+    await choose('workflowDependency.server', 'Verifier · mcp-a');
+    await type('[data-dependency-tool]', 'verify.status');
+    await type('[data-dependency-args]', '[]');
+    expect(control('[data-dependency-operation="grant"]').disabled).toBe(true);
+    await type('[data-dependency-args]', '{"limit":1}');
+    await click('[data-dependency-operation="grant"]');
+    expect(dependencies.grantWorkflowDependency).toHaveBeenCalledExactlyOnceWith('first',
+      { templateId: 'saved', updatedAt: 'updated', workerId: 'accept', dependencyId: cli.id },
+      { kind: 'mcp', serverId: 'mcp-a', tool: 'verify.status', arguments: { limit: 1 } });
+    expect(host.textContent).toContain('workflowDependency.granted');
+    await savedEditor(value, 'first', 'new-revision');
+    expect(host.textContent).not.toContain('workflowDependency.granted');
+  });
+
+  it('only retains a file returned by the picker after explicit confirmation', async () => {
+    const picked = { kind: 'document', id: 'resource-1', name: 'readme.md', digest: 'a'.repeat(64), usage: 'optional', purpose: 'reference' };
+    await savedEditor(templateWorkflow());
+    await click('[data-dependency-add]');
+    await choose('workflowDependency.method', 'workflowDependency.action.retain');
+    let finish!: (item: typeof picked) => void;
+    dependencies.pickWorkflowDependency.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const pick = control('[data-dependency-pick]');
+    await act(async () => { pick.click(); pick.click(); });
+    expect(dependencies.pickWorkflowDependency).toHaveBeenCalledExactlyOnceWith('first', 'document');
+    expect(pick.disabled).toBe(true);
+    expect(pick.querySelector('[role="status"]')).not.toBeNull();
+    await act(async () => finish(picked));
+    expect(pick.disabled).toBe(false);
+    expect(control('[data-dependency-commit]').disabled).toBe(true);
+    await type('[data-dependency-purpose]', 'read notes');
+    await click('[data-dependency-commit]');
+    await act(async () => activateTab(button('JSON')!));
+    expect(JSON.parse(json().value).nodes[0].dependencies).toEqual([cli, { ...picked, purpose: 'read notes' }]);
+  });
+
+  it('shows declared execution dependencies in the selected worker inspector', async () => {
+    const dependency = { id: 'docs-1', kind: 'document', name: 'rules.md', purpose: 'check rules',
+      usage: 'optional', digest: 'b'.repeat(64) } as const;
+    await renderEditor({ ...workflow, nodes: workflow.nodes.map(node => node.type === 'worker'
+      ? { ...node, dependencies: [dependency] } : node) });
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-node="accept"]')!.click());
+    expect(host.querySelector('[data-worker-dependencies]')?.textContent).toContain(dependency.name);
+  });
 
   it('keeps both boundaries selectable but not deletable in a new, empty workflow', async () => {
     await renderEditor({ ...workflow, nodes: [], edges: [], entry: '' });

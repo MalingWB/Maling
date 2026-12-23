@@ -159,6 +159,49 @@ describe('UI locale catalog contract', () => {
     .filter(([locale]) => locale !== 'zh-CN')
     .map(([locale, catalog]) => [locale, new Map(leafText(catalog))] as const);
 
+  it.each([
+    ['zh-CN', '插件', '插件', '命令'],
+    ['zh-TW', '外掛', '外掛', '指令'],
+    ['en', 'Plugins', 'plugin', 'Command'],
+    ['ja-JP', 'プラグイン', 'プラグイン', 'コマンド'],
+    ['ko-KR', '플러그인', '플러그인', '명령어'],
+    ['pt-BR', 'Plugins', 'plugin', 'Comando'],
+    ['es', 'Complementos', 'complemento', 'Comando'],
+  ] as const)('uses consistent plugin terminology in %s', (locale, tab, noun, command) => {
+    const { contextManagement, errors, forge, plugin } = localeCatalogs[locale];
+    const page = contextManagement.skills.plugins;
+    expect(page.tab).toBe(tab);
+    for (const text of [
+      page.loading, page.empty, errors.plugin['package-limit'], forge.itemsPrefill.kind.pluginPackage,
+      plugin.skillConfirm, plugin.roleConfirm, plugin.directoryHint, plugin.openDetails,
+      plugin.selectPackage, plugin.selectAll, plugin.packageUnavailable,
+    ]) {
+      expect(text.toLowerCase()).toContain(noun);
+    }
+    expect(plugin.type).toEqual({ skill: 'Skill', agent: 'Agent', command });
+    expect(forge.itemsPrefill.kind).toMatchObject(plugin.type);
+    for (const label of Object.values(plugin.type)) {
+      expect(page.noAssets.toLowerCase()).toContain(label.toLowerCase());
+    }
+  });
+
+  it('keeps plugin details, counts and selection actions available in every locale', () => {
+    for (const [locale, { plugin }] of Object.entries(localeCatalogs)) {
+      for (const text of [plugin.details, plugin.search, plugin.all, plugin.noMatches, plugin.done, plugin.forget]) {
+        expect(text, locale).toMatch(/\S/);
+      }
+      for (const text of [plugin.openDetails, plugin.selectPackage]) {
+        expect(placeholdersOf(text), locale).toEqual(['{{name}}']);
+      }
+      for (const text of [plugin.summaryTotal, plugin.assetCount, plugin.showNext]) {
+        expect(placeholdersOf(text), locale).toEqual(['{{count}}']);
+      }
+      expect(placeholdersOf(plugin.packageSelection), locale).toEqual(['{{selected}}', '{{total}}']);
+      expect(plugin, locale).not.toHaveProperty('showRemaining');
+      expect(plugin, locale).not.toHaveProperty('collapse');
+    }
+  });
+
   it('keeps placeholders identical to zh-CN for every key', () => {
     const mismatches: string[] = [];
     for (const [key, sourceText] of source) {

@@ -1,6 +1,8 @@
 #[path = "support/forge_delivery_case.rs"]
 mod forge_delivery_case;
 include!("support/forge_parallel_parent_inputs.rs");
+#[path = "support/forge_parallel_retry_matrix.rs"]
+mod forge_parallel_retry_matrix;
 mod support;
 
 use camino::Utf8PathBuf;
@@ -2080,6 +2082,92 @@ fn stopped_attempt_success_does_not_complete_workflow() {
 }
 
 #[test]
+fn commit_origin_is_frozen_at_creation_and_reaches_restarted_workers() {
+    use gold_band::app::{CONVERSATION_SOURCE_DESKTOP, CreateConversationTaskCommand};
+    use gold_band::config::{ConversationRunMode, RuntimeConfig};
+    let temp = tempdir().unwrap();
+    let repo = Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
+    let desktop = App::for_desktop(repo.clone(), RuntimeConfig::default());
+    assert!(desktop.paths.user_settings_file().starts_with(&repo));
+    desktop.set_commit_source_marker_enabled(true).unwrap();
+    let provider = InterruptedThenContinueProvider::default();
+    let driver = app_with_provider(repo.clone(), Box::new(provider.clone()));
+
+    // Real desktop workspace/background constructors, not a source string from the caller.
+    let desktop = desktop
+        .with_repo_root(repo.clone(), Default::default())
+        .clone_for_background();
+    let mut command = CreateConversationTaskCommand::new(
+        CONVERSATION_SOURCE_DESKTOP,
+        "Record the source".into(),
+        ConversationRunMode::Direct,
+    );
+    command.direct_config =
+        Some(serde_json::from_value(serde_json::json!({"agentType":"claude-acp"})).unwrap());
+    let create = |host: &App| host.prepare_conversation_task(&command).unwrap().accept().0;
+    let marked = create(&desktop);
+    desktop.set_commit_source_marker_enabled(false).unwrap();
+    let unmarked = create(&desktop);
+    desktop.set_commit_source_marker_enabled(true).unwrap();
+    let cli = create(&App::new(repo.clone()));
+    assert!(
+        driver
+            .task_show(&marked)
+            .unwrap()
+            .commit_source_marker_enabled
+    );
+    assert!(
+        !desktop
+            .task_show(&unmarked)
+            .unwrap()
+            .commit_source_marker_enabled
+    );
+    assert!(
+        !desktop
+            .task_show(&cli)
+            .unwrap()
+            .commit_source_marker_enabled
+    );
+
+    // Opting in later must not mark either earlier task at the provider boundary.
+    let unmarked_provider = RecordingProvider::default();
+    let unmarked_driver = app_with_provider(repo, Box::new(unmarked_provider.clone()));
+    for task_id in [&unmarked, &cli] {
+        unmarked_driver.run_start(task_id, None).unwrap();
+    }
+    let disabled = unmarked_provider.invocations.lock().unwrap();
+    assert_eq!(disabled.len(), 2);
+    assert!(disabled.iter().all(|call| !call.commit_origin_enabled));
+    drop(disabled);
+
+    // A separate host with marking off explicitly drives the original task and resumes it.
+    desktop.set_commit_source_marker_enabled(false).unwrap();
+    let run = driver.run_start(&marked, None).unwrap();
+    assert_eq!(run.status, RunStatus::Paused);
+    driver
+        .run_continue(&marked, &run.id, None, Some("Continue".into()))
+        .unwrap();
+    let calls = provider.invocations.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].session_mode, SessionMode::New);
+    assert_eq!(calls[1].session_mode, SessionMode::Continue);
+    assert!(calls.iter().all(|call| call.commit_origin_enabled));
+    drop(calls);
+
+    // A corrupt preference cannot be treated as OFF. The CLI task-creation path does
+    // not need this preference at all and still emits an unmarked task.
+    std::fs::write(desktop.paths.user_settings_file(), b"not-json").unwrap();
+    assert!(desktop.prepare_conversation_task(&command).is_err());
+    let unaffected = create(&driver);
+    assert!(
+        !driver
+            .task_show(&unaffected)
+            .unwrap()
+            .commit_source_marker_enabled
+    );
+}
+
+#[test]
 fn run_continue_ignores_cancelled_session_snapshot() {
     let temp = tempdir().unwrap();
     let repo_root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
@@ -3416,6 +3504,7 @@ impl ProviderAdapter for FlakyStageProvider {
 
 fn judged_stage(id: &str, role: StageRole, on_failure: OnFailure) -> ForgeStage {
     ForgeStage {
+        dependencies: Vec::new(),
         id: Some(id.to_string()),
         role,
         goal: "<输入>上游产物\n<产出>结构化结论\n<边界>不做部署\n<验收>结论通过".into(),

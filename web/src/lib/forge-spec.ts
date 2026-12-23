@@ -100,14 +100,12 @@ export function forgeOnFailureContinuesSession(value: ForgeOnFailureVm | undefin
  * 失败去向只能指向同一条工作流里的其他阶段，按草稿顺序排列。没有其他阶段时为空，
  * 这两种策略不可选。
  */
-export function forgeFailureTargets(spec: ForgeSpecVm, stageId: string): ForgeIndexedStage[] {
-  const located = forgeIndexedStages(spec).find((entry) => entry.id === stageId);
-  if (!located) return [];
-  const entries = forgeIndexedStages(spec).filter(e => e.workflowIndex === located.workflowIndex && e.id !== located.id);
-  const branches = spec.workflows?.[located.workflowIndex]?.parallelGroups?.flatMap(g => g.branches) ?? [];
-  const branch = branches.find(b => b.stages.includes(stageId));
+export function forgeFailureTargets(spec: ForgeSpecVm, sourceId: string, workflowIndex: number): ForgeIndexedStage[] {
+  const entries = forgeIndexedStages(spec).filter(e => e.workflowIndex === workflowIndex && e.id !== sourceId);
+  const branches = spec.workflows?.[workflowIndex]?.parallelGroups?.flatMap(g => g.branches) ?? [];
+  const branch = branches.find(b => b.stages.includes(sourceId));
   if (branch) {
-    const earlier = new Set(branch.stages.slice(0, branch.stages.indexOf(stageId)));
+    const earlier = new Set(branch.stages.slice(0, branch.stages.indexOf(sourceId)));
     return entries.filter(e => earlier.has(e.id));
   }
   const members = new Set(branches.flatMap(b => b.stages));
