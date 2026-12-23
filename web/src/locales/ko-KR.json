@@ -3729,6 +3729,7 @@
     "checking": "환경 확인 중…",
     "runtimeVersion": "권장 Node.js {{version}}; 검증된 범위 {{ranges}}",
     "recheck": "다시 확인",
+    "documentGuide": "문서 안내",
     "installGuide": "공식 설치 안내",
     "discovering": "로컬 Agent 확인 중…",
     "discovered": "사용 가능한 Agent {{count}}개 감지됨",

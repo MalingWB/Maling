@@ -175,6 +175,7 @@ export function OnboardingPage({ api, status, onDone, onExit, initialStep = 0 }:
     if (status.state.status !== 'pending') { onExit(); return; }
     if (isTauriRuntime()) { const { getCurrentWindow } = await import('@tauri-apps/api/window'); await getCurrentWindow().close(); }
   };
+  const guideUrl = status.onboardingGuideUrl ?? (step === 0 ? status.environmentPolicy.gitHelpUrl : status.environmentPolicy.node.helpUrl);
   const gitCheck = environmentProgress.git ?? environment?.checks.find((check) => check.tool === 'git');
   const gitReady = (environmentState.phase === 'ready' || Boolean(environmentProgress.git)) && gitCheck?.status === 'ready';
   const tools: EnvironmentCheck['tool'][] = step === 0 ? ['git'] : ['node', 'npm', 'npx'];
@@ -214,7 +215,7 @@ export function OnboardingPage({ api, status, onDone, onExit, initialStep = 0 }:
           {step === 0 && <p className="mt-4 text-sm text-muted-foreground">{t('onboarding.gitVersion', { version: status.gitMinimumVersion })}</p>}
           {step === 1 && <p className="mt-4 text-sm text-muted-foreground">{t('onboarding.runtimeVersion', { version: status.environmentPolicy.node.recommendedVersion, ranges: status.environmentPolicy.node.ranges.join(' / ') })}</p>}
           {step === 1 && npxUnavailable && <p role="status" className="mt-4 text-sm text-gold-warning">{t('onboarding.npxUnavailable')}</p>}
-          <div className="mt-6 flex flex-wrap gap-2"><Button variant="outline" disabled={checking} onClick={() => void checkEnvironment()}><RefreshCw className="size-4" />{t('onboarding.recheck')}</Button><Button variant="ghost" onClick={() => void openExternalUrl(step === 0 ? status.environmentPolicy.gitHelpUrl : status.environmentPolicy.node.helpUrl)}><ExternalLink className="size-4" />{t('onboarding.installGuide')}</Button></div>
+          <div className="mt-6 flex flex-wrap gap-2"><Button variant="outline" disabled={checking} onClick={() => void checkEnvironment()}><RefreshCw className="size-4" />{t('onboarding.recheck')}</Button><Button variant="ghost" onClick={() => void openExternalUrl(guideUrl)}><ExternalLink className="size-4" />{t(status.onboardingGuideUrl ? 'onboarding.documentGuide' : 'onboarding.installGuide')}</Button></div>
         </> : <>
           <div className="mb-6"><div className="flex flex-wrap items-center justify-between gap-3"><p role="status" className="flex items-center gap-2 text-sm text-muted-foreground">{(checking || detecting) && <Loader2 className="size-4 animate-spin" />}{t(agentStatus, { count: readyCount })}</p><Button size="sm" variant={environmentFailed ? 'outline' : 'ghost'} disabled={busy || detecting || checking} onClick={() => void (environmentFailed ? checkEnvironment() : start())}><RefreshCw className="size-4" />{t(environmentFailed || checking ? 'onboarding.recheckRuntime' : 'onboarding.recheck')}</Button></div>{showDefer && <p className="mt-3 text-sm text-muted-foreground">{t('onboarding.deferHint')}</p>}</div>
           <div className="space-y-5">
@@ -242,7 +243,7 @@ export function OnboardingPage({ api, status, onDone, onExit, initialStep = 0 }:
       </div>
     </main>
     <footer className="flex shrink-0 items-center justify-between gap-3 border-t px-5 py-4 sm:px-10">
-      <Button variant="ghost" disabled={busy} onClick={() => step > 0 ? setStep(step - 1) : void openExternalUrl(status.environmentPolicy.gitHelpUrl)}>{step > 0 ? <ArrowLeft className="size-4" /> : <CircleHelp className="size-4" />}{t(step > 0 ? 'onboarding.back' : 'onboarding.help')}</Button>
+      <Button variant="ghost" disabled={busy} onClick={() => step > 0 ? setStep(step - 1) : void openExternalUrl(guideUrl)}>{step > 0 ? <ArrowLeft className="size-4" /> : <CircleHelp className="size-4" />}{t(step > 0 ? 'onboarding.back' : 'onboarding.help')}</Button>
       <div className="flex items-center gap-2">{step === 0 && !gitReady && <Button variant="ghost" disabled={busy} onClick={async () => { setBusy(true); try { await api.skipGit(); setGitSkipped(true); setStep(1); } catch (error) { reportError(error); } finally { setBusy(false); } }}>{t('onboarding.skipGit')}</Button>}
         {step === 2 && showDefer && <Button variant="ghost" disabled={busy} onClick={() => void deferSetup()}>{busy && <Loader2 className="size-4 animate-spin" />}{t('onboarding.setUpLater')}</Button>}
         {step < 2 ? <Button disabled={step === 0 ? !gitReady && !gitSkipped : !environmentReady} onClick={() => setStep(step + 1)}>{t('onboarding.next')}<ArrowRight className="size-4" /></Button> : <Button disabled={busy || !canSelect} onClick={() => void (preview ? apply() : review())}>{busy && <Loader2 className="size-4 animate-spin" />}{t(preview ? 'onboarding.apply' : 'onboarding.review')}<ArrowRight className="size-4" /></Button>}

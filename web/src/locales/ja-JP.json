@@ -3729,6 +3729,7 @@
     "checking": "環境を確認中…",
     "runtimeVersion": "推奨 Node.js {{version}}、検証済み範囲 {{ranges}}",
     "recheck": "再確認",
+    "documentGuide": "ドキュメント",
     "installGuide": "公式インストールガイド",
     "discovering": "ローカル Agent を確認中…",
     "discovered": "利用可能な Agent を {{count}} 件検出しました",
