@@ -3694,7 +3694,26 @@
     },
     "result": {
       "reviewAction": "Review and submit",
-      "supplementAction": "Supplement delivery"
+      "supplementAction": "Supplement delivery",
+      "editAction": "Edit draft"
+    },
+    "edit": {
+      "reviewTitle": "Edit delivery draft",
+      "loading": "Loading delivery edit details…",
+      "reviewFailed": "Could not load delivery edit details.",
+      "save": "Save changes",
+      "saving": "Saving…",
+      "discard": "Discard edits",
+      "invalidFormat": "Check the field formats and complete all required fields, then try again.",
+      "noChanges": "There are no changes to save.",
+      "lockedField": "This field is locked and cannot be edited.",
+      "lockedBugIdsLabel": "Created defect references",
+      "lockedBugIdsHint": "These defects have already been created and cannot be removed; the conclusion must remain Fail.",
+      "remainingDefectsLabel": "Remaining proposed defects",
+      "addDefect": "Add defect",
+      "removeDefect": "Remove",
+      "lockedConclusion": "Defects have already been created, so only Fail can be selected.",
+      "lockedBlocked": "Local attachments are present, so the conclusion cannot be changed to Blocked."
     },
     "revision": {
       "reviewTitle": "Revise delivery",

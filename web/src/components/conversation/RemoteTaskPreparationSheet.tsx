@@ -16,6 +16,7 @@ import type {
 } from '@/types';
 import { RemoteDeliveryReviewSheet } from './RemoteDeliveryReviewSheet';
 import { RemoteDeliverySupplementSheet } from './RemoteDeliverySupplementSheet';
+import { RemoteDeliveryEditSheet } from './RemoteDeliveryEditSheet';
 import { checkBoardScope, readFailure, useTaskRead, type AccessLost, type ReadState } from './remoteTaskReads';
 
 type ExecutionMode = 'direct' | 'workflow';
@@ -54,7 +55,7 @@ function PreparationSession({ locator, group, task, onClose, onAccessLost, onSta
   const [supplement, setSupplement] = useState('');
   const [starting, setStarting] = useState(false);
   const [result, setResult] = useState<StartRemoteTaskVm | null>(null);
-  const [sheetMode, setSheetMode] = useState<'review' | 'supplement' | null>(null);
+  const [sheetMode, setSheetMode] = useState<'review' | 'supplement' | 'edit' | null>(null);
   const [staleDelivery, setStaleDelivery] = useState(false);
   const [startFailure, setStartFailure] = useState<{ error: unknown } | null>(null);
   const { workspaceId, bindingGeneration, runtimeId, registrationId, remoteTaskId } = locator;
@@ -128,7 +129,7 @@ function PreparationSession({ locator, group, task, onClose, onAccessLost, onSta
     }
   }
 
-  const openSheet = (mode: 'review' | 'supplement') => {
+  const openSheet = (mode: 'review' | 'supplement' | 'edit') => {
     savedScroll.current = scrollRef.current?.scrollTop ?? 0;
     restoreScroll.current = true;
     setSheetMode(mode);
@@ -156,6 +157,20 @@ function PreparationSession({ locator, group, task, onClose, onAccessLost, onSta
     return <RemoteDeliverySupplementSheet
       locator={locator}
       revision={result.delivery.revision}
+      onClose={() => setSheetMode(null)}
+      onStale={markDeliveryStale}
+      onSaved={delivery => {
+        setResult(previous => previous ? { ...previous, delivery } : previous);
+        onStarted?.();
+      }}
+      onAccessLost={onAccessLost}
+    />;
+  }
+  if (sheetMode === 'edit' && result?.delivery) {
+    return <RemoteDeliveryEditSheet
+      locator={locator}
+      revision={result.delivery.revision}
+      editGeneration={result.delivery.editGeneration}
       onClose={() => setSheetMode(null)}
       onStale={markDeliveryStale}
       onSaved={delivery => {
@@ -209,7 +224,8 @@ function PreparationSession({ locator, group, task, onClose, onAccessLost, onSta
               locked={locked} supplement={supplement} onSupplementChange={setSupplement}
             />
             {result && <ResultView result={result} stale={staleDelivery}
-              onReview={() => openSheet('review')} onSupplement={() => openSheet('supplement')} />}
+              onReview={() => openSheet('review')} onSupplement={() => openSheet('supplement')}
+              onEdit={() => openSheet('edit')} />}
           </> : preview?.status === 'unavailable' ? <p role="status">{t('remote.queue.unavailable')}</p>
             : preview?.status === 'error' ? <ReadError text={t('remote.queue.previewFailed')} retry={loadPreview} />
             : <p role="status" className="flex items-center gap-2 text-muted-foreground"><Loader2 className="size-4 animate-spin" />{t('remote.queue.loadingPreview')}</p>}
@@ -397,11 +413,12 @@ function TemplateField({ templates, retry, value, onChange, locked }: {
   </div>;
 }
 
-function ResultView({ result, stale, onReview, onSupplement }: {
+function ResultView({ result, stale, onReview, onSupplement, onEdit }: {
   result: StartRemoteTaskVm;
   stale: boolean;
   onReview: () => void;
   onSupplement: () => void;
+  onEdit: () => void;
 }) {
   const { t } = useTranslation();
   const runText = result.runOutcome === 'success' ? t('remote.queue.resultSuccess')
@@ -421,6 +438,8 @@ function ResultView({ result, stale, onReview, onSupplement }: {
   const canSupplement = !stale && !!(result.delivery && !result.delivery.submission && missingResult);
   const canReview = !stale && !!(result.delivery && !result.delivery.submission && !missingResult
     && result.delivery.conclusion);
+  const canEdit = !stale && !!(result.delivery && !result.delivery.submission && !missingResult
+    && result.delivery.conclusion);
   return <section data-testid="remote-queue-result" className="space-y-2 border-t border-border/60 pt-4">
     <h3 className="font-medium">{t('remote.queue.resultTitle')}</h3>
     <p className="min-w-0 [overflow-wrap:anywhere]">{runText}</p>
@@ -428,9 +447,13 @@ function ResultView({ result, stale, onReview, onSupplement }: {
     {stale && <p role="status" data-testid="remote-result-stale" className="min-w-0 text-xs text-muted-foreground [overflow-wrap:anywhere]">
       {t('remote.delivery.staleResult')}
     </p>}
-    {canSupplement && <Button type="button" variant="outline" size="sm" data-testid="remote-result-supplement"
-      onClick={onSupplement}>{t('remote.result.supplementAction')}</Button>}
-    {canReview && <Button type="button" variant="outline" size="sm" data-testid="remote-result-review-submit"
-      onClick={onReview}>{t('remote.result.reviewAction')}</Button>}
+    <div className="flex flex-wrap items-center gap-2">
+      {canSupplement && <Button type="button" variant="outline" size="sm" data-testid="remote-result-supplement"
+        onClick={onSupplement}>{t('remote.result.supplementAction')}</Button>}
+      {canReview && <Button type="button" variant="outline" size="sm" data-testid="remote-result-review-submit"
+        onClick={onReview}>{t('remote.result.reviewAction')}</Button>}
+      {canEdit && <Button type="button" variant="outline" size="sm" data-testid="remote-result-edit"
+        onClick={onEdit}>{t('remote.result.editAction')}</Button>}
+    </div>
   </section>;
 }

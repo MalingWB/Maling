@@ -3,7 +3,7 @@ import { createDemoApi } from '../../marketing/demo/api';
 import { demoPageFromHash } from '../../marketing/demo/routes';
 import { demoSidebar } from '../../marketing/demo/fixtures';
 import { browserApi } from '../src/api/browser';
-import type { ContinueLocalSubmissionRequest, LocalDeliveryReviewRequest, LocalDeliveryRevisionRequest, LocalDeliverySupplementReviewRequest, LocalPendingCategory, LocalPendingDraftQuery, LocalPendingQuery, SaveLocalDeliveryRevisionRequest, SaveLocalDeliverySupplementRequest, SubmitLocalDeliveryRequest } from '../src/types';
+import type { ContinueLocalSubmissionRequest, LocalDeliveryReviewRequest, LocalDeliveryRevisionRequest, LocalDeliveryEditReviewRequest, LocalDeliverySupplementReviewRequest, LocalPendingCategory, LocalPendingDraftQuery, LocalPendingQuery, SaveLocalDeliveryEditRequest, SaveLocalDeliveryRevisionRequest, SaveLocalDeliverySupplementRequest, SubmitLocalDeliveryRequest } from '../src/types';
 
 describe('demo management read contracts', () => {
   it('routes management pages and schedule creation without a server rewrite', () => {
@@ -216,6 +216,26 @@ describe('demo management read contracts', () => {
         ...revisionSaveRequest, locator: { ...locator, ...override },
       })).rejects.toMatchObject({ code: 'demo.resource-not-found' });
     }
+    const editReviewRequest: LocalDeliveryEditReviewRequest = { locator, revision: 4, editGeneration: 2 };
+    await expect(api.reviewLocalDeliveryEdit(editReviewRequest)).rejects.toEqual(unavailable);
+    for (const override of [
+      { workspaceId: 'other' }, { bindingGeneration: 1 }, { runtimeId: 'retired-runtime' }, { registrationId: 'retired-registration' },
+    ]) {
+      await expect(api.reviewLocalDeliveryEdit({
+        ...editReviewRequest, locator: { ...locator, ...override },
+      })).rejects.toMatchObject({ code: 'demo.resource-not-found' });
+    }
+    const editSaveRequest: SaveLocalDeliveryEditRequest = {
+      locator, revision: 4, editGeneration: 2, changes: { conclusion: 'fail' },
+    };
+    await expect(api.saveLocalDeliveryEdit(editSaveRequest)).rejects.toEqual(unavailable);
+    for (const override of [
+      { workspaceId: 'other' }, { bindingGeneration: 1 }, { runtimeId: 'retired-runtime' }, { registrationId: 'retired-registration' },
+    ]) {
+      await expect(api.saveLocalDeliveryEdit({
+        ...editSaveRequest, locator: { ...locator, ...override },
+      })).rejects.toMatchObject({ code: 'demo.resource-not-found' });
+    }
   });
   it('serves read-only pending drafts matching each item and rejects stale or mismatched identities', async () => {
     const api = createDemoApi();
@@ -351,6 +371,12 @@ describe('demo management read contracts', () => {
     })).rejects.toEqual({ code: 'multica.node-delivery-unavailable', params: {} });
     await expect(browserApi.saveLocalDeliveryRevision({
       locator: deliveryLocator, handle: 'handle-1', changes: { conclusion: 'pass' },
+    })).rejects.toEqual({ code: 'multica.node-delivery-unavailable', params: {} });
+    await expect(browserApi.reviewLocalDeliveryEdit({
+      locator: deliveryLocator, revision: 2, editGeneration: 1,
+    })).rejects.toEqual({ code: 'multica.node-delivery-unavailable', params: {} });
+    await expect(browserApi.saveLocalDeliveryEdit({
+      locator: deliveryLocator, revision: 2, editGeneration: 0, changes: { conclusion: 'pass' },
     })).rejects.toEqual({ code: 'multica.node-delivery-unavailable', params: {} });
     await expect(browserApi.startRemoteQueuedTask({
       locator: { workspaceId: 'ws', bindingGeneration: 0, runtimeId: 'rt', registrationId: 'reg', remoteTaskId: 'task' },

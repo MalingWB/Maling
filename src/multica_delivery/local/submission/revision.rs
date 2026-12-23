@@ -20,7 +20,7 @@ use crate::multica_delivery::{
 
 mod changes;
 mod edit;
-pub use edit::{EditCommand, EditReview, EditTicket};
+pub use edit::{EditCommand, EditPreview, EditReview, EditTicket};
 mod evidence;
 pub(super) use evidence::Anchor;
 pub(in crate::multica_delivery::local) use evidence::RevisionBasis;
@@ -75,7 +75,7 @@ impl RevisionConclusion {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct RevisionChanges {
     pub conclusion: Option<RevisionConclusion>,
     /// Set or remove a declared field, never a frozen local reference.
@@ -89,7 +89,7 @@ pub struct RevisionChanges {
     pub append_proposals: Vec<NewDefect>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub enum RevisionNote {
     #[default]
     Keep,

@@ -7,14 +7,15 @@ use crate::multica::task::{
     board::RemoteQueueLocator,
     delivery_actions::{
         DeliveryTicketOwner, DeliveryTicketRequest, DeliveryTicketStore,
-        ReviewLocalDeliveryDefectsRequest, ReviewLocalDeliveryRevisionRequest,
+        ReviewLocalDeliveryDefectsRequest,
+        ReviewLocalDeliveryEditRequest, ReviewLocalDeliveryRevisionRequest,
         ReviewLocalDeliverySupplementRequest, RevisionChangesInput, RevisionNoteInput,
-        RevisionProposalEditInput, SaveLocalDeliveryRevisionRequest,
-        SaveLocalDeliverySupplementRequest, SubmitLocalDeliveryRequest,
-        SupplementDefectInput, SupplementDeliveryInput, TICKET_CAPACITY, TicketTable,
-        confirm_local_delivery_defects, review_local_delivery_defects,
+        RevisionProposalEditInput, SaveLocalDeliveryEditRequest, SaveLocalDeliveryRevisionRequest,
+        SaveLocalDeliverySupplementRequest, SubmitLocalDeliveryRequest, SupplementDefectInput,
+        SupplementDeliveryInput, TICKET_CAPACITY, TicketTable, confirm_local_delivery_defects,
+        review_local_delivery_defects, review_local_delivery_edit,
         review_local_delivery_revision, review_local_delivery_supplement,
-        revoke_local_delivery_defects, save_local_delivery_revision,
+        revoke_local_delivery_defects, save_local_delivery_edit, save_local_delivery_revision,
         save_local_delivery_supplement, submit_local_delivery,
     },
     execute::{StartRemoteTaskRequest, start_remote_queued_task},
@@ -184,6 +185,178 @@ fn revision_save_request(
         handle: handle.into(),
         changes,
     }
+}
+
+fn edit_review_request(
+    target: &Target,
+    registration_id: &str,
+    revision: u64,
+    edit_generation: u64,
+) -> ReviewLocalDeliveryEditRequest {
+    ReviewLocalDeliveryEditRequest {
+        locator: locator(target, registration_id),
+        revision,
+        edit_generation,
+    }
+}
+
+fn edit_save_request(
+    target: &Target,
+    registration_id: &str,
+    revision: u64,
+    edit_generation: u64,
+    changes: RevisionChangesInput,
+) -> SaveLocalDeliveryEditRequest {
+    SaveLocalDeliveryEditRequest {
+        locator: locator(target, registration_id),
+        revision,
+        edit_generation,
+        changes,
+    }
+}
+
+fn invalid_revision_changes() -> Vec<(&'static str, RevisionChangesInput)> {
+    let valid_uuid = "cccccccc-cccc-4ccc-8ccc-cccccccccccc".to_owned();
+    let nil_uuid = "00000000-0000-0000-0000-000000000000".to_owned();
+    let mut invalid_changes = Vec::new();
+
+    let mut changes = revision_changes();
+    changes.conclusion = Some("blocked".into());
+    invalid_changes.push(("blocked without category", changes));
+
+    let mut changes = revision_changes();
+    changes.conclusion = Some("blocked".into());
+    changes.block_category = Some("issue".into());
+    invalid_changes.push(("issue without blockIssueId", changes));
+
+    let mut changes = revision_changes();
+    changes.conclusion = Some("blocked".into());
+    changes.block_category = Some("issue".into());
+    changes.block_issue_id = Some("not-a-uuid".into());
+    invalid_changes.push(("issue with malformed id", changes));
+
+    let mut changes = revision_changes();
+    changes.conclusion = Some("blocked".into());
+    changes.block_category = Some("issue".into());
+    changes.block_issue_id = Some(nil_uuid.clone());
+    invalid_changes.push(("issue with nil id", changes));
+
+    let mut changes = revision_changes();
+    changes.conclusion = Some("blocked".into());
+    changes.block_category = Some("upstream".into());
+    changes.block_issue_id = Some(valid_uuid.clone());
+    invalid_changes.push(("upstream with blockIssueId", changes));
+
+    let mut changes = revision_changes();
+    changes.conclusion = Some("blocked".into());
+    changes.block_category = Some("unknown".into());
+    invalid_changes.push(("unknown block category", changes));
+
+    let mut changes = revision_changes();
+    changes.conclusion = Some("pass".into());
+    changes.block_category = Some("upstream".into());
+    invalid_changes.push(("pass with block category", changes));
+
+    let mut changes = revision_changes();
+    changes.conclusion = Some("maybe".into());
+    invalid_changes.push(("unknown conclusion", changes));
+
+    let mut changes = revision_changes();
+    changes.block_category = Some("upstream".into());
+    invalid_changes.push(("block category without conclusion", changes));
+
+    let mut changes = revision_changes();
+    changes.note = Some(RevisionNoteInput {
+        action: "set".into(),
+        value: None,
+    });
+    invalid_changes.push(("note set without value", changes));
+
+    let mut changes = revision_changes();
+    changes.note = Some(RevisionNoteInput {
+        action: "replace".into(),
+        value: Some("x".into()),
+    });
+    invalid_changes.push(("unknown note action", changes));
+
+    let mut changes = revision_changes();
+    changes.note = Some(RevisionNoteInput {
+        action: "clear".into(),
+        value: Some("x".into()),
+    });
+    invalid_changes.push(("clear note with value", changes));
+
+    let mut changes = revision_changes();
+    changes
+        .fields
+        .insert("summary".into(), Some(json!(true)));
+    invalid_changes.push(("unsupported field value", changes));
+
+    let mut changes = revision_changes();
+    changes.bug_ids = Some(vec!["not-a-uuid".into()]);
+    invalid_changes.push(("malformed bugIds", changes));
+
+    let mut changes = revision_changes();
+    changes.bug_ids = Some(vec![nil_uuid]);
+    invalid_changes.push(("nil bugIds", changes));
+
+    let mut changes = revision_changes();
+    changes.bug_ids = Some(vec![valid_uuid.clone(), valid_uuid.replace('-', "")]);
+    invalid_changes.push(("duplicate bugIds", changes));
+
+    let mut changes = revision_changes();
+    changes.proposals = vec![
+        RevisionProposalEditInput {
+            ordinal: 0,
+            defect: Some(revision_defect("first", "major", "test")),
+        },
+        RevisionProposalEditInput {
+            ordinal: 0,
+            defect: None,
+        },
+    ];
+    invalid_changes.push(("duplicate proposal ordinal", changes));
+
+    let mut changes = revision_changes();
+    changes.proposals = vec![RevisionProposalEditInput {
+        ordinal: 0,
+        defect: Some(revision_defect("bad severity", "urgent", "test")),
+    }];
+    invalid_changes.push(("invalid severity", changes));
+
+    let mut changes = revision_changes();
+    changes.proposals = vec![RevisionProposalEditInput {
+        ordinal: 0,
+        defect: Some(revision_defect("bad stage", "major", "staging")),
+    }];
+    invalid_changes.push(("invalid foundStage", changes));
+
+    let mut changes = revision_changes();
+    changes.append_proposals = vec![revision_defect("bad append", "major", "staging")];
+    invalid_changes.push(("invalid append foundStage", changes));
+
+    invalid_changes
+}
+
+fn edit_changes(bug_id: Uuid) -> RevisionChangesInput {
+    let mut changes = revision_changes();
+    changes.reason = Some("edited reason".into());
+    changes.note = Some(RevisionNoteInput {
+        action: "set".into(),
+        value: Some("edited note".into()),
+    });
+    changes
+        .fields
+        .insert("summary".into(), Some(json!("edited summary")));
+    changes.bug_ids = Some(vec![bug_id.to_string()]);
+    changes.proposals.push(RevisionProposalEditInput {
+        ordinal: 0,
+        defect: Some(revision_defect("Edited defect", "critical", "regression")),
+    });
+    changes
+        .append_proposals
+        .push(revision_defect("Added defect", "minor", "dev"));
+    changes
 }
 
 fn owner(remote_task_id: &str, revision: u64) -> DeliveryTicketOwner {
@@ -981,124 +1154,7 @@ async fn local_delivery_revision_commands_require_gateway_ticket_store_and_valid
 
     // Invalid revision change payloads are rejected before any store work.
     let valid_uuid = "cccccccc-cccc-4ccc-8ccc-cccccccccccc".to_owned();
-    let mut invalid_changes = Vec::new();
-
-    let mut changes = revision_changes();
-    changes.conclusion = Some("blocked".into());
-    invalid_changes.push(("blocked without category", changes));
-
-    let mut changes = revision_changes();
-    changes.conclusion = Some("blocked".into());
-    changes.block_category = Some("issue".into());
-    invalid_changes.push(("issue without blockIssueId", changes));
-
-    let mut changes = revision_changes();
-    changes.conclusion = Some("blocked".into());
-    changes.block_category = Some("issue".into());
-    changes.block_issue_id = Some("not-a-uuid".into());
-    invalid_changes.push(("issue with malformed id", changes));
-
-    let mut changes = revision_changes();
-    changes.conclusion = Some("blocked".into());
-    changes.block_category = Some("issue".into());
-    changes.block_issue_id = Some(nil_uuid.clone());
-    invalid_changes.push(("issue with nil id", changes));
-
-    let mut changes = revision_changes();
-    changes.conclusion = Some("blocked".into());
-    changes.block_category = Some("upstream".into());
-    changes.block_issue_id = Some(valid_uuid.clone());
-    invalid_changes.push(("upstream with blockIssueId", changes));
-
-    let mut changes = revision_changes();
-    changes.conclusion = Some("blocked".into());
-    changes.block_category = Some("unknown".into());
-    invalid_changes.push(("unknown block category", changes));
-
-    let mut changes = revision_changes();
-    changes.conclusion = Some("pass".into());
-    changes.block_category = Some("upstream".into());
-    invalid_changes.push(("pass with block category", changes));
-
-    let mut changes = revision_changes();
-    changes.conclusion = Some("maybe".into());
-    invalid_changes.push(("unknown conclusion", changes));
-
-    let mut changes = revision_changes();
-    changes.block_category = Some("upstream".into());
-    invalid_changes.push(("block category without conclusion", changes));
-
-    let mut changes = revision_changes();
-    changes.note = Some(RevisionNoteInput {
-        action: "set".into(),
-        value: None,
-    });
-    invalid_changes.push(("note set without value", changes));
-
-    let mut changes = revision_changes();
-    changes.note = Some(RevisionNoteInput {
-        action: "replace".into(),
-        value: Some("x".into()),
-    });
-    invalid_changes.push(("unknown note action", changes));
-
-    let mut changes = revision_changes();
-    changes.note = Some(RevisionNoteInput {
-        action: "clear".into(),
-        value: Some("x".into()),
-    });
-    invalid_changes.push(("clear note with value", changes));
-
-    let mut changes = revision_changes();
-    changes
-        .fields
-        .insert("summary".into(), Some(json!(true)));
-    invalid_changes.push(("unsupported field value", changes));
-
-    let mut changes = revision_changes();
-    changes.bug_ids = Some(vec!["not-a-uuid".into()]);
-    invalid_changes.push(("malformed bugIds", changes));
-
-    let mut changes = revision_changes();
-    changes.bug_ids = Some(vec![nil_uuid.clone()]);
-    invalid_changes.push(("nil bugIds", changes));
-
-    let mut changes = revision_changes();
-    changes.bug_ids = Some(vec![valid_uuid.clone(), valid_uuid.replace('-', "")]);
-    invalid_changes.push(("duplicate bugIds", changes));
-
-    let mut changes = revision_changes();
-    changes.proposals = vec![
-        RevisionProposalEditInput {
-            ordinal: 0,
-            defect: Some(revision_defect("first", "major", "test")),
-        },
-        RevisionProposalEditInput {
-            ordinal: 0,
-            defect: None,
-        },
-    ];
-    invalid_changes.push(("duplicate proposal ordinal", changes));
-
-    let mut changes = revision_changes();
-    changes.proposals = vec![RevisionProposalEditInput {
-        ordinal: 0,
-        defect: Some(revision_defect("bad severity", "urgent", "test")),
-    }];
-    invalid_changes.push(("invalid severity", changes));
-
-    let mut changes = revision_changes();
-    changes.proposals = vec![RevisionProposalEditInput {
-        ordinal: 0,
-        defect: Some(revision_defect("bad stage", "major", "staging")),
-    }];
-    invalid_changes.push(("invalid foundStage", changes));
-
-    let mut changes = revision_changes();
-    changes.append_proposals = vec![revision_defect("bad append", "major", "staging")];
-    invalid_changes.push(("invalid append foundStage", changes));
-
-    for (label, changes) in invalid_changes {
+    for (label, changes) in invalid_revision_changes() {
         let error = save_local_delivery_revision(
             handle.clone(),
             revision_save_request(&target, &registration_id, &valid_handle, changes),
@@ -1193,6 +1249,164 @@ async fn local_delivery_revision_commands_require_gateway_ticket_store_and_valid
         save_local_delivery_revision(
             handle.clone(),
             revision_save_request(&target, &no_capability, &valid_handle, revision_changes()),
+        )
+        .await,
+        "multica.node-delivery-unavailable",
+    );
+    assert!(gateway.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn local_delivery_edit_commands_require_gateway_registration_and_valid_request() {
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let (app, _project, target) = desktop(home);
+    let handle = app.handle().clone();
+    let shared = app.state::<SharedMulticaState>().inner().clone();
+    let registration_id = shared.lock().unwrap().runtime_ids["ws"]
+        .registration_id
+        .clone();
+
+    expect_error(
+        review_local_delivery_edit(
+            handle.clone(),
+            edit_review_request(&target, &registration_id, 2, 0),
+        )
+        .await,
+        "multica.node-delivery-unavailable",
+    );
+    expect_error(
+        save_local_delivery_edit(
+            handle.clone(),
+            edit_save_request(&target, &registration_id, 2, 0, revision_changes()),
+        )
+        .await,
+        "multica.node-delivery-unavailable",
+    );
+
+    let gateway = GatingGateway::new(&target);
+    let erased: Arc<dyn Gateway> = gateway.clone();
+    app.manage(erased);
+    app.manage(DeliveryTicketStore::default());
+
+    let mut stale_generation = edit_review_request(&target, &registration_id, 2, 0);
+    stale_generation.locator.binding_generation += 1;
+    expect_error(
+        review_local_delivery_edit(handle.clone(), stale_generation).await,
+        "multica.auth-failed",
+    );
+    let mut retired_registration = edit_review_request(&target, &registration_id, 2, 0);
+    retired_registration.locator.registration_id = "retired-registration".into();
+    expect_error(
+        review_local_delivery_edit(handle.clone(), retired_registration).await,
+        "multica.runtime-offline",
+    );
+    let mut wrong_runtime = edit_review_request(&target, &registration_id, 2, 0);
+    wrong_runtime.locator.runtime_id = "other-runtime".into();
+    expect_error(
+        review_local_delivery_edit(handle.clone(), wrong_runtime).await,
+        "multica.runtime-offline",
+    );
+
+    expect_error(
+        review_local_delivery_edit(
+            handle.clone(),
+            edit_review_request(&target, &registration_id, 0, 0),
+        )
+        .await,
+        "delivery.invalid_request",
+    );
+    for remote_task_id in ["", "   "] {
+        let mut request = edit_review_request(&target, &registration_id, 2, 0);
+        request.locator.remote_task_id = remote_task_id.into();
+        expect_error(
+            review_local_delivery_edit(handle.clone(), request).await,
+            "delivery.invalid_request",
+        );
+        let mut request =
+            edit_save_request(&target, &registration_id, 2, 0, revision_changes());
+        request.locator.remote_task_id = remote_task_id.into();
+        expect_error(
+            save_local_delivery_edit(handle.clone(), request).await,
+            "delivery.invalid_request",
+        );
+    }
+    expect_error(
+        save_local_delivery_edit(
+            handle.clone(),
+            edit_save_request(&target, &registration_id, 0, 0, revision_changes()),
+        )
+        .await,
+        "delivery.invalid_request",
+    );
+    for (label, changes) in invalid_revision_changes() {
+        let error = save_local_delivery_edit(
+            handle.clone(),
+            edit_save_request(&target, &registration_id, 2, 0, changes),
+        )
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("expected invalid_request for {label}"));
+        assert_eq!(error.code, "delivery.invalid_request", "{label}");
+    }
+    assert!(gateway.calls.lock().unwrap().is_empty());
+
+    expect_error(
+        review_local_delivery_edit(
+            handle.clone(),
+            edit_review_request(&target, &registration_id, 2, 0),
+        )
+        .await,
+        "delivery.conflict",
+    );
+    expect_error(
+        save_local_delivery_edit(
+            handle.clone(),
+            edit_save_request(&target, &registration_id, 2, 0, revision_changes()),
+        )
+        .await,
+        "delivery.conflict",
+    );
+
+    gateway.calls.lock().unwrap().clear();
+    gateway.set_ready(false);
+    expect_error(
+        review_local_delivery_edit(
+            handle.clone(),
+            edit_review_request(&target, &registration_id, 2, 0),
+        )
+        .await,
+        "multica.runtime-offline",
+    );
+    expect_error(
+        save_local_delivery_edit(
+            handle.clone(),
+            edit_save_request(&target, &registration_id, 2, 0, revision_changes()),
+        )
+        .await,
+        "multica.runtime-offline",
+    );
+    assert_eq!(*gateway.calls.lock().unwrap(), ["ready", "ready"]);
+    gateway.set_ready(true);
+    gateway.calls.lock().unwrap().clear();
+
+    shared.lock().unwrap().set_runtime_id("ws", "runtime");
+    let no_capability = shared.lock().unwrap().runtime_ids["ws"]
+        .registration_id
+        .clone();
+    expect_error(
+        review_local_delivery_edit(
+            handle.clone(),
+            edit_review_request(&target, &no_capability, 2, 0),
+        )
+        .await,
+        "multica.node-delivery-unavailable",
+    );
+    expect_error(
+        save_local_delivery_edit(
+            handle.clone(),
+            edit_save_request(&target, &no_capability, 2, 0, revision_changes()),
         )
         .await,
         "multica.node-delivery-unavailable",
@@ -2456,6 +2670,345 @@ async fn local_delivery_revision_roundtrip_edits_rejected_operation_and_continue
     assert_eq!(defects[1]["severity"], "minor");
     assert_eq!(defects[1]["foundStage"], "dev");
     assert!(!revised_vm["handle"].as_str().unwrap().is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires GB_TEST_CORE_ACP_EXE pointing to the gold-band libtest executable"]
+async fn local_delivery_edit_roundtrip_review_save_and_rejects_invalid_states() {
+    use tauri::Listener;
+    let exe = core_exe();
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    configure_storage_paths(StoragePathConfig {
+        config_dir_name: "repo/fixture-home",
+        ..active_storage_path_config()
+    });
+    let schema = r#"[{"key":"summary","name":"Summary","type":"text","required":false}]"#
+        .as_bytes()
+        .to_vec();
+    let (app, project, target) = configured_desktop(
+        home,
+        fixture_adapter(exe, "direct-delivery-fail-defects"),
+        "http://127.0.0.1:1".into(),
+    );
+    let paths = app.state::<DesktopState>().app().unwrap().paths.clone();
+    let shared = app.state::<SharedMulticaState>().inner().clone();
+    let registration_id = shared.lock().unwrap().runtime_ids["ws"]
+        .registration_id
+        .clone();
+    let gateway = FixtureGateway::new_with_schema(
+        &target,
+        &project,
+        "direct fixture request",
+        Some(schema),
+    );
+    let erased: Arc<dyn Gateway> = gateway.clone();
+    app.manage(erased);
+    app.manage(DeliveryTicketStore::default());
+    let start = StartRemoteTaskRequest {
+        locator: RemoteQueueLocator {
+            workspace_id: target.scope.workspace_id.clone(),
+            binding_generation: target.generation,
+            runtime_id: target.scope.runtime_id.clone(),
+            registration_id: registration_id.clone(),
+            remote_task_id: target.remote_task_id.clone(),
+        },
+        project_id: project.clone(),
+        mode: "direct".into(),
+        content: "direct fixture request".into(),
+        supplement: String::new(),
+        agent_type: Some(AGENT.into()),
+        workflow_template_id: None,
+    };
+    let started = start_remote_queued_task(app.handle().clone(), start).await;
+    let direct = gateway
+        .registered_task
+        .get()
+        .map(|id| client::close_direct_conversation(&project, id))
+        .transpose();
+    let workspace = client::close_workspace_connections_bounded(&paths.repo_root);
+    direct.unwrap();
+    workspace.unwrap();
+    let started = json!(started.expect("fail-defects direct run should succeed"));
+    assert_eq!(started["delivery"]["revision"], 2);
+    assert_eq!(started["delivery"]["conclusion"], "fail");
+    assert!(started["delivery"]["submission"].is_null());
+
+    expect_error(
+        review_local_delivery_edit(
+            app_handle(&app),
+            edit_review_request(&target, &registration_id, 1, 0),
+        )
+        .await,
+        "delivery.conflict",
+    );
+    expect_error(
+        review_local_delivery_edit(
+            app_handle(&app),
+            edit_review_request(&target, &registration_id, 2, 1),
+        )
+        .await,
+        "delivery.conflict",
+    );
+
+    gateway.set_live(false);
+    expect_error(
+        review_local_delivery_edit(
+            app_handle(&app),
+            edit_review_request(&target, &registration_id, 2, 0),
+        )
+        .await,
+        "delivery.authority_unavailable",
+    );
+    gateway.set_live(true);
+
+    let reviewed = review_local_delivery_edit(
+        app_handle(&app),
+        edit_review_request(&target, &registration_id, 2, 0),
+    )
+    .await
+    .expect("edit review should succeed");
+    let reviewed_vm = json!(reviewed);
+    assert!(reviewed_vm.get("handle").is_none());
+    assert_eq!(reviewed_vm["remoteTaskId"], REMOTE);
+    assert_eq!(reviewed_vm["revision"], 2);
+    assert_eq!(reviewed_vm["editGeneration"], 0);
+    assert_eq!(reviewed_vm["conclusion"], "fail");
+    assert_eq!(reviewed_vm["reason"], "fixture failure");
+    assert!(reviewed_vm.get("note").is_none());
+    let fields = reviewed_vm["fields"].as_array().unwrap();
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0]["key"], "summary");
+    assert_eq!(fields[0]["name"], "Summary");
+    assert_eq!(fields[0]["kind"], "text");
+    assert_eq!(fields[0]["required"], false);
+    assert!(fields[0]["options"].as_array().unwrap().is_empty());
+    assert!(fields[0].get("current").is_none());
+    assert_eq!(fields[0]["locked"], false);
+    assert!(reviewed_vm["attachments"].as_array().unwrap().is_empty());
+    assert!(reviewed_vm["bugIds"].as_array().unwrap().is_empty());
+    assert!(reviewed_vm["lockedBugIds"].as_array().unwrap().is_empty());
+    let remaining = reviewed_vm["remaining"].as_array().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["ordinal"], 0);
+    assert_eq!(remaining[0]["title"], "Fixture defect");
+    let again = review_local_delivery_edit(
+        app_handle(&app),
+        edit_review_request(&target, &registration_id, 2, 0),
+    )
+    .await
+    .expect("preview must not occupy the draft");
+    assert_eq!(json!(again)["editGeneration"], 0);
+
+    let (events_tx, events_rx) = mpsc::channel();
+    app.listen_any(crate::remote::REMOTE_TASKS_UPDATED_EVENT, move |_| {
+        let _ = events_tx.send(());
+    });
+
+    gateway.set_live(false);
+    let mut live_denied = revision_changes();
+    live_denied.reason = Some("edited reason".into());
+    expect_error(
+        save_local_delivery_edit(
+            app_handle(&app),
+            edit_save_request(&target, &registration_id, 2, 0, live_denied),
+        )
+        .await,
+        "delivery.authority_unavailable",
+    );
+    gateway.set_live(true);
+    let mut malformed = revision_changes();
+    malformed.conclusion = Some("blocked".into());
+    expect_error(
+        save_local_delivery_edit(
+            app_handle(&app),
+            edit_save_request(&target, &registration_id, 2, 0, malformed),
+        )
+        .await,
+        "delivery.invalid_request",
+    );
+    expect_error(
+        save_local_delivery_edit(
+            app_handle(&app),
+            edit_save_request(&target, &registration_id, 2, 0, revision_changes()),
+        )
+        .await,
+        "delivery.revision_invalid",
+    );
+    let mut wrong_kind = revision_changes();
+    wrong_kind.fields.insert("summary".into(), Some(json!(123)));
+    expect_error(
+        save_local_delivery_edit(
+            app_handle(&app),
+            edit_save_request(&target, &registration_id, 2, 0, wrong_kind),
+        )
+        .await,
+        "delivery.revision_invalid",
+    );
+    let still_available = review_local_delivery_edit(
+        app_handle(&app),
+        edit_review_request(&target, &registration_id, 2, 0),
+    )
+    .await
+    .expect("failed save must not lock the draft");
+    assert_eq!(json!(still_available)["editGeneration"], 0);
+
+    let bug_id = Uuid::new_v4();
+    gateway.clear_calls();
+    let saved = save_local_delivery_edit(
+        app_handle(&app),
+        edit_save_request(
+            &target,
+            &registration_id,
+            2,
+            0,
+            edit_changes(bug_id),
+        ),
+    )
+    .await
+    .expect("valid edit save should succeed");
+    let saved_vm = json!(saved);
+    assert_eq!(saved_vm["remoteTaskId"], REMOTE);
+    assert_eq!(saved_vm["delivery"]["revision"], 3);
+    assert_eq!(saved_vm["delivery"]["conclusion"], "fail");
+    assert_eq!(saved_vm["delivery"]["missingResult"], false);
+    assert_eq!(saved_vm["delivery"]["manualOnly"], true);
+    assert_eq!(saved_vm["delivery"]["editGeneration"], 2);
+    assert!(saved_vm["delivery"]["submission"].is_null());
+    let calls = gateway.calls.lock().unwrap().clone();
+    assert!(
+        calls.iter().all(|call| matches!(*call, "ready" | "live")),
+        "{calls:?}"
+    );
+    for resource_call in ["verify", "upload", "create_defect", "send"] {
+        assert!(!calls.contains(&resource_call), "{calls:?}");
+    }
+    assert_eq!(events_rx.try_iter().count(), 0);
+
+    expect_error(
+        save_local_delivery_edit(
+            app_handle(&app),
+            edit_save_request(&target, &registration_id, 2, 0, revision_changes()),
+        )
+        .await,
+        "delivery.conflict",
+    );
+    expect_error(
+        review_local_delivery_edit(
+            app_handle(&app),
+            edit_review_request(&target, &registration_id, 2, 0),
+        )
+        .await,
+        "delivery.conflict",
+    );
+
+    let defects_review = review_local_delivery_defects(
+        app_handle(&app),
+        review_request(&target, &registration_id, 3),
+    )
+    .await
+    .expect("edited draft should review as a standard draft");
+    let defects_vm = json!(defects_review);
+    assert_eq!(defects_vm["revision"], 3);
+    assert_eq!(defects_vm["editGeneration"], 2);
+    assert_eq!(defects_vm["reason"], "edited reason");
+    assert_eq!(defects_vm["note"], "edited note");
+    assert_eq!(defects_vm["bugIds"], json!([bug_id.to_string()]));
+    let fields = defects_vm["fields"].as_array().unwrap();
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0]["value"], "edited summary");
+    let defects = defects_vm["defects"].as_array().unwrap();
+    assert_eq!(defects.len(), 2);
+
+    let preview_next = review_local_delivery_edit(
+        app_handle(&app),
+        edit_review_request(&target, &registration_id, 3, 2),
+    )
+    .await
+    .expect("second edit preview should succeed");
+    let next_vm = json!(preview_next);
+    assert_eq!(next_vm["revision"], 3);
+    assert_eq!(next_vm["editGeneration"], 2);
+    assert_eq!(next_vm["reason"], "edited reason");
+    assert_eq!(next_vm["note"], "edited note");
+    assert_eq!(next_vm["bugIds"], json!([bug_id.to_string()]));
+    let fields = next_vm["fields"].as_array().unwrap();
+    assert_eq!(fields[0]["current"], "edited summary");
+    assert_eq!(next_vm["remaining"].as_array().unwrap().len(), 2);
+
+    let root = std::fs::canonicalize(
+        paths
+            .user_gold_band_dir()
+            .as_std_path()
+            .join("multica-delivery"),
+    )
+    .unwrap();
+    let db = root.join("delivery.db");
+    let db = match db.strip_prefix(r"\\?\") {
+        Ok(stripped) => stripped.to_path_buf(),
+        Err(_) => db,
+    };
+    let connection = rusqlite::Connection::open(db).unwrap();
+    let key = serde_json::to_vec(&(
+        &target.scope.origin.server,
+        &target.scope.origin.account,
+        target.scope.workspace_id.as_str(),
+        target.scope.runtime_id.as_str(),
+        REMOTE,
+    ))
+    .unwrap();
+    let scope = serde_json::to_vec(&(
+        &target.scope.origin.server,
+        &target.scope.origin.account,
+        target.scope.workspace_id.as_str(),
+        target.scope.runtime_id.as_str(),
+    ))
+    .unwrap();
+    let operation_id = Uuid::new_v4().to_string();
+    let inserted = connection
+        .execute(
+            "INSERT INTO delivery_operations
+                (task_key,scope,remote_task_id,operation_id,revision,mode,step_field,step_ordinal,state,updated_at,ready_proof)
+             VALUES (?1,?2,?3,?4,3,'explicit',NULL,0,'rejected',?5,NULL)",
+            rusqlite::params![key.as_slice(), scope.as_slice(), REMOTE, operation_id, 1i64],
+        )
+        .unwrap();
+    assert_eq!(inserted, 1);
+    expect_error(
+        review_local_delivery_edit(
+            app_handle(&app),
+            edit_review_request(&target, &registration_id, 3, 2),
+        )
+        .await,
+        "delivery.conflict",
+    );
+    let deleted = connection
+        .execute(
+            "DELETE FROM delivery_operations WHERE task_key=?1",
+            rusqlite::params![key.as_slice()],
+        )
+        .unwrap();
+    assert_eq!(deleted, 1);
+    let cleared = connection
+        .execute(
+            "UPDATE deliveries SET result=NULL, missing_result=1, attachments=NULL,
+                snapshot_id=NULL, attachment_bytes=0, confirmation_generation=0,
+                defects_confirmed=0, manual_only=0, revision_proof=NULL, edit_generation=0
+             WHERE task_key=?1",
+            rusqlite::params![key.as_slice()],
+        )
+        .unwrap();
+    assert_eq!(cleared, 1);
+    drop(connection);
+    expect_error(
+        review_local_delivery_edit(
+            app_handle(&app),
+            edit_review_request(&target, &registration_id, 3, 0),
+        )
+        .await,
+        "delivery.conflict",
+    );
 }
 
 fn app_handle<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::AppHandle<R> {

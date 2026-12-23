@@ -3709,7 +3709,26 @@
     },
     "result": {
       "reviewAction": "Revisar e enviar",
-      "supplementAction": "Complementar entrega"
+      "supplementAction": "Complementar entrega",
+      "editAction": "Editar rascunho"
+    },
+    "edit": {
+      "reviewTitle": "Editar rascunho da entrega",
+      "loading": "Carregando dados de edição da entrega…",
+      "reviewFailed": "Não foi possível carregar os dados de edição da entrega.",
+      "save": "Salvar edição",
+      "saving": "Salvando…",
+      "discard": "Descartar edição",
+      "invalidFormat": "Verifique os formatos dos campos e preencha os obrigatórios antes de tentar novamente.",
+      "noChanges": "Não há alterações para salvar.",
+      "lockedField": "Este campo está bloqueado e não pode ser editado.",
+      "lockedBugIdsLabel": "Referências a defeitos criados",
+      "lockedBugIdsHint": "Estes defeitos já foram criados e não podem ser removidos; a conclusão deve permanecer Reprovado.",
+      "remainingDefectsLabel": "Defeitos propostos restantes",
+      "addDefect": "Adicionar defeito",
+      "removeDefect": "Remover",
+      "lockedConclusion": "Já existem defeitos criados, portanto apenas Reprovado pode ser selecionado.",
+      "lockedBlocked": "Há anexos locais, portanto a conclusão não pode ser alterada para Bloqueado."
     },
     "revision": {
       "reviewTitle": "Corrigir entrega",

@@ -3709,7 +3709,26 @@
     },
     "result": {
       "reviewAction": "核對並提交",
-      "supplementAction": "補交交付稿"
+      "supplementAction": "補交交付稿",
+      "editAction": "編輯交付稿"
+    },
+    "edit": {
+      "reviewTitle": "編輯交付稿",
+      "loading": "正在載入交付稿編輯資訊…",
+      "reviewFailed": "交付稿編輯資訊載入失敗",
+      "save": "儲存編輯",
+      "saving": "正在儲存…",
+      "discard": "放棄編輯",
+      "invalidFormat": "請檢查欄位格式，並補全必填項後再試。",
+      "noChanges": "沒有需要儲存的變更。",
+      "lockedField": "此欄位已鎖定，無法修改。",
+      "lockedBugIdsLabel": "已建立缺陷引用",
+      "lockedBugIdsHint": "以下缺陷已建立，無法移除，結論只能保持為不通過。",
+      "remainingDefectsLabel": "剩餘擬新增缺陷",
+      "addDefect": "新增缺陷",
+      "removeDefect": "移除",
+      "lockedConclusion": "已有建立成功的缺陷，只能選擇不通過。",
+      "lockedBlocked": "已包含本機附件，不能改為受阻。"
     },
     "revision": {
       "reviewTitle": "修訂交付稿",

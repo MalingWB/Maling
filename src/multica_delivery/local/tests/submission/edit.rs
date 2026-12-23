@@ -277,3 +277,110 @@ fn begin_after_turn_registration_cannot_cross_same_revision_takeover_and_discard
         assert!(!turn.try_exists().unwrap());
     }
 }
+
+#[test]
+fn preview_edit_is_read_only_and_requires_an_available_draft() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let (live, revision) = publish(
+        &store,
+        &task,
+        None,
+        br#"{"conclusion":"pass","note":"keep"}"#,
+    );
+    let before = record(&store, &task);
+    let preview = store
+        .preview_edit(edit_cmd(&task, revision, 0), || Some(live.clone()))
+        .unwrap();
+    assert_eq!(preview.record.revision, revision);
+    assert_eq!(preview.record.edit_generation, 0);
+    assert!(!preview.record.is_editing());
+    assert!(!preview.record.manual_only);
+    assert_eq!(preview.record.draft, before.draft);
+    assert_eq!(preview.record.task, live.task);
+    assert_eq!(preview.record.source, live.source);
+    assert!(preview.attachments.is_empty());
+    assert!(preview.locked_bug_ids.is_empty());
+    let after = record(&store, &task);
+    assert_eq!(after.edit_generation, 0);
+    assert!(!after.manual_only);
+    assert_eq!(after.draft, before.draft);
+
+    conflict(store.preview_edit(edit_cmd(&task, revision, 2), || Some(live.clone())));
+    let denied = store
+        .preview_edit(edit_cmd(&task, revision, 0), || None)
+        .unwrap_err();
+    assert!(matches!(denied, StoreError::InvalidClaim), "{denied:?}");
+
+    let taken = take_plain(&store, &live, revision, 0);
+    conflict(store.preview_edit(edit_cmd(&task, revision, 1), || Some(live.clone())));
+    assert_eq!(taken.record.edit_generation, 1);
+}
+
+#[test]
+fn edit_and_save_validates_changes_before_occupying_and_commits_new_revision() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let (live, revision) = publish(
+        &store,
+        &task,
+        None,
+        br#"{"conclusion":"pass","note":"keep"}"#,
+    );
+    let before = record(&store, &task);
+    let invalid = store
+        .edit_and_save(
+            edit_cmd(&task, revision, 0),
+            RevisionChanges::default(),
+            || Some(live.clone()),
+        )
+        .unwrap_err();
+    assert!(matches!(invalid, StoreError::InvalidRevision), "{invalid:?}");
+    let unchanged = record(&store, &task);
+    assert_eq!(unchanged.edit_generation, 0);
+    assert!(!unchanged.manual_only);
+    assert_eq!(unchanged.draft, before.draft);
+
+    let denied = store
+        .edit_and_save(
+            edit_cmd(&task, revision, 0),
+            RevisionChanges {
+                note: RevisionNote::Set("unused".into()),
+                ..Default::default()
+            },
+            || None,
+        )
+        .unwrap_err();
+    assert!(matches!(denied, StoreError::InvalidClaim), "{denied:?}");
+    assert_eq!(record(&store, &task).edit_generation, 0);
+
+    let next = store
+        .edit_and_save(
+            edit_cmd(&task, revision, 0),
+            RevisionChanges {
+                note: RevisionNote::Set("changed".into()),
+                ..Default::default()
+            },
+            || Some(live.clone()),
+        )
+        .unwrap();
+    assert_eq!(next, revision + 1);
+    let saved = record(&store, &task);
+    assert_eq!(saved.revision, next);
+    assert!(saved.manual_only && !saved.is_editing());
+    assert_eq!(saved.edit_generation, 2);
+    assert!(saved.submission.is_none());
+    let Some(Delivery::Pass { note, .. }) = saved.draft else {
+        panic!("expected pass draft");
+    };
+    assert_eq!(note.as_deref(), Some("changed"));
+
+    conflict(store.edit_and_save(
+        edit_cmd(&task, next, 0),
+        RevisionChanges {
+            note: RevisionNote::Set("second".into()),
+            ..Default::default()
+        },
+        || Some(live.clone()),
+    ));
+}

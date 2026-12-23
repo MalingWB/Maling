@@ -3709,7 +3709,26 @@
     },
     "result": {
       "reviewAction": "Revisar y enviar",
-      "supplementAction": "Complementar entrega"
+      "supplementAction": "Complementar entrega",
+      "editAction": "Editar borrador"
+    },
+    "edit": {
+      "reviewTitle": "Editar borrador de entrega",
+      "loading": "Cargando datos de edición de la entrega…",
+      "reviewFailed": "No se pudieron cargar los datos de edición de la entrega.",
+      "save": "Guardar edición",
+      "saving": "Guardando…",
+      "discard": "Descartar edición",
+      "invalidFormat": "Comprueba el formato de los campos y completa los obligatorios antes de intentarlo de nuevo.",
+      "noChanges": "No hay cambios que guardar.",
+      "lockedField": "Este campo está bloqueado y no se puede editar.",
+      "lockedBugIdsLabel": "Referencias a defectos creados",
+      "lockedBugIdsHint": "Estos defectos ya se crearon y no se pueden quitar; la conclusión debe seguir siendo No aprobado.",
+      "remainingDefectsLabel": "Defectos propuestos restantes",
+      "addDefect": "Agregar defecto",
+      "removeDefect": "Quitar",
+      "lockedConclusion": "Ya se crearon defectos, por lo que solo se puede seleccionar No aprobado.",
+      "lockedBlocked": "Hay archivos adjuntos locales, por lo que la conclusión no puede cambiarse a Bloqueado."
     },
     "revision": {
       "reviewTitle": "Corregir entrega",

@@ -3709,7 +3709,26 @@
     },
     "result": {
       "reviewAction": "검토 후 제출",
-      "supplementAction": "결과물 보완 제출"
+      "supplementAction": "결과물 보완 제출",
+      "editAction": "결과물 편집"
+    },
+    "edit": {
+      "reviewTitle": "결과물 편집",
+      "loading": "결과물 편집 정보를 불러오는 중…",
+      "reviewFailed": "결과물 편집 정보를 불러오지 못했습니다",
+      "save": "편집 저장",
+      "saving": "저장 중…",
+      "discard": "편집 취소",
+      "invalidFormat": "필드 형식과 필수 항목을 확인한 후 다시 시도하세요.",
+      "noChanges": "저장할 변경 사항이 없습니다.",
+      "lockedField": "이 필드는 잠겨 있어 수정할 수 없습니다.",
+      "lockedBugIdsLabel": "생성된 결함 참조",
+      "lockedBugIdsHint": "다음 결함은 이미 생성되어 제거할 수 없으며, 결론은 미통과로 유지해야 합니다.",
+      "remainingDefectsLabel": "남은 추가 예정 결함",
+      "addDefect": "결함 추가",
+      "removeDefect": "제거",
+      "lockedConclusion": "이미 생성된 결함이 있어 미통과만 선택할 수 있습니다.",
+      "lockedBlocked": "로컬 첨부 파일이 있어 차단으로 변경할 수 없습니다."
     },
     "revision": {
       "reviewTitle": "결과물 수정",

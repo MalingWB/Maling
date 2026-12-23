@@ -3694,7 +3694,26 @@
     },
     "result": {
       "reviewAction": "核对并提交",
-      "supplementAction": "补交交付稿"
+      "supplementAction": "补交交付稿",
+      "editAction": "编辑交付稿"
+    },
+    "edit": {
+      "reviewTitle": "编辑交付稿",
+      "loading": "正在加载交付稿编辑信息…",
+      "reviewFailed": "交付稿编辑信息加载失败",
+      "save": "保存编辑",
+      "saving": "正在保存…",
+      "discard": "放弃编辑",
+      "invalidFormat": "请检查字段格式，并补全必填项后重试。",
+      "noChanges": "没有需要保存的改动。",
+      "lockedField": "该字段已锁定，无法修改。",
+      "lockedBugIdsLabel": "已创建缺陷引用",
+      "lockedBugIdsHint": "以下缺陷已创建，不能移除，结论只能保持为不通过。",
+      "remainingDefectsLabel": "剩余拟新增缺陷",
+      "addDefect": "添加缺陷",
+      "removeDefect": "移除",
+      "lockedConclusion": "已有创建成功的缺陷，只能选择不通过。",
+      "lockedBlocked": "已包含本地附件，不能改为受阻。"
     },
     "revision": {
       "reviewTitle": "修订交付稿",

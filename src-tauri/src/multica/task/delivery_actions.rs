@@ -18,9 +18,10 @@ use gold_band::{
         BlockCategory, DefectSeverity, Delivery, FieldValue, FoundStage, NewDefect,
         local::{
             DefectReview, DefectReviewTicket, DeliveryStore, DeliveryVersion, EditCommand,
-            PendingScope, RevisionChanges, RevisionCommand, RevisionConclusion, RevisionNote,
-            RevisionReview, RevisionTicket, StoreError, SubmissionAuthority, SubmissionCommand,
-            SubmissionMode, SubmissionState, SupplementReview, SupplementTicket,
+            EditPreview, PendingScope, RevisionChanges, RevisionCommand,
+            RevisionConclusion, RevisionNote, RevisionReview, RevisionTicket, StoreError,
+            SubmissionAuthority, SubmissionCommand, SubmissionMode, SubmissionState,
+            SupplementReview, SupplementTicket,
         },
         parse_delivery_v1,
     },
@@ -265,6 +266,7 @@ impl DeliveryTicketStore {
             .remove(handle, Instant::now())
             .map(|entry| entry.ticket))
     }
+
 }
 
 #[derive(Deserialize)]
@@ -379,6 +381,23 @@ pub(crate) struct SaveLocalDeliveryRevisionRequest {
     pub changes: RevisionChangesInput,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ReviewLocalDeliveryEditRequest {
+    pub locator: RemoteQueueLocator,
+    pub revision: u64,
+    pub edit_generation: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SaveLocalDeliveryEditRequest {
+    pub locator: RemoteQueueLocator,
+    pub revision: u64,
+    pub edit_generation: u64,
+    pub changes: RevisionChangesInput,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SupplementFieldSpecVm {
@@ -447,6 +466,49 @@ pub(crate) struct LocalDeliveryRevisionReviewVm {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LocalRevisionSavedVm {
+    remote_task_id: String,
+    delivery: execute::DeliveryOutcomeVm,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LocalDeliveryEditFieldVm {
+    key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    kind: &'static str,
+    required: bool,
+    options: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current: Option<serde_json::Value>,
+    locked: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LocalDeliveryEditReviewVm {
+    remote_task_id: String,
+    revision: u64,
+    edit_generation: u64,
+    conclusion: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    block_category: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    block_issue_id: Option<String>,
+    fields: Vec<LocalDeliveryEditFieldVm>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    attachments: Vec<pending::PendingAttachmentVm>,
+    bug_ids: Vec<String>,
+    locked_bug_ids: Vec<String>,
+    remaining: Vec<pending::PendingDefectVm>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LocalDeliveryEditResultVm {
     remote_task_id: String,
     delivery: execute::DeliveryOutcomeVm,
 }
@@ -869,6 +931,121 @@ fn revision_field_vms(
             }
         })
         .collect()
+}
+
+/// Business-content edit fields freeze only the materialized local artifacts
+/// (`File`/`Material`), while link/UUID inputs stored as text stay editable.
+fn edit_field_vms(
+    specs: Vec<SupplementFieldSpecVm>,
+    current: &BTreeMap<String, FieldValue>,
+) -> Vec<LocalDeliveryEditFieldVm> {
+    specs
+        .into_iter()
+        .map(|spec| {
+            let value = current.get(&spec.key);
+            let current = value.map(|value| match value {
+                FieldValue::Number(number) => serde_json::Value::Number(number.clone()),
+                FieldValue::Text(text) => serde_json::Value::String(text.clone()),
+                FieldValue::File(name) => serde_json::Value::String(name.clone()),
+                FieldValue::Material(id) => serde_json::Value::String(id.clone()),
+            });
+            let locked = matches!(
+                value,
+                Some(FieldValue::File(_) | FieldValue::Material(_))
+            );
+            LocalDeliveryEditFieldVm {
+                key: spec.key,
+                name: spec.name,
+                kind: spec.kind,
+                required: spec.required,
+                options: spec.options,
+                current,
+                locked,
+            }
+        })
+        .collect()
+}
+
+struct EditDraftParts {
+    conclusion: &'static str,
+    block_category: Option<&'static str>,
+    block_issue_id: Option<String>,
+    fields: BTreeMap<String, FieldValue>,
+    reason: Option<String>,
+    note: Option<String>,
+    remaining: Vec<pending::PendingDefectVm>,
+    bug_ids: Vec<String>,
+}
+
+fn edit_draft_parts(draft: Delivery, locked_bug_ids: &[Uuid]) -> CommandResult<EditDraftParts> {
+    let mut parts = EditDraftParts {
+        conclusion: "pass",
+        block_category: None,
+        block_issue_id: None,
+        fields: BTreeMap::new(),
+        reason: None,
+        note: None,
+        remaining: Vec::new(),
+        bug_ids: Vec::new(),
+    };
+    match draft {
+        Delivery::Pass { fields, note } => {
+            if !locked_bug_ids.is_empty() {
+                return Err(operation_store_error(StoreError::Corrupt));
+            }
+            parts.fields = fields;
+            parts.note = note;
+        }
+        Delivery::Fail {
+            fields,
+            note,
+            reason,
+            defects,
+            bug_ids,
+        } => {
+            parts.conclusion = "fail";
+            parts.fields = fields;
+            parts.note = note;
+            parts.reason = Some(reason);
+            parts.remaining = defects
+                .into_iter()
+                .enumerate()
+                .map(|(ordinal, defect)| pending::PendingDefectVm {
+                    ordinal: ordinal as u64,
+                    title: defect.title,
+                    severity: pending::severity_str(defect.severity),
+                    found_stage: pending::found_stage_str(defect.found_stage),
+                })
+                .collect();
+            // The locked ids are the exact ordered suffix of the draft refs.
+            let ordinary_len = bug_ids
+                .len()
+                .checked_sub(locked_bug_ids.len())
+                .filter(|&ordinary_len| bug_ids.get(ordinary_len..) == Some(locked_bug_ids))
+                .ok_or_else(|| operation_store_error(StoreError::Corrupt))?;
+            parts.bug_ids = bug_ids
+                .into_iter()
+                .take(ordinary_len)
+                .map(|id| id.to_string())
+                .collect();
+        }
+        Delivery::Blocked { category, reason } => {
+            if !locked_bug_ids.is_empty() {
+                return Err(operation_store_error(StoreError::Corrupt));
+            }
+            parts.conclusion = "blocked";
+            parts.reason = Some(reason);
+            match category {
+                BlockCategory::Upstream => parts.block_category = Some("upstream"),
+                BlockCategory::Issue(id) => {
+                    parts.block_category = Some("issue");
+                    parts.block_issue_id = Some(id.to_string());
+                }
+                BlockCategory::Other => parts.block_category = Some("other"),
+            }
+        }
+    }
+    Ok(parts)
 }
 
 fn authorize_locator<R: Runtime>(
@@ -1903,6 +2080,253 @@ pub(crate) async fn save_local_delivery_revision<R: Runtime>(
         }
         Ok::<LocalRevisionSavedVm, CommandErrorVm>(LocalRevisionSavedVm {
             remote_task_id: task.remote_task_id.clone(),
+            delivery: execute::delivery_vm(&record),
+        })
+    })
+    .await
+    .map_err(|_| gateway_unavailable())?
+}
+
+#[tauri::command]
+pub(crate) async fn review_local_delivery_edit<R: Runtime>(
+    app: AppHandle<R>,
+    request: ReviewLocalDeliveryEditRequest,
+) -> CommandResult<LocalDeliveryEditReviewVm> {
+    let ReviewLocalDeliveryEditRequest {
+        locator,
+        revision,
+        edit_generation,
+    } = request;
+    let LocatorAuthorization {
+        gateway,
+        shared,
+        registration,
+        scope,
+        target,
+    } = authorize_locator(&app, &locator)?;
+    if locator.remote_task_id.trim().is_empty() || revision == 0 {
+        return Err(pending::invalid_request());
+    }
+    if !gateway.ready(&target) {
+        return Err(pending::ipc_error(MulticaError::RuntimeOffline));
+    }
+    let workspace_id = scope.workspace_id.clone();
+    let generation = target.generation;
+    let remote_task_id = locator.remote_task_id;
+    let worker_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let desktop = worker_app
+            .try_state::<DesktopState>()
+            .ok_or_else(gateway_unavailable)?;
+        let paths = desktop
+            .app()
+            .map_err(|_| gateway_unavailable())?
+            .paths;
+        let store = DeliveryStore::open(&paths).map_err(operation_store_error)?;
+        let mut current_scope = || {
+            with_registration(
+                &worker_app,
+                &shared,
+                &workspace_id,
+                generation,
+                Access::Required,
+                |origin, current, _| {
+                    (origin == scope.origin && Arc::ptr_eq(&current, &registration))
+                        .then(|| scope.clone())
+                },
+            )
+            .ok()
+            .flatten()
+        };
+        let identity = store
+            .delivery_identity(&mut current_scope, &remote_task_id)
+            .map_err(operation_store_error)?
+            .ok_or_else(pending::conflict)?;
+        if identity.revision != revision
+            || !identity.has_draft
+            || identity.submission.is_some()
+            || identity.edit_generation != edit_generation
+            || identity.edit_generation % 2 != 0
+        {
+            return Err(pending::conflict());
+        }
+        let specs = supplement_field_specs(identity.output_schema.as_deref())?;
+        let mut live = || {
+            current_scope()?;
+            gateway
+                .live(&target, &identity.task, identity.output_schema.as_deref())
+                .then(|| SubmissionAuthority {
+                    task: identity.task.clone(),
+                    source: identity.source.clone(),
+                    output_schema: identity.output_schema.clone(),
+                    start_confirmed: true,
+                })
+        };
+        // Read-only preview: opening the edit form must not occupy the draft,
+        // revoke confirmation, or mutate edit_generation.
+        let EditPreview {
+            mut record,
+            attachments,
+            locked_bug_ids,
+        } = store
+            .preview_edit(
+                EditCommand {
+                    task: &identity.task,
+                    expected_revision: revision,
+                    expected_edit_generation: edit_generation,
+                },
+                &mut live,
+            )
+            .map_err(operation_store_error)?;
+        if record.task != identity.task
+            || record.revision != revision
+            || record.submission.is_some()
+            || record.edit_generation != edit_generation
+            || record.is_editing()
+        {
+            return Err(operation_store_error(StoreError::Corrupt));
+        }
+        let parts = edit_draft_parts(
+            record
+                .draft
+                .take()
+                .ok_or_else(|| operation_store_error(StoreError::Corrupt))?,
+            &locked_bug_ids,
+        )?;
+        let fields = edit_field_vms(specs, &parts.fields);
+        Ok::<LocalDeliveryEditReviewVm, CommandErrorVm>(LocalDeliveryEditReviewVm {
+            remote_task_id: record.task.remote_task_id.clone(),
+            revision: record.revision,
+            edit_generation: record.edit_generation,
+            conclusion: parts.conclusion,
+            block_category: parts.block_category,
+            block_issue_id: parts.block_issue_id,
+            fields,
+            reason: parts.reason,
+            note: parts.note,
+            attachments: attachments.into_iter().map(pending::attachment_vm).collect(),
+            bug_ids: parts.bug_ids,
+            locked_bug_ids: locked_bug_ids
+                .into_iter()
+                .map(|id| id.to_string())
+                .collect(),
+            remaining: parts.remaining,
+        })
+    })
+    .await
+    .map_err(|_| gateway_unavailable())?
+}
+
+#[tauri::command]
+pub(crate) async fn save_local_delivery_edit<R: Runtime>(
+    app: AppHandle<R>,
+    request: SaveLocalDeliveryEditRequest,
+) -> CommandResult<LocalDeliveryEditResultVm> {
+    let SaveLocalDeliveryEditRequest {
+        locator,
+        revision,
+        edit_generation,
+        changes,
+    } = request;
+    let LocatorAuthorization {
+        gateway,
+        shared,
+        registration,
+        scope,
+        target,
+    } = authorize_locator(&app, &locator)?;
+    if locator.remote_task_id.trim().is_empty() || revision == 0 {
+        return Err(pending::invalid_request());
+    }
+    let changes = parse_revision_changes(changes)?;
+    if !gateway.ready(&target) {
+        return Err(pending::ipc_error(MulticaError::RuntimeOffline));
+    }
+    let workspace_id = scope.workspace_id.clone();
+    let generation = target.generation;
+    let remote_task_id = locator.remote_task_id;
+    let worker_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let desktop = worker_app
+            .try_state::<DesktopState>()
+            .ok_or_else(gateway_unavailable)?;
+        let paths = desktop
+            .app()
+            .map_err(|_| gateway_unavailable())?
+            .paths;
+        let store = DeliveryStore::open(&paths).map_err(operation_store_error)?;
+        let mut current_scope = || {
+            with_registration(
+                &worker_app,
+                &shared,
+                &workspace_id,
+                generation,
+                Access::Required,
+                |origin, current, _| {
+                    (origin == scope.origin && Arc::ptr_eq(&current, &registration))
+                        .then(|| scope.clone())
+                },
+            )
+            .ok()
+            .flatten()
+        };
+        let identity = store
+            .delivery_identity(&mut current_scope, &remote_task_id)
+            .map_err(operation_store_error)?
+            .ok_or_else(pending::conflict)?;
+        if !identity.has_draft
+            || identity.submission.is_some()
+            || identity.revision != revision
+            || identity.edit_generation != edit_generation
+            || identity.edit_generation % 2 != 0
+        {
+            return Err(pending::conflict());
+        }
+        let mut live = || {
+            current_scope()?;
+            gateway
+                .live(&target, &identity.task, identity.output_schema.as_deref())
+                .then(|| SubmissionAuthority {
+                    task: identity.task.clone(),
+                    source: identity.source.clone(),
+                    output_schema: identity.output_schema.clone(),
+                    start_confirmed: true,
+                })
+        };
+        // Validate first, then take over and save in one root operation. Invalid
+        // changes leave the draft unoccupied; opening/closing the sheet never
+        // persists an edit occupation.
+        let new_revision = store
+            .edit_and_save(
+                EditCommand {
+                    task: &identity.task,
+                    expected_revision: revision,
+                    expected_edit_generation: edit_generation,
+                },
+                changes,
+                &mut live,
+            )
+            .map_err(|error| match error {
+                StoreError::InvalidRevision => {
+                    CommandErrorVm::new("delivery.revision_invalid", serde_json::json!({}))
+                }
+                other => operation_store_error(other),
+            })?;
+        let record = store
+            .load(&identity.task.owner, &identity.task.remote_task_id)
+            .map_err(operation_store_error)?
+            .ok_or_else(pending::conflict)?;
+        if record.task != identity.task || record.revision != new_revision {
+            return Err(pending::conflict());
+        }
+        if record.draft.is_none()
+            || record.submission.is_some()
+            || record.edit_generation % 2 != 0
+        {
+            return Err(operation_store_error(StoreError::Corrupt));
+        }
+        Ok::<LocalDeliveryEditResultVm, CommandErrorVm>(LocalDeliveryEditResultVm {
+            remote_task_id: identity.task.remote_task_id.clone(),
             delivery: execute::delivery_vm(&record),
         })
     })

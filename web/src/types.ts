@@ -586,6 +586,51 @@ export interface LocalRevisionSavedVm {
   delivery: RemoteDeliveryOutcomeVm;
 }
 
+export interface LocalDeliveryEditReviewRequest {
+  locator: RemoteQueueLocator;
+  revision: number;
+  editGeneration: number;
+}
+
+export interface LocalDeliveryEditFieldVm {
+  key: string;
+  name?: string;
+  kind: 'number' | 'text' | 'long' | 'enum' | 'date' | 'link' | 'file';
+  required: boolean;
+  options: string[];
+  current?: string | number;
+  locked: boolean;
+}
+
+
+export interface LocalDeliveryEditReviewVm {
+  remoteTaskId: string;
+  revision: number;
+  editGeneration: number;
+  conclusion: LocalPendingConclusion;
+  blockCategory?: LocalPendingBlockCategory;
+  blockIssueId?: string;
+  fields: LocalDeliveryEditFieldVm[];
+  reason?: string;
+  note?: string;
+  attachments: LocalPendingAttachmentVm[];
+  bugIds: string[];
+  lockedBugIds: string[];
+  remaining: LocalPendingDefectVm[];
+}
+
+export interface SaveLocalDeliveryEditRequest {
+  locator: RemoteQueueLocator;
+  revision: number;
+  editGeneration: number;
+  changes: RevisionChangesInput;
+}
+
+export interface LocalDeliveryEditResultVm {
+  remoteTaskId: string;
+  delivery: RemoteDeliveryOutcomeVm;
+}
+
 export interface StartRemoteTaskVm {
   remoteTaskId: string;
   runId: string;

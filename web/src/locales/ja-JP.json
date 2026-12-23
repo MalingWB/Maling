@@ -3709,7 +3709,26 @@
     },
     "result": {
       "reviewAction": "確認して送信",
-      "supplementAction": "納品稿を追加提出"
+      "supplementAction": "納品稿を追加提出",
+      "editAction": "納品稿を編集"
+    },
+    "edit": {
+      "reviewTitle": "納品稿を編集",
+      "loading": "納品稿の編集情報を読み込み中…",
+      "reviewFailed": "納品稿の編集情報を読み込めませんでした",
+      "save": "編集を保存",
+      "saving": "保存中…",
+      "discard": "編集を破棄",
+      "invalidFormat": "入力形式と必須項目を確認してから、もう一度お試しください。",
+      "noChanges": "保存する変更はありません。",
+      "lockedField": "この項目はロックされているため変更できません。",
+      "lockedBugIdsLabel": "作成済み不具合参照",
+      "lockedBugIdsHint": "次の不具合は作成済みのため削除できず、結論は不合格のままにする必要があります。",
+      "remainingDefectsLabel": "残りの作成予定不具合",
+      "addDefect": "不具合を追加",
+      "removeDefect": "削除",
+      "lockedConclusion": "作成済みの不具合があるため、不合格のみ選択できます。",
+      "lockedBlocked": "ローカル添付ファイルがあるため、ブロックには変更できません。"
     },
     "revision": {
       "reviewTitle": "納品稿を修正",

@@ -3,10 +3,12 @@ import type {
   ContinueLocalSubmissionRequest, ContinuedSubmissionVm, DesktopLanguage, LocalDeliveryReviewRequest, LocalDeliveryReviewVm,
   LocalDeliverySupplementReviewRequest, LocalDeliverySupplementReviewVm,
   LocalDeliveryRevisionRequest, LocalDeliveryRevisionVm,
+  LocalDeliveryEditReviewRequest, LocalDeliveryEditReviewVm, LocalDeliveryEditResultVm,
   LocalDeliveryTicketRequest, LocalDeliveryTicketVm, LocalPendingCategory, LocalPendingDraftQuery, LocalPendingDraftVm, LocalPendingItemVm,
   LocalPendingOperationVm, LocalSupplementSavedVm, LocalRevisionSavedVm, RemoteBoardTaskVm, RemoteQueueLocator, RemoteQueuePreviewVm,
   RemoteSkillListItemVm, RemoteSkillPullItemResultVm, RemoteTaskBoardQuery, RemoteTaskGroupVm,
   RemoteTaskOptionsQuery, RemoteTaskVm,
+  SaveLocalDeliveryEditRequest,
   SaveLocalDeliveryRevisionRequest,
   SaveLocalDeliverySupplementRequest,
   ScheduledOccurrenceVm, ScheduledTaskVm, SubmitLocalDeliveryRequest, SubmitLocalDeliveryVm,
@@ -531,6 +533,14 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
       throw { code: 'delivery.authority_unavailable', params: {} };
     },
     async saveLocalDeliveryRevision(request: SaveLocalDeliveryRevisionRequest): Promise<LocalRevisionSavedVm> {
+      checkScope(request.locator);
+      throw { code: 'delivery.authority_unavailable', params: {} };
+    },
+    async reviewLocalDeliveryEdit(request: LocalDeliveryEditReviewRequest): Promise<LocalDeliveryEditReviewVm> {
+      checkScope(request.locator);
+      throw { code: 'delivery.authority_unavailable', params: {} };
+    },
+    async saveLocalDeliveryEdit(request: SaveLocalDeliveryEditRequest): Promise<LocalDeliveryEditResultVm> {
       checkScope(request.locator);
       throw { code: 'delivery.authority_unavailable', params: {} };
     },

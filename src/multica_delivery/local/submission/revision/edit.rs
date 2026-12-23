@@ -9,7 +9,7 @@ use uuid::Uuid;
 use super::{
     DeliveryRecord, DeliveryStore, DeliveryTask, ManualReview, ReviewAttachment, ReviewBinding,
     ReviewTarget, RevisionBasis, RevisionChanges, StoreError, SubmissionAuthority, attachments,
-    confirmation, store,
+    changes, confirmation, store,
 };
 
 pub struct EditCommand<'a> {
@@ -25,6 +25,15 @@ pub struct EditReview {
     /// Immutable suffix of the full bug_ids in record.draft.
     pub locked_bug_ids: Vec<Uuid>,
     pub ticket: EditTicket,
+}
+
+/// Read-only inspect of a draft that would be eligible for edit takeover.
+/// It never allocates an occupation, revokes confirmation, or writes.
+#[derive(Debug)]
+pub struct EditPreview {
+    pub record: DeliveryRecord,
+    pub attachments: Vec<ReviewAttachment>,
+    pub locked_bug_ids: Vec<Uuid>,
 }
 
 #[derive(Clone)]
@@ -90,6 +99,81 @@ impl Transition {
 }
 
 impl DeliveryStore {
+    /// Read-only preview of an unoccupied draft for a later save-time takeover.
+    /// Requires the same live authority and version identity as takeover, but
+    /// deliberately performs no database write.
+    pub fn preview_edit(
+        &self,
+        cmd: EditCommand<'_>,
+        live: impl FnMut() -> Option<SubmissionAuthority>,
+    ) -> Result<EditPreview, StoreError> {
+        let ManualReview {
+            record,
+            basis,
+            ..
+        } = self.read_manual(
+            cmd.task,
+            cmd.expected_revision,
+            ReviewTarget::Unoccupied {
+                edit_generation: cmd.expected_edit_generation,
+            },
+            live,
+        )?;
+        if record.is_editing() {
+            return Err(StoreError::Conflict);
+        }
+        let locked_bug_ids = basis.ledger.locked_bug_ids();
+        Ok(EditPreview {
+            record,
+            attachments: attachments(basis.entries),
+            locked_bug_ids,
+        })
+    }
+
+    /// Validate changes without occupying, then take over and save in one call.
+    /// Invalid changes leave the draft unoccupied; a takeover whose later save
+    /// fails is released best-effort so the draft cannot become permanently locked.
+    pub fn edit_and_save(
+        &self,
+        cmd: EditCommand<'_>,
+        changes: RevisionChanges,
+        mut live: impl FnMut() -> Option<SubmissionAuthority>,
+    ) -> Result<u64, StoreError> {
+        let preview = self.read_manual(
+            cmd.task,
+            cmd.expected_revision,
+            ReviewTarget::Unoccupied {
+                edit_generation: cmd.expected_edit_generation,
+            },
+            &mut live,
+        )?;
+        if preview.record.is_editing() {
+            return Err(StoreError::Conflict);
+        }
+        let draft = preview.record.draft.clone().ok_or(StoreError::Conflict)?;
+        // Validate the exact change set before any occupation or confirmation
+        // mutation, including schema/encoded-document checks. save_edit
+        // revalidates under its writer below.
+        let revised = changes::apply(draft, changes.clone(), &preview.schema, &preview.basis)?;
+        let _ = changes::encode(&preview.record.task, revised, &preview.schema)?;
+        let taken = self.enter_edit(
+            EditCommand {
+                task: cmd.task,
+                expected_revision: cmd.expected_revision,
+                expected_edit_generation: cmd.expected_edit_generation,
+            },
+            Transition::Take,
+            &mut live,
+        )?;
+        match self.save_edit(&taken.ticket, changes, &mut live) {
+            Ok(revision) => Ok(revision),
+            Err(error) => {
+                let _ = self.discard_edit(&taken.ticket, &mut live);
+                Err(error)
+            }
+        }
+    }
+
     /// Reserve the published draft and revoke any approval in the same writer.
     /// The final `live` lookup must not use the network or re-enter the store.
     pub fn take_over_edit(
