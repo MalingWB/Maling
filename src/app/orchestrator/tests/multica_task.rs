@@ -7,13 +7,16 @@ use super::direct_delivery::direct_command;
 use super::workflow_auto_delivery::single_worker_command;
 use super::*;
 use crate::app::CreateConversationTaskCommand;
-use crate::app::multica_task::{Claim, Gateway, Outcome, Target, run};
+use crate::app::multica_task::{
+    Claim, Gateway, Outcome, Target, auto_submittable_draft_for_test, run,
+};
 use crate::config::RemoteTranscriptOrigin;
 use crate::multica_delivery::{
-    Delivery,
+    BlockCategory, DefectSeverity, Delivery, FoundStage, NewDefect,
     local::{
-        DeliveryRecord, DeliveryStore, DeliveryTask, PendingScope, StoreError, Submission,
-        SubmissionMode, SubmissionReply, SubmissionRequest, SubmissionState, SubmissionStep,
+        DeliveryRecord, DeliveryStore, DeliveryTask, PendingScope, ResourceBinding, StoreError,
+        Submission, SubmissionMode, SubmissionReply, SubmissionRequest, SubmissionState,
+        SubmissionStep, VerificationError, VerificationEvidence, VerificationRequest,
     },
 };
 use crate::storage::GoldBandPaths;
@@ -38,6 +41,7 @@ struct Remote {
     registered: OnceLock<(String, String, DeliveryTask)>,
     intent: OnceLock<Submission>,
     reply: SubmissionReply,
+    verify_unavailable: bool,
     refuse_start: Option<(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>)>,
 }
 
@@ -74,6 +78,7 @@ impl Remote {
             registered: OnceLock::new(),
             intent: OnceLock::new(),
             reply: SubmissionReply::Accepted,
+            verify_unavailable: false,
             refuse_start: None,
         }
     }
@@ -222,6 +227,31 @@ impl Gateway for Remote {
         self.intent.set(intent).expect("duplicate submission");
         self.calls.lock().unwrap().push("send");
         self.reply
+    }
+
+    fn verify(
+        &self,
+        target: &Target,
+        request: VerificationRequest<'_>,
+    ) -> Result<VerificationEvidence, VerificationError> {
+        self.check_target(target);
+        assert_eq!(request.task, self.task());
+        self.calls.lock().unwrap().push("verify");
+        if self.verify_unavailable {
+            return Err(VerificationError::Unavailable);
+        }
+        Ok(VerificationEvidence {
+            task: request.task.clone(),
+            revision: request.revision,
+            bindings: request
+                .references
+                .iter()
+                .map(|reference| ResourceBinding {
+                    reference: *reference,
+                    issue_id: self.claim.issue_id.clone(),
+                })
+                .collect(),
+        })
     }
 }
 
@@ -555,5 +585,155 @@ fn successful_run_never_releases_the_claimed_task() {
     assert_eq!(
         *remote.calls.lock().unwrap(),
         ["ready", "claim", "register", "start", "live", "send"]
+    );
+}
+
+fn execute(
+    fixture: &str,
+    configure: impl FnOnce(&mut Remote),
+) -> (tempfile::TempDir, Arc<Remote>, Outcome) {
+    let temp = tempdir().unwrap();
+    git_repository(&temp);
+    let app = fixture_app(&temp, fixture, false);
+    let command = direct_command();
+    let mut remote = Remote::new(&app, &command);
+    configure(&mut remote);
+    let remote = Arc::new(remote);
+    let outcome = remote.execute(&app, command).unwrap();
+    (temp, remote, outcome)
+}
+
+#[test]
+fn auto_submittable_covers_each_draft_conclusion() {
+    let pass = Delivery::Pass {
+        fields: Default::default(),
+        note: None,
+    };
+    let fail = Delivery::Fail {
+        fields: Default::default(),
+        note: None,
+        reason: "failed".into(),
+        defects: Vec::new(),
+        bug_ids: Vec::new(),
+    };
+    let fail_with_defect = Delivery::Fail {
+        fields: Default::default(),
+        note: None,
+        reason: "failed".into(),
+        defects: vec![NewDefect {
+            title: "Fixture defect".into(),
+            severity: DefectSeverity::Major,
+            found_stage: FoundStage::Test,
+        }],
+        bug_ids: Vec::new(),
+    };
+    let blocked = Delivery::Blocked {
+        category: BlockCategory::Upstream,
+        reason: "blocked".into(),
+    };
+    assert!(auto_submittable_draft_for_test(Some(&pass)));
+    assert!(auto_submittable_draft_for_test(Some(&fail)));
+    assert!(!auto_submittable_draft_for_test(Some(&fail_with_defect)));
+    assert!(auto_submittable_draft_for_test(Some(&blocked)));
+    assert!(!auto_submittable_draft_for_test(None));
+}
+
+#[test]
+fn fail_without_proposed_defects_submits_after_verifying_references() {
+    let (_temp, remote, outcome) = execute("direct-delivery-fail", |_| {});
+    assert_eq!(outcome.run.status, RunStatus::Completed);
+    assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
+    let record = outcome.record.unwrap();
+    assert_eq!(&record.task, remote.task());
+    let Some(Delivery::Fail {
+        defects, bug_ids, ..
+    }) = record.draft.as_ref()
+    else {
+        panic!("expected Fail draft, got {:?}", record.draft);
+    };
+    assert!(defects.is_empty());
+    assert_eq!(bug_ids.len(), 1);
+    let submission = record.submission.as_ref().unwrap();
+    assert_eq!(submission.state, SubmissionState::Accepted);
+    assert_eq!(submission.mode, SubmissionMode::Automatic);
+    assert_eq!(submission.step, SubmissionStep::Conclusion);
+    let reopened = remote.reopen().unwrap();
+    assert_eq!(reopened.submission.as_ref(), Some(submission));
+    assert_eq!(
+        *remote.calls.lock().unwrap(),
+        [
+            "ready", "claim", "register", "start", "live", "verify", "send"
+        ]
+    );
+}
+
+#[test]
+fn fail_with_proposed_defects_waits_for_manual_confirmation() {
+    let (_temp, remote, outcome) = execute("direct-delivery-fail-defects", |_| {});
+    assert_eq!(outcome.run.status, RunStatus::Completed);
+    assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
+    let record = outcome.record.unwrap();
+    assert_eq!(&record.task, remote.task());
+    let Some(Delivery::Fail { defects, .. }) = record.draft.as_ref() else {
+        panic!("expected Fail draft, got {:?}", record.draft);
+    };
+    assert_eq!(defects.len(), 1);
+    assert!(record.submission.is_none());
+    let reopened = remote.reopen().unwrap();
+    assert_eq!(reopened.draft, record.draft);
+    assert!(reopened.submission.is_none());
+    assert_eq!(
+        *remote.calls.lock().unwrap(),
+        ["ready", "claim", "register", "start", "live"]
+    );
+}
+
+#[test]
+fn blocked_delivery_submits_and_persists_acceptance() {
+    let (_temp, remote, outcome) = execute("direct-delivery-blocked", |_| {});
+    assert_eq!(outcome.run.status, RunStatus::Completed);
+    assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
+    let record = outcome.record.unwrap();
+    assert_eq!(&record.task, remote.task());
+    assert!(matches!(
+        record.draft.as_ref(),
+        Some(Delivery::Blocked {
+            category: BlockCategory::Upstream,
+            ..
+        })
+    ));
+    let submission = record.submission.as_ref().unwrap();
+    assert_eq!(submission.state, SubmissionState::Accepted);
+    assert_eq!(submission.mode, SubmissionMode::Automatic);
+    assert_eq!(submission.step, SubmissionStep::Conclusion);
+    let reopened = remote.reopen().unwrap();
+    assert_eq!(reopened.draft, record.draft);
+    assert_eq!(reopened.submission.as_ref(), Some(submission));
+    assert_eq!(
+        *remote.calls.lock().unwrap(),
+        ["ready", "claim", "register", "start", "live", "send"]
+    );
+}
+
+#[test]
+fn automatic_submission_failure_keeps_execution_success_without_submission() {
+    let (_temp, remote, outcome) = execute("direct-delivery-fail", |remote| {
+        remote.verify_unavailable = true;
+    });
+    assert_eq!(outcome.run.status, RunStatus::Completed);
+    assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
+    let record = outcome.record.unwrap();
+    assert_eq!(&record.task, remote.task());
+    assert!(matches!(
+        record.draft.as_ref(),
+        Some(Delivery::Fail { defects, .. }) if defects.is_empty()
+    ));
+    assert!(record.submission.is_none());
+    let reopened = remote.reopen().unwrap();
+    assert_eq!(reopened.draft, record.draft);
+    assert!(reopened.submission.is_none());
+    assert_eq!(
+        *remote.calls.lock().unwrap(),
+        ["ready", "claim", "register", "start", "live", "verify"]
     );
 }

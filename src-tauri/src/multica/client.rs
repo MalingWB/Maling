@@ -412,6 +412,104 @@ struct DaemonTaskStatusResponse {
     status: String,
 }
 
+// ===== 云端工作流正式契约：资源写入与核验（2026-12-23 契约补充答复 一.3-一.5）=====
+
+/// `POST /api/upload-file` 结果三态（答复 一.3.3 / 一.3.5）：
+/// - `Confirmed(id)`：200 且 `id` 非空，附件已建档可直接引用；
+/// - `Rejected`：明确未建档（400/401/403/404/422/503，或 200 空 `id` 的 DB 兜底）；
+/// - `Unknown`：结果不明（其它状态码、网络/发送错误、响应无法解析），需查证而非自动重放。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UploadFileOutcome {
+    Confirmed(String),
+    Rejected,
+    Unknown,
+}
+
+/// `POST /api/issues` 创建缺陷结果四态（答复 一.4.4 / 一.4.5）：
+/// - `Created(id)`：200/201 且 `issue.id` 非空，新缺陷已创建；
+/// - `Duplicate(id)`：409 且 `issue.id` 非空，已存在同标题活跃缺陷；
+/// - `Rejected`：明确拒绝（400/401/403/404/422/503，或 409 无可识别 id）；
+/// - `Unknown`：结果不明（其它状态码、网络/发送错误、200/201 无法识别 id）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CreateBugOutcome {
+    Created(String),
+    Duplicate(String),
+    Rejected,
+    Unknown,
+}
+
+/// `POST /api/issues` 创建缺陷 body（字段全部顶层，`type` 固定 `"bug"`）。
+#[derive(Debug, Default, Serialize)]
+pub(crate) struct CreateBugBody {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub severity: String,
+    pub found_stage: String,
+    pub parent_issue_id: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attachment_ids: Vec<String>,
+    pub allow_duplicate: bool,
+}
+
+/// `GET /api/issues/{id}` 的 `attachments` 元素（只消费核验所需字段）。
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct DaemonIssueAttachment {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub content_type: Option<String>,
+}
+
+/// `GET /api/issues/{id}` 详情（裸 IssueResponse；只消费归属核验字段）。
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct DaemonIssueDetail {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub status_category: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_vec_or_null")]
+    pub attachments: Vec<DaemonIssueAttachment>,
+}
+
+/// `GET /api/issues/{id}/children` 的子缺陷行。
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct DaemonIssueChild {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub status_category: Option<String>,
+}
+
+/// `GET /api/issues/{id}/children` 响应包装（`issues` 缺失/null → 空）。
+#[derive(Debug, Default, Deserialize)]
+struct DaemonIssueChildrenResponse {
+    #[serde(default, deserialize_with = "deserialize_vec_or_null")]
+    issues: Vec<DaemonIssueChild>,
+}
+
+/// `POST /api/issues` 响应包装（201 Created / 409 Duplicate 均返回 `{"issue": ...}`）。
+#[derive(Debug, Default, Deserialize)]
+struct DaemonIssueResponse {
+    #[serde(default)]
+    issue: Option<DaemonIssueDetail>,
+}
+
+/// `POST /api/upload-file` 响应（DB 兜底时 `id` 为空串；缺失/非字符串分别处理）。
+#[derive(Debug, Default, Deserialize)]
+struct UploadFileResponse {
+    #[serde(default)]
+    id: Option<String>,
+}
+
 /// B2 项目选项（`GET .../projects`，不分页）。
 #[derive(Debug, Default, Deserialize)]
 pub struct DaemonProject {
@@ -1374,6 +1472,170 @@ impl MulticaClient {
         }
     }
 
+    // ===== 云端工作流正式契约：资源写入与核验（2026-12-23 契约补充答复 一.3-一.5） =====
+
+    /// 成员面单次 GET：Bearer `self.token` + `X-Workspace-ID`（不附加 `X-Actor-Source`），
+    /// 不做状态映射——调用方按端点语义自行分流 404/401/403。
+    async fn member_get(&self, path: &str, workspace_id: &str) -> Result<Response, MulticaError> {
+        let mut req = self.http.request(Method::GET, self.url(path));
+        if let Some(t) = self.token.as_deref().filter(|t| !t.is_empty()) {
+            req = req.bearer_auth(t);
+        }
+        req.header("X-Workspace-ID", workspace_id)
+            .send()
+            .await
+            .map_err(|e| MulticaError::NetworkFailed(format!("GET {path} failed: {e}")))
+    }
+
+    /// `GET /api/issues/{issue_id}` —— 详情读面（成员面，单次请求不重试）。
+    ///
+    /// 2xx 解析裸 IssueResponse；404（不存在或不可见）→ `Ok(None)`；401 → TokenInvalid；
+    /// 403 → AuthFailed；其它非 2xx / 解析失败 → NetworkFailed。
+    pub(crate) async fn get_issue_detail(
+        &self,
+        workspace_id: &str,
+        issue_id: &str,
+    ) -> Result<Option<DaemonIssueDetail>, MulticaError> {
+        let path = format!("/api/issues/{issue_id}");
+        let resp = self.member_get(&path, workspace_id).await?;
+        let status = resp.status();
+        if status.is_success() {
+            return resp
+                .json::<DaemonIssueDetail>()
+                .await
+                .map(Some)
+                .map_err(|e| MulticaError::NetworkFailed(format!("decode {path} failed: {e}")));
+        }
+        match status.as_u16() {
+            404 => Ok(None),
+            401 => Err(MulticaError::TokenInvalid(format!("{path}: HTTP {status}"))),
+            403 => Err(MulticaError::AuthFailed(format!("{path}: HTTP {status}"))),
+            _ => Err(MulticaError::NetworkFailed(format!(
+                "{path}: HTTP {status}"
+            ))),
+        }
+    }
+
+    /// `GET /api/issues/{issue_id}/children` —— 子缺陷列表（成员面，单次请求不重试）。
+    ///
+    /// 2xx 解析 `{"issues":[...]}`（缺失/null 视为空）；404 → TaskNotFound；
+    /// 401 → TokenInvalid；403 → AuthFailed；其它 → NetworkFailed。
+    pub(crate) async fn list_issue_children(
+        &self,
+        workspace_id: &str,
+        issue_id: &str,
+    ) -> Result<Vec<DaemonIssueChild>, MulticaError> {
+        let path = format!("/api/issues/{issue_id}/children");
+        let resp = self.member_get(&path, workspace_id).await?;
+        let status = resp.status();
+        if status.is_success() {
+            let parsed = resp
+                .json::<DaemonIssueChildrenResponse>()
+                .await
+                .map_err(|e| MulticaError::NetworkFailed(format!("decode {path} failed: {e}")))?;
+            return Ok(parsed.issues);
+        }
+        match status.as_u16() {
+            404 => Err(MulticaError::TaskNotFound),
+            401 => Err(MulticaError::TokenInvalid(format!("{path}: HTTP {status}"))),
+            403 => Err(MulticaError::AuthFailed(format!("{path}: HTTP {status}"))),
+            _ => Err(MulticaError::NetworkFailed(format!(
+                "{path}: HTTP {status}"
+            ))),
+        }
+    }
+
+    /// `POST /api/issues` —— 创建缺陷（成员面，单次请求不重试）。
+    ///
+    /// 200/201：`issue.id` 非空 → Created，否则 Unknown；409：有 `issue.id` → Duplicate，
+    /// 否则 Rejected；400/401/403/404/422/503 → Rejected；其它状态码与网络/发送错误 → Unknown。
+    pub(crate) async fn create_issue_bug(
+        &self,
+        workspace_id: &str,
+        body: &CreateBugBody,
+    ) -> CreateBugOutcome {
+        let path = "/api/issues";
+        let mut req = self.http.request(Method::POST, self.url(path));
+        if let Some(t) = self.token.as_deref().filter(|t| !t.is_empty()) {
+            req = req.bearer_auth(t);
+        }
+        let resp = match req
+            .header("X-Workspace-ID", workspace_id)
+            .json(body)
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(_) => return CreateBugOutcome::Unknown,
+        };
+        let status = resp.status();
+        match status.as_u16() {
+            200 | 201 => match resp.json::<DaemonIssueResponse>().await {
+                Ok(parsed) => match non_empty_issue_id(parsed.issue) {
+                    Some(id) => CreateBugOutcome::Created(id),
+                    None => CreateBugOutcome::Unknown,
+                },
+                Err(_) => CreateBugOutcome::Unknown,
+            },
+            409 => match resp.json::<DaemonIssueResponse>().await {
+                Ok(parsed) => match non_empty_issue_id(parsed.issue) {
+                    Some(id) => CreateBugOutcome::Duplicate(id),
+                    None => CreateBugOutcome::Rejected,
+                },
+                Err(_) => CreateBugOutcome::Rejected,
+            },
+            400 | 401 | 403 | 404 | 422 | 503 => CreateBugOutcome::Rejected,
+            _ => CreateBugOutcome::Unknown,
+        }
+    }
+
+    /// `POST /api/upload-file` —— 附件上传（成员面，单次请求不重试）。
+    ///
+    /// multipart 携带 `issue_id` 文本字段与 `file` 文件字段（不走 `task_id` 通道）；
+    /// Bearer `self.token` + `X-Workspace-ID`。200 且 `id` 非空 → Confirmed；
+    /// 200 空/缺失 `id`（DB 兜底）→ Rejected；200 解析失败 → Unknown；
+    /// 400/401/403/404/422/503 → Rejected；其它状态码与网络/发送错误 → Unknown。
+    pub(crate) async fn upload_attachment(
+        &self,
+        workspace_id: &str,
+        issue_id: &str,
+        filename: &str,
+        bytes: Vec<u8>,
+    ) -> UploadFileOutcome {
+        let path = "/api/upload-file";
+        let form = reqwest::multipart::Form::new()
+            .text("issue_id", issue_id.to_owned())
+            .part(
+                "file",
+                reqwest::multipart::Part::bytes(bytes).file_name(filename.to_owned()),
+            );
+        let mut req = self.http.request(Method::POST, self.url(path));
+        if let Some(t) = self.token.as_deref().filter(|t| !t.is_empty()) {
+            req = req.bearer_auth(t);
+        }
+        let resp = match req
+            .header("X-Workspace-ID", workspace_id)
+            .multipart(form)
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(_) => return UploadFileOutcome::Unknown,
+        };
+        let status = resp.status();
+        match status.as_u16() {
+            200 => match resp.json::<UploadFileResponse>().await {
+                Ok(parsed) => match parsed.id.filter(|id| !id.trim().is_empty()) {
+                    Some(id) => UploadFileOutcome::Confirmed(id),
+                    None => UploadFileOutcome::Rejected,
+                },
+                Err(_) => UploadFileOutcome::Unknown,
+            },
+            400 | 401 | 403 | 404 | 422 | 503 => UploadFileOutcome::Rejected,
+            _ => UploadFileOutcome::Unknown,
+        }
+    }
+
     // ===== skill 同步：发现/导入上报 + 拉取 REST（设计 §3-§5）=====
 
     /// `POST /api/daemon/runtimes/{rid}/local-skills/{requestId}/result` —— 上报发现结果。
@@ -1885,6 +2147,13 @@ fn parse_daemon_release_plan(
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned),
     })
+}
+
+/// 从 `{"issue": ...}` 响应中提取可用 issue id（缺失/空白视为不可识别）。
+fn non_empty_issue_id(issue: Option<DaemonIssueDetail>) -> Option<String> {
+    issue
+        .and_then(|detail| detail.id)
+        .filter(|id| !id.trim().is_empty())
 }
 
 /// 生成 CSRF state（16 字节随机 → 32 hex，等价 cmd_auth.go:256-260）。
@@ -4082,5 +4351,648 @@ pub(crate) mod tests {
             })
         );
         assert!(second_body.get("block_issue_id").is_none());
+    }
+
+    // ===== 云端工作流正式契约：资源写入与核验（2026-12-23 契约补充答复 一.3-一.5） =====
+
+    fn create_bug_body() -> CreateBugBody {
+        CreateBugBody {
+            kind: "bug".into(),
+            title: "示例缺陷条目".into(),
+            description: Some("复现步骤……".into()),
+            severity: "major".into(),
+            found_stage: "test".into(),
+            parent_issue_id: "22222222-2222-2222-2222-222222222222".into(),
+            attachment_ids: vec!["33333333-3333-3333-3333-333333333333".into()],
+            allow_duplicate: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn get_issue_detail_parses_attachments_with_member_headers() {
+        let body = r#"{
+            "id":"issue-1",
+            "workspace_id":"ws-1",
+            "status_category":"in_progress",
+            "attachments":[
+                {
+                    "id":"att-1","filename":"report.pdf",
+                    "content_type":"application/pdf","size_bytes":20480
+                },
+                {"id":"att-2","filename":"note.txt","content_type":"text/plain"}
+            ]
+        }"#;
+        let (base, handle) = mock_http_responses(vec![(200, body)]);
+        let client = test_client(base).with_token("mat_member_token");
+        let detail = client
+            .get_issue_detail("ws-1", "issue-1")
+            .await
+            .expect("detail must parse")
+            .expect("issue must exist");
+
+        assert_eq!(detail.id.as_deref(), Some("issue-1"));
+        assert_eq!(detail.workspace_id.as_deref(), Some("ws-1"));
+        assert_eq!(detail.status_category.as_deref(), Some("in_progress"));
+        assert_eq!(detail.attachments.len(), 2);
+        assert_eq!(detail.attachments[0].id.as_deref(), Some("att-1"));
+        assert_eq!(
+            detail.attachments[0].filename.as_deref(),
+            Some("report.pdf")
+        );
+        assert_eq!(
+            detail.attachments[0].content_type.as_deref(),
+            Some("application/pdf")
+        );
+        assert_eq!(detail.attachments[1].id.as_deref(), Some("att-2"));
+        assert_eq!(detail.attachments[1].filename.as_deref(), Some("note.txt"));
+
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert!(
+            request.starts_with("GET /api/issues/issue-1 HTTP/1.1\r\n"),
+            "{request}"
+        );
+        let lower = request.to_lowercase();
+        assert!(lower.contains("x-workspace-id: ws-1"), "{request}");
+        assert!(
+            lower.contains("authorization: bearer mat_member_token"),
+            "{request}"
+        );
+        assert!(!lower.contains("pat-test"), "{request}");
+        assert!(!lower.contains("x-actor-source"), "{request}");
+
+        // attachments 显式 null 读作空向量（容错保留）。
+        let (base, handle) =
+            mock_http_responses(vec![(200, r#"{"id":"issue-1","attachments":null}"#)]);
+        let detail = test_client(base)
+            .get_issue_detail("ws-1", "issue-1")
+            .await
+            .expect("null attachments must parse")
+            .expect("issue must exist");
+        assert!(detail.attachments.is_empty());
+        assert_eq!(handle.join().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn get_issue_detail_maps_contract_statuses() {
+        macro_rules! check {
+            ($status:expr, $body:expr, $expected:pat) => {{
+                let (base, handle) = mock_http_responses(vec![($status, $body)]);
+                let result = test_client(base)
+                    .with_token("mat_member_token")
+                    .get_issue_detail("ws-1", "issue-1")
+                    .await;
+                let message = format!("{result:?}");
+                assert!(matches!(result, $expected), "status {}: {message}", $status);
+                assert!(!message.contains("sensitive detail"), "{message}");
+                assert!(!message.contains("mat_member_token"), "{message}");
+                let requests = handle.join().unwrap();
+                assert_eq!(requests.len(), 1, "single attempt, no retry");
+                assert!(
+                    requests[0].starts_with("GET /api/issues/issue-1 HTTP/1.1\r\n"),
+                    "{}",
+                    requests[0]
+                );
+            }};
+        }
+        check!(404, r#"{"error":"sensitive detail"}"#, Ok(None));
+        check!(
+            401,
+            r#"{"error":"sensitive detail"}"#,
+            Err(MulticaError::TokenInvalid(_))
+        );
+        check!(
+            403,
+            r#"{"error":"sensitive detail"}"#,
+            Err(MulticaError::AuthFailed(_))
+        );
+        check!(
+            500,
+            r#"{"error":"sensitive detail"}"#,
+            Err(MulticaError::NetworkFailed(_))
+        );
+        check!(200, "not json", Err(MulticaError::NetworkFailed(_)));
+    }
+
+    #[tokio::test]
+    async fn list_issue_children_parses_rows_with_member_headers() {
+        let body = r#"{
+            "issues":[
+                {"id":"bug-1","status":"todo","status_category":"todo"},
+                {"id":"bug-2","status":"done","status_category":"done"}
+            ]
+        }"#;
+        let (base, handle) = mock_http_responses(vec![(200, body)]);
+        let children = test_client(base)
+            .with_token("mat_member_token")
+            .list_issue_children("ws-1", "issue-1")
+            .await
+            .expect("children must parse");
+        assert_eq!(children.len(), 2);
+        assert_eq!(children[0].id.as_deref(), Some("bug-1"));
+        assert_eq!(children[0].status.as_deref(), Some("todo"));
+        assert_eq!(children[0].status_category.as_deref(), Some("todo"));
+        assert_eq!(children[1].id.as_deref(), Some("bug-2"));
+        assert_eq!(children[1].status.as_deref(), Some("done"));
+        assert_eq!(children[1].status_category.as_deref(), Some("done"));
+
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert!(
+            request.starts_with("GET /api/issues/issue-1/children HTTP/1.1\r\n"),
+            "{request}"
+        );
+        let lower = request.to_lowercase();
+        assert!(lower.contains("x-workspace-id: ws-1"), "{request}");
+        assert!(
+            lower.contains("authorization: bearer mat_member_token"),
+            "{request}"
+        );
+        assert!(!lower.contains("pat-test"), "{request}");
+        assert!(!lower.contains("x-actor-source"), "{request}");
+    }
+
+    #[tokio::test]
+    async fn list_issue_children_treats_null_and_missing_as_empty() {
+        for body in [r#"{"issues":null}"#, "{}", r#"{"issues":[]}"#] {
+            let (base, handle) = mock_http_responses(vec![(200, body)]);
+            let children = test_client(base)
+                .list_issue_children("ws-1", "issue-1")
+                .await
+                .expect("children envelope must parse");
+            assert!(children.is_empty(), "body {body}");
+            let requests = handle.join().unwrap();
+            assert_eq!(requests.len(), 1, "single attempt, no retry");
+            assert!(
+                requests[0].starts_with("GET /api/issues/issue-1/children HTTP/1.1\r\n"),
+                "{}",
+                requests[0]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn list_issue_children_maps_contract_statuses() {
+        macro_rules! check {
+            ($status:expr, $body:expr, $expected:pat) => {{
+                let (base, handle) = mock_http_responses(vec![($status, $body)]);
+                let result = test_client(base)
+                    .with_token("mat_member_token")
+                    .list_issue_children("ws-1", "issue-1")
+                    .await;
+                let message = format!("{result:?}");
+                assert!(matches!(result, $expected), "status {}: {message}", $status);
+                assert!(!message.contains("sensitive detail"), "{message}");
+                assert!(!message.contains("mat_member_token"), "{message}");
+                let requests = handle.join().unwrap();
+                assert_eq!(requests.len(), 1, "single attempt, no retry");
+                assert!(
+                    requests[0].starts_with("GET /api/issues/issue-1/children HTTP/1.1\r\n"),
+                    "{}",
+                    requests[0]
+                );
+            }};
+        }
+        check!(
+            404,
+            r#"{"error":"sensitive detail"}"#,
+            Err(MulticaError::TaskNotFound)
+        );
+        check!(
+            401,
+            r#"{"error":"sensitive detail"}"#,
+            Err(MulticaError::TokenInvalid(_))
+        );
+        check!(
+            403,
+            r#"{"error":"sensitive detail"}"#,
+            Err(MulticaError::AuthFailed(_))
+        );
+        check!(
+            500,
+            r#"{"error":"sensitive detail"}"#,
+            Err(MulticaError::NetworkFailed(_))
+        );
+        check!(200, "not json", Err(MulticaError::NetworkFailed(_)));
+    }
+
+    #[tokio::test]
+    async fn create_issue_bug_posts_exact_json_body_and_member_headers() {
+        let (base, handle) = mock_http_responses(vec![(
+            201,
+            r#"{"issue":{"id":"55555555-5555-5555-5555-555555555555"}}"#,
+        )]);
+        let client = test_client(base).with_token("mat_member_token");
+        let outcome = client.create_issue_bug("ws-1", &create_bug_body()).await;
+        assert_eq!(
+            outcome,
+            CreateBugOutcome::Created("55555555-5555-5555-5555-555555555555".into())
+        );
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert!(
+            request.starts_with("POST /api/issues HTTP/1.1\r\n"),
+            "{request}"
+        );
+        let lower = request.to_lowercase();
+        assert!(lower.contains("x-workspace-id: ws-1"), "{request}");
+        assert!(
+            lower.contains("authorization: bearer mat_member_token"),
+            "{request}"
+        );
+        assert!(!lower.contains("pat-test"), "{request}");
+        assert!(!lower.contains("x-actor-source"), "{request}");
+        let body: serde_json::Value = serde_json::from_str(request_body(request)).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "type": "bug",
+                "title": "示例缺陷条目",
+                "description": "复现步骤……",
+                "severity": "major",
+                "found_stage": "test",
+                "parent_issue_id": "22222222-2222-2222-2222-222222222222",
+                "attachment_ids": ["33333333-3333-3333-3333-333333333333"],
+                "allow_duplicate": true
+            })
+        );
+
+        // description=None / attachment_ids 空：两个键均省略。
+        let (base, handle) = mock_http_responses(vec![(
+            201,
+            r#"{"issue":{"id":"55555555-5555-5555-5555-555555555555"}}"#,
+        )]);
+        let client = test_client(base).with_token("mat_member_token");
+        let minimal = CreateBugBody {
+            description: None,
+            attachment_ids: vec![],
+            ..create_bug_body()
+        };
+        let outcome = client.create_issue_bug("ws-1", &minimal).await;
+        assert_eq!(
+            outcome,
+            CreateBugOutcome::Created("55555555-5555-5555-5555-555555555555".into())
+        );
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        let body: serde_json::Value = serde_json::from_str(request_body(&requests[0])).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "type": "bug",
+                "title": "示例缺陷条目",
+                "severity": "major",
+                "found_stage": "test",
+                "parent_issue_id": "22222222-2222-2222-2222-222222222222",
+                "allow_duplicate": true
+            })
+        );
+        assert!(body.get("description").is_none());
+        assert!(body.get("attachment_ids").is_none());
+    }
+
+    #[tokio::test]
+    async fn create_issue_bug_maps_contract_outcomes() {
+        macro_rules! check {
+            ($status:expr, $body:expr, $expected:expr) => {{
+                let (base, handle) = mock_http_responses(vec![($status, $body)]);
+                let client = test_client(base).with_token("mat_member_token");
+                let outcome = client.create_issue_bug("ws-1", &create_bug_body()).await;
+                assert_eq!(outcome, $expected, "status {}", $status);
+                let requests = handle.join().unwrap();
+                assert_eq!(requests.len(), 1, "single attempt, no retry");
+                let request = &requests[0];
+                assert!(
+                    request.starts_with("POST /api/issues HTTP/1.1\r\n"),
+                    "{request}"
+                );
+                let lower = request.to_lowercase();
+                assert!(lower.contains("x-workspace-id: ws-1"), "{request}");
+                assert!(
+                    lower.contains("authorization: bearer mat_member_token"),
+                    "{request}"
+                );
+                assert!(!lower.contains("x-actor-source"), "{request}");
+            }};
+        }
+        check!(
+            201,
+            r#"{"issue":{"id":"55555555-5555-5555-5555-555555555555"}}"#,
+            CreateBugOutcome::Created("55555555-5555-5555-5555-555555555555".into())
+        );
+        check!(
+            200,
+            r#"{"issue":{"id":"55555555-5555-5555-5555-555555555555"}}"#,
+            CreateBugOutcome::Created("55555555-5555-5555-5555-555555555555".into())
+        );
+        check!(201, r#"{"issue":{}}"#, CreateBugOutcome::Unknown);
+        check!(201, r#"{"issue":{"id":""}}"#, CreateBugOutcome::Unknown);
+        check!(201, "not json", CreateBugOutcome::Unknown);
+        check!(
+            409,
+            r#"{"code":"active_duplicate_issue","issue":{"id":"66666666-6666-6666-6666-666666666666"}}"#,
+            CreateBugOutcome::Duplicate("66666666-6666-6666-6666-666666666666".into())
+        );
+        check!(
+            409,
+            r#"{"code":"active_duplicate_issue"}"#,
+            CreateBugOutcome::Rejected
+        );
+        check!(409, "not json", CreateBugOutcome::Rejected);
+        check!(
+            400,
+            r#"{"error":"sensitive detail"}"#,
+            CreateBugOutcome::Rejected
+        );
+        check!(
+            401,
+            r#"{"error":"sensitive detail"}"#,
+            CreateBugOutcome::Rejected
+        );
+        check!(
+            403,
+            r#"{"error":"sensitive detail"}"#,
+            CreateBugOutcome::Rejected
+        );
+        check!(
+            404,
+            r#"{"error":"sensitive detail"}"#,
+            CreateBugOutcome::Rejected
+        );
+        check!(
+            422,
+            r#"{"error":"sensitive detail"}"#,
+            CreateBugOutcome::Rejected
+        );
+        check!(
+            503,
+            r#"{"error":"sensitive detail"}"#,
+            CreateBugOutcome::Rejected
+        );
+        check!(
+            500,
+            r#"{"error":"sensitive detail"}"#,
+            CreateBugOutcome::Unknown
+        );
+        check!(0, "", CreateBugOutcome::Unknown);
+    }
+
+    #[tokio::test]
+    async fn upload_attachment_posts_multipart_with_issue_id_and_file() {
+        let (base, handle) = mock_http_responses(vec![(
+            200,
+            r#"{
+                "id":"33333333-3333-3333-3333-333333333333",
+                "filename":"report.html"
+            }"#,
+        )]);
+        let client = test_client(base).with_token("mat_member_token");
+        let outcome = client
+            .upload_attachment(
+                "ws-1",
+                "issue-1111",
+                "report.html",
+                b"<html>report</html>".to_vec(),
+            )
+            .await;
+        assert_eq!(
+            outcome,
+            UploadFileOutcome::Confirmed("33333333-3333-3333-3333-333333333333".into())
+        );
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert!(
+            request.starts_with("POST /api/upload-file HTTP/1.1\r\n"),
+            "{request}"
+        );
+        let lower = request.to_lowercase();
+        assert!(lower.contains("x-workspace-id: ws-1"), "{request}");
+        assert!(
+            lower.contains("authorization: bearer mat_member_token"),
+            "{request}"
+        );
+        assert!(
+            lower.contains("content-type: multipart/form-data; boundary="),
+            "{request}"
+        );
+        assert!(!lower.contains("pat-test"), "{request}");
+        assert!(!lower.contains("x-actor-source"), "{request}");
+        let body = request_body(request);
+        assert!(body.contains("name=\"issue_id\""), "{body}");
+        assert!(body.contains("issue-1111"), "{body}");
+        assert!(
+            body.contains("name=\"file\"; filename=\"report.html\""),
+            "{body}"
+        );
+        assert!(body.contains("<html>report</html>"), "{body}");
+        assert!(!body.contains("name=\"task_id\""), "{body}");
+        assert!(!body.contains("name=\"comment_id\""), "{body}");
+        assert!(!body.contains("name=\"chat_session_id\""), "{body}");
+    }
+
+    #[tokio::test]
+    async fn upload_attachment_maps_contract_outcomes() {
+        macro_rules! check {
+            ($status:expr, $body:expr, $expected:expr) => {{
+                let (base, handle) = mock_http_responses(vec![($status, $body)]);
+                let client = test_client(base).with_token("mat_member_token");
+                let outcome = client
+                    .upload_attachment(
+                        "ws-1",
+                        "issue-1111",
+                        "report.html",
+                        b"<html>report</html>".to_vec(),
+                    )
+                    .await;
+                assert_eq!(outcome, $expected, "status {}", $status);
+                let requests = handle.join().unwrap();
+                assert_eq!(requests.len(), 1, "single attempt, no retry");
+                let request = &requests[0];
+                assert!(
+                    request.starts_with("POST /api/upload-file HTTP/1.1\r\n"),
+                    "{request}"
+                );
+                let lower = request.to_lowercase();
+                assert!(lower.contains("x-workspace-id: ws-1"), "{request}");
+                assert!(
+                    lower.contains("authorization: bearer mat_member_token"),
+                    "{request}"
+                );
+                assert!(!lower.contains("x-actor-source"), "{request}");
+            }};
+        }
+        check!(
+            200,
+            r#"{"id":"33333333-3333-3333-3333-333333333333"}"#,
+            UploadFileOutcome::Confirmed("33333333-3333-3333-3333-333333333333".into())
+        );
+        check!(
+            200,
+            r#"{"id":"","url":"<key>","filename":"report.html"}"#,
+            UploadFileOutcome::Rejected
+        );
+        check!(200, "{}", UploadFileOutcome::Rejected);
+        check!(200, "not json", UploadFileOutcome::Unknown);
+        check!(
+            400,
+            r#"{"error":"sensitive detail"}"#,
+            UploadFileOutcome::Rejected
+        );
+        check!(
+            401,
+            r#"{"error":"sensitive detail"}"#,
+            UploadFileOutcome::Rejected
+        );
+        check!(
+            403,
+            r#"{"error":"sensitive detail"}"#,
+            UploadFileOutcome::Rejected
+        );
+        check!(
+            404,
+            r#"{"error":"sensitive detail"}"#,
+            UploadFileOutcome::Rejected
+        );
+        check!(
+            422,
+            r#"{"error":"sensitive detail"}"#,
+            UploadFileOutcome::Rejected
+        );
+        check!(
+            503,
+            r#"{"error":"sensitive detail"}"#,
+            UploadFileOutcome::Rejected
+        );
+        check!(
+            500,
+            r#"{"error":"sensitive detail"}"#,
+            UploadFileOutcome::Unknown
+        );
+        check!(0, "", UploadFileOutcome::Unknown);
+    }
+
+    // ===== 只读接口字段对齐（2026-12-23 契约补充答复 二.2 / 二.4 / 三.6） =====
+
+    #[tokio::test]
+    async fn daemon_projects_parses_actual_envelope_with_status() {
+        let body = r#"{
+            "workspace_id":"ws-1",
+            "projects":[
+                {"id":"p1","title":"Project One","status":"active"},
+                {"id":"p2","title":null,"status":"archived"}
+            ]
+        }"#;
+        let (base, handle) = mock_http_responses(vec![(200, body)]);
+        let projects = test_client(base)
+            .daemon_projects("ws-1")
+            .await
+            .expect("actual projects envelope must parse");
+        assert_eq!(projects.len(), 2);
+        assert_eq!(projects[0].id, "p1");
+        assert_eq!(projects[0].title.as_deref(), Some("Project One"));
+        assert_eq!(projects[0].name, None);
+        assert_eq!(projects[1].id, "p2");
+        assert_eq!(projects[1].title, None);
+        assert_eq!(projects[1].name, None);
+
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].starts_with("GET /api/daemon/workspaces/ws-1/projects HTTP/1.1\r\n"),
+            "{}",
+            requests[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn daemon_release_plans_parses_actual_envelope_full_and_short_page() {
+        let full_body = r#"{
+            "workspace_id":"ws-1",
+            "project_id":"proj-1",
+            "next_cursor":"40401:cccccccc-cccc-cccc-cccc-cccccccccccc",
+            "plans":[
+                {"id":"40401","name":"版本 40401","state":"active"},
+                {"id":"9007199254740993","name":null,"state":"archived"}
+            ]
+        }"#;
+        let (base, handle) = mock_http_responses(vec![(200, full_body)]);
+        let plans = test_client(base)
+            .daemon_release_plans("ws-1", "proj-1", 2, None)
+            .await
+            .expect("actual release-plans envelope must parse");
+        assert_eq!(plans.items.len(), 2);
+        assert_eq!(plans.items[0].id, "40401");
+        assert_eq!(plans.items[0].name.as_deref(), Some("版本 40401"));
+        // 大整数 id 以大整数字符串保真；name=null 行仍保留。
+        assert_eq!(plans.items[1].id, "9007199254740993");
+        assert_eq!(plans.items[1].name, None);
+        assert_eq!(
+            plans.next_cursor.as_deref(),
+            Some("40401:cccccccc-cccc-cccc-cccc-cccccccccccc")
+        );
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert!(
+            request.starts_with("GET /api/daemon/workspaces/ws-1/projects/proj-1/release-plans?"),
+            "{request}"
+        );
+        assert!(request_target(request).contains("limit=2"), "{request}");
+
+        let short_body = r#"{
+            "workspace_id":"ws-1",
+            "project_id":"proj-1",
+            "next_cursor":null,
+            "plans":[
+                {"id":"40403","name":"版本 40403","state":"active"}
+            ]
+        }"#;
+        let (base, handle) = mock_http_responses(vec![(200, short_body)]);
+        let plans = test_client(base)
+            .daemon_release_plans("ws-1", "proj-1", 2, Some("40401:cc"))
+            .await
+            .expect("short page must parse");
+        assert_eq!(plans.items.len(), 1);
+        assert_eq!(plans.items[0].id, "40403");
+        assert_eq!(plans.items[0].name.as_deref(), Some("版本 40403"));
+        assert_eq!(plans.next_cursor, None);
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            request_target(&requests[0]).contains("cursor=40401%3Acc"),
+            "{}",
+            requests[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn daemon_task_preview_uses_handoff_note_only_and_attachment_filename() {
+        // A1 启用后线上响应只有 handoff_note（净化值），不再出现 handoff_note_clean。
+        let body = r#"{
+            "id":"task-1","runtime_id":"rt-1","workspace_id":"ws-1","issue_id":"issue-1",
+            "status":"queued",
+            "handoff_note":"净化后的交接说明",
+            "issue_attachments":[
+                {"id":"att-1","filename":"report.pdf","content_type":"application/pdf"}
+            ]
+        }"#;
+        let (base, handle) = mock_http_responses(vec![(200, body)]);
+        let task = test_client(base)
+            .daemon_task_preview("rt-1", "task-1")
+            .await
+            .expect("preview with handoff_note only must parse");
+        assert_eq!(task.handoff_note.as_deref(), Some("净化后的交接说明"));
+        assert_eq!(task.handoff_note_clean, None);
+        assert_eq!(task.issue_attachments.len(), 1);
+        let attachment = &task.issue_attachments[0];
+        assert_eq!(attachment["id"], "att-1");
+        assert_eq!(attachment["filename"], "report.pdf");
+        assert_eq!(attachment["content_type"], "application/pdf");
+        assert!(attachment.get("name").is_none());
+        assert_eq!(handle.join().unwrap().len(), 1);
     }
 }

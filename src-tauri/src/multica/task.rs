@@ -12,7 +12,11 @@ use gold_band::{
     },
     config::RemoteTranscriptOrigin,
     domain::RunStatus,
-    multica_delivery::local::{DeliveryTask, StoreError, SubmissionReply, SubmissionRequest},
+    multica_delivery::local::{
+        CreateDefectReply, CreateDefectRequest, DeliveryTask, StoreError, SubmissionReply,
+        SubmissionRequest, UploadReply, UploadRequest, VerificationError, VerificationEvidence,
+        VerificationRequest,
+    },
     runtime::RunState,
 };
 use tauri::{AppHandle, Manager, Runtime};
@@ -291,6 +295,45 @@ impl<R: Runtime> Gateway for DesktopGateway<R> {
             return SubmissionReply::Unknown;
         }
         self.gateway.send(target, request)
+    }
+
+    fn verify(
+        &self,
+        target: &Target,
+        request: VerificationRequest<'_>,
+    ) -> Result<VerificationEvidence, VerificationError> {
+        // Fence read-only verification with the same active binding on both
+        // sides so a stopped worker never returns evidence for a dead execution.
+        if !self.binding.active(&self.app, &self.shared) {
+            return Err(VerificationError::Unavailable);
+        }
+        let verified = self.gateway.verify(target, request);
+        if !self.binding.active(&self.app, &self.shared) {
+            return Err(VerificationError::Unavailable);
+        }
+        verified
+    }
+
+    fn upload(&self, target: &Target, request: UploadRequest<'_>) -> UploadReply {
+        // Inactive: nothing was sent and the outcome cannot be confirmed, so
+        // fail closed as Unknown instead of mislabeling a rejection.
+        if !self.binding.active(&self.app, &self.shared) {
+            return UploadReply::Unknown;
+        }
+        self.gateway.upload(target, request)
+    }
+
+    fn create_defect(
+        &self,
+        target: &Target,
+        request: CreateDefectRequest<'_>,
+    ) -> CreateDefectReply {
+        // Same fail-closed rule as upload: an inactive binding never sends and
+        // cannot claim a rejection.
+        if !self.binding.active(&self.app, &self.shared) {
+            return CreateDefectReply::Unknown;
+        }
+        self.gateway.create_defect(target, request)
     }
 }
 

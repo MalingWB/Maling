@@ -15,10 +15,14 @@ use crate::{
     acp::prompt_queue::with_prompt_queue_snapshot,
     config::{ConversationRunMode, RemoteRetryOwner},
     domain::{RunOutcome, RunStatus},
-    multica_delivery::local::{
-        CreateDefectReply, DeliveryRecord, DeliveryStore, DeliveryTask, DeliveryVersion,
-        PendingScope, StoreError, SubmissionAuthority, SubmissionCommand, SubmissionMode,
-        SubmissionReply, SubmissionRequest, UploadReply, VerificationError, checked_schema,
+    multica_delivery::{
+        Delivery,
+        local::{
+            CreateDefectReply, CreateDefectRequest, DeliveryRecord, DeliveryStore, DeliveryTask,
+            DeliveryVersion, PendingScope, StoreError, SubmissionAuthority, SubmissionCommand,
+            SubmissionMode, SubmissionReply, SubmissionRequest, UploadReply, UploadRequest,
+            VerificationError, VerificationEvidence, VerificationRequest, checked_schema,
+        },
     },
     runtime::RunState,
 };
@@ -72,6 +76,29 @@ pub trait Gateway: Send + Sync + 'static {
     fn live(&self, target: &Target, task: &DeliveryTask, schema: Option<&[u8]>) -> bool;
     /// Recheck the pinned claim at transport. Ambiguous replies are Unknown.
     fn send(&self, target: &Target, request: SubmissionRequest<'_>) -> SubmissionReply;
+    /// Read-only ownership verification of the draft's references. Must not
+    /// upload, create remote resources or send a conclusion.
+    fn verify(
+        &self,
+        _target: &Target,
+        _request: VerificationRequest<'_>,
+    ) -> Result<VerificationEvidence, VerificationError> {
+        Err(VerificationError::Unavailable)
+    }
+    /// Upload one local attachment only for a registered, confirmed-start
+    /// execution. Unknown results must not be replayed automatically.
+    fn upload(&self, _target: &Target, _request: UploadRequest<'_>) -> UploadReply {
+        UploadReply::Unknown
+    }
+    /// Create one proposed defect only for a registered, confirmed-start
+    /// execution. Unknown results must not be replayed automatically.
+    fn create_defect(
+        &self,
+        _target: &Target,
+        _request: CreateDefectRequest<'_>,
+    ) -> CreateDefectReply {
+        CreateDefectReply::Unknown
+    }
 }
 
 /// Releases a claimed but unstarted task when a failure path unwinds, and stays
@@ -143,7 +170,7 @@ pub fn run(
         command.content.push_str("\n\n");
         command.content.push_str(supplement);
     }
-    let schema = checked_schema(claim.output_schema.as_deref())?;
+    checked_schema(claim.output_schema.as_deref())?;
     let worker = app.clone_for_background().with_remote_execution();
     let (local, prepared) = worker.prepare_conversation_run(&command)?;
     let initial = prepared.run();
@@ -218,47 +245,91 @@ pub fn run(
     };
     let run = run_prepared_run_foreground(&worker, &task_id, accepted)?;
     let mut record = store.load(&task.owner, &task.remote_task_id)?;
-    if let Some(row) = &mut record {
+    if let Some(row) = &record {
         ensure!(
             row.task == task && row.output_schema == claim.output_schema,
             StoreError::InvalidClaim
         );
-        if run.status == RunStatus::Completed
-            && run.outcome == Some(RunOutcome::Success)
-            && let Some((source, expected)) = worker.published_delivery(&run)
-            && row.source == source
-            && row.version() == expected
-            && !row.manual_only
-            && row.submission.is_none()
-            && row.is_simple_pass(&schema)
-            && gateway.live(&target, &task, claim.output_schema.as_deref())
-        {
-            let submission = store.submit(
-                SubmissionCommand {
-                    task: &task,
-                    expected,
-                    mode: SubmissionMode::Automatic,
-                    confirmation: None,
-                },
-                || {
-                    gateway
-                        .live(&target, &task, claim.output_schema.as_deref())
-                        .then(|| SubmissionAuthority {
-                            task: task.clone(),
-                            source: source.clone(),
-                            output_schema: claim.output_schema.clone(),
-                            start_confirmed: true,
-                        })
-                },
-                |_| Err(VerificationError::Unavailable),
-                |_| UploadReply::Unknown,
-                |_| CreateDefectReply::Unknown,
-                |request| gateway.send(&target, request),
-            )?;
-            row.submission = Some(submission);
+    }
+    let published =
+        if run.status == RunStatus::Completed && run.outcome == Some(RunOutcome::Success) {
+            worker.published_delivery(&run)
+        } else {
+            None
+        };
+    let ready = published.filter(|(source, expected)| {
+        record.as_ref().is_some_and(|row| {
+            row.source == *source
+                && row.version() == *expected
+                && !row.manual_only
+                && row.submission.is_none()
+                && auto_submittable(row)
+        })
+    });
+    if let Some((source, expected)) = ready
+        && gateway.live(&target, &task, claim.output_schema.as_deref())
+    {
+        let submitted = store.submit(
+            SubmissionCommand {
+                task: &task,
+                expected,
+                mode: SubmissionMode::Automatic,
+                confirmation: None,
+            },
+            || {
+                gateway
+                    .live(&target, &task, claim.output_schema.as_deref())
+                    .then(|| SubmissionAuthority {
+                        task: task.clone(),
+                        source: source.clone(),
+                        output_schema: claim.output_schema.clone(),
+                        start_confirmed: true,
+                    })
+            },
+            |request| gateway.verify(&target, request),
+            |request| gateway.upload(&target, request),
+            |request| gateway.create_defect(&target, request),
+            |request| gateway.send(&target, request),
+        );
+        match submitted {
+            Ok(submission) => {
+                if let Some(row) = &mut record {
+                    row.submission = Some(submission);
+                }
+            }
+            // Automatic submission is a follow-up to an already successful
+            // execution. Its refusal must not turn that success into Err; reload
+            // the canonical record and leave any local draft for the user.
+            Err(_) => {
+                record = store.load(&task.owner, &task.remote_task_id)?;
+                if let Some(row) = &record {
+                    ensure!(
+                        row.task == task && row.output_schema == claim.output_schema,
+                        StoreError::InvalidClaim
+                    );
+                }
+            }
         }
     }
     Ok(Outcome { task, run, record })
+}
+
+fn auto_submittable(record: &DeliveryRecord) -> bool {
+    auto_submittable_draft(record.draft.as_ref())
+}
+
+fn auto_submittable_draft(draft: Option<&Delivery>) -> bool {
+    match draft {
+        Some(Delivery::Pass { .. }) => true,
+        Some(Delivery::Fail { defects, .. }) => defects.is_empty(),
+        Some(Delivery::Blocked { .. }) => true,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn auto_submittable_draft_for_test(draft: Option<&Delivery>) -> bool {
+    auto_submittable_draft(draft)
 }
 
 fn with_direct_completion(worker: App, run: &RunState) -> Result<App> {

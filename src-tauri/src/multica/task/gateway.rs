@@ -7,8 +7,9 @@
 //! never logged, printed in errors or copied into claims/VM models.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
+    io::Read,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -17,19 +18,26 @@ use gold_band::{
     app::multica_task::{Claim, Gateway, Target},
     config::RuntimeConfig,
     multica_delivery::{
-        BlockCategory, Delivery, DeliveryFields, FieldValue,
-        local::{DeliveryTask, SubmissionReply, SubmissionRequest},
+        BlockCategory, DefectSeverity, Delivery, DeliveryFields, FieldValue, FoundStage, NewDefect,
+        local::{
+            CreateDefectReply, CreateDefectRequest, DefectConfirmation, DeliveryTask,
+            ResourceBinding, ResourceRef, SubmissionReply, SubmissionRequest, UploadConfirmation,
+            UploadReply, UploadRequest, VerificationError, VerificationEvidence,
+            VerificationRequest,
+        },
     },
     runtime::RunState,
 };
 use tauri::{AppHandle, Manager, Runtime};
+use uuid::Uuid;
 
 use crate::{
     multica::{
         bridge,
         client::{
-            BlockIssueBody, DaemonTask, DaemonWriteOutcome, FlowCompleteBody, FlowRoundFailBody,
-            MulticaClient, RUNTIME_TASK_DELIVERY_V1,
+            BlockIssueBody, CreateBugBody, CreateBugOutcome, DaemonIssueAttachment,
+            DaemonIssueChild, DaemonTask, DaemonWriteOutcome, FlowCompleteBody, FlowRoundFailBody,
+            MulticaClient, RUNTIME_TASK_DELIVERY_V1, UploadFileOutcome,
         },
         config::{get_pat, multica_base_url, multica_settings},
         state::RuntimeRegistration,
@@ -392,6 +400,151 @@ pub(super) fn submission_reply(outcome: DaemonWriteOutcome) -> SubmissionReply {
     }
 }
 
+// ---- resource verification, upload and defect creation (contract reply 一.3-一.5) ----
+
+/// Pinned `mat_` task token and issue id for one started claim. Returns `None`
+/// when the claim is missing, expired, or no longer matches the task. The table
+/// lock is released before returning and the token is never logged.
+fn task_credentials(
+    claims: &Mutex<TokenTable>,
+    target: &Target,
+    task: &DeliveryTask,
+) -> Option<(String, String)> {
+    let key = TokenKey::from_target(target);
+    let mut table = claims.lock().ok()?;
+    let stored = table.get_mut(&key, Instant::now())?;
+    if !started_task_matches(stored, target, task) {
+        return None;
+    }
+    Some((stored.token.clone(), stored.issue_id.clone()))
+}
+
+fn task_issue_id(task: &DeliveryTask) -> Option<&str> {
+    task.owner
+        .issue_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+}
+
+/// Authoritative attachment UUIDs of the task issue; entries without a usable
+/// id are ignored because they cannot be referenced.
+pub(super) fn attachment_ids(attachments: &[DaemonIssueAttachment]) -> BTreeSet<Uuid> {
+    attachments
+        .iter()
+        .filter_map(|attachment| Uuid::parse_str(attachment.id.as_deref()?).ok())
+        .collect()
+}
+
+/// Open defect UUIDs of the task issue. `done` is closed, `cancelled` is not an
+/// active defect, and a missing category can never be confirmed as open.
+pub(super) fn open_defect_ids(children: &[DaemonIssueChild]) -> BTreeSet<Uuid> {
+    children
+        .iter()
+        .filter_map(|child| {
+            let id = Uuid::parse_str(child.id.as_deref()?).ok()?;
+            let category = child.status_category.as_deref()?;
+            (!matches!(category, "done" | "cancelled")).then_some(id)
+        })
+        .collect()
+}
+
+/// Pure verification decision over the three authoritative read surfaces:
+/// attachments belong to the task issue, defects are open children of it, and
+/// blocking issues exist. Bindings follow `references` order with the task
+/// issue as owner, matching `VerificationEvidence::check`.
+pub(super) fn evaluate_verification(
+    references: &BTreeSet<ResourceRef>,
+    issue_id: &str,
+    attachments: &BTreeSet<Uuid>,
+    open_defects: &BTreeSet<Uuid>,
+    blocking_issues: &BTreeMap<Uuid, bool>,
+) -> Result<Vec<ResourceBinding>, VerificationError> {
+    let mut bindings = Vec::with_capacity(references.len());
+    for reference in references {
+        let verified = match reference {
+            ResourceRef::Attachment(id) => attachments.contains(id),
+            ResourceRef::Defect(id) => open_defects.contains(id),
+            ResourceRef::BlockingIssue(id) => blocking_issues.get(id).copied().unwrap_or(false),
+        };
+        if !verified {
+            return Err(VerificationError::Unverified);
+        }
+        bindings.push(ResourceBinding {
+            reference: *reference,
+            issue_id: issue_id.to_owned(),
+        });
+    }
+    Ok(bindings)
+}
+
+pub(super) fn severity_wire(severity: DefectSeverity) -> &'static str {
+    match severity {
+        DefectSeverity::Blocker => "blocker",
+        DefectSeverity::Critical => "critical",
+        DefectSeverity::Major => "major",
+        DefectSeverity::Minor => "minor",
+        DefectSeverity::Trivial => "trivial",
+    }
+}
+
+pub(super) fn found_stage_wire(stage: FoundStage) -> &'static str {
+    match stage {
+        FoundStage::Dev => "dev",
+        FoundStage::Test => "test",
+        FoundStage::Regression => "regression",
+        FoundStage::Production => "production",
+    }
+}
+
+/// Contract reply 一.4: bug fields are top-level, parent is the task issue
+/// UUID, and same-name defects stay independent entries via `allow_duplicate`.
+pub(super) fn create_bug_body(issue_id: &str, defect: &NewDefect) -> CreateBugBody {
+    CreateBugBody {
+        kind: "bug".to_owned(),
+        title: defect.title.clone(),
+        description: None,
+        severity: severity_wire(defect.severity).to_owned(),
+        found_stage: found_stage_wire(defect.found_stage).to_owned(),
+        parent_issue_id: issue_id.to_owned(),
+        attachment_ids: Vec::new(),
+        allow_duplicate: true,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ResourceReply<T> {
+    Confirmed(T),
+    Rejected,
+    Unknown,
+}
+
+pub(super) fn parse_upload_reply(outcome: UploadFileOutcome) -> ResourceReply<Uuid> {
+    match outcome {
+        UploadFileOutcome::Confirmed(id) => match Uuid::parse_str(&id) {
+            Ok(attachment_id) => ResourceReply::Confirmed(attachment_id),
+            // Success was reported but the id cannot be registered: outcome unknown.
+            Err(_) => ResourceReply::Unknown,
+        },
+        UploadFileOutcome::Rejected => ResourceReply::Rejected,
+        UploadFileOutcome::Unknown => ResourceReply::Unknown,
+    }
+}
+
+pub(super) fn parse_defect_reply(outcome: CreateBugOutcome) -> ResourceReply<Uuid> {
+    match outcome {
+        CreateBugOutcome::Created(id) => match Uuid::parse_str(&id) {
+            Ok(defect_id) => ResourceReply::Confirmed(defect_id),
+            // Created remotely but the id cannot be registered: outcome unknown.
+            Err(_) => ResourceReply::Unknown,
+        },
+        // `allow_duplicate: true` skips the duplicate check and returns 201, so a
+        // duplicate reply must never be registered as this task's new defect.
+        CreateBugOutcome::Duplicate(_) => ResourceReply::Rejected,
+        CreateBugOutcome::Rejected => ResourceReply::Rejected,
+        CreateBugOutcome::Unknown => ResourceReply::Unknown,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StartAction {
     Confirmed,
@@ -486,6 +639,18 @@ impl<R: Runtime> HttpGateway<R> {
         if let Ok(mut table) = self.claims.lock() {
             table.remove(&TokenKey::from_target(target));
         }
+    }
+
+    /// Pinned task-token client and issue id for one started task. The claim
+    /// table lock is never held across network I/O.
+    fn started_task_client(
+        &self,
+        target: &Target,
+        task: &DeliveryTask,
+    ) -> Option<(MulticaClient, String)> {
+        let (token, issue_id) = task_credentials(&self.claims, target, task)?;
+        let client = self.client()?;
+        Some((client.with_token(token), issue_id))
     }
 }
 
@@ -658,6 +823,153 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
         };
         self.remove_claim(target);
         submission_reply(outcome)
+    }
+
+    fn verify(
+        &self,
+        target: &Target,
+        request: VerificationRequest<'_>,
+    ) -> Result<VerificationEvidence, VerificationError> {
+        let Some((task_client, issue_id)) = self.started_task_client(target, request.task) else {
+            return Err(VerificationError::Unavailable);
+        };
+        let Some(task_issue_id) = task_issue_id(request.task) else {
+            return Err(VerificationError::Unavailable);
+        };
+        if task_issue_id != issue_id.as_str() {
+            return Err(VerificationError::Unavailable);
+        }
+        if request.references.is_empty() {
+            return Ok(VerificationEvidence {
+                task: request.task.clone(),
+                revision: request.revision,
+                bindings: Vec::new(),
+            });
+        }
+        let mut needs_attachments = false;
+        let mut needs_defects = false;
+        let mut blocking_ids = BTreeSet::new();
+        for reference in request.references {
+            match reference {
+                ResourceRef::Attachment(_) => needs_attachments = true,
+                ResourceRef::Defect(_) => needs_defects = true,
+                ResourceRef::BlockingIssue(id) => {
+                    blocking_ids.insert(*id);
+                }
+            }
+        }
+        // Contract reply 一.5.2: these read surfaces are authoritative; any read
+        // failure leaves the references unconfirmed (Unavailable), not unverified.
+        let attachments = if needs_attachments {
+            match tauri::async_runtime::block_on(
+                task_client.get_issue_detail(&target.scope.workspace_id, task_issue_id),
+            ) {
+                Ok(Some(detail)) => attachment_ids(&detail.attachments),
+                Ok(None) | Err(_) => return Err(VerificationError::Unavailable),
+            }
+        } else {
+            BTreeSet::new()
+        };
+        let open_defects = if needs_defects {
+            match tauri::async_runtime::block_on(
+                task_client.list_issue_children(&target.scope.workspace_id, task_issue_id),
+            ) {
+                Ok(children) => open_defect_ids(&children),
+                Err(_) => return Err(VerificationError::Unavailable),
+            }
+        } else {
+            BTreeSet::new()
+        };
+        let mut blocking_issues = BTreeMap::new();
+        for id in blocking_ids {
+            match tauri::async_runtime::block_on(
+                task_client.get_issue_detail(&target.scope.workspace_id, &id.to_string()),
+            ) {
+                Ok(Some(_)) => {
+                    blocking_issues.insert(id, true);
+                }
+                Ok(None) => {
+                    blocking_issues.insert(id, false);
+                }
+                Err(_) => return Err(VerificationError::Unavailable),
+            }
+        }
+        let bindings = evaluate_verification(
+            request.references,
+            task_issue_id,
+            &attachments,
+            &open_defects,
+            &blocking_issues,
+        )?;
+        Ok(VerificationEvidence {
+            task: request.task.clone(),
+            revision: request.revision,
+            bindings,
+        })
+    }
+
+    fn upload(&self, target: &Target, mut request: UploadRequest<'_>) -> UploadReply {
+        let Some((task_client, issue_id)) = self.started_task_client(target, request.task) else {
+            return UploadReply::Rejected;
+        };
+        // Contract reply 一.3.4: a single file is capped at 100 MiB and the
+        // server also reads the multipart body fully into memory, so the local
+        // peak matches the server's. Read failures or a size mismatch happen
+        // before transport and therefore reject without sending.
+        let mut data = Vec::new();
+        if request.reader.read_to_end(&mut data).is_err() || data.len() as u64 != request.bytes {
+            return UploadReply::Rejected;
+        }
+        let outcome = tauri::async_runtime::block_on(task_client.upload_attachment(
+            &target.scope.workspace_id,
+            &issue_id,
+            request.name,
+            data,
+        ));
+        match parse_upload_reply(outcome) {
+            ResourceReply::Confirmed(attachment_id) => UploadReply::Confirmed(UploadConfirmation {
+                task: request.task.clone(),
+                revision: request.revision,
+                operation_id: request.operation_id,
+                field: request.field.to_owned(),
+                attachment_id,
+            }),
+            ResourceReply::Rejected => UploadReply::Rejected,
+            ResourceReply::Unknown => UploadReply::Unknown,
+        }
+    }
+
+    fn create_defect(
+        &self,
+        target: &Target,
+        request: CreateDefectRequest<'_>,
+    ) -> CreateDefectReply {
+        let Some((task_client, issue_id)) = self.started_task_client(target, request.task) else {
+            return CreateDefectReply::Rejected;
+        };
+        let Some(task_issue_id) = task_issue_id(request.task) else {
+            return CreateDefectReply::Rejected;
+        };
+        if task_issue_id != issue_id.as_str() {
+            return CreateDefectReply::Rejected;
+        }
+        let body = create_bug_body(&issue_id, request.defect);
+        let outcome = tauri::async_runtime::block_on(
+            task_client.create_issue_bug(&target.scope.workspace_id, &body),
+        );
+        match parse_defect_reply(outcome) {
+            ResourceReply::Confirmed(defect_id) => {
+                CreateDefectReply::Confirmed(DefectConfirmation {
+                    task: request.task.clone(),
+                    revision: request.revision,
+                    operation_id: request.operation_id,
+                    ordinal: request.ordinal,
+                    defect_id,
+                })
+            }
+            ResourceReply::Rejected => CreateDefectReply::Rejected,
+            ResourceReply::Unknown => CreateDefectReply::Unknown,
+        }
     }
 
     fn release(&self, target: &Target) -> bool {

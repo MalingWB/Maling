@@ -12498,17 +12498,27 @@ mod tests {
                 stall_method.as_str(),
                 "role-command"
                     | "direct-delivery"
+                    | "direct-delivery-fail"
+                    | "direct-delivery-fail-defects"
+                    | "direct-delivery-blocked"
                     | "direct-delivery-retry"
                     | "direct-delivery-follow-up"
             ) && frame["method"] == "session/prompt"
             {
                 let prompt = &frame["params"]["prompt"];
                 std::fs::write("wire-prompt.json", prompt.to_string()).unwrap();
+                let direct_delivery = matches!(
+                    stall_method.as_str(),
+                    "direct-delivery"
+                        | "direct-delivery-fail"
+                        | "direct-delivery-fail-defects"
+                        | "direct-delivery-blocked"
+                );
                 let retry = stall_method == "direct-delivery-retry";
                 let follow_up = stall_method == "direct-delivery-follow-up";
                 let first = (retry || (follow_up && std::path::Path::new("wire-503").exists()))
                     && !std::path::Path::new("wire-first-prompt.json").exists();
-                if stall_method == "direct-delivery"
+                if direct_delivery
                     || retry
                     || (follow_up
                         && prompt
@@ -12532,7 +12542,28 @@ mod tests {
                         directory.parent().unwrap(),
                         std::fs::canonicalize("fixture-home/multica-delivery").unwrap()
                     );
-                    let mut result = json!({"conclusion":"pass"});
+                    let mut result = match stall_method.as_str() {
+                        "direct-delivery-fail" => json!({
+                            "conclusion":"fail",
+                            "reason":"fixture failure",
+                            "bug_ids":["153154f9-aa5f-49ea-b808-bb495d4614d7"]
+                        }),
+                        "direct-delivery-fail-defects" => json!({
+                            "conclusion":"fail",
+                            "reason":"fixture failure",
+                            "defects":[{
+                                "title":"Fixture defect",
+                                "severity":"major",
+                                "found_stage":"test"
+                            }]
+                        }),
+                        "direct-delivery-blocked" => json!({
+                            "conclusion":"blocked",
+                            "category":"upstream",
+                            "reason":"fixture blocked"
+                        }),
+                        _ => json!({"conclusion":"pass"}),
+                    };
                     if retry {
                         result["note"] = json!(if first { "stale" } else { "current" });
                     }

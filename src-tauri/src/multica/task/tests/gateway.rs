@@ -1,6 +1,8 @@
 //! Pure/in-memory tests for the production HTTP gateway: token table bounds,
 //! claim mapping, conclusion mapping, validation and local capability gates.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Read};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,7 +11,11 @@ use gold_band::{
     config::{RemoteRetryOwner, RemoteTranscriptOrigin},
     multica_delivery::{
         BlockCategory, DefectSeverity, Delivery, DeliveryFields, FieldValue, FoundStage, NewDefect,
-        local::{DeliveryTask, PendingScope, SubmissionReply, SubmissionRequest},
+        local::{
+            CreateDefectReply, CreateDefectRequest, DeliveryTask, PendingScope, ResourceRef,
+            SubmissionReply, SubmissionRequest, UploadReply, UploadRequest, VerificationError,
+            VerificationEvidence, VerificationRequest,
+        },
     },
     runtime::RunState,
 };
@@ -19,15 +25,18 @@ use uuid::Uuid;
 
 use crate::multica::{
     client::{
-        DaemonTask, DaemonTaskFlow, DaemonTaskFlowNode, DaemonTaskFlowRun, DaemonWriteOutcome,
-        RUNTIME_TASK_DELIVERY_V1,
+        CreateBugOutcome, DaemonIssueAttachment, DaemonIssueChild, DaemonTask, DaemonTaskFlow,
+        DaemonTaskFlowNode, DaemonTaskFlowRun, DaemonWriteOutcome, RUNTIME_TASK_DELIVERY_V1,
+        UploadFileOutcome,
     },
     shared_state,
     state::RuntimeRegistration,
     task::gateway::{
-        CLAIM_TTL, ClaimRejection, HttpGateway, StartAction, StoredClaim, SubmissionBody, TokenKey,
-        TokenTable, apply_registration, execution_enabled, fields_to_json, map_claim,
-        map_submission, registration_execution_enabled, start_action, started_task_matches,
+        CLAIM_TTL, ClaimRejection, HttpGateway, ResourceReply, StartAction, StoredClaim,
+        SubmissionBody, TokenKey, TokenTable, apply_registration, attachment_ids, create_bug_body,
+        evaluate_verification, execution_enabled, fields_to_json, found_stage_wire, map_claim,
+        map_submission, open_defect_ids, parse_defect_reply, parse_upload_reply,
+        registration_execution_enabled, severity_wire, start_action, started_task_matches,
         submission_reply,
     },
 };
@@ -916,4 +925,387 @@ fn execution_enabled_requires_installed_gateway_matching_registration_and_capabi
     assert!(!execution_enabled(app.handle(), "ws", &current));
     drop(guard);
     assert!(execution_enabled(app.handle(), "ws", &current));
+}
+
+// ---- resource verification / upload / defect creation ----
+
+struct PanicReader;
+
+impl Read for PanicReader {
+    fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+        panic!("upload must not read local bytes when the claim or client is invalid");
+    }
+}
+
+fn verify_with(
+    gateway: &HttpGateway<tauri::test::MockRuntime>,
+    target: &Target,
+    task: &DeliveryTask,
+    references: &BTreeSet<ResourceRef>,
+) -> Result<VerificationEvidence, VerificationError> {
+    gateway.verify(
+        target,
+        VerificationRequest {
+            task,
+            revision: 3,
+            references,
+        },
+    )
+}
+
+#[test]
+fn verification_decision_resolves_attachments_open_defects_and_blocking_issues() {
+    let attachment = Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap();
+    let defect = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+    let blocking = Uuid::parse_str("33333333-3333-4333-8333-333333333333").unwrap();
+    let references = BTreeSet::from([
+        ResourceRef::Attachment(attachment),
+        ResourceRef::Defect(defect),
+        ResourceRef::BlockingIssue(blocking),
+    ]);
+    let attachments = BTreeSet::from([attachment]);
+    let open_defects = BTreeSet::from([defect]);
+    let blocking_issues = BTreeMap::from([(blocking, true)]);
+
+    // All present: bindings follow reference order and belong to the task issue.
+    let bindings = evaluate_verification(
+        &references,
+        "issue-1",
+        &attachments,
+        &open_defects,
+        &blocking_issues,
+    )
+    .ok()
+    .expect("all references verified");
+    let expected = [
+        ResourceRef::Attachment(attachment),
+        ResourceRef::Defect(defect),
+        ResourceRef::BlockingIssue(blocking),
+    ];
+    assert_eq!(bindings.len(), expected.len());
+    for (binding, reference) in bindings.iter().zip(expected) {
+        assert_eq!(binding.reference, reference);
+        assert_eq!(binding.issue_id, "issue-1");
+    }
+
+    // Empty references produce no bindings without consulting any surface.
+    assert!(
+        evaluate_verification(
+            &BTreeSet::new(),
+            "issue-1",
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+        )
+        .ok()
+        .expect("empty references verified")
+        .is_empty()
+    );
+
+    // Missing attachment, missing/closed defect and missing blocking issue all
+    // fail as Unverified.
+    assert_eq!(
+        evaluate_verification(
+            &references,
+            "issue-1",
+            &BTreeSet::new(),
+            &open_defects,
+            &blocking_issues,
+        )
+        .err(),
+        Some(VerificationError::Unverified)
+    );
+    assert_eq!(
+        evaluate_verification(
+            &references,
+            "issue-1",
+            &attachments,
+            &BTreeSet::new(),
+            &blocking_issues,
+        )
+        .err(),
+        Some(VerificationError::Unverified)
+    );
+    assert_eq!(
+        evaluate_verification(
+            &references,
+            "issue-1",
+            &attachments,
+            &open_defects,
+            &BTreeMap::from([(blocking, false)]),
+        )
+        .err(),
+        Some(VerificationError::Unverified)
+    );
+    assert_eq!(
+        evaluate_verification(
+            &references,
+            "issue-1",
+            &attachments,
+            &open_defects,
+            &BTreeMap::new(),
+        )
+        .err(),
+        Some(VerificationError::Unverified)
+    );
+}
+
+#[test]
+fn daemon_issue_resources_are_normalized_and_filtered() {
+    let attachment = Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap();
+    let attachments = vec![
+        DaemonIssueAttachment {
+            id: Some(attachment.to_string().to_uppercase()),
+            filename: Some("report.pdf".into()),
+            content_type: Some("application/pdf".into()),
+        },
+        DaemonIssueAttachment {
+            id: Some(String::new()),
+            filename: None,
+            content_type: None,
+        },
+        DaemonIssueAttachment {
+            id: Some("not-a-uuid".into()),
+            filename: None,
+            content_type: None,
+        },
+        DaemonIssueAttachment {
+            id: None,
+            filename: None,
+            content_type: None,
+        },
+    ];
+    assert_eq!(attachment_ids(&attachments), BTreeSet::from([attachment]));
+
+    let open = Uuid::parse_str("22222222-2222-4222-8222-222222222221").unwrap();
+    let in_progress = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+    let done = Uuid::parse_str("22222222-2222-4222-8222-222222222223").unwrap();
+    let cancelled = Uuid::parse_str("22222222-2222-4222-8222-222222222224").unwrap();
+    let uncategorized = Uuid::parse_str("22222222-2222-4222-8222-222222222225").unwrap();
+    let children = vec![
+        DaemonIssueChild {
+            id: Some(open.to_string()),
+            status: Some("todo".into()),
+            status_category: Some("todo".into()),
+        },
+        DaemonIssueChild {
+            id: Some(in_progress.to_string()),
+            status: Some("in_progress".into()),
+            status_category: Some("in_progress".into()),
+        },
+        DaemonIssueChild {
+            id: Some(done.to_string()),
+            status: Some("done".into()),
+            status_category: Some("done".into()),
+        },
+        DaemonIssueChild {
+            id: Some(cancelled.to_string()),
+            status: Some("cancelled".into()),
+            status_category: Some("cancelled".into()),
+        },
+        DaemonIssueChild {
+            id: Some(uncategorized.to_string()),
+            status: Some("custom".into()),
+            status_category: None,
+        },
+        DaemonIssueChild {
+            id: Some("not-a-uuid".into()),
+            status: Some("todo".into()),
+            status_category: Some("todo".into()),
+        },
+        DaemonIssueChild {
+            id: None,
+            status: None,
+            status_category: Some("todo".into()),
+        },
+    ];
+    assert_eq!(
+        open_defect_ids(&children),
+        BTreeSet::from([open, in_progress])
+    );
+}
+
+#[test]
+fn defect_severity_and_found_stage_map_to_contract_literals() {
+    for (severity, wire) in [
+        (DefectSeverity::Blocker, "blocker"),
+        (DefectSeverity::Critical, "critical"),
+        (DefectSeverity::Major, "major"),
+        (DefectSeverity::Minor, "minor"),
+        (DefectSeverity::Trivial, "trivial"),
+    ] {
+        assert_eq!(severity_wire(severity), wire);
+    }
+    for (stage, wire) in [
+        (FoundStage::Dev, "dev"),
+        (FoundStage::Test, "test"),
+        (FoundStage::Regression, "regression"),
+        (FoundStage::Production, "production"),
+    ] {
+        assert_eq!(found_stage_wire(stage), wire);
+    }
+
+    let defect = NewDefect {
+        title: "示例缺陷".into(),
+        severity: DefectSeverity::Critical,
+        found_stage: FoundStage::Regression,
+    };
+    let body = create_bug_body("issue-1", &defect);
+    assert_eq!(body.kind, "bug");
+    assert_eq!(body.title, "示例缺陷");
+    assert_eq!(body.description, None);
+    assert_eq!(body.severity, "critical");
+    assert_eq!(body.found_stage, "regression");
+    assert_eq!(body.parent_issue_id, "issue-1");
+    assert!(body.attachment_ids.is_empty());
+    assert!(body.allow_duplicate);
+}
+
+#[test]
+fn upload_and_defect_reply_ids_must_be_uuids() {
+    let id = Uuid::parse_str("44444444-4444-4444-8444-444444444444").unwrap();
+    assert_eq!(
+        parse_upload_reply(UploadFileOutcome::Confirmed(id.to_string())),
+        ResourceReply::Confirmed(id)
+    );
+    assert_eq!(
+        parse_upload_reply(UploadFileOutcome::Confirmed(String::new())),
+        ResourceReply::Unknown
+    );
+    assert_eq!(
+        parse_upload_reply(UploadFileOutcome::Confirmed("not-a-uuid".into())),
+        ResourceReply::Unknown
+    );
+    assert_eq!(
+        parse_upload_reply(UploadFileOutcome::Rejected),
+        ResourceReply::Rejected
+    );
+    assert_eq!(
+        parse_upload_reply(UploadFileOutcome::Unknown),
+        ResourceReply::Unknown
+    );
+
+    assert_eq!(
+        parse_defect_reply(CreateBugOutcome::Created(id.to_string())),
+        ResourceReply::Confirmed(id)
+    );
+    assert_eq!(
+        parse_defect_reply(CreateBugOutcome::Created("not-a-uuid".into())),
+        ResourceReply::Unknown
+    );
+    assert_eq!(
+        parse_defect_reply(CreateBugOutcome::Duplicate("existing".into())),
+        ResourceReply::Rejected
+    );
+    assert_eq!(
+        parse_defect_reply(CreateBugOutcome::Rejected),
+        ResourceReply::Rejected
+    );
+    assert_eq!(
+        parse_defect_reply(CreateBugOutcome::Unknown),
+        ResourceReply::Unknown
+    );
+}
+
+#[test]
+fn gateway_resource_operations_fail_closed_without_registered_claim_or_pat() {
+    let app = tauri::test::mock_app();
+    let gateway = HttpGateway::new(app.handle().clone());
+    let target = target();
+    let task = delivery_task(&target);
+    let references = BTreeSet::from([ResourceRef::Attachment(
+        Uuid::parse_str("55555555-5555-4555-8555-555555555555").unwrap(),
+    )]);
+    let defect = NewDefect {
+        title: "bug".into(),
+        severity: DefectSeverity::Minor,
+        found_stage: FoundStage::Dev,
+    };
+
+    let assert_defaults = |label: &str, task: &DeliveryTask| {
+        assert!(
+            matches!(
+                verify_with(&gateway, &target, task, &references),
+                Err(VerificationError::Unavailable)
+            ),
+            "{label}: verify must be unavailable"
+        );
+        let mut reader = PanicReader;
+        assert!(
+            matches!(
+                gateway.upload(
+                    &target,
+                    UploadRequest {
+                        task,
+                        revision: 1,
+                        operation_id: Uuid::new_v4(),
+                        field: "report",
+                        name: "report.pdf",
+                        bytes: 4,
+                        reader: &mut reader,
+                    },
+                ),
+                UploadReply::Rejected
+            ),
+            "{label}: upload must reject without reading"
+        );
+        assert!(
+            matches!(
+                gateway.create_defect(
+                    &target,
+                    CreateDefectRequest {
+                        task,
+                        revision: 1,
+                        operation_id: Uuid::new_v4(),
+                        ordinal: 0,
+                        defect: &defect,
+                    },
+                ),
+                CreateDefectReply::Rejected
+            ),
+            "{label}: create_defect must reject"
+        );
+    };
+
+    let now = Instant::now();
+    let key = TokenKey::from_target(&target);
+
+    // No claim for this target.
+    assert_defaults("missing claim", &task);
+
+    // Claimed but never registered.
+    let (_, stored) = map_claim(&target, daemon_task(), now, CLAIM_TTL).unwrap();
+    gateway
+        .claims
+        .lock()
+        .unwrap()
+        .insert(key.clone(), stored, now);
+    assert_defaults("unregistered claim", &task);
+
+    // Registered claim, but the task no longer matches the claim identity.
+    let mut stored = gateway.claims.lock().unwrap().remove(&key).unwrap();
+    assert!(apply_registration(&mut stored, &target, &task));
+    gateway
+        .claims
+        .lock()
+        .unwrap()
+        .insert(key.clone(), stored, now);
+    let mut other_task = task.clone();
+    other_task.owner.issue_id = Some("other-issue".into());
+    assert_defaults("mismatched task", &other_task);
+
+    // Registered matching claim, but no DesktopState PAT client is configured:
+    // still fail closed without reading local bytes or touching the network.
+    assert_defaults("missing pat client", &task);
+
+    // Matching task but expired claim.
+    gateway.claims.lock().unwrap().remove(&key);
+    let (_, mut expired) = map_claim(&target, daemon_task(), now, Duration::ZERO).unwrap();
+    assert!(apply_registration(&mut expired, &target, &task));
+    gateway
+        .claims
+        .lock()
+        .unwrap()
+        .insert(key.clone(), expired, now);
+    assert_defaults("expired claim", &task);
 }
