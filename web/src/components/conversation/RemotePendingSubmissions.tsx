@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, ChevronDown, Eye, Loader2, MessageSquare, Pencil, Play } from 'lucide-react';
 import { continueLocalPendingSubmission, listLocalPendingSubmissions } from '@/api';
@@ -160,7 +160,9 @@ function pendingQuery(workspaceId: string, bindingGeneration: number, category: 
   };
 }
 
-export function RemotePendingSubmissions({ workspaceId, bindingGeneration, registrationId, refreshToken, groups, runs, onSelectRun, onAccessLost }: RemotePendingSubmissionsProps) {
+// Re-renders only when its own inputs change. A board refresh that reports the
+ // same groups and runs keeps both prop objects and skips this whole section.
+export const RemotePendingSubmissions = memo(function RemotePendingSubmissions({ workspaceId, bindingGeneration, registrationId, refreshToken, groups, runs, onSelectRun, onAccessLost }: RemotePendingSubmissionsProps) {
   const { t } = useTranslation();
   const [active, setActive] = useState<LocalPendingCategory>(DEFAULT_CATEGORY);
   const activeRef = useRef(active);
@@ -682,7 +684,7 @@ export function RemotePendingSubmissions({ workspaceId, bindingGeneration, regis
       onAccessLost={reason => onAccessLostRef.current(reason)}
     />}
   </>;
-}
+});
 
 function PendingPageView({ page, category, taskIndex, runs, onSelectRun, onView, onContinue, onRevise, onManualCheck,
   continuingKey, continueError, onRetryFirst, onRefresh, onMore }: {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronDown, History, Loader2, MessageSquare, RotateCw } from 'lucide-react';
 import { getRemoteExecutionHistory, getRemoteExecutionSummary, subscribeRemoteTaskUpdates } from '@/api';
@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useEventDrivenRefresh } from '@/lib/use-event-driven-refresh';
+import { useStableCallbacks } from '@/hooks/use-stable-callbacks';
 import { cn } from '@/lib/utils';
 import type {
   RemoteBoardFilter, RemoteBoardTaskVm, RemoteQueueLocator, RemoteTaskBoardQuery, RemoteTaskGroupVm, RemoteTaskVm,
@@ -23,6 +24,9 @@ const TASK_STATES = ['queued', 'dispatched', 'running', 'waiting_local_directory
 
 type Filters = Pick<RemoteTaskBoardQuery, 'filter' | 'projectId' | 'planId' | 'search'>;
 type SelectRun = (projectId: string, taskId: string, runId: string) => void;
+interface BoardIdentity { workspaceId: string; bindingGeneration: number; runtimeId: string; registrationId: string }
+// A stable empty list, so the pending section is not re-rendered before the first page.
+const NO_GROUPS: RemoteTaskGroupVm[] = [];
 interface PreparingTask { locator: RemoteQueueLocator; group: RemoteTaskGroupVm; task: RemoteBoardTaskVm; }
 interface BoardProps extends BoardScope {
   workspacePicker: ReactNode;
@@ -41,6 +45,31 @@ async function localRuns(scope: BoardScope, history: boolean) {
     && row.projectId?.trim() && row.localTaskId?.trim() && row.runId?.trim());
 }
 
+// Listing every field is required: a field missing here would stop updating the view.
+const RUN_FIELDS = {
+  id: true, issueRef: true, status: true, workspaceId: true, title: true,
+  lastActivityAt: true, localTaskId: true, runId: true, projectId: true, kind: true,
+} as const satisfies Record<keyof RemoteTaskVm, true>;
+const RUN_KEYS = Object.keys(RUN_FIELDS) as (keyof RemoteTaskVm)[];
+
+/** A re-read summary hands back new objects for unchanged runs. Keep the
+ * previous ones, and the previous array when nothing changed at all. */
+function retainRuns(
+  previous: readonly RemoteTaskVm[] | undefined,
+  next: readonly RemoteTaskVm[] | undefined,
+): readonly RemoteTaskVm[] | undefined {
+  if (!next) return undefined;
+  if (!previous || previous.length !== next.length) return next;
+  let changed = false;
+  const rows = next.map((row, index) => {
+    const kept = previous[index];
+    if (RUN_KEYS.every(field => kept[field] === row[field])) return kept;
+    changed = true;
+    return row;
+  });
+  return changed ? rows : previous;
+}
+
 function useLocalRuns(scope: BoardScope, onAccessLost: AccessLost, enabled: boolean) {
   const { state: live, load: readLive } = useTaskRead<RemoteTaskVm[]>(onAccessLost);
   const { state: history, load: readHistory } = useTaskRead<RemoteTaskVm[]>(onAccessLost);
@@ -50,12 +79,23 @@ function useLocalRuns(scope: BoardScope, onAccessLost: AccessLost, enabled: bool
     if (live?.value && live.status !== 'error') void readHistory('history', () => localRuns(scope, true), refresh);
   };
   useEffect(() => { if (enabled) void refreshLive(false); }, [refreshLive, enabled]);
+  // The last inputs and their index: consumers keep the same map across a
+  // refresh that reports the same runs.
+  const retained = useRef<{ live?: readonly RemoteTaskVm[]; history?: readonly RemoteTaskVm[]; failed: boolean;
+    runs: ReadonlyMap<string, RemoteTaskVm> }>({ failed: false, runs: new Map() });
   const runs = useMemo(() => {
-    const indexed = new Map<string, RemoteTaskVm>();
-    for (const row of live?.value ?? []) indexed.set(row.id, row);
-    for (const row of history?.value ?? []) {
-      if (!indexed.has(row.id) || live?.status === 'error') indexed.set(row.id, row);
+    const failed = live?.status === 'error';
+    const liveRows = retainRuns(retained.current.live, live?.value);
+    const historyRows = retainRuns(retained.current.history, history?.value);
+    if (liveRows === retained.current.live && historyRows === retained.current.history && failed === retained.current.failed) {
+      return retained.current.runs;
     }
+    const indexed = new Map<string, RemoteTaskVm>();
+    for (const row of liveRows ?? []) indexed.set(row.id, row);
+    for (const row of historyRows ?? []) {
+      if (!indexed.has(row.id) || failed) indexed.set(row.id, row);
+    }
+    retained.current = { live: liveRows, history: historyRows, failed, runs: indexed };
     return indexed;
   }, [live, history]);
   return { runs, live, history, expanded, refreshLive, refreshHistory,
@@ -67,8 +107,11 @@ function useLocalRuns(scope: BoardScope, onAccessLost: AccessLost, enabled: bool
 }
 
 export function RemoteTaskBoard({ workspacePicker, workspaceId, bindingGeneration, probeOnly, onProbeSuccess,
-  onAccessLost, onSelectRun, refreshSettings }: BoardProps) {
+  onAccessLost: accessLost, onSelectRun: selectRun, refreshSettings }: BoardProps) {
   const { t } = useTranslation();
+  // The application re-renders on every task update and passes new functions;
+  // rows and the pending section still receive callbacks with one identity.
+  const { onAccessLost, onSelectRun } = useStableCallbacks({ onAccessLost: accessLost, onSelectRun: selectRun });
   const scope = useMemo(() => ({ workspaceId, bindingGeneration }), [workspaceId, bindingGeneration]);
   const [filters, setFilters] = useState<Filters>({ filter: 'all', projectId: null, search: '' });
   const query = useMemo(() => ({ ...scope, filter: filters.filter, projectId: filters.projectId,
@@ -91,6 +134,28 @@ export function RemoteTaskBoard({ workspacePicker, workspaceId, bindingGeneratio
     if (reason === 'runtime') invalidate();
     else onAccessLost(reason);
   }, [invalidate, onAccessLost]);
+  // Rows only need the registration they belong to, not the whole window.
+  const registrationId = page?.registrationId;
+  const runtimeId = page?.runtimeId;
+  const identity = useMemo<BoardIdentity | null>(() => registrationId && runtimeId
+    ? { workspaceId, bindingGeneration, runtimeId, registrationId } : null,
+  [workspaceId, bindingGeneration, registrationId, runtimeId]);
+  // Resolving the group at click time keeps the callback stable and never
+  // hands the sheet a page older than the one currently shown.
+  const latest = useRef(page);
+  useLayoutEffect(() => { latest.current = page; });
+  const prepare = useCallback((task: RemoteBoardTaskVm) => {
+    const current = latest.current;
+    const group = current?.groups.find(candidate => candidate.tasks.some(row => row.remoteTaskId === task.remoteTaskId));
+    if (!current || !group) return;
+    setPreparing({
+      locator: {
+        workspaceId, bindingGeneration, runtimeId: current.runtimeId,
+        registrationId: current.registrationId, remoteTaskId: task.remoteTaskId,
+      },
+      group, task,
+    });
+  }, [workspaceId, bindingGeneration]);
 
   const firstPage = useCallback((refresh = false, retained?: BoardWindow) => {
     setContinuation(null);
@@ -218,7 +283,7 @@ export function RemoteTaskBoard({ workspacePicker, workspaceId, bindingGeneratio
       <TabsContent value={filters.filter} className="flex min-h-0 min-w-0 flex-col overflow-x-hidden overflow-y-auto px-5 pb-5 text-sm [overflow-wrap:anywhere] xl:px-6">
         <RemotePendingSubmissions workspaceId={workspaceId}
           bindingGeneration={bindingGeneration} registrationId={page?.registrationId}
-          refreshToken={startedEpoch} groups={page?.groups ?? []} runs={local.runs} onSelectRun={onSelectRun}
+          refreshToken={startedEpoch} groups={page?.groups ?? NO_GROUPS} runs={local.runs} onSelectRun={onSelectRun}
           onAccessLost={scopedFailure} />
         <LocalRuns local={local} matched={matched} onSelectRun={onSelectRun} />
         {(filters.filter === 'finished' || filters.filter === 'all') && !unavailable && <p className="pt-3 text-xs text-muted-foreground">{t('remote.board.recent')}</p>}
@@ -229,9 +294,9 @@ export function RemoteTaskBoard({ workspacePicker, workspaceId, bindingGeneratio
         {page && <div key={registration} className="divide-y divide-border/60">
           {page.groups.map(group => <section key={group.issueId} data-testid={`remote-group-${group.issueId}`} className="min-w-0 py-4">
             <GroupHeader group={group} />
-            {group.tasks.map(task => <TaskRow key={task.remoteTaskId} group={group} task={task} page={page}
+            {group.tasks.map(task => <TaskRow key={task.remoteTaskId} task={task} identity={identity}
               local={local.runs.get(task.remoteTaskId)} onSelectRun={onSelectRun} onAccessLost={scopedFailure}
-              onPrepare={setPreparing} />)}
+              onPrepare={prepare} />)}
             {group.nextCursor && (failed && groupTarget === group.issueId
               ? <BoardError issueId={group.issueId} retry={() => more(group.issueId, group.nextCursor!)} />
               : <Button variant="ghost" size="sm" disabled={busy} data-testid={`remote-more-tasks-${group.issueId}`}
@@ -262,7 +327,7 @@ function BoardError({ issueId, unavailable, retry }: { issueId?: string; unavail
   </div>;
 }
 
-function GroupHeader({ group }: { group: RemoteTaskGroupVm }) {
+const GroupHeader = memo(function GroupHeader({ group }: { group: RemoteTaskGroupVm }) {
   const { t } = useTranslation();
   const status = ISSUE_STATES.find(item => item === group.issueStatus);
   return <header className="mb-2 space-y-1">
@@ -276,17 +341,18 @@ function GroupHeader({ group }: { group: RemoteTaskGroupVm }) {
       <span>{status ? t(`remote.taskManagement.issueStatus.${status}`) : group.issueStatus}</span>
     </div>
   </header>;
-}
+});
 
-function TaskRow({ group, task, page, local, onSelectRun, onAccessLost, onPrepare }: {
-  group: RemoteTaskGroupVm; task: RemoteBoardTaskVm; page: BoardWindow; local?: RemoteTaskVm;
-  onSelectRun: SelectRun; onAccessLost: AccessLost; onPrepare: (entry: PreparingTask) => void;
+/** Rows receive only what their own render reads. A background refresh keeps
+ * the objects of rows it did not change, so the memo below skips them. */
+const TaskRow = memo(function TaskRow({ task, identity, local, onSelectRun, onAccessLost, onPrepare }: {
+  task: RemoteBoardTaskVm; identity: BoardIdentity | null; local?: RemoteTaskVm;
+  onSelectRun: SelectRun; onAccessLost: AccessLost; onPrepare: (task: RemoteBoardTaskVm) => void;
 }) {
   const { t } = useTranslation();
-  const { workspaceId, bindingGeneration, registrationId, runtimeId } = page;
   const { remoteTaskId } = task;
   const status = TASK_STATES.find(item => item === task.status) ?? 'unknown';
-  const queued = status === 'queued' && !!remoteTaskId.trim();
+  const queued = status === 'queued' && !!remoteTaskId.trim() && !!identity;
   return <div data-testid={`remote-task-${remoteTaskId}`} className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1.5 rounded-md px-2 py-2 hover:bg-muted/40">
     <div className="flex min-w-0 flex-[1_1_16rem] flex-wrap items-baseline gap-x-3 gap-y-1">
       <span className="min-w-0 flex-[1_1_9rem]">{task.nodeName}</span>
@@ -297,12 +363,12 @@ function TaskRow({ group, task, page, local, onSelectRun, onAccessLost, onPrepar
       {t(`remote.board.status.${status}`)}
     </Badge>
     {queued ? <Button type="button" variant="outline" size="sm" data-testid={`remote-prepare-${remoteTaskId}`} aria-haspopup="dialog"
-        onClick={() => onPrepare({ locator: { workspaceId, bindingGeneration, runtimeId, registrationId, remoteTaskId }, group, task })}>
+        onClick={() => onPrepare(task)}>
         {t('remote.board.prepare')}</Button>
       : status !== 'unknown' && local && <Button type="button" size="sm" variant="ghost" data-testid={`remote-open-${remoteTaskId}`}
       onClick={() => onSelectRun(local.projectId!, local.localTaskId!, local.runId!)}><MessageSquare />{t('remote.board.openRun')}</Button>}
   </div>;
-}
+});
 
 function LocalRuns({ local, matched, onSelectRun }: {
   local: ReturnType<typeof useLocalRuns>; matched: Set<string>; onSelectRun: SelectRun;
