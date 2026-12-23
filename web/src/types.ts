@@ -511,6 +511,81 @@ export interface LocalSupplementSavedVm {
   delivery: RemoteDeliveryOutcomeVm;
 }
 
+export interface LocalDeliveryRevisionRequest {
+  locator: RemoteQueueLocator;
+  revision: number;
+  operationId: string;
+}
+
+export interface LocalRevisionFieldVm {
+  key: string;
+  name?: string;
+  kind: 'number' | 'text' | 'long' | 'enum' | 'date' | 'link' | 'file';
+  required: boolean;
+  options: string[];
+  current?: string | number;
+  locked: boolean;
+}
+
+export interface LocalDeliveryRevisionVm {
+  handle: string;
+  remoteTaskId: string;
+  revision: number;
+  editGeneration: number;
+  conclusion: LocalPendingConclusion;
+  blockCategory?: LocalPendingBlockCategory;
+  blockIssueId?: string;
+  fields: LocalRevisionFieldVm[];
+  reason?: string;
+  note?: string;
+  attachments: LocalPendingAttachmentVm[];
+  bugIds: string[];
+  lockedBugIds: string[];
+  remaining: LocalPendingDefectVm[];
+}
+
+export type LocalDeliveryRevisionFieldVm = LocalRevisionFieldVm;
+export type LocalDeliveryRevisionReviewVm = LocalDeliveryRevisionVm;
+
+export interface RevisionDefectInput {
+  title: string;
+  severity: LocalPendingDefectSeverity;
+  foundStage: LocalPendingFoundStage;
+}
+
+export interface RevisionNoteInput {
+  action: 'keep' | 'clear' | 'set';
+  value?: string;
+}
+
+export interface RevisionProposalEditInput {
+  ordinal: number;
+  defect: RevisionDefectInput | null;
+}
+
+export interface RevisionChangesInput {
+  conclusion?: LocalPendingConclusion;
+  blockCategory?: LocalPendingBlockCategory;
+  blockIssueId?: string;
+  fields?: Record<string, string | number | null>;
+  reason?: string;
+  note?: RevisionNoteInput;
+  bugIds?: string[];
+  proposals?: RevisionProposalEditInput[];
+  appendProposals?: RevisionDefectInput[];
+}
+
+export interface SaveLocalDeliveryRevisionRequest {
+  locator: RemoteQueueLocator;
+  handle: string;
+  changes: RevisionChangesInput;
+}
+
+export interface LocalRevisionSavedVm {
+  remoteTaskId: string;
+  delivery: RemoteDeliveryOutcomeVm;
+}
+
 export interface StartRemoteTaskVm {
   remoteTaskId: string;
   runId: string;

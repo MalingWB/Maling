@@ -259,7 +259,7 @@ pub(crate) fn parse_draft_step(
     }
 }
 
-fn severity_str(severity: DefectSeverity) -> &'static str {
+pub(crate) fn severity_str(severity: DefectSeverity) -> &'static str {
     match severity {
         DefectSeverity::Blocker => "blocker",
         DefectSeverity::Critical => "critical",
@@ -269,7 +269,7 @@ fn severity_str(severity: DefectSeverity) -> &'static str {
     }
 }
 
-fn found_stage_str(stage: FoundStage) -> &'static str {
+pub(crate) fn found_stage_str(stage: FoundStage) -> &'static str {
     match stage {
         FoundStage::Dev => "dev",
         FoundStage::Test => "test",

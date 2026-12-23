@@ -1224,6 +1224,7 @@
       "confirmation_required": "Confirm the proposed defects before submitting.",
       "manual_submission_required": "This draft requires manual confirmation before submission.",
       "invalid_revision": "The delivery revision has changed. Refresh and try again.",
+      "revision_invalid": "The revision is invalid or makes no changes. Check it and try again.",
       "not_found": "The delivery record could not be found. Refresh and try again.",
       "capacity": "Local delivery resources are at capacity. Try again later.",
       "untrusted_root": "The local delivery directory could not be verified. Check it and try again.",
@@ -3589,6 +3590,7 @@
       "corrupt": "This record could not be read.",
       "more": "Load more",
       "continueAction": "Continue",
+      "reviseAction": "Revise",
       "continuing": "Continuing…",
       "state": {
         "intent": "Intent recorded",
@@ -3693,6 +3695,24 @@
     "result": {
       "reviewAction": "Review and submit",
       "supplementAction": "Supplement delivery"
+    },
+    "revision": {
+      "reviewTitle": "Revise delivery",
+      "loading": "Loading revision details…",
+      "reviewFailed": "Could not load revision details.",
+      "pendingReviewAction": "Review and submit revision",
+      "save": "Save revision",
+      "saving": "Saving…",
+      "invalidFormat": "Check the field formats and complete all required fields, then try again.",
+      "lockedField": "This field is locked and cannot be edited.",
+      "lockedBugIdsLabel": "Created defect references",
+      "lockedBugIdsHint": "These defects have already been created and cannot be removed; the conclusion must remain Fail.",
+      "remainingDefectsLabel": "Remaining proposed defects",
+      "addDefect": "Add defect",
+      "removeDefect": "Remove",
+      "lockedConclusion": "Defects have already been created, so only Fail can be selected.",
+      "lockedBlocked": "Local attachments are present, so the conclusion cannot be changed to Blocked.",
+      "noChanges": "There are no changes to save."
     },
     "supplement": {
       "reviewTitle": "Supplement delivery",

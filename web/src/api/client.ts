@@ -115,9 +115,13 @@ import type {
   LocalDeliveryReviewVm,
   LocalDeliverySupplementReviewRequest,
   LocalDeliverySupplementReviewVm,
+  LocalDeliveryRevisionRequest,
+  LocalDeliveryRevisionVm,
   LocalDeliveryTicketRequest,
   LocalDeliveryTicketVm,
   LocalSupplementSavedVm,
+  LocalRevisionSavedVm,
+  SaveLocalDeliveryRevisionRequest,
   SaveLocalDeliverySupplementRequest,
   SubmitLocalDeliveryRequest,
   SubmitLocalDeliveryVm,
@@ -704,6 +708,8 @@ export interface RuntimeApi {
   submitLocalDelivery(request: SubmitLocalDeliveryRequest): Promise<SubmitLocalDeliveryVm>;
   reviewLocalDeliverySupplement(request: LocalDeliverySupplementReviewRequest): Promise<LocalDeliverySupplementReviewVm>;
   saveLocalDeliverySupplement(request: SaveLocalDeliverySupplementRequest): Promise<LocalSupplementSavedVm>;
+  reviewLocalDeliveryRevision(request: LocalDeliveryRevisionRequest): Promise<LocalDeliveryRevisionVm>;
+  saveLocalDeliveryRevision(request: SaveLocalDeliveryRevisionRequest): Promise<LocalRevisionSavedVm>;
   getRemoteExecutionSummary(workspaceId: string): Promise<RemoteExecutionSummaryVm>;
   getRemoteExecutionHistory(workspaceId: string): Promise<RemoteExecutionSummaryVm>;
   /// 移出终态行的「最近完成」本地历史条目（真删除，刷新不复活）；不存在时幂等成功。

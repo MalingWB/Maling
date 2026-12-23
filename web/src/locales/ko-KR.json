@@ -1220,6 +1220,7 @@
       "confirmation_required": "제출하기 전에 추가 예정 결함을 확인하세요.",
       "manual_submission_required": "이 초안은 수동 확인 후 제출해야 합니다.",
       "invalid_revision": "전달 버전이 변경되었습니다. 새로 고친 후 다시 시도하세요.",
+      "revision_invalid": "개정 내용이 유효하지 않거나 실제 변경이 없습니다. 확인 후 다시 시도하세요.",
       "not_found": "해당 전달 기록을 찾을 수 없습니다. 새로 고친 후 다시 시도하세요.",
       "capacity": "이 기기의 전달 리소스가 한도에 도달했습니다. 잠시 후 다시 시도하세요.",
       "untrusted_root": "이 기기의 전달 디렉터리를 확인할 수 없습니다. 확인 후 다시 시도하세요.",
@@ -3589,6 +3590,7 @@
       "corrupt": "이 레코드를 읽을 수 없습니다.",
       "more": "더 불러오기",
       "continueAction": "계속",
+      "reviseAction": "수정",
       "continuing": "계속 중…",
       "state": {
         "intent": "의도 기록됨",
@@ -3708,6 +3710,24 @@
     "result": {
       "reviewAction": "검토 후 제출",
       "supplementAction": "결과물 보완 제출"
+    },
+    "revision": {
+      "reviewTitle": "결과물 수정",
+      "loading": "수정 정보를 불러오는 중…",
+      "reviewFailed": "수정 정보를 불러오지 못했습니다",
+      "pendingReviewAction": "수정본 검토 후 제출",
+      "save": "수정 저장",
+      "saving": "저장 중…",
+      "invalidFormat": "필드 형식과 필수 항목을 확인한 후 다시 시도하세요.",
+      "lockedField": "이 필드는 잠겨 있어 수정할 수 없습니다.",
+      "lockedBugIdsLabel": "생성된 결함 참조",
+      "lockedBugIdsHint": "다음 결함은 이미 생성되어 제거할 수 없으며, 결론은 미통과로 유지해야 합니다.",
+      "remainingDefectsLabel": "남은 추가 예정 결함",
+      "addDefect": "결함 추가",
+      "removeDefect": "제거",
+      "lockedConclusion": "이미 생성된 결함이 있어 미통과만 선택할 수 있습니다.",
+      "lockedBlocked": "로컬 첨부 파일이 있어 차단으로 변경할 수 없습니다.",
+      "noChanges": "저장할 변경 사항이 없습니다."
     },
     "supplement": {
       "reviewTitle": "결과물 보완 제출",

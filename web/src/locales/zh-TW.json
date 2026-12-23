@@ -1220,6 +1220,7 @@
       "confirmation_required": "請先完成擬新增缺陷確認後再提交。",
       "manual_submission_required": "此交付稿需要人工確認後提交。",
       "invalid_revision": "交付版本已變更，請重新整理後再試。",
+      "revision_invalid": "修訂內容無效或沒有實際變更，請檢查後再試。",
       "not_found": "找不到對應的交付記錄，請重新整理後再試。",
       "capacity": "本機交付資源已達上限，請稍後再試。",
       "untrusted_root": "本機交付目錄驗證失敗，請檢查後再試。",
@@ -3589,6 +3590,7 @@
       "corrupt": "無法讀取該記錄",
       "more": "載入更多",
       "continueAction": "繼續",
+      "reviseAction": "修訂",
       "continuing": "正在繼續…",
       "state": {
         "intent": "已記錄意圖",
@@ -3708,6 +3710,24 @@
     "result": {
       "reviewAction": "核對並提交",
       "supplementAction": "補交交付稿"
+    },
+    "revision": {
+      "reviewTitle": "修訂交付稿",
+      "loading": "正在載入修訂資訊…",
+      "reviewFailed": "修訂資訊載入失敗",
+      "pendingReviewAction": "核對並提交修訂稿",
+      "save": "儲存修訂",
+      "saving": "正在儲存…",
+      "invalidFormat": "請檢查欄位格式，並補全必填項後再試。",
+      "lockedField": "此欄位已鎖定，無法修改。",
+      "lockedBugIdsLabel": "已建立缺陷引用",
+      "lockedBugIdsHint": "以下缺陷已建立，無法移除，結論只能保持為不通過。",
+      "remainingDefectsLabel": "剩餘擬新增缺陷",
+      "addDefect": "新增缺陷",
+      "removeDefect": "移除",
+      "lockedConclusion": "已有建立成功的缺陷，只能選擇不通過。",
+      "lockedBlocked": "已包含本機附件，不能改為受阻。",
+      "noChanges": "沒有需要儲存的變更。"
     },
     "supplement": {
       "reviewTitle": "補交交付稿",

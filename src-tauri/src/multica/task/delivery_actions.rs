@@ -7,7 +7,7 @@
 //! leaves this module (nor appears in any VM or log).
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -15,11 +15,12 @@ use std::{
 use gold_band::{
     app::multica_task::{Gateway, Target},
     multica_delivery::{
-        Delivery,
+        BlockCategory, DefectSeverity, Delivery, FieldValue, FoundStage, NewDefect,
         local::{
             DefectReview, DefectReviewTicket, DeliveryStore, DeliveryVersion, EditCommand,
-            PendingScope, StoreError, SubmissionAuthority, SubmissionCommand, SubmissionMode,
-            SupplementReview, SupplementTicket,
+            PendingScope, RevisionChanges, RevisionCommand, RevisionConclusion, RevisionNote,
+            RevisionReview, RevisionTicket, StoreError, SubmissionAuthority, SubmissionCommand,
+            SubmissionMode, SubmissionState, SupplementReview, SupplementTicket,
         },
         parse_delivery_v1,
     },
@@ -154,6 +155,7 @@ impl<T> TicketTable<T> {
 pub(crate) struct DeliveryTicketStore {
     table: Mutex<TicketTable<DefectReviewTicket>>,
     supplements: Mutex<TicketTable<SupplementTicket>>,
+    revisions: Mutex<TicketTable<RevisionTicket>>,
 }
 
 impl Default for DeliveryTicketStore {
@@ -161,6 +163,7 @@ impl Default for DeliveryTicketStore {
         Self {
             table: Mutex::new(TicketTable::new(TICKET_CAPACITY, TICKET_TTL)),
             supplements: Mutex::new(TicketTable::new(TICKET_CAPACITY, TICKET_TTL)),
+            revisions: Mutex::new(TicketTable::new(TICKET_CAPACITY, TICKET_TTL)),
         }
     }
 }
@@ -232,6 +235,36 @@ impl DeliveryTicketStore {
             .remove(handle, Instant::now())
             .map(|entry| entry.ticket))
     }
+
+    fn insert_revision(
+        &self,
+        handle: String,
+        ticket: RevisionTicket,
+        owner: DeliveryTicketOwner,
+    ) -> Result<(), ()> {
+        self.revisions
+            .lock()
+            .map_err(|_| ())?
+            .insert(handle, ticket, owner, Instant::now());
+        Ok(())
+    }
+
+    fn get_revision(
+        &self,
+        handle: &str,
+    ) -> Result<Option<(RevisionTicket, DeliveryTicketOwner)>, ()> {
+        let mut table = self.revisions.lock().map_err(|_| ())?;
+        Ok(table
+            .get(handle, Instant::now())
+            .map(|entry| (entry.ticket.clone(), entry.owner.clone())))
+    }
+
+    fn remove_revision(&self, handle: &str) -> Result<Option<RevisionTicket>, ()> {
+        let mut table = self.revisions.lock().map_err(|_| ())?;
+        Ok(table
+            .remove(handle, Instant::now())
+            .map(|entry| entry.ticket))
+    }
 }
 
 #[derive(Deserialize)]
@@ -299,6 +332,53 @@ pub(crate) struct SaveLocalDeliverySupplementRequest {
     pub delivery: SupplementDeliveryInput,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ReviewLocalDeliveryRevisionRequest {
+    pub locator: RemoteQueueLocator,
+    pub revision: u64,
+    pub operation_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RevisionNoteInput {
+    pub action: String,
+    pub value: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RevisionProposalEditInput {
+    pub ordinal: usize,
+    pub defect: Option<SupplementDefectInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RevisionChangesInput {
+    pub conclusion: Option<String>,
+    pub block_category: Option<String>,
+    pub block_issue_id: Option<String>,
+    #[serde(default)]
+    pub fields: BTreeMap<String, Option<serde_json::Value>>,
+    pub reason: Option<String>,
+    pub note: Option<RevisionNoteInput>,
+    pub bug_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub proposals: Vec<RevisionProposalEditInput>,
+    #[serde(default)]
+    pub append_proposals: Vec<SupplementDefectInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SaveLocalDeliveryRevisionRequest {
+    pub locator: RemoteQueueLocator,
+    pub handle: String,
+    pub changes: RevisionChangesInput,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SupplementFieldSpecVm {
@@ -323,6 +403,50 @@ pub(crate) struct LocalDeliverySupplementReviewVm {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LocalSupplementSavedVm {
+    remote_task_id: String,
+    delivery: execute::DeliveryOutcomeVm,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LocalDeliveryRevisionFieldVm {
+    key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    kind: &'static str,
+    required: bool,
+    options: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current: Option<serde_json::Value>,
+    locked: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LocalDeliveryRevisionReviewVm {
+    handle: String,
+    remote_task_id: String,
+    revision: u64,
+    edit_generation: u64,
+    conclusion: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    block_category: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    block_issue_id: Option<String>,
+    fields: Vec<LocalDeliveryRevisionFieldVm>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    attachments: Vec<pending::PendingAttachmentVm>,
+    bug_ids: Vec<String>,
+    locked_bug_ids: Vec<String>,
+    remaining: Vec<pending::PendingDefectVm>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LocalRevisionSavedVm {
     remote_task_id: String,
     delivery: execute::DeliveryOutcomeVm,
 }
@@ -383,12 +507,191 @@ fn gateway_unavailable() -> CommandErrorVm {
     pending::ipc_error(MulticaError::NodeDeliveryUnavailable)
 }
 
-fn canonical_handle(raw: &str) -> Option<String> {
+fn canonical_uuid(raw: &str) -> Option<Uuid> {
     let id = Uuid::try_parse(raw).ok()?;
     (id.get_variant() == uuid::Variant::RFC4122
         && id.get_version_num() == 4
         && id.to_string() == raw)
-        .then(|| id.to_string())
+        .then_some(id)
+}
+
+fn canonical_handle(raw: &str) -> Option<String> {
+    canonical_uuid(raw).map(|id| id.to_string())
+}
+
+fn parse_non_nil_uuid(raw: &str) -> Option<Uuid> {
+    Uuid::try_parse(raw).ok().filter(|id| !id.is_nil())
+}
+
+fn parse_revision_defect(input: SupplementDefectInput) -> CommandResult<NewDefect> {
+    let severity = match input.severity.as_str() {
+        "blocker" => DefectSeverity::Blocker,
+        "critical" => DefectSeverity::Critical,
+        "major" => DefectSeverity::Major,
+        "minor" => DefectSeverity::Minor,
+        "trivial" => DefectSeverity::Trivial,
+        _ => return Err(pending::invalid_request()),
+    };
+    let found_stage = match input.found_stage.as_str() {
+        "dev" => FoundStage::Dev,
+        "test" => FoundStage::Test,
+        "regression" => FoundStage::Regression,
+        "production" => FoundStage::Production,
+        _ => return Err(pending::invalid_request()),
+    };
+    Ok(NewDefect {
+        title: input.title,
+        severity,
+        found_stage,
+    })
+}
+
+fn parse_revision_conclusion(
+    conclusion: Option<&str>,
+    block_category: Option<&str>,
+    block_issue_id: Option<&str>,
+) -> CommandResult<Option<RevisionConclusion>> {
+    let issue_id = match block_issue_id {
+        Some(raw) => Some(parse_non_nil_uuid(raw).ok_or_else(pending::invalid_request)?),
+        None => None,
+    };
+    match conclusion {
+        Some("pass") => {
+            if block_category.is_some() || block_issue_id.is_some() {
+                return Err(pending::invalid_request());
+            }
+            Ok(Some(RevisionConclusion::Pass))
+        }
+        Some("fail") => {
+            if block_category.is_some() || block_issue_id.is_some() {
+                return Err(pending::invalid_request());
+            }
+            Ok(Some(RevisionConclusion::Fail))
+        }
+        Some("blocked") => {
+            let category = match block_category.ok_or_else(pending::invalid_request)? {
+                "upstream" => {
+                    if block_issue_id.is_some() {
+                        return Err(pending::invalid_request());
+                    }
+                    BlockCategory::Upstream
+                }
+                "other" => {
+                    if block_issue_id.is_some() {
+                        return Err(pending::invalid_request());
+                    }
+                    BlockCategory::Other
+                }
+                "issue" => {
+                    BlockCategory::Issue(issue_id.ok_or_else(pending::invalid_request)?)
+                }
+                _ => return Err(pending::invalid_request()),
+            };
+            Ok(Some(RevisionConclusion::Blocked(category)))
+        }
+        Some(_) => Err(pending::invalid_request()),
+        None => {
+            if block_category.is_some() || block_issue_id.is_some() {
+                return Err(pending::invalid_request());
+            }
+            Ok(None)
+        }
+    }
+}
+
+fn parse_revision_note(input: Option<RevisionNoteInput>) -> CommandResult<RevisionNote> {
+    let Some(input) = input else {
+        return Ok(RevisionNote::Keep);
+    };
+    match input.action.as_str() {
+        "keep" => {
+            if input.value.is_some() {
+                return Err(pending::invalid_request());
+            }
+            Ok(RevisionNote::Keep)
+        }
+        "clear" => {
+            if input.value.is_some() {
+                return Err(pending::invalid_request());
+            }
+            Ok(RevisionNote::Clear)
+        }
+        "set" => input
+            .value
+            .map(RevisionNote::Set)
+            .ok_or_else(pending::invalid_request),
+        _ => Err(pending::invalid_request()),
+    }
+}
+
+fn parse_revision_changes(input: RevisionChangesInput) -> CommandResult<RevisionChanges> {
+    let RevisionChangesInput {
+        conclusion,
+        block_category,
+        block_issue_id,
+        fields,
+        reason,
+        note,
+        bug_ids,
+        proposals,
+        append_proposals,
+    } = input;
+    let conclusion = parse_revision_conclusion(
+        conclusion.as_deref(),
+        block_category.as_deref(),
+        block_issue_id.as_deref(),
+    )?;
+    let fields = fields
+        .into_iter()
+        .map(|(key, value)| {
+            let value = match value {
+                None => None,
+                Some(serde_json::Value::Number(number)) => Some(FieldValue::Number(number)),
+                Some(serde_json::Value::String(text)) => Some(FieldValue::Text(text)),
+                Some(_) => return Err(pending::invalid_request()),
+            };
+            Ok((key, value))
+        })
+        .collect::<CommandResult<BTreeMap<String, Option<FieldValue>>>>()?;
+    let note = parse_revision_note(note)?;
+    let bug_ids = match bug_ids {
+        None => None,
+        Some(raw_ids) => {
+            let mut seen = HashSet::with_capacity(raw_ids.len());
+            let mut ids = Vec::with_capacity(raw_ids.len());
+            for raw in raw_ids {
+                let id = parse_non_nil_uuid(&raw).ok_or_else(pending::invalid_request)?;
+                if !seen.insert(id) {
+                    return Err(pending::invalid_request());
+                }
+                ids.push(id);
+            }
+            Some(ids)
+        }
+    };
+    let mut proposal_edits = BTreeMap::new();
+    for proposal in proposals {
+        let defect = proposal
+            .defect
+            .map(parse_revision_defect)
+            .transpose()?;
+        if proposal_edits.insert(proposal.ordinal, defect).is_some() {
+            return Err(pending::invalid_request());
+        }
+    }
+    let append_proposals = append_proposals
+        .into_iter()
+        .map(parse_revision_defect)
+        .collect::<CommandResult<Vec<_>>>()?;
+    Ok(RevisionChanges {
+        conclusion,
+        fields,
+        reason,
+        note,
+        bug_ids,
+        proposals: proposal_edits,
+        append_proposals,
+    })
 }
 
 fn supplement_delivery_value(input: &SupplementDeliveryInput) -> serde_json::Value {
@@ -537,6 +840,33 @@ fn supplement_field_specs(
                 required,
                 options,
             })
+        })
+        .collect()
+}
+
+fn revision_field_vms(
+    specs: Vec<SupplementFieldSpecVm>,
+    current: &BTreeMap<String, FieldValue>,
+) -> Vec<LocalDeliveryRevisionFieldVm> {
+    specs
+        .into_iter()
+        .map(|spec| {
+            let current = current.get(&spec.key).map(|value| match value {
+                FieldValue::Number(number) => serde_json::Value::Number(number.clone()),
+                FieldValue::Text(text) => serde_json::Value::String(text.clone()),
+                FieldValue::File(name) => serde_json::Value::String(name.clone()),
+                FieldValue::Material(id) => serde_json::Value::String(id.clone()),
+            });
+            let locked = spec.kind == "file";
+            LocalDeliveryRevisionFieldVm {
+                key: spec.key,
+                name: spec.name,
+                kind: spec.kind,
+                required: spec.required,
+                options: spec.options,
+                current,
+                locked,
+            }
         })
         .collect()
 }
@@ -1270,6 +1600,309 @@ pub(crate) async fn save_local_delivery_supplement<R: Runtime>(
         }
         Ok::<LocalSupplementSavedVm, CommandErrorVm>(LocalSupplementSavedVm {
             remote_task_id: identity.task.remote_task_id.clone(),
+            delivery: execute::delivery_vm(&record),
+        })
+    })
+    .await
+    .map_err(|_| gateway_unavailable())?
+}
+
+#[tauri::command]
+pub(crate) async fn review_local_delivery_revision<R: Runtime>(
+    app: AppHandle<R>,
+    request: ReviewLocalDeliveryRevisionRequest,
+) -> CommandResult<LocalDeliveryRevisionReviewVm> {
+    let ReviewLocalDeliveryRevisionRequest {
+        locator,
+        revision,
+        operation_id,
+    } = request;
+    let LocatorAuthorization {
+        gateway,
+        shared,
+        registration,
+        scope,
+        target,
+    } = authorize_locator(&app, &locator)?;
+    if locator.remote_task_id.trim().is_empty() || revision == 0 {
+        return Err(pending::invalid_request());
+    }
+    let operation_id = canonical_uuid(&operation_id).ok_or_else(pending::invalid_request)?;
+    require_ticket_store(&app)?;
+    if !gateway.ready(&target) {
+        return Err(pending::ipc_error(MulticaError::RuntimeOffline));
+    }
+    let workspace_id = scope.workspace_id.clone();
+    let generation = target.generation;
+    let remote_task_id = locator.remote_task_id;
+    let worker_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let desktop = worker_app
+            .try_state::<DesktopState>()
+            .ok_or_else(gateway_unavailable)?;
+        let paths = desktop
+            .app()
+            .map_err(|_| gateway_unavailable())?
+            .paths;
+        let store = DeliveryStore::open(&paths).map_err(operation_store_error)?;
+        let tickets = worker_app
+            .try_state::<DeliveryTicketStore>()
+            .ok_or_else(gateway_unavailable)?;
+        let mut current_scope = || {
+            with_registration(
+                &worker_app,
+                &shared,
+                &workspace_id,
+                generation,
+                Access::Required,
+                |origin, current, _| {
+                    (origin == scope.origin && Arc::ptr_eq(&current, &registration))
+                        .then(|| scope.clone())
+                },
+            )
+            .ok()
+            .flatten()
+        };
+        let identity = store
+            .delivery_identity(&mut current_scope, &remote_task_id)
+            .map_err(operation_store_error)?
+            .ok_or_else(pending::conflict)?;
+        let refusal = identity.revision == revision
+            && identity.has_draft
+            && identity.submission.as_ref().is_some_and(|submission| {
+                submission.operation_id == operation_id
+                    && matches!(
+                        submission.state,
+                        SubmissionState::Rejected | SubmissionState::NotSent
+                    )
+            });
+        if !refusal {
+            return Err(pending::conflict());
+        }
+        let task = identity.task.clone();
+        let source = identity.source.clone();
+        let output_schema = identity.output_schema.clone();
+        let edit_generation = identity.edit_generation;
+        let mut live = || {
+            current_scope()?;
+            gateway
+                .live(&target, &task, output_schema.as_deref())
+                .then(|| SubmissionAuthority {
+                    task: task.clone(),
+                    source: source.clone(),
+                    output_schema: output_schema.clone(),
+                    start_confirmed: true,
+                })
+        };
+        let review = store
+            .review_revision(
+                RevisionCommand {
+                    task: &task,
+                    expected_revision: revision,
+                    operation_id,
+                },
+                &mut live,
+            )
+            .map_err(operation_store_error)?;
+        if review.task != task
+            || review.revision != revision
+            || review.operation.operation_id != operation_id
+        {
+            return Err(pending::conflict());
+        }
+        // Parse the borrowed schema before issuing a ticket so a malformed
+        // definition can never leave an unusable handle behind.
+        let specs = supplement_field_specs(output_schema.as_deref())?;
+        let RevisionReview {
+            task: record_task,
+            revision: record_revision,
+            operation: _,
+            conclusion,
+            fields,
+            reason,
+            note,
+            attachments,
+            bug_ids,
+            locked_bug_ids,
+            remaining,
+            ticket,
+        } = review;
+        let fields = revision_field_vms(specs, &fields);
+        let (conclusion, block_category, block_issue_id) = match conclusion {
+            RevisionConclusion::Pass => ("pass", None, None),
+            RevisionConclusion::Fail => ("fail", None, None),
+            RevisionConclusion::Blocked(BlockCategory::Upstream) => {
+                ("blocked", Some("upstream"), None)
+            }
+            RevisionConclusion::Blocked(BlockCategory::Issue(id)) => {
+                ("blocked", Some("issue"), Some(id.to_string()))
+            }
+            RevisionConclusion::Blocked(BlockCategory::Other) => ("blocked", Some("other"), None),
+        };
+        let handle = Uuid::new_v4().to_string();
+        let owner = DeliveryTicketOwner {
+            workspace_id: workspace_id.clone(),
+            binding_generation: generation,
+            runtime_id: registration.runtime_id.clone(),
+            registration_id: registration.registration_id.clone(),
+            remote_task_id: record_task.remote_task_id.clone(),
+            revision: record_revision,
+            edit_generation,
+        };
+        tickets
+            .insert_revision(handle.clone(), ticket, owner)
+            .map_err(|_| gateway_unavailable())?;
+        let remaining = remaining
+            .into_iter()
+            .map(|proposal| pending::PendingDefectVm {
+                ordinal: proposal.ordinal as u64,
+                title: proposal.defect.title,
+                severity: pending::severity_str(proposal.defect.severity),
+                found_stage: pending::found_stage_str(proposal.defect.found_stage),
+            })
+            .collect();
+        Ok::<LocalDeliveryRevisionReviewVm, CommandErrorVm>(LocalDeliveryRevisionReviewVm {
+            handle,
+            remote_task_id: record_task.remote_task_id.clone(),
+            revision: record_revision,
+            edit_generation,
+            conclusion,
+            block_category,
+            block_issue_id,
+            fields,
+            reason,
+            note,
+            attachments: attachments.into_iter().map(pending::attachment_vm).collect(),
+            bug_ids: bug_ids.into_iter().map(|id| id.to_string()).collect(),
+            locked_bug_ids: locked_bug_ids
+                .into_iter()
+                .map(|id| id.to_string())
+                .collect(),
+            remaining,
+        })
+    })
+    .await
+    .map_err(|_| gateway_unavailable())?
+}
+
+#[tauri::command]
+pub(crate) async fn save_local_delivery_revision<R: Runtime>(
+    app: AppHandle<R>,
+    request: SaveLocalDeliveryRevisionRequest,
+) -> CommandResult<LocalRevisionSavedVm> {
+    let SaveLocalDeliveryRevisionRequest {
+        locator,
+        handle,
+        changes,
+    } = request;
+    let LocatorAuthorization {
+        gateway,
+        shared,
+        registration,
+        scope,
+        target,
+    } = authorize_locator(&app, &locator)?;
+    if locator.remote_task_id.trim().is_empty() {
+        return Err(pending::invalid_request());
+    }
+    let handle = canonical_handle(&handle).ok_or_else(pending::invalid_request)?;
+    require_ticket_store(&app)?;
+    if !gateway.ready(&target) {
+        return Err(pending::ipc_error(MulticaError::RuntimeOffline));
+    }
+    let changes = parse_revision_changes(changes)?;
+    let workspace_id = scope.workspace_id.clone();
+    let generation = target.generation;
+    let remote_task_id = locator.remote_task_id;
+    let worker_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let desktop = worker_app
+            .try_state::<DesktopState>()
+            .ok_or_else(gateway_unavailable)?;
+        let paths = desktop
+            .app()
+            .map_err(|_| gateway_unavailable())?
+            .paths;
+        let store = DeliveryStore::open(&paths).map_err(operation_store_error)?;
+        let tickets = worker_app
+            .try_state::<DeliveryTicketStore>()
+            .ok_or_else(gateway_unavailable)?;
+        let mut current_scope = || {
+            with_registration(
+                &worker_app,
+                &shared,
+                &workspace_id,
+                generation,
+                Access::Required,
+                |origin, current, _| {
+                    (origin == scope.origin && Arc::ptr_eq(&current, &registration))
+                        .then(|| scope.clone())
+                },
+            )
+            .ok()
+            .flatten()
+        };
+        let identity = store
+            .delivery_identity(&mut current_scope, &remote_task_id)
+            .map_err(operation_store_error)?
+            .ok_or_else(pending::conflict)?;
+        if !identity.has_draft {
+            return Err(pending::conflict());
+        }
+        let (ticket, owner) = tickets
+            .get_revision(&handle)
+            .map_err(|_| gateway_unavailable())?
+            .ok_or_else(pending::conflict)?;
+        let owner_matches = owner.workspace_id == workspace_id
+            && owner.binding_generation == generation
+            && owner.runtime_id == scope.runtime_id
+            && owner.registration_id == registration.registration_id
+            && owner.remote_task_id == remote_task_id
+            && owner.remote_task_id == identity.task.remote_task_id
+            && owner.revision == identity.revision
+            && owner.edit_generation == identity.edit_generation;
+        if !owner_matches {
+            return Err(pending::conflict());
+        }
+        let task = identity.task.clone();
+        let source = identity.source.clone();
+        let output_schema = identity.output_schema.clone();
+        let mut live = || {
+            current_scope()?;
+            gateway
+                .live(&target, &task, output_schema.as_deref())
+                .then(|| SubmissionAuthority {
+                    task: task.clone(),
+                    source: source.clone(),
+                    output_schema: output_schema.clone(),
+                    start_confirmed: true,
+                })
+        };
+        let new_revision = store
+            .save_revision(&ticket, changes, &mut live)
+            .map_err(|error| match error {
+                StoreError::InvalidRevision => {
+                    CommandErrorVm::new("delivery.revision_invalid", serde_json::json!({}))
+                }
+                other => operation_store_error(other),
+            })?;
+        // The publish committed a new revision; the old revision handle can no
+        // longer be used regardless of the result reload below.
+        let _ = tickets.remove_revision(&handle);
+        let record = store
+            .load(&task.owner, &task.remote_task_id)
+            .map_err(operation_store_error)?;
+        let Some(record) = record else {
+            return Err(pending::conflict());
+        };
+        if record.task != task || record.revision != new_revision {
+            return Err(pending::conflict());
+        }
+        if record.draft.is_none() || record.submission.is_some() {
+            return Err(operation_store_error(StoreError::Corrupt));
+        }
+        Ok::<LocalRevisionSavedVm, CommandErrorVm>(LocalRevisionSavedVm {
+            remote_task_id: task.remote_task_id.clone(),
             delivery: execute::delivery_vm(&record),
         })
     })

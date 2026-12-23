@@ -3,7 +3,7 @@ export function resolveRightWorkspaceFileTarget(source: import('./types').Prompt
 export function revealRightWorkspaceFile(source: import('./types').PromptWorkspaceFileRef) { return getRuntimeApi().revealRightWorkspaceFile(source); }
 import { AGENT_MODEL_CONFIG_UPDATED_EVENT } from './lib/agent-diagnostic-update';
 import type { RuntimeApi } from './api/client';
-import type { ConversationRunLocatorVm, ContinueLocalSubmissionRequest, CreateWorkspaceEntryInput, DetachedWindowKind, DetachedWindowVm, FeishuScanMode, LocalDeliveryReviewRequest, LocalDeliverySupplementReviewRequest, LocalDeliveryTicketRequest, LocalPendingQuery, LocalPendingDraftQuery, RecentConnectionVm, RemoteQueueLocator, RemoteSkillPullEventVm, RemoteTaskBoardQuery, RemoteTaskOptionsQuery, ResolvedColorScheme, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, SaveLocalDeliverySupplementRequest, ServerConnectionInput, ServerConnectionVm, StartRemoteTaskRequest, SubmitLocalDeliveryRequest, TerminalEventVm, TerminalHistorySnapshotVm, TerminalSessionVm, WorkspaceRootRef } from './types';
+import type { ConversationRunLocatorVm, ContinueLocalSubmissionRequest, CreateWorkspaceEntryInput, DetachedWindowKind, DetachedWindowVm, FeishuScanMode, LocalDeliveryReviewRequest, LocalDeliverySupplementReviewRequest, LocalDeliveryRevisionRequest, LocalDeliveryTicketRequest, LocalPendingQuery, LocalPendingDraftQuery, RecentConnectionVm, RemoteQueueLocator, RemoteSkillPullEventVm, RemoteTaskBoardQuery, RemoteTaskOptionsQuery, ResolvedColorScheme, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, SaveLocalDeliveryRevisionRequest, SaveLocalDeliverySupplementRequest, ServerConnectionInput, ServerConnectionVm, StartRemoteTaskRequest, SubmitLocalDeliveryRequest, TerminalEventVm, TerminalHistorySnapshotVm, TerminalSessionVm, WorkspaceRootRef } from './types';
 
 export { isTauriRuntime } from './api/shared';
 export function readProjectMemory(projectId: string) { return getRuntimeApi().readProjectMemory(projectId); }
@@ -859,6 +859,14 @@ export function reviewLocalDeliverySupplement(request: LocalDeliverySupplementRe
 
 export function saveLocalDeliverySupplement(request: SaveLocalDeliverySupplementRequest) {
   return getRuntimeApi().saveLocalDeliverySupplement(request);
+}
+
+export function reviewLocalDeliveryRevision(request: LocalDeliveryRevisionRequest) {
+  return getRuntimeApi().reviewLocalDeliveryRevision(request);
+}
+
+export function saveLocalDeliveryRevision(request: SaveLocalDeliveryRevisionRequest) {
+  return getRuntimeApi().saveLocalDeliveryRevision(request);
 }
 
 export function getRemoteExecutionSummary(workspaceId: string) {

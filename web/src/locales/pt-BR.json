@@ -1220,6 +1220,7 @@
       "confirmation_required": "Confirme os defeitos propostos antes de enviar.",
       "manual_submission_required": "Este rascunho exige confirmação manual antes do envio.",
       "invalid_revision": "A revisão da entrega foi alterada. Atualize e tente novamente.",
+      "revision_invalid": "A revisão é inválida ou não contém alterações. Verifique e tente novamente.",
       "not_found": "Não foi possível encontrar o registro de entrega. Atualize e tente novamente.",
       "capacity": "Os recursos locais de entrega atingiram o limite. Tente novamente mais tarde.",
       "untrusted_root": "Não foi possível verificar o diretório local de entrega. Verifique e tente novamente.",
@@ -3589,6 +3590,7 @@
       "corrupt": "Não foi possível ler este registro.",
       "more": "Carregar mais",
       "continueAction": "Continuar",
+      "reviseAction": "Revisar",
       "continuing": "Continuando…",
       "state": {
         "intent": "Intenção registrada",
@@ -3708,6 +3710,24 @@
     "result": {
       "reviewAction": "Revisar e enviar",
       "supplementAction": "Complementar entrega"
+    },
+    "revision": {
+      "reviewTitle": "Corrigir entrega",
+      "loading": "Carregando dados da revisão…",
+      "reviewFailed": "Não foi possível carregar os dados da revisão.",
+      "pendingReviewAction": "Revisar e enviar a revisão",
+      "save": "Salvar revisão",
+      "saving": "Salvando…",
+      "invalidFormat": "Verifique os formatos dos campos e preencha os obrigatórios antes de tentar novamente.",
+      "lockedField": "Este campo está bloqueado e não pode ser editado.",
+      "lockedBugIdsLabel": "Referências a defeitos criados",
+      "lockedBugIdsHint": "Estes defeitos já foram criados e não podem ser removidos; a conclusão deve permanecer Reprovado.",
+      "remainingDefectsLabel": "Defeitos propostos restantes",
+      "addDefect": "Adicionar defeito",
+      "removeDefect": "Remover",
+      "lockedConclusion": "Já existem defeitos criados, portanto apenas Reprovado pode ser selecionado.",
+      "lockedBlocked": "Há anexos locais, portanto a conclusão não pode ser alterada para Bloqueado.",
+      "noChanges": "Não há alterações para salvar."
     },
     "supplement": {
       "reviewTitle": "Complementar entrega",

@@ -7,11 +7,14 @@ use crate::multica::task::{
     board::RemoteQueueLocator,
     delivery_actions::{
         DeliveryTicketOwner, DeliveryTicketRequest, DeliveryTicketStore,
-        ReviewLocalDeliveryDefectsRequest, ReviewLocalDeliverySupplementRequest,
+        ReviewLocalDeliveryDefectsRequest, ReviewLocalDeliveryRevisionRequest,
+        ReviewLocalDeliverySupplementRequest, RevisionChangesInput, RevisionNoteInput,
+        RevisionProposalEditInput, SaveLocalDeliveryRevisionRequest,
         SaveLocalDeliverySupplementRequest, SubmitLocalDeliveryRequest,
-        SupplementDeliveryInput, TICKET_CAPACITY, TicketTable,
+        SupplementDefectInput, SupplementDeliveryInput, TICKET_CAPACITY, TicketTable,
         confirm_local_delivery_defects, review_local_delivery_defects,
-        review_local_delivery_supplement, revoke_local_delivery_defects,
+        review_local_delivery_revision, review_local_delivery_supplement,
+        revoke_local_delivery_defects, save_local_delivery_revision,
         save_local_delivery_supplement, submit_local_delivery,
     },
     execute::{StartRemoteTaskRequest, start_remote_queued_task},
@@ -132,6 +135,54 @@ fn supplement_save_request(
         locator: locator(target, registration_id),
         handle: handle.into(),
         delivery,
+    }
+}
+
+fn revision_review_request(
+    target: &Target,
+    registration_id: &str,
+    revision: u64,
+    operation_id: &str,
+) -> ReviewLocalDeliveryRevisionRequest {
+    ReviewLocalDeliveryRevisionRequest {
+        locator: locator(target, registration_id),
+        revision,
+        operation_id: operation_id.into(),
+    }
+}
+
+fn revision_changes() -> RevisionChangesInput {
+    RevisionChangesInput {
+        conclusion: None,
+        block_category: None,
+        block_issue_id: None,
+        fields: Default::default(),
+        reason: None,
+        note: None,
+        bug_ids: None,
+        proposals: Vec::new(),
+        append_proposals: Vec::new(),
+    }
+}
+
+fn revision_defect(title: &str, severity: &str, found_stage: &str) -> SupplementDefectInput {
+    SupplementDefectInput {
+        title: title.into(),
+        severity: severity.into(),
+        found_stage: found_stage.into(),
+    }
+}
+
+fn revision_save_request(
+    target: &Target,
+    registration_id: &str,
+    handle: &str,
+    changes: RevisionChangesInput,
+) -> SaveLocalDeliveryRevisionRequest {
+    SaveLocalDeliveryRevisionRequest {
+        locator: locator(target, registration_id),
+        handle: handle.into(),
+        changes,
     }
 }
 
@@ -789,6 +840,359 @@ async fn local_delivery_supplement_commands_require_gateway_ticket_store_and_val
                 &valid_handle,
                 supplement_input("pass"),
             ),
+        )
+        .await,
+        "multica.node-delivery-unavailable",
+    );
+    assert!(gateway.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn local_delivery_revision_commands_require_gateway_ticket_store_and_valid_request() {
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let (app, _project, target) = desktop(home);
+    let handle = app.handle().clone();
+    let shared = app.state::<SharedMulticaState>().inner().clone();
+    let registration_id = shared.lock().unwrap().runtime_ids["ws"]
+        .registration_id
+        .clone();
+    let valid_handle = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_owned();
+    let operation_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".to_owned();
+
+    // Without an installed trusted Gateway both revision commands stay unavailable.
+    expect_error(
+        review_local_delivery_revision(
+            handle.clone(),
+            revision_review_request(&target, &registration_id, 2, &operation_id),
+        )
+        .await,
+        "multica.node-delivery-unavailable",
+    );
+    expect_error(
+        save_local_delivery_revision(
+            handle.clone(),
+            revision_save_request(&target, &registration_id, &valid_handle, revision_changes()),
+        )
+        .await,
+        "multica.node-delivery-unavailable",
+    );
+
+    let gateway = GatingGateway::new(&target);
+    let erased: Arc<dyn Gateway> = gateway.clone();
+    app.manage(erased);
+
+    // Missing managed ticket store is unavailable for both commands.
+    expect_error(
+        review_local_delivery_revision(
+            handle.clone(),
+            revision_review_request(&target, &registration_id, 2, &operation_id),
+        )
+        .await,
+        "multica.node-delivery-unavailable",
+    );
+    expect_error(
+        save_local_delivery_revision(
+            handle.clone(),
+            revision_save_request(&target, &registration_id, &valid_handle, revision_changes()),
+        )
+        .await,
+        "multica.node-delivery-unavailable",
+    );
+    app.manage(DeliveryTicketStore::default());
+
+    // Registration and capability fencing mirrors the existing delivery actions.
+    let mut stale_generation =
+        revision_review_request(&target, &registration_id, 2, &operation_id);
+    stale_generation.locator.binding_generation += 1;
+    expect_error(
+        review_local_delivery_revision(handle.clone(), stale_generation).await,
+        "multica.auth-failed",
+    );
+    let mut retired_registration =
+        revision_review_request(&target, &registration_id, 2, &operation_id);
+    retired_registration.locator.registration_id = "retired-registration".into();
+    expect_error(
+        review_local_delivery_revision(handle.clone(), retired_registration).await,
+        "multica.runtime-offline",
+    );
+    let mut wrong_runtime = revision_review_request(&target, &registration_id, 2, &operation_id);
+    wrong_runtime.locator.runtime_id = "other-runtime".into();
+    expect_error(
+        review_local_delivery_revision(handle.clone(), wrong_runtime).await,
+        "multica.runtime-offline",
+    );
+
+    // Request validation runs before readiness or any store access.
+    expect_error(
+        review_local_delivery_revision(
+            handle.clone(),
+            revision_review_request(&target, &registration_id, 0, &operation_id),
+        )
+        .await,
+        "delivery.invalid_request",
+    );
+    for remote_task_id in ["", "   "] {
+        let mut request = revision_review_request(&target, &registration_id, 2, &operation_id);
+        request.locator.remote_task_id = remote_task_id.into();
+        expect_error(
+            review_local_delivery_revision(handle.clone(), request).await,
+            "delivery.invalid_request",
+        );
+        let mut request =
+            revision_save_request(&target, &registration_id, &valid_handle, revision_changes());
+        request.locator.remote_task_id = remote_task_id.into();
+        expect_error(
+            save_local_delivery_revision(handle.clone(), request).await,
+            "delivery.invalid_request",
+        );
+    }
+    let simple = valid_handle.replace('-', "");
+    let uppercase = valid_handle.to_uppercase();
+    let nil_uuid = "00000000-0000-0000-0000-000000000000".to_owned();
+    let wrong_version = "6ba7b810-9dad-11d1-80b4-00c04fd430c8".to_owned();
+    for raw in [
+        String::new(),
+        "not-a-uuid".to_owned(),
+        simple.clone(),
+        uppercase.clone(),
+        nil_uuid.clone(),
+        wrong_version.clone(),
+    ] {
+        expect_error(
+            review_local_delivery_revision(
+                handle.clone(),
+                revision_review_request(&target, &registration_id, 2, &raw),
+            )
+            .await,
+            "delivery.invalid_request",
+        );
+        expect_error(
+            save_local_delivery_revision(
+                handle.clone(),
+                revision_save_request(&target, &registration_id, &raw, revision_changes()),
+            )
+            .await,
+            "delivery.invalid_request",
+        );
+    }
+    assert!(gateway.calls.lock().unwrap().is_empty());
+
+    // Invalid revision change payloads are rejected before any store work.
+    let valid_uuid = "cccccccc-cccc-4ccc-8ccc-cccccccccccc".to_owned();
+    let mut invalid_changes = Vec::new();
+
+    let mut changes = revision_changes();
+    changes.conclusion = Some("blocked".into());
+    invalid_changes.push(("blocked without category", changes));
+
+    let mut changes = revision_changes();
+    changes.conclusion = Some("blocked".into());
+    changes.block_category = Some("issue".into());
+    invalid_changes.push(("issue without blockIssueId", changes));
+
+    let mut changes = revision_changes();
+    changes.conclusion = Some("blocked".into());
+    changes.block_category = Some("issue".into());
+    changes.block_issue_id = Some("not-a-uuid".into());
+    invalid_changes.push(("issue with malformed id", changes));
+
+    let mut changes = revision_changes();
+    changes.conclusion = Some("blocked".into());
+    changes.block_category = Some("issue".into());
+    changes.block_issue_id = Some(nil_uuid.clone());
+    invalid_changes.push(("issue with nil id", changes));
+
+    let mut changes = revision_changes();
+    changes.conclusion = Some("blocked".into());
+    changes.block_category = Some("upstream".into());
+    changes.block_issue_id = Some(valid_uuid.clone());
+    invalid_changes.push(("upstream with blockIssueId", changes));
+
+    let mut changes = revision_changes();
+    changes.conclusion = Some("blocked".into());
+    changes.block_category = Some("unknown".into());
+    invalid_changes.push(("unknown block category", changes));
+
+    let mut changes = revision_changes();
+    changes.conclusion = Some("pass".into());
+    changes.block_category = Some("upstream".into());
+    invalid_changes.push(("pass with block category", changes));
+
+    let mut changes = revision_changes();
+    changes.conclusion = Some("maybe".into());
+    invalid_changes.push(("unknown conclusion", changes));
+
+    let mut changes = revision_changes();
+    changes.block_category = Some("upstream".into());
+    invalid_changes.push(("block category without conclusion", changes));
+
+    let mut changes = revision_changes();
+    changes.note = Some(RevisionNoteInput {
+        action: "set".into(),
+        value: None,
+    });
+    invalid_changes.push(("note set without value", changes));
+
+    let mut changes = revision_changes();
+    changes.note = Some(RevisionNoteInput {
+        action: "replace".into(),
+        value: Some("x".into()),
+    });
+    invalid_changes.push(("unknown note action", changes));
+
+    let mut changes = revision_changes();
+    changes.note = Some(RevisionNoteInput {
+        action: "clear".into(),
+        value: Some("x".into()),
+    });
+    invalid_changes.push(("clear note with value", changes));
+
+    let mut changes = revision_changes();
+    changes
+        .fields
+        .insert("summary".into(), Some(json!(true)));
+    invalid_changes.push(("unsupported field value", changes));
+
+    let mut changes = revision_changes();
+    changes.bug_ids = Some(vec!["not-a-uuid".into()]);
+    invalid_changes.push(("malformed bugIds", changes));
+
+    let mut changes = revision_changes();
+    changes.bug_ids = Some(vec![nil_uuid.clone()]);
+    invalid_changes.push(("nil bugIds", changes));
+
+    let mut changes = revision_changes();
+    changes.bug_ids = Some(vec![valid_uuid.clone(), valid_uuid.replace('-', "")]);
+    invalid_changes.push(("duplicate bugIds", changes));
+
+    let mut changes = revision_changes();
+    changes.proposals = vec![
+        RevisionProposalEditInput {
+            ordinal: 0,
+            defect: Some(revision_defect("first", "major", "test")),
+        },
+        RevisionProposalEditInput {
+            ordinal: 0,
+            defect: None,
+        },
+    ];
+    invalid_changes.push(("duplicate proposal ordinal", changes));
+
+    let mut changes = revision_changes();
+    changes.proposals = vec![RevisionProposalEditInput {
+        ordinal: 0,
+        defect: Some(revision_defect("bad severity", "urgent", "test")),
+    }];
+    invalid_changes.push(("invalid severity", changes));
+
+    let mut changes = revision_changes();
+    changes.proposals = vec![RevisionProposalEditInput {
+        ordinal: 0,
+        defect: Some(revision_defect("bad stage", "major", "staging")),
+    }];
+    invalid_changes.push(("invalid foundStage", changes));
+
+    let mut changes = revision_changes();
+    changes.append_proposals = vec![revision_defect("bad append", "major", "staging")];
+    invalid_changes.push(("invalid append foundStage", changes));
+
+    for (label, changes) in invalid_changes {
+        let error = save_local_delivery_revision(
+            handle.clone(),
+            revision_save_request(&target, &registration_id, &valid_handle, changes),
+        )
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("expected invalid_request for {label}"));
+        assert_eq!(error.code, "delivery.invalid_request", "{label}");
+    }
+
+    // A valid blocked-issue payload parses and reaches the store, which has no
+    // published record yet and therefore conflicts.
+    let mut blocked_issue = revision_changes();
+    blocked_issue.conclusion = Some("blocked".into());
+    blocked_issue.block_category = Some("issue".into());
+    blocked_issue.block_issue_id = Some(valid_uuid);
+    expect_error(
+        save_local_delivery_revision(
+            handle.clone(),
+            revision_save_request(
+                &target,
+                &registration_id,
+                &valid_handle,
+                blocked_issue,
+            ),
+        )
+        .await,
+        "delivery.conflict",
+    );
+
+    // No published record is a conflict for review and for an unknown handle.
+    let unknown_handle = "22222222-2222-4222-8222-222222222222".to_owned();
+    expect_error(
+        review_local_delivery_revision(
+            handle.clone(),
+            revision_review_request(&target, &registration_id, 2, &operation_id),
+        )
+        .await,
+        "delivery.conflict",
+    );
+    expect_error(
+        save_local_delivery_revision(
+            handle.clone(),
+            revision_save_request(
+                &target,
+                &registration_id,
+                &unknown_handle,
+                revision_changes(),
+            ),
+        )
+        .await,
+        "delivery.conflict",
+    );
+
+    // Local readiness gates both commands before store work.
+    gateway.calls.lock().unwrap().clear();
+    gateway.set_ready(false);
+    expect_error(
+        review_local_delivery_revision(
+            handle.clone(),
+            revision_review_request(&target, &registration_id, 2, &operation_id),
+        )
+        .await,
+        "multica.runtime-offline",
+    );
+    expect_error(
+        save_local_delivery_revision(
+            handle.clone(),
+            revision_save_request(&target, &registration_id, &valid_handle, revision_changes()),
+        )
+        .await,
+        "multica.runtime-offline",
+    );
+    assert_eq!(*gateway.calls.lock().unwrap(), ["ready", "ready"]);
+    gateway.set_ready(true);
+    gateway.calls.lock().unwrap().clear();
+
+    // Registration replacement without the negotiated capability is unavailable.
+    shared.lock().unwrap().set_runtime_id("ws", "runtime");
+    let no_capability = shared.lock().unwrap().runtime_ids["ws"]
+        .registration_id
+        .clone();
+    expect_error(
+        review_local_delivery_revision(
+            handle.clone(),
+            revision_review_request(&target, &no_capability, 2, &operation_id),
+        )
+        .await,
+        "multica.node-delivery-unavailable",
+    );
+    expect_error(
+        save_local_delivery_revision(
+            handle.clone(),
+            revision_save_request(&target, &no_capability, &valid_handle, revision_changes()),
         )
         .await,
         "multica.node-delivery-unavailable",
@@ -1676,6 +2080,382 @@ async fn local_delivery_supplement_roundtrip_saves_manual_draft_and_submits() {
         .await,
         "delivery.conflict",
     );
+}
+
+#[tokio::test]
+#[ignore = "requires GB_TEST_CORE_ACP_EXE pointing to the gold-band libtest executable"]
+async fn local_delivery_revision_roundtrip_edits_rejected_operation_and_continues_review() {
+    use tauri::Listener;
+    let exe = core_exe();
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    configure_storage_paths(StoragePathConfig {
+        config_dir_name: "repo/fixture-home",
+        ..active_storage_path_config()
+    });
+    let schema = r#"[{"key":"summary","name":"Summary","type":"text","required":false}]"#
+        .as_bytes()
+        .to_vec();
+    let (app, project, target) = configured_desktop(
+        home,
+        fixture_adapter(exe, "direct-delivery-fail-defects"),
+        "http://127.0.0.1:1".into(),
+    );
+    let paths = app.state::<DesktopState>().app().unwrap().paths.clone();
+    let shared = app.state::<SharedMulticaState>().inner().clone();
+    let registration_id = shared.lock().unwrap().runtime_ids["ws"]
+        .registration_id
+        .clone();
+    let gateway = FixtureGateway::new_with_schema(
+        &target,
+        &project,
+        "direct fixture request",
+        Some(schema),
+    );
+    let erased: Arc<dyn Gateway> = gateway.clone();
+    app.manage(erased);
+    app.manage(DeliveryTicketStore::default());
+    let start = StartRemoteTaskRequest {
+        locator: RemoteQueueLocator {
+            workspace_id: target.scope.workspace_id.clone(),
+            binding_generation: target.generation,
+            runtime_id: target.scope.runtime_id.clone(),
+            registration_id: registration_id.clone(),
+            remote_task_id: target.remote_task_id.clone(),
+        },
+        project_id: project.clone(),
+        mode: "direct".into(),
+        content: "direct fixture request".into(),
+        supplement: String::new(),
+        agent_type: Some(AGENT.into()),
+        workflow_template_id: None,
+    };
+    let started = start_remote_queued_task(app.handle().clone(), start).await;
+    let direct = gateway
+        .registered_task
+        .get()
+        .map(|id| client::close_direct_conversation(&project, id))
+        .transpose();
+    let workspace = client::close_workspace_connections_bounded(&paths.repo_root);
+    direct.unwrap();
+    workspace.unwrap();
+    let started = json!(started.expect("fail-defects direct run should succeed"));
+    assert_eq!(started["delivery"]["revision"], 2);
+    assert_eq!(started["delivery"]["conclusion"], "fail");
+    assert!(started["delivery"]["submission"].is_null());
+
+    // Confirm the one proposed defect so the refused operation below passes the
+    // store's confirmed-proposal invariant.
+    let defects_review = review_local_delivery_defects(
+        app_handle(&app),
+        review_request(&target, &registration_id, 2),
+    )
+    .await
+    .expect("initial defect review should succeed");
+    let defects_vm = json!(defects_review);
+    assert_eq!(defects_vm["defects"].as_array().unwrap().len(), 1);
+    let defect_handle = defects_vm["handle"].as_str().unwrap().to_owned();
+    assert!(!defect_handle.is_empty());
+    confirm_local_delivery_defects(
+        app_handle(&app),
+        DeliveryTicketRequest {
+            handle: defect_handle,
+        },
+    )
+    .await
+    .expect("confirming the proposal should succeed");
+
+    // A published draft without a rejected/not-sent operation cannot open a
+    // revision ticket.
+    let operation_id = Uuid::new_v4().to_string();
+    expect_error(
+        review_local_delivery_revision(
+            app_handle(&app),
+            revision_review_request(&target, &registration_id, 2, &operation_id),
+        )
+        .await,
+        "delivery.conflict",
+    );
+
+    // Insert the rejected create_defect operation that the root revision flow
+    // treats as a refusal with a zero-length confirmed prefix.
+    let root = std::fs::canonicalize(
+        paths
+            .user_gold_band_dir()
+            .as_std_path()
+            .join("multica-delivery"),
+    )
+    .unwrap();
+    let db = root.join("delivery.db");
+    let db = match db.strip_prefix(r"\\?\") {
+        Ok(stripped) => stripped.to_path_buf(),
+        Err(_) => db,
+    };
+    let connection = rusqlite::Connection::open(db).unwrap();
+    let key = serde_json::to_vec(&(
+        &target.scope.origin.server,
+        &target.scope.origin.account,
+        target.scope.workspace_id.as_str(),
+        target.scope.runtime_id.as_str(),
+        REMOTE,
+    ))
+    .unwrap();
+    let scope = serde_json::to_vec(&(
+        &target.scope.origin.server,
+        &target.scope.origin.account,
+        target.scope.workspace_id.as_str(),
+        target.scope.runtime_id.as_str(),
+    ))
+    .unwrap();
+    let inserted = connection
+        .execute(
+            "INSERT INTO delivery_operations
+                (task_key,scope,remote_task_id,operation_id,revision,mode,step_field,step_ordinal,state,updated_at,ready_proof)
+             VALUES (?1,?2,?3,?4,2,'explicit',NULL,0,'rejected',?5,NULL)",
+            rusqlite::params![key.as_slice(), scope.as_slice(), REMOTE, operation_id, 1i64],
+        )
+        .unwrap();
+    assert_eq!(inserted, 1);
+    drop(connection);
+
+    let (events_tx, events_rx) = mpsc::channel();
+    app.listen_any(crate::remote::REMOTE_TASKS_UPDATED_EVENT, move |_| {
+        let _ = events_tx.send(());
+    });
+
+    // A mismatched revision or operation identity conflicts before live lookup.
+    expect_error(
+        review_local_delivery_revision(
+            app_handle(&app),
+            revision_review_request(&target, &registration_id, 1, &operation_id),
+        )
+        .await,
+        "delivery.conflict",
+    );
+    expect_error(
+        review_local_delivery_revision(
+            app_handle(&app),
+            revision_review_request(
+                &target,
+                &registration_id,
+                2,
+                "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+            ),
+        )
+        .await,
+        "delivery.conflict",
+    );
+
+    // Losing live authority reports authority_unavailable and issues no ticket.
+    gateway.set_live(false);
+    expect_error(
+        review_local_delivery_revision(
+            app_handle(&app),
+            revision_review_request(&target, &registration_id, 2, &operation_id),
+        )
+        .await,
+        "delivery.authority_unavailable",
+    );
+    gateway.set_live(true);
+
+    let reviewed = review_local_delivery_revision(
+        app_handle(&app),
+        revision_review_request(&target, &registration_id, 2, &operation_id),
+    )
+    .await
+    .expect("revision review should succeed");
+    let reviewed_vm = json!(reviewed);
+    let revision_handle = reviewed_vm["handle"].as_str().unwrap().to_owned();
+    let parsed = Uuid::try_parse(&revision_handle).expect("opaque v4 UUID handle");
+    assert_eq!(parsed.get_variant(), uuid::Variant::RFC4122);
+    assert_eq!(parsed.get_version_num(), 4);
+    assert_eq!(parsed.to_string(), revision_handle);
+    assert_eq!(reviewed_vm["remoteTaskId"], REMOTE);
+    assert_eq!(reviewed_vm["revision"], 2);
+    assert_eq!(reviewed_vm["editGeneration"], 0);
+    assert_eq!(reviewed_vm["conclusion"], "fail");
+    assert_eq!(reviewed_vm["reason"], "fixture failure");
+    assert!(reviewed_vm.get("note").is_none());
+    assert!(reviewed_vm.get("blockCategory").is_none());
+    assert!(reviewed_vm.get("blockIssueId").is_none());
+    let fields = reviewed_vm["fields"].as_array().unwrap();
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0]["key"], "summary");
+    assert_eq!(fields[0]["name"], "Summary");
+    assert_eq!(fields[0]["kind"], "text");
+    assert_eq!(fields[0]["required"], false);
+    assert!(fields[0]["options"].as_array().unwrap().is_empty());
+    assert!(fields[0].get("current").is_none());
+    assert_eq!(fields[0]["locked"], false);
+    let remaining = reviewed_vm["remaining"].as_array().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["ordinal"], 0);
+    assert_eq!(remaining[0]["title"], "Fixture defect");
+    assert_eq!(remaining[0]["severity"], "major");
+    assert_eq!(remaining[0]["foundStage"], "test");
+    assert!(reviewed_vm["bugIds"].as_array().unwrap().is_empty());
+    assert!(reviewed_vm["lockedBugIds"].as_array().unwrap().is_empty());
+    assert!(reviewed_vm["attachments"].as_array().unwrap().is_empty());
+
+    // Unknown handles conflict before any store write.
+    let unknown_handle = "22222222-2222-4222-8222-222222222222".to_owned();
+    expect_error(
+        save_local_delivery_revision(
+            app_handle(&app),
+            revision_save_request(
+                &target,
+                &registration_id,
+                &unknown_handle,
+                revision_changes(),
+            ),
+        )
+        .await,
+        "delivery.conflict",
+    );
+
+    // Losing live authority during save preserves the issued handle.
+    gateway.set_live(false);
+    let mut corrected = revision_changes();
+    corrected.reason = Some("corrected".into());
+    expect_error(
+        save_local_delivery_revision(
+            app_handle(&app),
+            revision_save_request(
+                &target,
+                &registration_id,
+                &revision_handle,
+                corrected,
+            ),
+        )
+        .await,
+        "delivery.authority_unavailable",
+    );
+    gateway.set_live(true);
+
+    // An empty change set and a schema-invalid field are request-level revision
+    // errors and keep the reviewed handle usable.
+    expect_error(
+        save_local_delivery_revision(
+            app_handle(&app),
+            revision_save_request(
+                &target,
+                &registration_id,
+                &revision_handle,
+                revision_changes(),
+            ),
+        )
+        .await,
+        "delivery.revision_invalid",
+    );
+    let mut wrong_kind = revision_changes();
+    wrong_kind.fields.insert("summary".into(), Some(json!(123)));
+    expect_error(
+        save_local_delivery_revision(
+            app_handle(&app),
+            revision_save_request(
+                &target,
+                &registration_id,
+                &revision_handle,
+                wrong_kind,
+            ),
+        )
+        .await,
+        "delivery.revision_invalid",
+    );
+
+    let bug_id = Uuid::new_v4();
+    let mut changes = revision_changes();
+    changes
+        .fields
+        .insert("summary".into(), Some(json!("corrected")));
+    changes.reason = Some("corrected".into());
+    changes.note = Some(RevisionNoteInput {
+        action: "set".into(),
+        value: Some("revised note".into()),
+    });
+    changes.bug_ids = Some(vec![bug_id.to_string()]);
+    changes.proposals.push(RevisionProposalEditInput {
+        ordinal: 0,
+        defect: Some(revision_defect(
+            "Corrected defect",
+            "critical",
+            "regression",
+        )),
+    });
+    changes
+        .append_proposals
+        .push(revision_defect("Additional defect", "minor", "dev"));
+
+    gateway.clear_calls();
+    let saved = save_local_delivery_revision(
+        app_handle(&app),
+        revision_save_request(
+            &target,
+            &registration_id,
+            &revision_handle,
+            changes,
+        ),
+    )
+    .await
+    .expect("valid revision save should succeed");
+    let saved_vm = json!(saved);
+    assert_eq!(saved_vm["remoteTaskId"], REMOTE);
+    assert_eq!(saved_vm["delivery"]["revision"], 3);
+    assert_eq!(saved_vm["delivery"]["conclusion"], "fail");
+    assert_eq!(saved_vm["delivery"]["missingResult"], false);
+    assert_eq!(saved_vm["delivery"]["manualOnly"], true);
+    assert_eq!(saved_vm["delivery"]["editGeneration"], 0);
+    assert!(saved_vm["delivery"]["submission"].is_null());
+    let calls = gateway.calls.lock().unwrap().clone();
+    assert!(
+        calls.iter().all(|call| matches!(*call, "ready" | "live")),
+        "{calls:?}"
+    );
+    // Local draft saves never emit remote-task updates.
+    assert_eq!(events_rx.try_iter().count(), 0);
+
+    // The successful save consumed the revision handle.
+    let mut again = revision_changes();
+    again.reason = Some("again".into());
+    expect_error(
+        save_local_delivery_revision(
+            app_handle(&app),
+            revision_save_request(&target, &registration_id, &revision_handle, again),
+        )
+        .await,
+        "delivery.conflict",
+    );
+
+    // The revised manual draft continues through the standard R8 defect review.
+    let defects_review = review_local_delivery_defects(
+        app_handle(&app),
+        review_request(&target, &registration_id, 3),
+    )
+    .await
+    .expect("revised draft should review");
+    let revised_vm = json!(defects_review);
+    assert_eq!(revised_vm["revision"], 3);
+    assert_eq!(revised_vm["editGeneration"], 0);
+    assert_eq!(revised_vm["conclusion"], "fail");
+    assert_eq!(revised_vm["reason"], "corrected");
+    assert_eq!(revised_vm["note"], "revised note");
+    assert_eq!(revised_vm["bugIds"], json!([bug_id.to_string()]));
+    let revised_fields = revised_vm["fields"].as_array().unwrap();
+    assert_eq!(revised_fields.len(), 1);
+    assert_eq!(revised_fields[0]["key"], "summary");
+    assert_eq!(revised_fields[0]["value"], "corrected");
+    let defects = revised_vm["defects"].as_array().unwrap();
+    assert_eq!(defects.len(), 2);
+    assert_eq!(defects[0]["ordinal"], 0);
+    assert_eq!(defects[0]["title"], "Corrected defect");
+    assert_eq!(defects[0]["severity"], "critical");
+    assert_eq!(defects[0]["foundStage"], "regression");
+    assert_eq!(defects[1]["ordinal"], 1);
+    assert_eq!(defects[1]["title"], "Additional defect");
+    assert_eq!(defects[1]["severity"], "minor");
+    assert_eq!(defects[1]["foundStage"], "dev");
+    assert!(!revised_vm["handle"].as_str().unwrap().is_empty());
 }
 
 fn app_handle<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::AppHandle<R> {
