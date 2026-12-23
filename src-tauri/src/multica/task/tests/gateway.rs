@@ -766,6 +766,14 @@ fn write_outcomes_map_to_submission_replies() {
         submission_reply(DaemonWriteOutcome::Unknown),
         SubmissionReply::Unknown
     );
+    assert_eq!(
+        submission_reply(DaemonWriteOutcome::LockTimeout),
+        SubmissionReply::Rejected
+    );
+    assert_eq!(
+        submission_reply(DaemonWriteOutcome::AnchorMismatch),
+        SubmissionReply::Rejected
+    );
 }
 
 // ---- stored claim/task matching ----

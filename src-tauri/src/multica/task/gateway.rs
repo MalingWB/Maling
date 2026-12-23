@@ -54,6 +54,9 @@ pub(super) const CLAIM_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 pub(super) const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(30);
 /// In-memory upper bound for claimed-but-not-yet-finalized tasks.
 pub(super) const CLAIM_CAPACITY: usize = 256;
+/// 结论提交 409 锁竞争超时零写入，可在同一发送调用内有限退避重试。
+pub(super) const LOCK_TIMEOUT_MAX_RETRIES: u32 = 2;
+pub(super) const LOCK_TIMEOUT_RETRY_BASE_MS: u64 = 100;
 
 /// Full edge identity for one claimed remote task. Different workspace,
 /// runtime, registration generation, account/server or task never collide.
@@ -434,7 +437,9 @@ pub(super) fn map_submission(delivery: &Delivery) -> Option<SubmissionBody> {
 pub(super) fn submission_reply(outcome: DaemonWriteOutcome) -> SubmissionReply {
     match outcome {
         DaemonWriteOutcome::Accepted => SubmissionReply::Accepted,
-        DaemonWriteOutcome::Rejected => SubmissionReply::Rejected,
+        DaemonWriteOutcome::Rejected
+        | DaemonWriteOutcome::LockTimeout
+        | DaemonWriteOutcome::AnchorMismatch => SubmissionReply::Rejected,
         DaemonWriteOutcome::Unknown => SubmissionReply::Unknown,
     }
 }
@@ -781,7 +786,9 @@ impl<R: Runtime> HttpGateway<R> {
                 }
                 match client.daemon_prepare_lease(&runtime_id, &task_id).await {
                     DaemonWriteOutcome::Accepted | DaemonWriteOutcome::Unknown => {}
-                    DaemonWriteOutcome::Rejected => break,
+                    DaemonWriteOutcome::Rejected
+                    | DaemonWriteOutcome::LockTimeout
+                    | DaemonWriteOutcome::AnchorMismatch => break,
                 }
             }
         });
@@ -1041,17 +1048,34 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
             return SubmissionReply::Unknown;
         };
         let task_client = client.with_token(token);
-        let outcome = match body {
-            SubmissionBody::Complete(body) => {
-                tauri::async_runtime::block_on(task_client.flow_complete(&issue_id, &body))
+        let mut retries = 0;
+        let outcome = loop {
+            let outcome = match &body {
+                SubmissionBody::Complete(body) => {
+                    tauri::async_runtime::block_on(task_client.flow_complete(&issue_id, body))
+                }
+                SubmissionBody::RoundFail(body) => tauri::async_runtime::block_on(
+                    task_client.flow_round_conclusion(&issue_id, body),
+                ),
+                SubmissionBody::Blocked(body) => tauri::async_runtime::block_on(
+                    task_client.update_issue_blocked(&issue_id, body),
+                ),
+            };
+            if outcome != DaemonWriteOutcome::LockTimeout || retries >= LOCK_TIMEOUT_MAX_RETRIES
+            {
+                break outcome;
             }
-            SubmissionBody::RoundFail(body) => {
-                tauri::async_runtime::block_on(task_client.flow_round_conclusion(&issue_id, &body))
-            }
-            SubmissionBody::Blocked(body) => {
-                tauri::async_runtime::block_on(task_client.update_issue_blocked(&issue_id, &body))
-            }
+            std::thread::sleep(Duration::from_millis(
+                LOCK_TIMEOUT_RETRY_BASE_MS * (1u64 << retries),
+            ));
+            retries += 1;
         };
+        if outcome == DaemonWriteOutcome::AnchorMismatch {
+            // T was replaced by a new task; the old task token is no longer a
+            // viable same-process authority for manual follow-up.
+            self.remove_claim(target);
+            return SubmissionReply::Rejected;
+        }
         let reply = submission_reply(outcome);
         if !retain_claim_after_send(reply) {
             self.remove_claim(target);

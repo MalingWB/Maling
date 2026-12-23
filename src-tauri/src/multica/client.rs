@@ -357,14 +357,18 @@ pub struct DaemonTask {
 
 // ===== 云端工作流正式契约：任务令牌 / 写结果语义 / 结论提交（2026-12-22 契约答复 一.2.3-一.4）=====
 
-/// 写请求结果三态（结论提交 / 任务生命周期 / 阻塞）：
+/// 写请求结果五态（结论提交 / 任务生命周期 / 阻塞）：
 /// - `Accepted`：2xx，服务端已受理；
-/// - `Rejected`：服务端明确拒绝（400/401/403/404/409/422/503），不重放；
+/// - `Rejected`：服务端明确拒绝（400/401/403/404/422/503，及未识别文案/非 JSON 的 409），不重放；
+/// - `LockTimeout`：结论 409 且响应说明为流锁竞争超时，确认零写入，可退避重试；
+/// - `AnchorMismatch`：结论 409 且响应说明为任务锚点失配，确认零写入但不可重试；
 /// - `Unknown`：结果不明（其它状态码或网络/传输错误），需查证而非自动重放。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DaemonWriteOutcome {
     Accepted,
     Rejected,
+    LockTimeout,
+    AnchorMismatch,
     Unknown,
 }
 
@@ -1398,7 +1402,7 @@ impl MulticaClient {
     /// `POST /api/issues/{issue_id}/flow/complete` —— 通过结论。
     ///
     /// 使用 `self.token` 作为 Bearer（任务令牌调用方须用 [`with_token`](Self::with_token)，
-    /// 不自动回退/混用 PAT）；单次请求，不解析响应体。
+    /// 不自动回退/混用 PAT）；单次请求，仅 409 解析错误体区分锁超时/锚点失配。
     pub(crate) async fn flow_complete(
         &self,
         issue_id: &str,
@@ -1447,7 +1451,7 @@ impl MulticaClient {
         }
     }
 
-    /// 单次 JSON POST → [`DaemonWriteOutcome`]（不套 `map_status`，不解析响应体）。
+    /// 单次 JSON POST → [`DaemonWriteOutcome`]（不套 `map_status`，仅 409 解析错误体）。
     async fn daemon_post_json<T: Serialize + ?Sized>(
         &self,
         path: &str,
@@ -1456,7 +1460,7 @@ impl MulticaClient {
         self.write_json_outcome(Method::POST, path, body).await
     }
 
-    /// 单次 JSON PUT → [`DaemonWriteOutcome`]（不套 `map_status`，不解析响应体）。
+    /// 单次 JSON PUT → [`DaemonWriteOutcome`]（不套 `map_status`，仅 409 解析错误体）。
     async fn daemon_put_json<T: Serialize + ?Sized>(
         &self,
         path: &str,
@@ -1465,7 +1469,9 @@ impl MulticaClient {
         self.write_json_outcome(Method::PUT, path, body).await
     }
 
-    /// 单次 JSON 写请求：Bearer self.token，只取状态码；错误/发送失败 → Unknown。
+    /// 单次 JSON 写请求：Bearer self.token；2xx/明确拒绝/Unknown 按状态码，
+    /// 409 额外读取 `{"error": ...}` 尽力区分锁竞争超时与锚点失配（无机器码，
+    /// 未识别文案保守归 Rejected）；错误/发送失败 → Unknown。
     async fn write_json_outcome<T: Serialize + ?Sized>(
         &self,
         method: Method,
@@ -1476,10 +1482,20 @@ impl MulticaClient {
         if let Some(t) = self.token.as_deref().filter(|t| !t.is_empty()) {
             req = req.bearer_auth(t);
         }
-        match req.json(body).send().await {
-            Ok(resp) => write_outcome_from_status(resp.status()),
-            Err(_) => DaemonWriteOutcome::Unknown,
+        let resp = match req.json(body).send().await {
+            Ok(resp) => resp,
+            Err(_) => return DaemonWriteOutcome::Unknown,
+        };
+        let status = resp.status();
+        if status.as_u16() == 409 {
+            let message = resp
+                .json::<serde_json::Value>()
+                .await
+                .ok()
+                .and_then(|value| value.get("error")?.as_str().map(str::to_owned));
+            return conflict_outcome_from_message(message.as_deref());
         }
+        write_outcome_from_status(status)
     }
 
     // ===== 云端工作流正式契约：资源写入与核验（2026-12-23 契约补充答复 一.3-一.5） =====
@@ -2118,6 +2134,30 @@ fn write_outcome_from_status(status: StatusCode) -> DaemonWriteOutcome {
         400 | 401 | 403 | 404 | 409 | 422 | 503 => DaemonWriteOutcome::Rejected,
         _ => DaemonWriteOutcome::Unknown,
     }
+}
+
+/// 结论入口 409 的两种已知成因没有机器可读码，只能依据服务端返回的
+/// `error` 文本区分；契约不承诺文案冻结，未命中的 409 保守按不可重试拒绝。
+const LOCK_TIMEOUT_ERROR_MARKERS: &[&str] = &["另一个操作正在处理", "另一個操作正在處理"];
+const ANCHOR_MISMATCH_ERROR_MARKERS: &[&str] = &["任务已变更", "任務已變更"];
+
+fn conflict_outcome_from_message(message: Option<&str>) -> DaemonWriteOutcome {
+    let Some(message) = message else {
+        return DaemonWriteOutcome::Rejected;
+    };
+    if LOCK_TIMEOUT_ERROR_MARKERS
+        .iter()
+        .any(|marker| message.contains(marker))
+    {
+        return DaemonWriteOutcome::LockTimeout;
+    }
+    if ANCHOR_MISMATCH_ERROR_MARKERS
+        .iter()
+        .any(|marker| message.contains(marker))
+    {
+        return DaemonWriteOutcome::AnchorMismatch;
+    }
+    DaemonWriteOutcome::Rejected
 }
 
 /// 从裸数组或对象包装键中提取数组（`keys` 按优先级尝试）。
@@ -4161,7 +4201,7 @@ pub(crate) mod tests {
     async fn flow_complete_maps_write_outcomes() {
         macro_rules! check {
             ($status:expr, $expected:expr) => {{
-                // 响应体故意非 JSON：证明不解析响应体（受理只由状态码决定）。
+                // 响应体故意非 JSON：非 409 不解析响应体（受理只由状态码决定），409 回退 Rejected。
                 let (base, handle) =
                     mock_http_responses(vec![($status, "not json response body")]);
                 let client = test_client(base).with_token("mat_flow_token");
@@ -4184,6 +4224,63 @@ pub(crate) mod tests {
         check!(409, DaemonWriteOutcome::Rejected);
         check!(503, DaemonWriteOutcome::Rejected);
         check!(500, DaemonWriteOutcome::Unknown);
+    }
+
+    #[tokio::test]
+    async fn flow_writes_classify_409_lock_timeout_anchor_mismatch_and_fallback() {
+        let cases = [
+            (
+                r#"{"error":"另一个操作正在处理这张任务的流程,请稍后重试"}"#,
+                DaemonWriteOutcome::LockTimeout,
+            ),
+            (
+                r#"{"error":"任务已变更,本次提交不再有效"}"#,
+                DaemonWriteOutcome::AnchorMismatch,
+            ),
+            (
+                r#"{"error":"任務已變更,本次提交不再有效"}"#,
+                DaemonWriteOutcome::AnchorMismatch,
+            ),
+            (
+                r#"{"error":"另一個操作正在處理這張任務的流程,請稍後重試"}"#,
+                DaemonWriteOutcome::LockTimeout,
+            ),
+            (r#"{"error":"无进行中的流程"}"#, DaemonWriteOutcome::Rejected),
+            (r#"{"error":"some future conflict message"}"#, DaemonWriteOutcome::Rejected),
+            (r#"{"unexpected":true}"#, DaemonWriteOutcome::Rejected),
+            ("", DaemonWriteOutcome::Rejected),
+            ("not json", DaemonWriteOutcome::Rejected),
+            ("{}", DaemonWriteOutcome::Rejected),
+        ];
+        for (body, expected) in cases {
+            let (base, handle) = mock_http_responses(vec![(409, body)]);
+            let client = test_client(base).with_token("mat_flow_token");
+            let outcome = client
+                .flow_complete("issue-1", &FlowCompleteBody::default())
+                .await;
+            assert_eq!(outcome, expected, "body={body}");
+            assert_eq!(handle.join().unwrap().len(), 1, "client never retries");
+        }
+        let (base, handle) = mock_http_responses(vec![(
+            409,
+            r#"{"error":"任务已变更,本次提交不再有效"}"#,
+        )]);
+        let outcome = test_client(base)
+            .with_token("mat_flow_token")
+            .flow_round_conclusion("issue-1", &FlowRoundFailBody::default())
+            .await;
+        assert_eq!(outcome, DaemonWriteOutcome::AnchorMismatch);
+        assert_eq!(handle.join().unwrap().len(), 1);
+        let (base, handle) = mock_http_responses(vec![(
+            409,
+            r#"{"error":"另一个操作正在处理这张任务的流程,请稍后重试"}"#,
+        )]);
+        let outcome = test_client(base)
+            .with_token("mat_flow_token")
+            .update_issue_blocked("issue-1", &BlockIssueBody::default())
+            .await;
+        assert_eq!(outcome, DaemonWriteOutcome::LockTimeout);
+        assert_eq!(handle.join().unwrap().len(), 1);
     }
 
     #[tokio::test]

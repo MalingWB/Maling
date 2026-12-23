@@ -616,3 +616,138 @@ fn http_gateway_retains_claim_after_rejected_send_and_clears_after_acceptance() 
         );
     }
 }
+
+fn claim_pass_gateway(
+    home: camino::Utf8PathBuf,
+    base: String,
+) -> (HttpGateway<MockRuntime>, Target, DeliveryTask, Delivery) {
+    let adapter = offline_adapter(&home);
+    let (app, _, target) = configured_desktop(home, adapter, base);
+    let gateway = HttpGateway::<MockRuntime>::new(app.handle().clone());
+    let claim = gateway.claim_queued(&target).expect("claim over HTTP");
+    let task = DeliveryTask {
+        owner: RemoteRetryOwner {
+            origin: target.scope.origin.clone(),
+            workspace_id: target.scope.workspace_id.clone(),
+            runtime_id: target.scope.runtime_id.clone(),
+            agent_id: claim.agent_id.clone(),
+            issue_id: Some(claim.issue_id.clone()),
+            project_id: "local-project".into(),
+            task_uuid: "task-uuid".into(),
+            run_uuid: "run-uuid".into(),
+        },
+        remote_task_id: target.remote_task_id.clone(),
+        flow_run_id: claim.flow_run_id.clone(),
+        flow_node_id: claim.flow_node_id.clone(),
+        flow_round: claim.flow_round,
+    };
+    {
+        let mut table = gateway.claims.lock().unwrap();
+        let stored = table
+            .get_mut(&TokenKey::from_target(&target), Instant::now())
+            .expect("claimed token stored");
+        assert!(apply_registration(stored, &target, &task));
+    }
+    let delivery = Delivery::Pass {
+        fields: Default::default(),
+        note: None,
+    };
+    (gateway, target, task, delivery)
+}
+
+#[test]
+fn http_gateway_retries_409_lock_timeout_then_accepts() {
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let lock_body = r#"{"error":"另一个操作正在处理这张任务的流程,请稍后重试"}"#.to_owned();
+    let (base, server) = mock_http(vec![
+        (200, claim_response("direct fixture request")),
+        (409, lock_body.clone()),
+        (409, lock_body),
+        (200, "{}".into()),
+    ]);
+    let (gateway, target, task, delivery) = claim_pass_gateway(home, base);
+    let reply = gateway.send(
+        &target,
+        SubmissionRequest {
+            task: &task,
+            revision: 2,
+            operation_id: Uuid::new_v4(),
+            delivery: &delivery,
+        },
+    );
+    assert_eq!(reply, SubmissionReply::Accepted);
+    assert!(
+        !gateway.live(&target, &task, Some(b"[]")),
+        "accepted conclusion clears the claim after retries"
+    );
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 4, "{requests:?}");
+    for request in &requests[1..] {
+        assert!(
+            request.starts_with("POST /api/issues/issue-1/flow/complete HTTP/1.1"),
+            "{request}"
+        );
+    }
+}
+
+#[test]
+fn http_gateway_stops_after_bounded_lock_timeouts_without_unknown() {
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let lock_body = r#"{"error":"另一个操作正在处理这张任务的流程,请稍后重试"}"#.to_owned();
+    let (base, server) = mock_http(vec![
+        (200, claim_response("direct fixture request")),
+        (409, lock_body.clone()),
+        (409, lock_body.clone()),
+        (409, lock_body),
+    ]);
+    let (gateway, target, task, delivery) = claim_pass_gateway(home, base);
+    let reply = gateway.send(
+        &target,
+        SubmissionRequest {
+            task: &task,
+            revision: 2,
+            operation_id: Uuid::new_v4(),
+            delivery: &delivery,
+        },
+    );
+    assert_eq!(reply, SubmissionReply::Rejected);
+    assert!(
+        gateway.live(&target, &task, Some(b"[]")),
+        "a known zero-write refusal keeps the claim for manual retry"
+    );
+    assert_eq!(server.join().unwrap().len(), 4);
+}
+
+#[test]
+fn http_gateway_anchor_mismatch_stops_and_clears_claim_without_retry() {
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let (base, server) = mock_http(vec![
+        (200, claim_response("direct fixture request")),
+        (
+            409,
+            r#"{"error":"任务已变更,本次提交不再有效"}"#.to_owned(),
+        ),
+    ]);
+    let (gateway, target, task, delivery) = claim_pass_gateway(home, base);
+    let reply = gateway.send(
+        &target,
+        SubmissionRequest {
+            task: &task,
+            revision: 2,
+            operation_id: Uuid::new_v4(),
+            delivery: &delivery,
+        },
+    );
+    assert_eq!(reply, SubmissionReply::Rejected);
+    assert!(
+        !gateway.live(&target, &task, Some(b"[]")),
+        "anchor mismatch terminates the old task authority without retry"
+    );
+    assert_eq!(server.join().unwrap().len(), 2);
+}
