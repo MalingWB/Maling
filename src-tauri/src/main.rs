@@ -778,6 +778,7 @@ fn run() -> anyhow::Result<()> {
             multica::task::execute::start_remote_queued_task,
             multica::task::pending::list_local_pending_submissions,
             multica::task::pending::get_local_pending_draft,
+            multica::task::operations::continue_local_pending_submission,
             remove_remote_completed_task,
             get_remote_execution_summary,
             get_remote_execution_history,

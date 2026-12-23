@@ -1029,3 +1029,240 @@ fn pending_draft_review_decodes_attachment_manifest_without_opening_snapshot() {
     );
     assert!(matches!(result, Err(StoreError::Corrupt)), "{result:?}");
 }
+
+#[test]
+fn delivery_identity_returns_published_identity_without_writing() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let fixture = DirectFixture::new(&task.owner, "prompt-1", 0);
+    let expected_source = fixture.source.clone();
+    let schema = br#"[{"key":"pr","type":"link","required":true},
+        {"key":"summary","type":"text","required":true}]"#;
+    let turn = store
+        .begin(
+            &task,
+            Some(schema),
+            fixture.source.clone(),
+            DeliveryVersion::unedited(0),
+        )
+        .unwrap();
+    std::fs::write(
+        turn.path().join("result.json"),
+        br#"{"conclusion":"pass","note":"ready","fields":{"pr":"https://git.test/42","summary":"done"}}"#,
+    )
+    .unwrap();
+    let revision = store.promote(turn, &fixture.finish()).unwrap();
+    let live = SubmissionAuthority {
+        task: task.clone(),
+        source: fixture.source,
+        output_schema: Some(schema.to_vec()),
+        start_confirmed: true,
+    };
+    let submission = store
+        .submit(
+            SubmissionCommand {
+                task: &task,
+                expected: DeliveryVersion::unedited(revision),
+                mode: SubmissionMode::Automatic,
+                confirmation: None,
+            },
+            || Some(live.clone()),
+            |_| panic!("a link is not a resource reference"),
+            |_| panic!("a link has no local attachment"),
+            |_| panic!("a pass has no proposed defect"),
+            |_| SubmissionReply::Unknown,
+        )
+        .unwrap();
+
+    // Only SELECT and reads are authorized; identity must not write.
+    let selects = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&selects);
+    store
+        .connection()
+        .unwrap()
+        .authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Select => {
+                count.fetch_add(1, Ordering::Relaxed);
+                Authorization::Allow
+            }
+            AuthAction::Read { .. } => Authorization::Allow,
+            _ => Authorization::Deny,
+        }));
+    let changes = store.connection().unwrap().total_changes();
+    let identity = store
+        .delivery_identity(|| Some(scope(&task.owner)), &task.remote_task_id)
+        .unwrap();
+    assert!(selects.load(Ordering::Relaxed) > 0);
+    assert_eq!(
+        identity,
+        Some(DeliveryIdentity {
+            remote_task_id: task.remote_task_id.clone(),
+            task: task.clone(),
+            source: expected_source,
+            output_schema: Some(schema.to_vec()),
+            revision,
+            edit_generation: 0,
+            manual_only: false,
+            missing_result: false,
+            has_draft: true,
+            submission: Some(submission),
+        })
+    );
+    assert_eq!(store.connection().unwrap().total_changes(), changes);
+}
+
+#[test]
+fn delivery_identity_handles_absence_invalid_ids_and_scope_changes() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let base = scope(&task.owner);
+
+    assert_eq!(
+        store
+            .delivery_identity(|| Some(base.clone()), &task.remote_task_id)
+            .unwrap(),
+        None
+    );
+    assert!(matches!(
+        store.delivery_identity(|| Some(base.clone()), ""),
+        Err(StoreError::NotFound)
+    ));
+    assert!(matches!(
+        store.delivery_identity(|| None, &task.remote_task_id),
+        Err(StoreError::InvalidClaim)
+    ));
+
+    let (submission, revision) = submit_pass(&store, &task, SubmissionReply::Unknown);
+    let identity = store
+        .delivery_identity(|| Some(base.clone()), &task.remote_task_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(identity.revision, revision);
+    assert_eq!(identity.submission, Some(submission));
+
+    let mut others = vec![base.clone(), base.clone(), base.clone(), base.clone()];
+    others[0].origin.server = "https://other.test".into();
+    others[1].origin.account = "other@test".into();
+    others[2].workspace_id = "workspace-2".into();
+    others[3].runtime_id = "runtime-2".into();
+    for other in others {
+        // Another scope owns no rows for this task, so its absence is not an error
+        // and never leaks the base scope's identity.
+        assert_eq!(
+            store
+                .delivery_identity(|| Some(other.clone()), &task.remote_task_id)
+                .unwrap(),
+            None
+        );
+        // A row copied under another scope key still cannot claim a foreign owner.
+        let other_key =
+            store::scoped_task_key(&other.origin, &other.workspace_id, &other.runtime_id, &task.remote_task_id)
+                .unwrap();
+        let base_key = store::key(&task.owner, &task.remote_task_id).unwrap();
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "INSERT INTO deliveries (task_key, task, revision, source)
+                 SELECT ?1, task, revision, source FROM deliveries WHERE task_key=?2",
+                params![other_key, base_key],
+            )
+            .unwrap();
+        let result = store.delivery_identity(|| Some(other.clone()), &task.remote_task_id);
+        assert!(matches!(result, Err(StoreError::NotFound)), "{result:?}");
+    }
+
+    let mut calls = 0;
+    let result = store.delivery_identity(
+        || {
+            calls += 1;
+            (calls == 1).then(|| base.clone())
+        },
+        &task.remote_task_id,
+    );
+    assert!(
+        matches!(result, Err(StoreError::InvalidClaim)),
+        "{result:?}"
+    );
+    assert_eq!(calls, 2);
+
+    let mut switched = base.clone();
+    switched.runtime_id = "runtime-2".into();
+    let mut scopes = [base.clone(), switched].into_iter();
+    let result = store.delivery_identity(|| scopes.next(), &task.remote_task_id);
+    assert!(
+        matches!(result, Err(StoreError::InvalidClaim)),
+        "{result:?}"
+    );
+
+    // A stored task whose owner disagrees with the scope projection is not visible.
+    let key = store::key(&task.owner, &task.remote_task_id).unwrap();
+    let mut foreign = task.clone();
+    foreign.owner.workspace_id = "workspace-2".into();
+    let changed = store
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE deliveries SET task=?1 WHERE task_key=?2",
+            params![store::encode(&foreign).unwrap(), key],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let result = store.delivery_identity(|| Some(base.clone()), &task.remote_task_id);
+    assert!(matches!(result, Err(StoreError::NotFound)), "{result:?}");
+
+    // An operation without its delivery row is corruption, not absence.
+    let changed = store
+        .connection()
+        .unwrap()
+        .execute("DELETE FROM deliveries WHERE task_key=?1", [&key])
+        .unwrap();
+    assert_eq!(changed, 1);
+    let result = store.delivery_identity(|| Some(base.clone()), &task.remote_task_id);
+    assert!(matches!(result, Err(StoreError::Corrupt)), "{result:?}");
+}
+
+#[test]
+fn delivery_identity_ignores_result_and_attachment_payloads() {
+    let sql = crate::multica_delivery::local::DELIVERY_IDENTITY_SQL;
+    assert!(sql.contains("source, result IS NOT NULL AS has_draft,"));
+    assert!(!sql.contains("source, result,"));
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let columns = store
+        .connection()
+        .unwrap()
+        .prepare(sql)
+        .unwrap()
+        .column_names()
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    assert!(columns.iter().any(|name| name == "has_draft"));
+    assert!(!columns.iter().any(|name| name == "result"));
+    let (submission, revision) = submit_pass(&store, &task, SubmissionReply::Unknown);
+    let key = store::key(&task.owner, &task.remote_task_id).unwrap();
+    let snapshot = Uuid::new_v4().to_string();
+    let attachments = vec![0xff_u8; 1_000_000];
+    // Oversized/invalid payloads prove identity only asks whether a draft exists
+    // and never parses or copies the result/attachment bodies.
+    let invalid_result = vec![0xff_u8; 300_000];
+    let changed = store
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE deliveries SET result=?1, attachments=?2, snapshot_id=?3 WHERE task_key=?4",
+            params![invalid_result, attachments, snapshot, key],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    assert!(!store.root.join(format!("snapshot-{snapshot}")).exists());
+
+    let identity = store
+        .delivery_identity(|| Some(scope(&task.owner)), &task.remote_task_id)
+        .unwrap_or_else(|error| panic!("identity must not materialize the result: {error:?}"))
+        .unwrap();
+    assert!(identity.has_draft);
+    assert_eq!(identity.revision, revision);
+    assert_eq!(identity.submission, Some(submission));
+}

@@ -32,6 +32,7 @@ use crate::state::DesktopState;
 pub(crate) mod board;
 pub(crate) mod execute;
 pub(crate) mod gateway;
+pub(crate) mod operations;
 pub(crate) mod pending;
 pub(crate) mod source;
 #[cfg(test)]

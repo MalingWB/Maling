@@ -1,6 +1,6 @@
 import type { RuntimeApi } from '@/api/client';
 import type {
-  DesktopLanguage, LocalPendingCategory, LocalPendingDraftQuery, LocalPendingDraftVm, LocalPendingItemVm,
+  ContinueLocalSubmissionRequest, ContinuedSubmissionVm, DesktopLanguage, LocalPendingCategory, LocalPendingDraftQuery, LocalPendingDraftVm, LocalPendingItemVm,
   LocalPendingOperationVm, RemoteBoardTaskVm, RemoteQueueLocator, RemoteQueuePreviewVm,
   RemoteSkillListItemVm, RemoteSkillPullItemResultVm, RemoteTaskBoardQuery, RemoteTaskGroupVm,
   RemoteTaskOptionsQuery, RemoteTaskVm,
@@ -494,6 +494,10 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
       const item = findPending(query.remoteTaskId);
       if (!item || !pendingMatches(item, query)) throw { code: 'delivery.conflict', params: {} };
       return pendingDraft(item, language() === 'en');
+    },
+    async continueLocalPendingSubmission(request: ContinueLocalSubmissionRequest): Promise<ContinuedSubmissionVm> {
+      checkScope(request.locator);
+      throw { code: 'delivery.authority_unavailable', params: {} };
     },
     async getRemoteExecutionSummary(workspaceId) {
       return { bindingGeneration, workspaceId, syncComplete: workspaceId === workspace.id,

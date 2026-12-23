@@ -34,6 +34,7 @@ mod board;
 mod execute;
 mod gateway;
 mod gateway_http;
+mod operations;
 mod pending;
 mod source;
 mod success;

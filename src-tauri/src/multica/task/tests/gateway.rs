@@ -36,8 +36,8 @@ use crate::multica::{
         SubmissionBody, TokenKey, TokenTable, apply_registration, attachment_ids, create_bug_body,
         evaluate_verification, execution_enabled, fields_to_json, found_stage_wire, map_claim,
         map_submission, open_defect_ids, parse_defect_reply, parse_upload_reply,
-        registration_execution_enabled, severity_wire, start_action, started_task_matches,
-        submission_reply,
+        registration_execution_enabled, retain_claim_after_send, severity_wire, start_action,
+        started_task_matches, submission_reply,
     },
 };
 
@@ -67,6 +67,22 @@ impl Gateway for DummyGateway {
     fn send(&self, _: &Target, _: SubmissionRequest<'_>) -> SubmissionReply {
         SubmissionReply::Unknown
     }
+}
+
+fn manage_shared(
+    app: &tauri::App<tauri::test::MockRuntime>,
+) -> (crate::multica::state::SharedMulticaState, String) {
+    let shared = shared_state();
+    shared.lock().unwrap().set_runtime_id_with_capabilities(
+        "ws",
+        "runtime",
+        vec![RUNTIME_TASK_DELIVERY_V1.to_string()],
+    );
+    let registration_id = shared.lock().unwrap().runtime_ids["ws"]
+        .registration_id
+        .clone();
+    app.manage(shared.clone());
+    (shared, registration_id)
 }
 
 fn target() -> Target {
@@ -141,6 +157,7 @@ fn delivery_task(target: &Target) -> DeliveryTask {
 fn token_claim(token: &str, expires_at: Instant) -> StoredClaim {
     StoredClaim {
         token: token.into(),
+        registration_id: String::new(),
         issue_id: "issue".into(),
         agent_id: "agent".into(),
         flow_run_id: "flow-run".into(),
@@ -637,6 +654,7 @@ fn blocked_submission_maps_all_categories() {
 #[test]
 fn send_refuses_unknown_claim_and_unsubmitted_defects_without_network() {
     let app = tauri::test::mock_app();
+    let (shared, registration_id) = manage_shared(&app);
     let gateway = HttpGateway::new(app.handle().clone());
     let target = target();
     let task = delivery_task(&target);
@@ -659,8 +677,8 @@ fn send_refuses_unknown_claim_and_unsubmitted_defects_without_network() {
         .lock()
         .unwrap()
         .insert(key.clone(), stored, now);
-    // Claimed but not registered: live and send must refuse; send consumes the
-    // claim because submission is terminal for that target.
+    // Claimed but not registered: live and send must refuse. Send still drops
+    // the claim when its pre-send started_task_matches check fails.
     assert!(!gateway.live(&target, &task, Some(b"[]")));
     assert_eq!(
         gateway.send(&target, request_with(&task, &pass)),
@@ -670,13 +688,15 @@ fn send_refuses_unknown_claim_and_unsubmitted_defects_without_network() {
 
     let (_, mut stored) = map_claim(&target, daemon_task(), now, CLAIM_TTL).unwrap();
     assert!(apply_registration(&mut stored, &target, &task));
+    stored.registration_id = registration_id.clone();
     gateway
         .claims
         .lock()
         .unwrap()
         .insert(key.clone(), stored, now);
 
-    // Defects still present locally: refuse and never send.
+    // Defects still present locally: refuse and never send; the in-memory
+    // claim stays for a same-process manual continuation.
     let defects = Delivery::Fail {
         fields: DeliveryFields::new(),
         note: None,
@@ -690,12 +710,14 @@ fn send_refuses_unknown_claim_and_unsubmitted_defects_without_network() {
     };
     let reply = gateway.send(&target, request_with(&task, &defects));
     assert_eq!(reply, SubmissionReply::Unknown);
-    assert!(gateway.claims.lock().unwrap().get(&key, now).is_none());
+    assert!(gateway.claims.lock().unwrap().get(&key, now).is_some());
 
-    // Start/send path without a PAT client fails closed and drops the claim.
+    // Send path without a PAT client fails closed and keeps the claim for a
+    // same-process manual continuation.
     let now = Instant::now();
     let (_, mut stored) = map_claim(&target, daemon_task(), now, CLAIM_TTL).unwrap();
     assert!(apply_registration(&mut stored, &target, &task));
+    stored.registration_id = registration_id.clone();
     gateway
         .claims
         .lock()
@@ -705,7 +727,29 @@ fn send_refuses_unknown_claim_and_unsubmitted_defects_without_network() {
         gateway.send(&target, request_with(&task, &pass)),
         SubmissionReply::Unknown
     );
+    assert!(gateway.claims.lock().unwrap().get(&key, now).is_some());
+
+    // Replacing the registration instance (same runtime_id) invalidates the
+    // retained in-memory claim; failed use clears the stale entry.
+    shared.lock().unwrap().set_runtime_id_with_capabilities(
+        "ws",
+        "runtime",
+        vec![RUNTIME_TASK_DELIVERY_V1.to_string()],
+    );
+    assert_ne!(shared.lock().unwrap().runtime_ids["ws"].registration_id, registration_id);
+    assert!(!gateway.live(&target, &task, Some(b"[]")));
+    assert_eq!(
+        gateway.send(&target, request_with(&task, &pass)),
+        SubmissionReply::Unknown
+    );
     assert!(gateway.claims.lock().unwrap().get(&key, now).is_none());
+}
+
+#[test]
+fn claims_are_retained_after_every_non_accepted_send_reply() {
+    assert!(!retain_claim_after_send(SubmissionReply::Accepted));
+    assert!(retain_claim_after_send(SubmissionReply::Rejected));
+    assert!(retain_claim_after_send(SubmissionReply::Unknown));
 }
 
 #[test]
@@ -776,6 +820,7 @@ fn stored_task_matching_and_registration_reject_identity_mismatches() {
 #[test]
 fn live_requires_matching_task_and_raw_schema_and_drops_expired_claims() {
     let app = tauri::test::mock_app();
+    let (shared, registration_id) = manage_shared(&app);
     let gateway = HttpGateway::new(app.handle().clone());
     let target = target();
     let task = delivery_task(&target);
@@ -784,6 +829,7 @@ fn live_requires_matching_task_and_raw_schema_and_drops_expired_claims() {
 
     let (_, mut stored) = map_claim(&target, daemon_task(), now, CLAIM_TTL).unwrap();
     assert!(apply_registration(&mut stored, &target, &task));
+    stored.registration_id = registration_id.clone();
     gateway
         .claims
         .lock()
@@ -801,6 +847,7 @@ fn live_requires_matching_task_and_raw_schema_and_drops_expired_claims() {
     explicit_task.flow.as_mut().unwrap().output_schema = Some(explicit.clone());
     let (_, mut stored) = map_claim(&target, explicit_task, now, CLAIM_TTL).unwrap();
     assert!(apply_registration(&mut stored, &target, &task));
+    stored.registration_id = registration_id.clone();
     gateway
         .claims
         .lock()
@@ -812,6 +859,7 @@ fn live_requires_matching_task_and_raw_schema_and_drops_expired_claims() {
 
     let (_, mut expired) = map_claim(&target, daemon_task(), now, Duration::ZERO).unwrap();
     assert!(apply_registration(&mut expired, &target, &task));
+    expired.registration_id = registration_id.clone();
     gateway
         .claims
         .lock()
@@ -825,11 +873,31 @@ fn live_requires_matching_task_and_raw_schema_and_drops_expired_claims() {
         &task,
         Some(b"[]")
     ));
+
+    let (_, mut stored) = map_claim(&target, daemon_task(), now, CLAIM_TTL).unwrap();
+    assert!(apply_registration(&mut stored, &target, &task));
+    stored.registration_id = registration_id;
+    gateway
+        .claims
+        .lock()
+        .unwrap()
+        .insert(key.clone(), stored, now);
+    assert!(gateway.live(&target, &task, Some(b"[]")));
+    shared.lock().unwrap().set_runtime_id_with_capabilities(
+        "ws",
+        "runtime",
+        vec![RUNTIME_TASK_DELIVERY_V1.to_string()],
+    );
+    assert!(
+        !gateway.live(&target, &task, Some(b"[]")),
+        "a replacement registration instance invalidates the retained claim"
+    );
 }
 
 #[test]
 fn start_fails_closed_without_registered_claim_or_pat_client() {
     let app = tauri::test::mock_app();
+    let (_, registration_id) = manage_shared(&app);
     let gateway = HttpGateway::new(app.handle().clone());
     let target = target();
     let task = delivery_task(&target);
@@ -852,6 +920,7 @@ fn start_fails_closed_without_registered_claim_or_pat_client() {
 
     let (_, mut stored) = map_claim(&target, daemon_task(), now, CLAIM_TTL).unwrap();
     assert!(apply_registration(&mut stored, &target, &task));
+    stored.registration_id = registration_id;
     gateway
         .claims
         .lock()
@@ -1254,8 +1323,85 @@ fn upload_and_defect_reply_ids_must_be_uuids() {
 }
 
 #[test]
+fn registration_lock_contention_keeps_claim_and_returns_unknown_outcomes() {
+    let app = tauri::test::mock_app();
+    let (shared, registration_id) = manage_shared(&app);
+    let gateway = HttpGateway::new(app.handle().clone());
+    let target = target();
+    let task = delivery_task(&target);
+    let key = TokenKey::from_target(&target);
+    let now = Instant::now();
+    let (_, mut stored) = map_claim(&target, daemon_task(), now, CLAIM_TTL).unwrap();
+    assert!(apply_registration(&mut stored, &target, &task));
+    stored.registration_id = registration_id;
+    gateway
+        .claims
+        .lock()
+        .unwrap()
+        .insert(key.clone(), stored, now);
+    let pass = Delivery::Pass {
+        fields: DeliveryFields::new(),
+        note: None,
+    };
+    let defect = NewDefect {
+        title: "bug".into(),
+        severity: DefectSeverity::Minor,
+        found_stage: FoundStage::Dev,
+    };
+
+    let guard = shared.lock().unwrap();
+    assert!(!gateway.live(&target, &task, Some(b"[]")));
+    assert_eq!(
+        gateway.send(&target, request_with(&task, &pass)),
+        SubmissionReply::Unknown
+    );
+    assert!(matches!(
+        verify_with(&gateway, &target, &task, &BTreeSet::new()),
+        Err(VerificationError::Unavailable)
+    ));
+    let mut reader = PanicReader;
+    assert!(matches!(
+        gateway.upload(
+            &target,
+            UploadRequest {
+                task: &task,
+                revision: 1,
+                operation_id: Uuid::new_v4(),
+                field: "report",
+                name: "report.pdf",
+                bytes: 4,
+                reader: &mut reader,
+            },
+        ),
+        UploadReply::Unknown
+    ));
+    assert!(matches!(
+        gateway.create_defect(
+            &target,
+            CreateDefectRequest {
+                task: &task,
+                revision: 1,
+                operation_id: Uuid::new_v4(),
+                ordinal: 0,
+                defect: &defect,
+            },
+        ),
+        CreateDefectReply::Unknown
+    ));
+    assert!(!gateway.start(&target, &task));
+    assert!(
+        gateway.claims.lock().unwrap().get(&key, now).is_some(),
+        "transient lock contention must not discard the claim"
+    );
+    drop(guard);
+    assert!(gateway.live(&target, &task, Some(b"[]")));
+    assert!(gateway.claims.lock().unwrap().get(&key, now).is_some());
+}
+
+#[test]
 fn gateway_resource_operations_fail_closed_without_registered_claim_or_pat() {
     let app = tauri::test::mock_app();
+    let (_, registration_id) = manage_shared(&app);
     let gateway = HttpGateway::new(app.handle().clone());
     let target = target();
     let task = delivery_task(&target);
@@ -1331,6 +1477,7 @@ fn gateway_resource_operations_fail_closed_without_registered_claim_or_pat() {
     // Registered claim, but the task no longer matches the claim identity.
     let mut stored = gateway.claims.lock().unwrap().remove(&key).unwrap();
     assert!(apply_registration(&mut stored, &target, &task));
+    stored.registration_id = registration_id;
     gateway
         .claims
         .lock()

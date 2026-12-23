@@ -149,15 +149,15 @@ struct PendingDefectVm {
     found_stage: &'static str,
 }
 
-fn ipc_error(error: MulticaError) -> CommandErrorVm {
+pub(crate) fn ipc_error(error: MulticaError) -> CommandErrorVm {
     CommandErrorVm::new(error.code(), serde_json::json!({}))
 }
 
-fn conflict() -> CommandErrorVm {
+pub(crate) fn conflict() -> CommandErrorVm {
     CommandErrorVm::new("delivery.conflict", serde_json::json!({}))
 }
 
-fn invalid_request() -> CommandErrorVm {
+pub(crate) fn invalid_request() -> CommandErrorVm {
     CommandErrorVm::new("delivery.invalid_request", serde_json::json!({}))
 }
 
@@ -169,14 +169,14 @@ fn store_error(error: StoreError) -> CommandErrorVm {
     }
 }
 
-fn mode_str(mode: SubmissionMode) -> &'static str {
+pub(crate) fn mode_str(mode: SubmissionMode) -> &'static str {
     match mode {
         SubmissionMode::Automatic => "automatic",
         SubmissionMode::Explicit => "explicit",
     }
 }
 
-fn state_str(state: SubmissionState) -> &'static str {
+pub(crate) fn state_str(state: SubmissionState) -> &'static str {
     match state {
         SubmissionState::Intent => "intent",
         SubmissionState::Ready => "ready",
@@ -187,7 +187,7 @@ fn state_str(state: SubmissionState) -> &'static str {
     }
 }
 
-fn step_parts(step: &SubmissionStep) -> (&'static str, Option<String>, Option<u64>) {
+pub(crate) fn step_parts(step: &SubmissionStep) -> (&'static str, Option<String>, Option<u64>) {
     match step {
         SubmissionStep::Upload { field } => ("upload", Some(field.clone()), None),
         SubmissionStep::CreateDefect { ordinal } => ("create_defect", None, Some(*ordinal as u64)),
@@ -195,7 +195,7 @@ fn step_parts(step: &SubmissionStep) -> (&'static str, Option<String>, Option<u6
     }
 }
 
-fn parse_draft_step(
+pub(crate) fn parse_draft_step(
     step: &str,
     field: Option<String>,
     ordinal: Option<u64>,

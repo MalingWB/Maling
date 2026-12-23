@@ -1213,10 +1213,28 @@
       "workspace-not-found": "找不到该工作空间绑定。"
     },
     "delivery": {
+      "authority_unavailable": "当前任务已无法在本机继续提交，请重新派发或前往 Multica 处理。",
       "conflict": "操作与当前交付状态冲突，请刷新后重试。",
       "invalid_claim": "当前任务或授权已失效，请刷新后重试。",
       "invalid_request": "执行参数无效，请检查选择后重试。",
-      "corrupt": "该交付记录无法读取，请刷新后重试。"
+      "corrupt": "该交付记录无法读取，请刷新后重试。",
+      "invalid_schema": "当前输出协议无效，无法继续提交。",
+      "invalid_source": "当前交付来源无效，请重新派发任务。",
+      "unsupported_submission": "当前交付稿不支持继续提交。",
+      "confirmation_required": "请先完成拟新增缺陷确认后再提交。",
+      "manual_submission_required": "该交付稿需要人工确认后提交。",
+      "invalid_revision": "交付版本已变化，请刷新后重试。",
+      "not_found": "找不到对应的交付记录，请刷新后重试。",
+      "capacity": "本机交付资源已达上限，请稍后重试。",
+      "untrusted_root": "本机交付目录校验失败，请检查后重试。",
+      "unavailable": "本机交付暂时不可用，请稍后重试。",
+      "file": "本机交付文件处理失败，请检查磁盘空间或权限后重试。",
+      "io": "本机文件读写失败，请检查磁盘空间或权限后重试。",
+      "sqlite": "本机交付记录读取失败，请稍后重试。",
+      "verification": {
+        "unavailable": "暂时无法核验交付引用的附件或缺陷，请检查网络后重试。",
+        "unverified": "交付引用的附件或缺陷已失效，请核实后重试。"
+      }
     },
     "dynamic": {
       "completion": {
@@ -3556,6 +3574,8 @@
       "unavailable": "本机待处理暂不可用",
       "corrupt": "该记录无法读取",
       "more": "加载更多",
+      "continueAction": "继续",
+      "continuing": "正在继续…",
       "state": {
         "intent": "已记录意图",
         "ready": "等待继续",

@@ -3,7 +3,7 @@ import { createDemoApi } from '../../marketing/demo/api';
 import { demoPageFromHash } from '../../marketing/demo/routes';
 import { demoSidebar } from '../../marketing/demo/fixtures';
 import { browserApi } from '../src/api/browser';
-import type { LocalPendingCategory, LocalPendingDraftQuery, LocalPendingQuery } from '../src/types';
+import type { ContinueLocalSubmissionRequest, LocalPendingCategory, LocalPendingDraftQuery, LocalPendingQuery } from '../src/types';
 
 describe('demo management read contracts', () => {
   it('routes management pages and schedule creation without a server rewrite', () => {
@@ -126,6 +126,27 @@ describe('demo management read contracts', () => {
     await expect(api.listLocalPendingSubmissions({ ...query, cursor: 'demo-pending-v1:verify:2' })).rejects.toMatchObject({ code: 'demo.invalid-cursor' });
     await expect(api.listLocalPendingSubmissions({ ...query, cursor: verify.nextCursor, registrationId: 'stale' }))
       .rejects.toMatchObject({ code: 'demo.resource-not-found' });
+    const continueRequest: ContinueLocalSubmissionRequest = {
+      locator: {
+        workspaceId: 'demo-team', bindingGeneration: 0, runtimeId: 'demo-runtime',
+        registrationId: 'demo-registration', remoteTaskId: 'demo-refund-api',
+      },
+      operationId: '10000000-0000-4000-8000-000000000004', revision: 3, step: 'create_defect', ordinal: 0,
+    };
+    await expect(api.continueLocalPendingSubmission(continueRequest))
+      .rejects.toEqual({ code: 'delivery.authority_unavailable', params: {} });
+    await expect(api.continueLocalPendingSubmission({
+      ...continueRequest, locator: { ...continueRequest.locator, workspaceId: 'other' },
+    })).rejects.toMatchObject({ code: 'demo.resource-not-found' });
+    await expect(api.continueLocalPendingSubmission({
+      ...continueRequest, locator: { ...continueRequest.locator, bindingGeneration: 1 },
+    })).rejects.toMatchObject({ code: 'demo.resource-not-found' });
+    await expect(api.continueLocalPendingSubmission({
+      ...continueRequest, locator: { ...continueRequest.locator, runtimeId: 'retired-runtime' },
+    })).rejects.toMatchObject({ code: 'demo.resource-not-found' });
+    await expect(api.continueLocalPendingSubmission({
+      ...continueRequest, locator: { ...continueRequest.locator, registrationId: 'retired-registration' },
+    })).rejects.toMatchObject({ code: 'demo.resource-not-found' });
   });
   it('serves read-only pending drafts matching each item and rejects stale or mismatched identities', async () => {
     const api = createDemoApi();
@@ -236,6 +257,10 @@ describe('demo management read contracts', () => {
     })).rejects.toEqual({ code: 'multica.node-delivery-unavailable', params: {} });
     await expect(browserApi.getLocalPendingDraft({
       workspaceId: 'ws', bindingGeneration: 0, remoteTaskId: 'task',
+      operationId: '10000000-0000-4000-8000-000000000001', revision: 2, step: 'conclusion',
+    })).rejects.toEqual({ code: 'multica.node-delivery-unavailable', params: {} });
+    await expect(browserApi.continueLocalPendingSubmission({
+      locator: { workspaceId: 'ws', bindingGeneration: 0, runtimeId: 'rt', registrationId: 'reg', remoteTaskId: 'task' },
       operationId: '10000000-0000-4000-8000-000000000001', revision: 2, step: 'conclusion',
     })).rejects.toEqual({ code: 'multica.node-delivery-unavailable', params: {} });
     await expect(browserApi.startRemoteQueuedTask({

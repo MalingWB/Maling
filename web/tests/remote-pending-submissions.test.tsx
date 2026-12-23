@@ -2,12 +2,15 @@
 import { act } from 'react';
 import { describe, expect, it } from 'vitest';
 import i18n from '@/i18n';
-import type { LocalPendingItemVm, LocalPendingPageVm, LocalPendingQuery } from '@/types';
+import type {
+  ContinuedSubmissionVm, ContinueLocalSubmissionRequest, LocalPendingItemVm, LocalPendingPageVm, LocalPendingQuery,
+} from '@/types';
 import {
   byId, click, deferred, group, localTask, other, page, press, reads, renderPage, scope, select, space, typeInto, unavailable,
 } from './remote-task-board-fixture';
 
 const pending = reads.listLocalPendingSubmissions;
+const continueSubmission = reads.continueLocalPendingSubmission;
 
 type SubmissionItem = Extract<LocalPendingItemVm, { kind: 'submission' }>;
 
@@ -273,5 +276,188 @@ describe('local pending submissions', () => {
     }, { items: [submission('row-ws-a')] })));
     expect(host.querySelector('[data-testid="local-pending-item-row-ws-a"]')).toBeNull();
     expect(byId('local-pending-item-row-ws-b')).toBeTruthy();
+  });
+
+  it('shows continue only on ready continue rows and completes the operation with refresh', async () => {
+    const uploadOperationId = '10000000-0000-4000-8000-000000000101';
+    const defectOperationId = '10000000-0000-4000-8000-000000000102';
+    const uploadItem = submission('upload-row', {
+      operationId: uploadOperationId, revision: 3, state: 'ready', step: 'upload', field: 'report',
+    });
+    const defectItem = submission('defect-row', {
+      operationId: defectOperationId, revision: 4, state: 'ready', step: 'create_defect', ordinal: 1,
+    });
+    let continueReads = 0;
+    pending.mockImplementation(async query => {
+      if (query.category === 'verify') {
+        return respond(query, { items: [
+          submission('verify-ready', { state: 'ready', step: 'conclusion' }),
+          submission('verify-intent', { state: 'intent', step: 'upload', field: 'report' }),
+        ] });
+      }
+      if (query.category === 'revise') return respond(query, { items: [] });
+      continueReads += 1;
+      if (continueReads === 1) return respond(query, { items: [uploadItem, defectItem], nextCursor: 'c1' });
+      if (continueReads === 2) return respond(query, { items: [defectItem] });
+      return respond(query, { items: [submission('done-row', { state: 'accepted', step: 'conclusion', revision: 5 })] });
+    });
+    const uploadCall = deferred<ContinuedSubmissionVm>();
+    continueSubmission.mockReturnValueOnce(uploadCall.promise);
+    await renderPage();
+    expect(byId('local-pending-item-verify-ready')).toBeTruthy();
+    expect(document.querySelector('[data-testid^="local-pending-continue-"]')).toBeNull();
+
+    await press(byId('local-pending-tab-continue'), 'Enter');
+    expect(byId('local-pending-continue-upload-row')).toBeTruthy();
+    expect(byId('local-pending-continue-defect-row')).toBeTruthy();
+    await click(byId('local-pending-continue-upload-row'));
+    expect(continueSubmission).toHaveBeenCalledTimes(1);
+    const uploadRequest = continueSubmission.mock.calls[0][0] as ContinueLocalSubmissionRequest;
+    expect(uploadRequest).toEqual({
+      locator: {
+        workspaceId: space.id, bindingGeneration: scope.bindingGeneration, runtimeId: page.runtimeId,
+        registrationId: page.registrationId, remoteTaskId: 'upload-row',
+      },
+      operationId: uploadOperationId, revision: 3, step: 'upload', field: 'report',
+    });
+    expect(uploadRequest).not.toHaveProperty('ordinal');
+    const busyUpload = byId('local-pending-continue-upload-row');
+    expect(busyUpload.matches(':disabled')).toBe(true);
+    expect(busyUpload.textContent).toContain(i18n.t('remote.pending.continuing'));
+    expect(byId('local-pending-continue-defect-row').matches(':disabled')).toBe(true);
+    await click(busyUpload);
+    expect(continueSubmission).toHaveBeenCalledTimes(1);
+
+    await act(async () => uploadCall.resolve({
+      remoteTaskId: 'upload-row', revision: 4, mode: 'explicit', state: 'accepted', step: 'upload', field: 'report',
+    }));
+    const continueQueries = () => pending.mock.calls.map(([query]) => query).filter(query => query.category === 'continue');
+    expect(continueQueries()).toHaveLength(2);
+    expect(continueQueries()[1]).toMatchObject({ cursor: null });
+    expect(byId('local-pending-item-defect-row')).toBeTruthy();
+    expect(document.querySelector('[data-testid="local-pending-item-upload-row"]')).toBeNull();
+    expect(byId('local-pending-continue-defect-row').matches(':disabled')).toBe(false);
+    expect(byId('local-pending-item-defect-row').textContent).not.toContain(i18n.t('remote.pending.continuing'));
+
+    const defectCall = deferred<ContinuedSubmissionVm>();
+    continueSubmission.mockReturnValueOnce(defectCall.promise);
+    await click(byId('local-pending-continue-defect-row'));
+    expect(continueSubmission).toHaveBeenCalledTimes(2);
+    const defectRequest = continueSubmission.mock.calls[1][0] as ContinueLocalSubmissionRequest;
+    expect(defectRequest).toEqual({
+      locator: {
+        workspaceId: space.id, bindingGeneration: scope.bindingGeneration, runtimeId: page.runtimeId,
+        registrationId: page.registrationId, remoteTaskId: 'defect-row',
+      },
+      operationId: defectOperationId, revision: 4, step: 'create_defect', ordinal: 1,
+    });
+    expect(defectRequest).not.toHaveProperty('field');
+    await act(async () => defectCall.resolve({
+      remoteTaskId: 'defect-row', revision: 5, mode: 'explicit', state: 'accepted', step: 'create_defect', ordinal: 1,
+    }));
+    expect(byId('local-pending-item-done-row')).toBeTruthy();
+    expect(continueQueries()).toHaveLength(3);
+    expect(continueQueries()[2]).toMatchObject({ cursor: null });
+  });
+
+  it('shows a localized continue failure, keeps rows visible and clears the error on category switch', async () => {
+    pending.mockImplementation(async query => respond(query, {
+      items: query.category === 'continue'
+        ? [submission('retry-row', {
+          operationId: '10000000-0000-4000-8000-000000000111', revision: 4, state: 'ready', step: 'conclusion',
+        })]
+        : [],
+    }));
+    continueSubmission.mockRejectedValueOnce({ code: 'delivery.authority_unavailable', params: {} });
+    const { host } = await renderPage();
+    await press(byId('local-pending-tab-continue'), 'Enter');
+    const continueQueries = () => pending.mock.calls.map(([query]) => query).filter(query => query.category === 'continue');
+    expect(continueQueries()).toHaveLength(1);
+    await click(byId('local-pending-continue-retry-row'));
+    const alert = byId('local-pending-continue-error');
+    expect(alert.getAttribute('role')).toBe('alert');
+    expect(alert.textContent).toContain(i18n.t('errors.delivery.authority_unavailable'));
+    expect(continueQueries()).toHaveLength(1);
+    expect(host.querySelectorAll('[data-testid^="local-pending-item-"]')).toHaveLength(1);
+    expect(byId('local-pending-item-retry-row')).toBeTruthy();
+    const button = byId('local-pending-continue-retry-row');
+    expect(button.matches(':disabled')).toBe(false);
+    expect(button.textContent).toContain(i18n.t('remote.pending.continueAction'));
+    expect(button.textContent).not.toContain(i18n.t('remote.pending.continuing'));
+
+    await press(byId('local-pending-tab-verify'), 'Enter');
+    expect(document.querySelector('[data-testid="local-pending-continue-error"]')).toBeNull();
+    await press(byId('local-pending-tab-continue'), 'Enter');
+    expect(byId('local-pending-item-retry-row')).toBeTruthy();
+    expect(document.querySelector('[data-testid="local-pending-continue-error"]')).toBeNull();
+  });
+
+  it('rejects a pending first page without a runtimeId', async () => {
+    pending.mockResolvedValueOnce({ ...respond({ ...scope, category: 'verify', cursor: null }, { items: [] }), runtimeId: '' });
+    const { host } = await renderPage();
+    expect(host.textContent).toContain(i18n.t('remote.pending.loadFailed'));
+    expect(byId('local-pending-retry')).toBeTruthy();
+  });
+
+  it('rejects a continuation page from another runtime', async () => {
+    pending
+      .mockImplementationOnce(async query => respond(query, { items: [submission('one')], nextCursor: 'p1' }))
+      .mockImplementationOnce(async query => ({ ...respond(query, { items: [submission('two')] }), runtimeId: 'runtime-b' }));
+    const { host } = await renderPage();
+    expect(byId('local-pending-item-one')).toBeTruthy();
+    await click(byId('local-pending-more'));
+    expect(host.textContent).toContain(i18n.t('remote.pending.unavailable'));
+    expect(host.querySelector('[data-testid="local-pending-item-one"]')).toBeNull();
+  });
+
+  it('keeps a failure for the initiating tab when the response arrives after switching tabs', async () => {
+    pending.mockImplementation(async query => respond(query, {
+      items: query.category === 'continue'
+        ? [submission('late-row', {
+          operationId: '10000000-0000-4000-8000-000000000121', revision: 4, state: 'ready', step: 'create_defect', ordinal: 0,
+        })]
+        : [],
+    }));
+    const call = deferred<ContinuedSubmissionVm>();
+    continueSubmission.mockReturnValueOnce(call.promise);
+    await renderPage();
+    await press(byId('local-pending-tab-continue'), 'Enter');
+    await click(byId('local-pending-continue-late-row'));
+    await press(byId('local-pending-tab-verify'), 'Enter');
+    await act(async () => call.reject({ code: 'delivery.verification.unverified', params: {} }));
+    expect(document.querySelector('[data-testid="local-pending-continue-error"]')).toBeNull();
+    await press(byId('local-pending-tab-continue'), 'Enter');
+    const alert = byId('local-pending-continue-error');
+    expect(alert.textContent).toContain(i18n.t('errors.delivery.verification.unverified'));
+    expect(byId('local-pending-continue-late-row').matches(':disabled')).toBe(false);
+  });
+
+  it('invalidates only the initiating tab when continuation succeeds after switching tabs', async () => {
+    let continueReads = 0;
+    pending.mockImplementation(async query => {
+      if (query.category === 'continue') {
+        continueReads += 1;
+        return respond(query, { items: [submission('tab-row', {
+          operationId: '10000000-0000-4000-8000-000000000122', revision: 4, state: 'ready', step: 'conclusion',
+        })] });
+      }
+      return respond(query, { items: [] });
+    });
+    const call = deferred<ContinuedSubmissionVm>();
+    continueSubmission.mockReturnValueOnce(call.promise);
+    await renderPage();
+    await press(byId('local-pending-tab-continue'), 'Enter');
+    await click(byId('local-pending-continue-tab-row'));
+    await press(byId('local-pending-tab-verify'), 'Enter');
+    const verifyReads = () => pending.mock.calls.filter(([query]) => query.category === 'verify').length;
+    const before = verifyReads();
+    await act(async () => call.resolve({
+      remoteTaskId: 'tab-row', revision: 5, mode: 'explicit', state: 'accepted', step: 'conclusion',
+    }));
+    expect(verifyReads()).toBe(before);
+    expect(continueReads).toBe(1);
+    await press(byId('local-pending-tab-continue'), 'Enter');
+    expect(continueReads).toBe(2);
+    expect(byId('local-pending-item-tab-row')).toBeTruthy();
   });
 });

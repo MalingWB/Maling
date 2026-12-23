@@ -337,14 +337,14 @@ impl DeliveryRecord {
 // Anchor both lookups to the requested key. An orphan, a wrong projection or a
 // mismatched revision must remain visible as corruption, not look like absence.
 macro_rules! delivery_detail_sql {
-    ($extra:literal) => {
+    ($result:literal $(, $extra:literal)*) => {
         concat!(
             "SELECT deliveries.task_key IS NOT NULL AS has_delivery,
-                    task, output_schema, deliveries.revision AS delivery_revision, source, result,
+                    task, output_schema, deliveries.revision AS delivery_revision, source, ", $result, ",
                     manual_only, revision_proof, edit_generation,
                     delivery_operations.task_key IS NOT NULL AS has_operation,
                     scope, remote_task_id, operation_id, delivery_operations.revision AS revision, mode, state, step_field, step_ordinal",
-            ", ", checked_missing_sql!(), $extra,
+            ", ", checked_missing_sql!() $(, ", ", $extra)*,
             " FROM (VALUES(?1)) AS requested
               LEFT JOIN deliveries ON deliveries.task_key=requested.column1
               LEFT JOIN delivery_operations ON delivery_operations.task_key=requested.column1"
@@ -352,10 +352,13 @@ macro_rules! delivery_detail_sql {
     };
 }
 
-const DELIVERY_DETAIL_SQL: &str = delivery_detail_sql!(", defects_confirmed");
-const SUBMISSION_DETAIL_SQL: &str =
-    delivery_detail_sql!(", confirmation_generation, defects_confirmed, snapshot_id");
-const PENDING_REVIEW_SQL: &str = delivery_detail_sql!(", attachments");
+const DELIVERY_DETAIL_SQL: &str = delivery_detail_sql!("result", "defects_confirmed");
+const DELIVERY_IDENTITY_SQL: &str = delivery_detail_sql!("result IS NOT NULL AS has_draft");
+const SUBMISSION_DETAIL_SQL: &str = delivery_detail_sql!(
+    "result",
+    "confirmation_generation, defects_confirmed, snapshot_id"
+);
+const PENDING_REVIEW_SQL: &str = delivery_detail_sql!("result", "attachments");
 
 fn checked_missing(row: &rusqlite::Row<'_>) -> Result<bool, StoreError> {
     // The SQL projection returns NULL for an invalid flag or contradictory state.
@@ -372,10 +375,12 @@ fn revision_proof(row: &rusqlite::Row<'_>) -> Result<Option<[u8; blake3::OUT_LEN
     }
 }
 const DEFECT_REVIEW_SQL: &str = delivery_detail_sql!(
-    ", confirmation_generation, defects_confirmed, snapshot_id, attachments, attachment_bytes"
+    "result",
+    "confirmation_generation, defects_confirmed, snapshot_id, attachments, attachment_bytes"
 );
 const SUPPLEMENT_REVIEW_SQL: &str = delivery_detail_sql!(
-    ", defects_confirmed, EXISTS(SELECT 1 FROM delivery_defects WHERE task_key=?1) AS has_created"
+    "result",
+    "defects_confirmed, EXISTS(SELECT 1 FROM delivery_defects WHERE task_key=?1) AS has_created"
 );
 
 pub struct DeliveryStore {

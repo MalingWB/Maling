@@ -346,6 +346,25 @@ export interface LocalPendingDraftVm {
   bugIdCount: number;
 }
 
+export interface ContinueLocalSubmissionRequest {
+  locator: RemoteQueueLocator;
+  operationId: string;
+  revision: number;
+  step: LocalPendingStep;
+  field?: string;
+  ordinal?: number;
+}
+
+export interface ContinuedSubmissionVm {
+  remoteTaskId: string;
+  revision: number;
+  mode: LocalPendingMode;
+  state: LocalPendingState;
+  step: LocalPendingStep;
+  field?: string;
+  ordinal?: number;
+}
+
 export interface RemoteQueueLocator {
   workspaceId: string;
   bindingGeneration: number;

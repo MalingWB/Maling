@@ -1209,10 +1209,28 @@
       "workspace-not-found": "No se pudo encontrar este vínculo de espacio de trabajo."
     },
     "delivery": {
+      "authority_unavailable": "Esta tarea ya no puede continuar enviándose desde este dispositivo. Vuelve a enviarla o gestiónala en Multica.",
       "conflict": "Esta acción entra en conflicto con el estado actual de la entrega. Actualiza la vista y vuelve a intentarlo.",
       "invalid_claim": "La tarea actual o la autorización ya no son válidas. Actualiza la vista y vuelve a intentarlo.",
       "invalid_request": "Los parámetros de ejecución no son válidos. Revisa las opciones seleccionadas y vuelve a intentarlo.",
-      "corrupt": "No se pudo leer este registro de entrega. Actualiza la vista y vuelve a intentarlo."
+      "corrupt": "No se pudo leer este registro de entrega. Actualiza la vista y vuelve a intentarlo.",
+      "invalid_schema": "El protocolo de salida actual no es válido. No se puede continuar el envío.",
+      "invalid_source": "El origen de la entrega ya no es válido. Vuelve a enviar la tarea.",
+      "unsupported_submission": "Este borrador no admite continuar el envío.",
+      "confirmation_required": "Confirma los defectos propuestos antes de enviar.",
+      "manual_submission_required": "Este borrador requiere confirmación manual antes del envío.",
+      "invalid_revision": "La revisión de la entrega ha cambiado. Actualiza y vuelve a intentarlo.",
+      "not_found": "No se encontró el registro de entrega. Actualiza y vuelve a intentarlo.",
+      "capacity": "Los recursos locales de entrega alcanzaron el límite. Inténtalo más tarde.",
+      "untrusted_root": "No se pudo verificar el directorio local de entrega. Revísalo e inténtalo de nuevo.",
+      "unavailable": "La entrega local no está disponible temporalmente. Inténtalo más tarde.",
+      "file": "Error al procesar los archivos locales de la entrega. Comprueba el espacio en disco y los permisos e inténtalo de nuevo.",
+      "io": "Error al leer o escribir archivos locales. Comprueba el espacio en disco y los permisos e inténtalo de nuevo.",
+      "sqlite": "Error al leer el registro local de entrega. Inténtalo más tarde.",
+      "verification": {
+        "unavailable": "No se pudieron verificar ahora los adjuntos o defectos referenciados por la entrega. Comprueba la red e inténtalo de nuevo.",
+        "unverified": "Un adjunto o defecto referenciado por la entrega ya no es válido. Verifícalo e inténtalo de nuevo."
+      }
     },
     "remote": {
       "source-not-configured": "El origen de tareas no está configurado. Conéctese primero.",
@@ -3556,6 +3574,8 @@
       "unavailable": "Los pendientes locales no están disponibles temporalmente.",
       "corrupt": "No se pudo leer este registro.",
       "more": "Cargar más",
+      "continueAction": "Continuar",
+      "continuing": "Continuando…",
       "state": {
         "intent": "Intención registrada",
         "ready": "Esperando para continuar",

@@ -1213,10 +1213,28 @@
       "workspace-not-found": "This workspace binding could not be found."
     },
     "delivery": {
+      "authority_unavailable": "This task can no longer be submitted from this device. Re-dispatch it or handle it in Multica.",
       "conflict": "This action conflicts with the current delivery state. Refresh and try again.",
       "invalid_claim": "The current task or authorization is no longer valid. Refresh and try again.",
       "invalid_request": "The execution parameters are invalid. Check your selections and try again.",
-      "corrupt": "This delivery record could not be read. Refresh and try again."
+      "corrupt": "This delivery record could not be read. Refresh and try again.",
+      "invalid_schema": "The current output protocol is invalid. You cannot continue submitting this draft.",
+      "invalid_source": "The delivery source is no longer valid. Re-dispatch the task.",
+      "unsupported_submission": "This draft does not support continued submission.",
+      "confirmation_required": "Confirm the proposed defects before submitting.",
+      "manual_submission_required": "This draft requires manual confirmation before submission.",
+      "invalid_revision": "The delivery revision has changed. Refresh and try again.",
+      "not_found": "The delivery record could not be found. Refresh and try again.",
+      "capacity": "Local delivery resources are at capacity. Try again later.",
+      "untrusted_root": "The local delivery directory could not be verified. Check it and try again.",
+      "unavailable": "Local delivery is temporarily unavailable. Try again later.",
+      "file": "Processing local delivery files failed. Check disk space and permissions, then try again.",
+      "io": "Reading or writing local files failed. Check disk space and permissions, then try again.",
+      "sqlite": "Reading the local delivery record failed. Try again later.",
+      "verification": {
+        "unavailable": "Attachments or defects referenced by this draft could not be verified right now. Check the network and try again.",
+        "unverified": "An attachment or defect referenced by this draft is no longer valid. Verify it and try again."
+      }
     },
     "dynamic": {
       "completion": {
@@ -3556,6 +3574,8 @@
       "unavailable": "Local pending is temporarily unavailable.",
       "corrupt": "This record could not be read.",
       "more": "Load more",
+      "continueAction": "Continue",
+      "continuing": "Continuing…",
       "state": {
         "intent": "Intent recorded",
         "ready": "Ready to continue",

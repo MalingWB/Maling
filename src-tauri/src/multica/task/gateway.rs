@@ -92,6 +92,9 @@ pub(super) struct RegisteredMapping {
 /// One in-memory claim record. The token value is redacted from `Debug`.
 pub(super) struct StoredClaim {
     pub(super) token: String,
+    /// Registration instance that issued this claim; a replacement instance
+    /// (same runtime_id or not) invalidates the retained in-memory authority.
+    pub(super) registration_id: String,
     pub(super) issue_id: String,
     pub(super) agent_id: String,
     pub(super) flow_run_id: String,
@@ -113,6 +116,7 @@ impl fmt::Debug for StoredClaim {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StoredClaim")
             .field("token", &"<redacted>")
+            .field("registration_id", &self.registration_id)
             .field("issue_id", &self.issue_id)
             .field("agent_id", &self.agent_id)
             .field("flow_run_id", &self.flow_run_id)
@@ -279,6 +283,7 @@ pub(super) fn map_claim(
     };
     let stored = StoredClaim {
         token,
+        registration_id: String::new(),
         issue_id,
         agent_id,
         flow_run_id,
@@ -434,6 +439,14 @@ pub(super) fn submission_reply(outcome: DaemonWriteOutcome) -> SubmissionReply {
     }
 }
 
+/// Direction 1: retain the in-memory claim after a send unless the transport
+/// definitively accepted the submission, so same-process manual follow-up
+/// (defect creation, retry, conclusion) can still use the task token. Claims
+/// are memory-only (24h TTL, 256-entry cap) and never survive a restart.
+pub(super) fn retain_claim_after_send(reply: SubmissionReply) -> bool {
+    !matches!(reply, SubmissionReply::Accepted)
+}
+
 // ---- resource verification, upload and defect creation (contract reply 一.3-一.5) ----
 
 /// Pinned `mat_` task token and issue id for one started claim. Returns `None`
@@ -443,14 +456,18 @@ fn task_credentials(
     claims: &Mutex<TokenTable>,
     target: &Target,
     task: &DeliveryTask,
-) -> Option<(String, String)> {
+) -> Option<(String, String, String)> {
     let key = TokenKey::from_target(target);
     let mut table = claims.lock().ok()?;
     let stored = table.get_mut(&key, Instant::now())?;
     if !started_task_matches(stored, target, task) {
         return None;
     }
-    Some((stored.token.clone(), stored.issue_id.clone()))
+    Some((
+        stored.token.clone(),
+        stored.issue_id.clone(),
+        stored.registration_id.clone(),
+    ))
 }
 
 fn task_issue_id(task: &DeliveryTask) -> Option<&str> {
@@ -647,6 +664,25 @@ fn client_from_config(config: &RuntimeConfig) -> Option<MulticaClient> {
     MulticaClient::new(base_url, Some(pat)).ok()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RegistrationStatus {
+    Active(String),
+    Mismatch,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegistrationError {
+    Mismatch,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TaskClientFailure {
+    Unavailable,
+    Refused,
+}
+
 pub(crate) struct HttpGateway<R: Runtime> {
     app: AppHandle<R>,
     pub(super) claims: Mutex<TokenTable>,
@@ -672,6 +708,49 @@ impl<R: Runtime> HttpGateway<R> {
     fn remove_claim(&self, target: &Target) {
         if let Ok(mut table) = self.claims.lock() {
             table.remove(&TokenKey::from_target(target));
+        }
+    }
+
+    /// Current registration instance for the target workspace/runtime and
+    /// negotiated capability. Distinguishes an observed mismatch from a
+    /// transient inability to read shared state (lock contention/auth loss);
+    /// only the former may discard a claim. Called without holding the claim
+    /// table lock.
+    fn registration_status(&self, target: &Target) -> RegistrationStatus {
+        let Some(shared) = bridge::shared_multica_state(&self.app) else {
+            return RegistrationStatus::Unavailable;
+        };
+        let Ok(state) = shared.try_lock() else {
+            return RegistrationStatus::Unavailable;
+        };
+        if state.auth_invalidated {
+            return RegistrationStatus::Unavailable;
+        }
+        match state.runtime_ids.get(&target.scope.workspace_id) {
+            Some(registration)
+                if registration.runtime_id == target.scope.runtime_id
+                    && registration.has_capability(RUNTIME_TASK_DELIVERY_V1) =>
+            {
+                RegistrationStatus::Active(registration.registration_id.clone())
+            }
+            _ => RegistrationStatus::Mismatch,
+        }
+    }
+
+    fn registration_check(
+        &self,
+        target: &Target,
+        registration_id: &str,
+    ) -> Result<(), RegistrationError> {
+        if registration_id.is_empty() {
+            return Err(RegistrationError::Mismatch);
+        }
+        match self.registration_status(target) {
+            RegistrationStatus::Active(current) if current == registration_id => Ok(()),
+            RegistrationStatus::Active(_) | RegistrationStatus::Mismatch => {
+                Err(RegistrationError::Mismatch)
+            }
+            RegistrationStatus::Unavailable => Err(RegistrationError::Unavailable),
         }
     }
 
@@ -714,10 +793,21 @@ impl<R: Runtime> HttpGateway<R> {
         &self,
         target: &Target,
         task: &DeliveryTask,
-    ) -> Option<(MulticaClient, String)> {
-        let (token, issue_id) = task_credentials(&self.claims, target, task)?;
-        let client = self.client()?;
-        Some((client.with_token(token), issue_id))
+    ) -> Result<(MulticaClient, String), TaskClientFailure> {
+        let (token, issue_id, registration_id) =
+            task_credentials(&self.claims, target, task).ok_or(TaskClientFailure::Refused)?;
+        match self.registration_check(target, &registration_id) {
+            Ok(()) => {}
+            Err(RegistrationError::Mismatch) => {
+                self.remove_claim(target);
+                return Err(TaskClientFailure::Refused);
+            }
+            Err(RegistrationError::Unavailable) => {
+                return Err(TaskClientFailure::Unavailable);
+            }
+        }
+        let client = self.client().ok_or(TaskClientFailure::Refused)?;
+        Ok((client.with_token(token), issue_id))
     }
 }
 
@@ -748,6 +838,14 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
         if !self.ready(target) {
             return None;
         }
+        // Bind the claim to the registration instance that initiated the claim;
+        // a confirmed replacement during the request must not adopt the old
+        // instance's token. A transient lock contention keeps the pre-claim
+        // binding so later checks still fail closed if the instance changed.
+        let registration_id = match self.registration_status(target) {
+            RegistrationStatus::Active(id) => id,
+            RegistrationStatus::Mismatch | RegistrationStatus::Unavailable => return None,
+        };
         let client = self.client()?;
         let task = match tauri::async_runtime::block_on(
             client.daemon_claim_task(&target.scope.runtime_id, &target.remote_task_id),
@@ -756,7 +854,7 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
             Ok(None) | Err(_) => return None,
         };
         let now = Instant::now();
-        let (claim, stored) = match map_claim(target, task, now, CLAIM_TTL) {
+        let (claim, mut stored) = match map_claim(target, task, now, CLAIM_TTL) {
             Ok(mapped) => mapped,
             Err(_) => {
                 let _ = tauri::async_runtime::block_on(
@@ -765,6 +863,17 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
                 return None;
             }
         };
+        match self.registration_status(target) {
+            RegistrationStatus::Active(current) if current == registration_id => {}
+            RegistrationStatus::Mismatch | RegistrationStatus::Active(_) => {
+                let _ = tauri::async_runtime::block_on(
+                    client.daemon_release_task(&target.scope.runtime_id, &target.remote_task_id),
+                );
+                return None;
+            }
+            RegistrationStatus::Unavailable => {}
+        }
+        stored.registration_id = registration_id;
         let key = TokenKey::from_target(target);
         let lease_stop = stored.lease_stop.clone();
         let inserted = match self.claims.lock() {
@@ -793,18 +902,31 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
 
     fn register(&self, target: &Target, task: &DeliveryTask, _run: &RunState) -> bool {
         let key = TokenKey::from_target(target);
-        let Ok(mut table) = self.claims.lock() else {
-            return false;
+        let registration_id = {
+            let Ok(mut table) = self.claims.lock() else {
+                return false;
+            };
+            let Some(stored) = table.get_mut(&key, Instant::now()) else {
+                return false;
+            };
+            if !apply_registration(stored, target, task) {
+                return false;
+            }
+            stored.registration_id.clone()
         };
-        let Some(stored) = table.get_mut(&key, Instant::now()) else {
-            return false;
-        };
-        apply_registration(stored, target, task)
+        match self.registration_check(target, &registration_id) {
+            Ok(()) => true,
+            Err(RegistrationError::Mismatch) => {
+                self.remove_claim(target);
+                false
+            }
+            Err(RegistrationError::Unavailable) => false,
+        }
     }
 
     fn start(&self, target: &Target, task: &DeliveryTask) -> bool {
         let key = TokenKey::from_target(target);
-        {
+        let registration_id = {
             let Ok(mut table) = self.claims.lock() else {
                 return false;
             };
@@ -816,6 +938,15 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
                 self.remove_claim(target);
                 return false;
             }
+            stored.registration_id.clone()
+        };
+        match self.registration_check(target, &registration_id) {
+            Ok(()) => {}
+            Err(RegistrationError::Mismatch) => {
+                self.remove_claim(target);
+                return false;
+            }
+            Err(RegistrationError::Unavailable) => return false,
         }
         let Some(client) = self.client() else {
             self.remove_claim(target);
@@ -857,18 +988,24 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
 
     fn live(&self, target: &Target, task: &DeliveryTask, schema: Option<&[u8]>) -> bool {
         let key = TokenKey::from_target(target);
-        let Ok(mut table) = self.claims.lock() else {
-            return false;
+        let (matches, registration_id) = {
+            let Ok(mut table) = self.claims.lock() else {
+                return false;
+            };
+            let Some(stored) = table.get_mut(&key, Instant::now()) else {
+                return false;
+            };
+            (
+                started_task_matches(stored, target, task) && stored.schema.as_deref() == schema,
+                stored.registration_id.clone(),
+            )
         };
-        let Some(stored) = table.get_mut(&key, Instant::now()) else {
-            return false;
-        };
-        started_task_matches(stored, target, task) && stored.schema.as_deref() == schema
+        matches && self.registration_check(target, &registration_id).is_ok()
     }
 
     fn send(&self, target: &Target, request: SubmissionRequest<'_>) -> SubmissionReply {
         let key = TokenKey::from_target(target);
-        let (token, issue_id) = {
+        let (token, issue_id, registration_id) = {
             let Ok(mut table) = self.claims.lock() else {
                 return SubmissionReply::Unknown;
             };
@@ -879,14 +1016,28 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
                 table.remove(&key);
                 return SubmissionReply::Unknown;
             }
-            (stored.token.clone(), stored.issue_id.clone())
+            (
+                stored.token.clone(),
+                stored.issue_id.clone(),
+                stored.registration_id.clone(),
+            )
         };
+        match self.registration_check(target, &registration_id) {
+            Ok(()) => {}
+            Err(RegistrationError::Mismatch) => {
+                self.remove_claim(target);
+                return SubmissionReply::Unknown;
+            }
+            // Transient inability to observe the current registration must not
+            // discard a still-valid claim; nothing was sent, so report Unknown.
+            Err(RegistrationError::Unavailable) => return SubmissionReply::Unknown,
+        }
+        // Local preflight refusals and non-Accepted replies keep the in-memory
+        // claim (direction 1) so a same-process manual continuation can retry.
         let Some(body) = map_submission(request.delivery) else {
-            self.remove_claim(target);
             return SubmissionReply::Unknown;
         };
         let Some(client) = self.client() else {
-            self.remove_claim(target);
             return SubmissionReply::Unknown;
         };
         let task_client = client.with_token(token);
@@ -901,8 +1052,11 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
                 tauri::async_runtime::block_on(task_client.update_issue_blocked(&issue_id, &body))
             }
         };
-        self.remove_claim(target);
-        submission_reply(outcome)
+        let reply = submission_reply(outcome);
+        if !retain_claim_after_send(reply) {
+            self.remove_claim(target);
+        }
+        reply
     }
 
     fn verify(
@@ -910,8 +1064,9 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
         target: &Target,
         request: VerificationRequest<'_>,
     ) -> Result<VerificationEvidence, VerificationError> {
-        let Some((task_client, issue_id)) = self.started_task_client(target, request.task) else {
-            return Err(VerificationError::Unavailable);
+        let (task_client, issue_id) = match self.started_task_client(target, request.task) {
+            Ok(value) => value,
+            Err(_) => return Err(VerificationError::Unavailable),
         };
         let Some(task_issue_id) = task_issue_id(request.task) else {
             return Err(VerificationError::Unavailable);
@@ -989,8 +1144,10 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
     }
 
     fn upload(&self, target: &Target, mut request: UploadRequest<'_>) -> UploadReply {
-        let Some((task_client, issue_id)) = self.started_task_client(target, request.task) else {
-            return UploadReply::Rejected;
+        let (task_client, issue_id) = match self.started_task_client(target, request.task) {
+            Ok(value) => value,
+            Err(TaskClientFailure::Unavailable) => return UploadReply::Unknown,
+            Err(TaskClientFailure::Refused) => return UploadReply::Rejected,
         };
         // Contract reply 一.3.4: a single file is capped at 100 MiB and the
         // server also reads the multipart body fully into memory, so the local
@@ -1024,8 +1181,10 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
         target: &Target,
         request: CreateDefectRequest<'_>,
     ) -> CreateDefectReply {
-        let Some((task_client, issue_id)) = self.started_task_client(target, request.task) else {
-            return CreateDefectReply::Rejected;
+        let (task_client, issue_id) = match self.started_task_client(target, request.task) {
+            Ok(value) => value,
+            Err(TaskClientFailure::Unavailable) => return CreateDefectReply::Unknown,
+            Err(TaskClientFailure::Refused) => return CreateDefectReply::Rejected,
         };
         let Some(task_issue_id) = task_issue_id(request.task) else {
             return CreateDefectReply::Rejected;

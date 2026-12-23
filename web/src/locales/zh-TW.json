@@ -1209,10 +1209,28 @@
       "workspace-not-found": "找不到該工作區綁定。"
     },
     "delivery": {
+      "authority_unavailable": "目前任務已無法在本機繼續提交，請重新派發或前往 Multica 處理。",
       "conflict": "操作與目前交付狀態衝突，請重新整理後再試。",
       "invalid_claim": "目前任務或授權已失效，請重新整理後再試。",
       "invalid_request": "執行參數無效，請檢查所選項目後再試。",
-      "corrupt": "無法讀取該交付記錄，請重新整理後再試。"
+      "corrupt": "無法讀取該交付記錄，請重新整理後再試。",
+      "invalid_schema": "目前輸出協議無效，無法繼續提交。",
+      "invalid_source": "目前交付來源無效，請重新派發任務。",
+      "unsupported_submission": "目前的交付稿不支援繼續提交。",
+      "confirmation_required": "請先完成擬新增缺陷確認後再提交。",
+      "manual_submission_required": "此交付稿需要人工確認後提交。",
+      "invalid_revision": "交付版本已變更，請重新整理後再試。",
+      "not_found": "找不到對應的交付記錄，請重新整理後再試。",
+      "capacity": "本機交付資源已達上限，請稍後再試。",
+      "untrusted_root": "本機交付目錄驗證失敗，請檢查後再試。",
+      "unavailable": "本機交付暫時無法使用，請稍後再試。",
+      "file": "本機交付檔案處理失敗，請檢查磁碟空間或權限後再試。",
+      "io": "本機檔案讀寫失敗，請檢查磁碟空間或權限後再試。",
+      "sqlite": "讀取本機交付記錄失敗，請稍後再試。",
+      "verification": {
+        "unavailable": "暫時無法驗證交付引用的附件或缺陷，請檢查網路後再試。",
+        "unverified": "交付引用的附件或缺陷已失效，請確認後再試。"
+      }
     },
     "remote": {
       "source-not-configured": "尚未設定任務來源，請先完成連接。",
@@ -3556,6 +3574,8 @@
       "unavailable": "本機待處理暫時無法使用",
       "corrupt": "無法讀取該記錄",
       "more": "載入更多",
+      "continueAction": "繼續",
+      "continuing": "正在繼續…",
       "state": {
         "intent": "已記錄意圖",
         "ready": "等待繼續",

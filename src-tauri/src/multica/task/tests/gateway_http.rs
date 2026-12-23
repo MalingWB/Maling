@@ -12,10 +12,10 @@ use gold_band::{
     acp::client,
     config::RemoteRetryOwner,
     multica_delivery::{
-        DefectSeverity, FoundStage, NewDefect,
+        DefectSeverity, Delivery, FoundStage, NewDefect,
         local::{
-            CreateDefectReply, CreateDefectRequest, ResourceRef, UploadReply, UploadRequest,
-            VerificationRequest,
+            CreateDefectReply, CreateDefectRequest, ResourceRef, SubmissionReply,
+            SubmissionRequest, UploadReply, UploadRequest, VerificationRequest,
         },
     },
     storage::{StoragePathConfig, active_storage_path_config, configure_storage_paths},
@@ -529,4 +529,90 @@ fn http_gateway_verifies_uploads_and_creates_defects_over_contract_http() {
     assert_eq!(create["found_stage"], "test");
     assert_eq!(create["parent_issue_id"], "issue-1");
     assert_eq!(create["allow_duplicate"], true);
+}
+
+#[test]
+fn http_gateway_retains_claim_after_rejected_send_and_clears_after_acceptance() {
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let (base, server) = mock_http(vec![
+        (200, claim_response("direct fixture request")),
+        (409, "{}".into()),
+        (200, "{}".into()),
+    ]);
+    let adapter = offline_adapter(&home);
+    let (app, _, target) = configured_desktop(home, adapter, base);
+    let gateway = HttpGateway::<MockRuntime>::new(app.handle().clone());
+    let claim = gateway.claim_queued(&target).expect("claim over HTTP");
+    let task = DeliveryTask {
+        owner: RemoteRetryOwner {
+            origin: target.scope.origin.clone(),
+            workspace_id: target.scope.workspace_id.clone(),
+            runtime_id: target.scope.runtime_id.clone(),
+            agent_id: claim.agent_id.clone(),
+            issue_id: Some(claim.issue_id.clone()),
+            project_id: "local-project".into(),
+            task_uuid: "task-uuid".into(),
+            run_uuid: "run-uuid".into(),
+        },
+        remote_task_id: target.remote_task_id.clone(),
+        flow_run_id: claim.flow_run_id.clone(),
+        flow_node_id: claim.flow_node_id.clone(),
+        flow_round: claim.flow_round,
+    };
+    {
+        let mut table = gateway.claims.lock().unwrap();
+        let stored = table
+            .get_mut(&TokenKey::from_target(&target), Instant::now())
+            .expect("claimed token stored");
+        assert!(apply_registration(stored, &target, &task));
+    }
+    let delivery = Delivery::Pass {
+        fields: Default::default(),
+        note: None,
+    };
+
+    let rejected = gateway.send(
+        &target,
+        SubmissionRequest {
+            task: &task,
+            revision: 2,
+            operation_id: Uuid::new_v4(),
+            delivery: &delivery,
+        },
+    );
+    assert_eq!(rejected, SubmissionReply::Rejected);
+    assert!(
+        gateway.live(&target, &task, Some(b"[]")),
+        "direction 1 keeps the in-memory claim usable after a definitive refusal"
+    );
+
+    let accepted = gateway.send(
+        &target,
+        SubmissionRequest {
+            task: &task,
+            revision: 2,
+            operation_id: Uuid::new_v4(),
+            delivery: &delivery,
+        },
+    );
+    assert_eq!(accepted, SubmissionReply::Accepted);
+    assert!(
+        !gateway.live(&target, &task, Some(b"[]")),
+        "an accepted conclusion clears the retained claim"
+    );
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    for request in &requests[1..] {
+        assert!(
+            request.starts_with("POST /api/issues/issue-1/flow/complete HTTP/1.1"),
+            "{request}"
+        );
+        assert_eq!(
+            header(request, "authorization"),
+            Some("Bearer mat_http_fixture")
+        );
+    }
 }

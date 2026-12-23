@@ -1209,10 +1209,28 @@
       "workspace-not-found": "Esta vinculação de espaço de trabalho não foi encontrada."
     },
     "delivery": {
+      "authority_unavailable": "Esta tarefa não pode mais continuar sendo enviada deste dispositivo. Reenvie-a ou trate-a no Multica.",
       "conflict": "Esta ação entra em conflito com o estado atual da entrega. Atualize e tente novamente.",
       "invalid_claim": "A tarefa atual ou a autorização não é mais válida. Atualize e tente novamente.",
       "invalid_request": "Parâmetros de execução inválidos. Verifique as opções selecionadas e tente novamente.",
-      "corrupt": "Não foi possível ler este registro de entrega. Atualize e tente novamente."
+      "corrupt": "Não foi possível ler este registro de entrega. Atualize e tente novamente.",
+      "invalid_schema": "O protocolo de saída atual é inválido. Não é possível continuar o envio.",
+      "invalid_source": "A origem da entrega não é mais válida. Reenvie a tarefa.",
+      "unsupported_submission": "Este rascunho não permite continuar o envio.",
+      "confirmation_required": "Confirme os defeitos propostos antes de enviar.",
+      "manual_submission_required": "Este rascunho exige confirmação manual antes do envio.",
+      "invalid_revision": "A revisão da entrega foi alterada. Atualize e tente novamente.",
+      "not_found": "Não foi possível encontrar o registro de entrega. Atualize e tente novamente.",
+      "capacity": "Os recursos locais de entrega atingiram o limite. Tente novamente mais tarde.",
+      "untrusted_root": "Não foi possível verificar o diretório local de entrega. Verifique e tente novamente.",
+      "unavailable": "A entrega local está temporariamente indisponível. Tente novamente mais tarde.",
+      "file": "Falha ao processar arquivos locais da entrega. Verifique o espaço em disco e as permissões e tente novamente.",
+      "io": "Falha ao ler ou gravar arquivos locais. Verifique o espaço em disco e as permissões e tente novamente.",
+      "sqlite": "Falha ao ler o registro local de entrega. Tente novamente mais tarde.",
+      "verification": {
+        "unavailable": "Não foi possível verificar agora os anexos ou defeitos referenciados na entrega. Verifique a rede e tente novamente.",
+        "unverified": "Um anexo ou defeito referenciado na entrega não é mais válido. Verifique e tente novamente."
+      }
     },
     "dynamic": {
       "completion": {
@@ -3556,6 +3574,8 @@
       "unavailable": "As pendências locais estão temporariamente indisponíveis.",
       "corrupt": "Não foi possível ler este registro.",
       "more": "Carregar mais",
+      "continueAction": "Continuar",
+      "continuing": "Continuando…",
       "state": {
         "intent": "Intenção registrada",
         "ready": "Aguardando continuação",

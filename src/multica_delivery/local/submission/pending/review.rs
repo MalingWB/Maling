@@ -3,8 +3,8 @@
 use rusqlite::types::ValueRef;
 
 use super::super::super::{
-    DeliveryStore, DeliveryTask, PENDING_REVIEW_SQL, StoreError, checked_missing, files,
-    revision_proof, store,
+    DELIVERY_IDENTITY_SQL, DeliverySource, DeliveryStore, DeliveryTask, MAX_SCHEMA_BYTES,
+    PENDING_REVIEW_SQL, StoreError, checked_missing, files, revision_proof, store,
 };
 use super::super::{ReviewAttachment, Submission, SubmissionState, SubmissionStep};
 use super::{PendingScope, scope_key};
@@ -45,7 +45,139 @@ struct RawPendingDraft {
     attachments: Option<Vec<u8>>,
 }
 
+/// Stable identity of one task's current published delivery, without its draft or
+/// attachment payloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryIdentity {
+    pub remote_task_id: String,
+    pub task: DeliveryTask,
+    pub source: DeliverySource,
+    pub output_schema: Option<Vec<u8>>,
+    pub revision: u64,
+    pub edit_generation: u64,
+    pub manual_only: bool,
+    pub missing_result: bool,
+    pub has_draft: bool,
+    pub submission: Option<Submission>,
+}
+
+struct RawDeliveryIdentity {
+    task: Vec<u8>,
+    revision: u64,
+    source: Vec<u8>,
+    has_draft: bool,
+    output_schema: Result<Option<Vec<u8>>, StoreError>,
+    missing_result: Result<bool, StoreError>,
+    proof: Result<Option<[u8; blake3::OUT_LEN]>, StoreError>,
+    edit_generation: Result<u64, StoreError>,
+    operation: Option<Result<Submission, StoreError>>,
+}
+
 impl DeliveryStore {
+    /// Read-only point query by current pending scope and remote task id.
+    pub fn delivery_identity(
+        &self,
+        mut current_scope: impl FnMut() -> Option<PendingScope>,
+        remote_task_id: &str,
+    ) -> Result<Option<DeliveryIdentity>, StoreError> {
+        let scope = current_scope().ok_or(StoreError::InvalidClaim)?;
+        let scope_bytes = scope_key(&scope.origin, &scope.workspace_id, &scope.runtime_id)?;
+        if !valid_key(remote_task_id) {
+            return Err(StoreError::NotFound);
+        }
+        let key = store::scoped_task_key(
+            &scope.origin,
+            &scope.workspace_id,
+            &scope.runtime_id,
+            remote_task_id,
+        )?;
+        let raw = {
+            let conn = self.connection()?;
+            conn.query_row_and_then(DELIVERY_IDENTITY_SQL, [&key], |row| {
+                let has_operation = row.get::<_, bool>("has_operation")?;
+                if !row.get::<_, bool>("has_delivery")? {
+                    return if has_operation {
+                        Err(StoreError::Corrupt)
+                    } else {
+                        Ok(None)
+                    };
+                }
+                let revision = row.get::<_, u64>("delivery_revision")?;
+                let task = row.get::<_, Vec<u8>>("task")?;
+                let source = row.get::<_, Vec<u8>>("source")?;
+                let output_schema = match row.get_ref("output_schema")? {
+                    ValueRef::Null => Ok(None),
+                    ValueRef::Blob(bytes) => {
+                        if bytes.len() > MAX_SCHEMA_BYTES {
+                            Err(StoreError::Corrupt)
+                        } else {
+                            Ok(Some(bytes.to_vec()))
+                        }
+                    }
+                    _ => Err(StoreError::Corrupt),
+                };
+                // SQL projects only presence (result IS NOT NULL): never select or
+                // materialize the result body in this read-only identity query.
+                let has_draft = row.get::<_, bool>("has_draft")?;
+                let operation = has_operation.then(|| {
+                    super::super::read_bound_submission(
+                        row,
+                        &scope_bytes,
+                        remote_task_id,
+                        has_draft.then_some(revision),
+                    )
+                });
+                Ok(Some(RawDeliveryIdentity {
+                    task,
+                    revision,
+                    source,
+                    has_draft,
+                    output_schema,
+                    missing_result: checked_missing(row),
+                    proof: revision_proof(row),
+                    edit_generation: row
+                        .get::<_, u64>("edit_generation")
+                        .map_err(|_| StoreError::Corrupt),
+                    operation,
+                }))
+            })?
+        };
+        if current_scope().as_ref() != Some(&scope) {
+            return Err(StoreError::InvalidClaim);
+        }
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let task: DeliveryTask = store::decode(&raw.task)?;
+        task.validate().map_err(|_| StoreError::Corrupt)?;
+        if task.owner.origin != scope.origin
+            || task.owner.workspace_id != scope.workspace_id
+            || task.owner.runtime_id != scope.runtime_id
+            || task.remote_task_id != remote_task_id
+        {
+            return Err(StoreError::NotFound);
+        }
+        let missing_result = raw.missing_result?;
+        let manual_only = raw.proof?.is_some();
+        let edit_generation = raw.edit_generation?;
+        let output_schema = raw.output_schema?;
+        let source =
+            store::decode_turn_source(&raw.source, &task.owner, raw.revision, missing_result)?;
+        let submission = raw.operation.transpose()?;
+        Ok(Some(DeliveryIdentity {
+            remote_task_id: remote_task_id.to_owned(),
+            task,
+            source,
+            output_schema,
+            revision: raw.revision,
+            edit_generation,
+            manual_only,
+            missing_result,
+            has_draft: raw.has_draft,
+            submission,
+        }))
+    }
+
     /// Read-only point query of the current published draft for one pending
     /// operation. Never opens attachments, contacts the network, or writes.
     pub fn review_pending_draft(

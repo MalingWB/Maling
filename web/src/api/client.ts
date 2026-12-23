@@ -109,6 +109,8 @@ import type {
   LocalPendingPageVm,
   LocalPendingDraftQuery,
   LocalPendingDraftVm,
+  ContinueLocalSubmissionRequest,
+  ContinuedSubmissionVm,
   RemoteQueueLocator,
   RemoteQueuePreviewVm,
   StartRemoteTaskRequest,
@@ -685,6 +687,7 @@ export interface RuntimeApi {
   startRemoteQueuedTask(request: StartRemoteTaskRequest): Promise<StartRemoteTaskVm>;
   listLocalPendingSubmissions(query: LocalPendingQuery): Promise<LocalPendingPageVm>;
   getLocalPendingDraft(query: LocalPendingDraftQuery): Promise<LocalPendingDraftVm>;
+  continueLocalPendingSubmission(request: ContinueLocalSubmissionRequest): Promise<ContinuedSubmissionVm>;
   getRemoteExecutionSummary(workspaceId: string): Promise<RemoteExecutionSummaryVm>;
   getRemoteExecutionHistory(workspaceId: string): Promise<RemoteExecutionSummaryVm>;
   /// 移出终态行的「最近完成」本地历史条目（真删除，刷新不复活）；不存在时幂等成功。
