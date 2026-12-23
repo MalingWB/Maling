@@ -14,6 +14,9 @@ use gold_band::{
 use serde_json::json;
 use std::{collections::BTreeMap, fs, sync::Arc};
 
+#[path = "support/cli_fixture.rs"]
+mod cli_fixture;
+use cli_fixture::executable;
 #[path = "support/mcp_fixture.rs"]
 mod mcp_fixture;
 use mcp_fixture::CallReply;
@@ -145,24 +148,6 @@ fn cli() -> DependencyGrant {
         ],
     }
 }
-fn executable() -> Utf8PathBuf {
-    Utf8PathBuf::from_path_buf(std::env::current_exe().unwrap()).unwrap()
-}
-
-#[test]
-fn harmless_cli_fixture() {
-    println!("actual local result");
-}
-
-#[test]
-#[ignore = "only spawned by the process supervisor test"]
-fn cancellable_fixture() {
-    if std::path::Path::new("start-sentinel").is_file() {
-        fs::write("invocation-started", b"1").unwrap();
-        std::thread::sleep(std::time::Duration::from_secs(10));
-    }
-}
-
 #[test]
 fn cancellation_observed_after_spawn_cannot_return_a_successful_receipt() {
     let (_temp, app) = app();
@@ -172,7 +157,7 @@ fn cancellation_observed_after_spawn_cannot_return_a_successful_receipt() {
         .into_iter()
         .map(String::from)
         .collect();
-    app.grant_dependency(&target, DependencyGrant::Cli { args }, Some(&executable()))
+    app.grant_dependency(&target, DependencyGrant::Cli { args }, Some(executable()))
         .unwrap();
     let (w, d) = worker(&wf);
     let id = runner::fingerprint(&app, &wf, w, d).unwrap();
@@ -217,7 +202,7 @@ fn grant_is_local_scoped_revocable_and_bound_to_the_actual_executable() {
             DependencyGrant::Cli {
                 args: vec!["a".into(); 65],
             },
-            Some(&executable()),
+            Some(executable()),
         ),
         DependencyError::Limit,
     );
@@ -281,7 +266,7 @@ fn grant_is_local_scoped_revocable_and_bound_to_the_actual_executable() {
 fn a_background_app_cannot_use_a_grant_after_its_agent_is_removed() {
     let (_temp, app) = app();
     let (target, wf) = save(&app, external(DependencyKind::Cli));
-    app.grant_dependency(&target, cli(), Some(&executable()))
+    app.grant_dependency(&target, cli(), Some(executable()))
         .unwrap();
     let background = app.clone_for_background();
     app.remove_managed_agent(&"claude-acp".parse().unwrap())
@@ -318,7 +303,7 @@ fn required_skill_agent_and_command_are_only_verifiable_as_pinned_material() {
             DependencyError::Unsupported,
         );
         error(
-            app.grant_dependency(&target, cli(), Some(&executable())),
+            app.grant_dependency(&target, cli(), Some(executable())),
             DependencyError::Unsupported,
         );
         error(invoke(&app, &wf), DependencyError::Unsupported);
@@ -332,7 +317,7 @@ fn grant_limit_reclaims_only_obsolete_templates() {
     const CHILD: &str = "GB_GRANT_LIMIT_FIXTURE";
     if std::env::var_os(CHILD).is_none() {
         let home = tempfile::tempdir().unwrap();
-        let status = gold_band::process::background_command(executable())
+        let status = gold_band::process::background_command(std::env::current_exe().unwrap())
             .args(["--exact", "grant_limit_reclaims_only_obsolete_templates"])
             .env(CHILD, "1")
             .env(
@@ -389,7 +374,7 @@ fn grant_limit_reclaims_only_obsolete_templates() {
 fn repeated_template_edits_do_not_reactivate_an_old_grant() {
     let (_temp, app) = app();
     let (target, wf) = save(&app, external(DependencyKind::Cli));
-    app.grant_dependency(&target, cli(), Some(&executable()))
+    app.grant_dependency(&target, cli(), Some(executable()))
         .unwrap();
     let template = app
         .read_workflow_templates()
@@ -417,7 +402,7 @@ fn repeated_template_edits_do_not_reactivate_an_old_grant() {
     )
     .unwrap();
     assert!(
-        app.grant_dependency(&target, cli(), Some(&executable()))
+        app.grant_dependency(&target, cli(), Some(executable()))
             .is_err()
     );
     assert!(invoke(&app, &wf).is_err());
@@ -547,7 +532,7 @@ fn only_backend_created_trial_can_use_the_exact_first_stage_projection() {
     let (target, wf) = save(&app, external(DependencyKind::Cli));
     assert!(wf.nodes.len() > 1);
     assert_eq!(wf.entry, target.worker_id);
-    app.grant_dependency(&target, cli(), Some(&executable()))
+    app.grant_dependency(&target, cli(), Some(executable()))
         .unwrap();
     let stale = app
         .forge_trial(&target.template_id, "stale", "test")
