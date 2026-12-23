@@ -1,6 +1,6 @@
 import type { RuntimeApi } from '@/api/client';
 import type {
-  ContinueLocalSubmissionRequest, ContinuedSubmissionVm, DesktopLanguage, LocalDeliveryReviewRequest, LocalDeliveryReviewVm,
+  ContinueLocalSubmissionRequest, ContinuedSubmissionVm, RecordLocalManualCheckRequest, LocalManualCheckVm, DesktopLanguage, LocalDeliveryReviewRequest, LocalDeliveryReviewVm,
   LocalDeliverySupplementReviewRequest, LocalDeliverySupplementReviewVm,
   LocalDeliveryRevisionRequest, LocalDeliveryRevisionVm,
   LocalDeliveryEditReviewRequest, LocalDeliveryEditReviewVm, LocalDeliveryEditResultVm,
@@ -503,6 +503,10 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
       return pendingDraft(item, language() === 'en');
     },
     async continueLocalPendingSubmission(request: ContinueLocalSubmissionRequest): Promise<ContinuedSubmissionVm> {
+      checkScope(request.locator);
+      throw { code: 'delivery.authority_unavailable', params: {} };
+    },
+    async recordLocalManualCheck(request: RecordLocalManualCheckRequest): Promise<LocalManualCheckVm> {
       checkScope(request.locator);
       throw { code: 'delivery.authority_unavailable', params: {} };
     },

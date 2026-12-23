@@ -3592,6 +3592,7 @@
       "continueAction": "继续",
       "reviseAction": "修订",
       "continuing": "正在继续…",
+      "manualCheckAction": "人工核实",
       "state": {
         "intent": "已记录意图",
         "ready": "等待继续",
@@ -3647,6 +3648,15 @@
         "file": "附件",
         "material": "材料"
       }
+    },
+    "manualCheck": {
+      "title": "人工核实并结束跟踪",
+      "description": "记录核实依据后，本机将结束对该未决交付的跟踪；不会改变远端任务状态。",
+      "noteLabel": "核实依据",
+      "notePlaceholder": "说明已核实的内容与依据",
+      "confirm": "确认核实",
+      "recording": "正在记录…",
+      "noteTooLong": "核实依据不能超过 4096 字节。"
     },
     "queue": {
       "unavailable": "任务预览暂不可用",

@@ -2,7 +2,7 @@
 //! from the public lifecycle before the fixture removes newer schema objects.
 use super::{DeliveryStore, GoldBandPaths};
 
-pub const MIGRATED_VERSION: u32 = 10;
+pub const MIGRATED_VERSION: u32 = 11;
 
 #[track_caller]
 pub fn reopen_upgraded(paths: &GoldBandPaths, expected_bytes: usize) -> DeliveryStore {
@@ -41,11 +41,15 @@ pub(super) fn reopen_unedited(paths: &GoldBandPaths, expected_bytes: usize) -> D
 }
 
 pub fn restore(store: &DeliveryStore, version: u32) {
-    assert!((1..=9).contains(&version));
+    assert!((1..=10).contains(&version));
     let mut db = store.connection().unwrap();
     let tx = db.transaction().unwrap();
-    tx.execute_batch("ALTER TABLE deliveries DROP COLUMN missing_result;")
-        .unwrap();
+    // Every restored version predates the v11 manual-check table.
+    tx.execute_batch("DROP TABLE delivery_manual_checks;").unwrap();
+    if version < 10 {
+        tx.execute_batch("ALTER TABLE deliveries DROP COLUMN missing_result;")
+            .unwrap();
+    }
     if version < 9 {
         tx.execute_batch("ALTER TABLE deliveries DROP COLUMN edit_generation;")
             .unwrap();

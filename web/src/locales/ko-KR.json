@@ -3592,6 +3592,7 @@
       "continueAction": "계속",
       "reviseAction": "수정",
       "continuing": "계속 중…",
+      "manualCheckAction": "수동 확인",
       "state": {
         "intent": "의도 기록됨",
         "ready": "계속 대기",
@@ -3647,6 +3648,15 @@
         "file": "첨부 파일",
         "material": "자료"
       }
+    },
+    "manualCheck": {
+      "title": "수동 확인 후 추적 종료",
+      "description": "확인 근거를 기록하면 이 기기는 이 대기 중인 전달의 추적을 종료합니다. 원격 작업 상태는 변경되지 않습니다.",
+      "noteLabel": "확인 근거",
+      "notePlaceholder": "확인한 내용과 근거를 입력하세요",
+      "confirm": "확인 기록",
+      "recording": "기록 중…",
+      "noteTooLong": "확인 내용은 4096바이트를 초과할 수 없습니다."
     },
     "queue": {
       "unavailable": "현재 작업을 미리 볼 수 없습니다.",

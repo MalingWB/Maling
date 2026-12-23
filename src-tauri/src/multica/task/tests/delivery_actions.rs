@@ -7,13 +7,13 @@ use crate::multica::task::{
     board::RemoteQueueLocator,
     delivery_actions::{
         DeliveryTicketOwner, DeliveryTicketRequest, DeliveryTicketStore,
-        ReviewLocalDeliveryDefectsRequest,
+        RecordLocalManualCheckRequest, ReviewLocalDeliveryDefectsRequest,
         ReviewLocalDeliveryEditRequest, ReviewLocalDeliveryRevisionRequest,
         ReviewLocalDeliverySupplementRequest, RevisionChangesInput, RevisionNoteInput,
         RevisionProposalEditInput, SaveLocalDeliveryEditRequest, SaveLocalDeliveryRevisionRequest,
         SaveLocalDeliverySupplementRequest, SubmitLocalDeliveryRequest, SupplementDefectInput,
         SupplementDeliveryInput, TICKET_CAPACITY, TicketTable, confirm_local_delivery_defects,
-        review_local_delivery_defects, review_local_delivery_edit,
+        record_local_manual_check, review_local_delivery_defects, review_local_delivery_edit,
         review_local_delivery_revision, review_local_delivery_supplement,
         revoke_local_delivery_defects, save_local_delivery_edit, save_local_delivery_revision,
         save_local_delivery_supplement, submit_local_delivery,
@@ -23,9 +23,11 @@ use crate::multica::task::{
 use crate::state::DesktopState;
 use gold_band::{
     acp::client,
+    config::{RemoteRetryOwner, RemoteTranscriptOrigin},
     multica_delivery::local::{
-        CreateDefectReply, CreateDefectRequest, DefectConfirmation, ResourceBinding, UploadReply,
-        UploadRequest, VerificationError, VerificationEvidence, VerificationRequest,
+        CreateDefectReply, CreateDefectRequest, DefectConfirmation, DeliverySource, DeliveryTask,
+        DeliveryStore, PendingCategory, ResourceBinding, UploadReply, UploadRequest,
+        VerificationError, VerificationEvidence, VerificationRequest,
     },
     storage::{StoragePathConfig, active_storage_path_config, configure_storage_paths},
 };
@@ -212,6 +214,36 @@ fn edit_save_request(
         revision,
         edit_generation,
         changes,
+    }
+}
+
+fn manual_check_request(
+    target: &Target,
+    registration_id: &str,
+    operation_id: &str,
+    revision: u64,
+    note: &str,
+) -> RecordLocalManualCheckRequest {
+    RecordLocalManualCheckRequest {
+        locator: locator(target, registration_id),
+        operation_id: operation_id.into(),
+        revision,
+        note: note.into(),
+    }
+}
+
+fn canonical_delivery_db(paths: &gold_band::storage::GoldBandPaths) -> std::path::PathBuf {
+    let root = std::fs::canonicalize(
+        paths
+            .user_gold_band_dir()
+            .as_std_path()
+            .join("multica-delivery"),
+    )
+    .unwrap();
+    let db = root.join("delivery.db");
+    match db.strip_prefix(r"\\?\") {
+        Ok(stripped) => stripped.to_path_buf(),
+        Err(_) => db,
     }
 }
 
@@ -494,6 +526,10 @@ impl GatingGateway {
     fn set_ready(&self, ready: bool) {
         self.ready.store(ready, Ordering::SeqCst);
     }
+
+    fn set_live(&self, live: bool) {
+        self.live.store(live, Ordering::SeqCst);
+    }
 }
 
 impl Gateway for GatingGateway {
@@ -760,6 +796,256 @@ async fn local_delivery_commands_require_gateway_ticket_store_and_valid_request(
         submit_local_delivery(
             handle.clone(),
             submit_request(&target, &no_capability, 2, 0, None),
+        )
+        .await,
+        "multica.node-delivery-unavailable",
+    );
+    assert!(gateway.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn record_local_manual_check_requires_gateway_registration_and_valid_request() {
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let (app, project, target) = desktop(home);
+    let handle = app.handle().clone();
+    let shared = app.state::<SharedMulticaState>().inner().clone();
+    let registration_id = shared.lock().unwrap().runtime_ids["ws"]
+        .registration_id
+        .clone();
+    let operation_id = "11111111-1111-4111-8111-111111111111".to_owned();
+    let request = || manual_check_request(&target, &registration_id, &operation_id, 2, "handled");
+
+    // Without an installed trusted Gateway the command stays unavailable.
+    expect_error(
+        record_local_manual_check(handle.clone(), request()).await,
+        "multica.node-delivery-unavailable",
+    );
+
+    let gateway = GatingGateway::new(&target);
+    let erased: Arc<dyn Gateway> = gateway.clone();
+    app.manage(erased);
+
+    let mut stale_generation = request();
+    stale_generation.locator.binding_generation += 1;
+    expect_error(
+        record_local_manual_check(handle.clone(), stale_generation).await,
+        "multica.auth-failed",
+    );
+
+    let mut retired_registration = request();
+    retired_registration.locator.registration_id = "retired-registration".into();
+    expect_error(
+        record_local_manual_check(handle.clone(), retired_registration).await,
+        "multica.runtime-offline",
+    );
+
+    let mut wrong_runtime = request();
+    wrong_runtime.locator.runtime_id = "other-runtime".into();
+    expect_error(
+        record_local_manual_check(handle.clone(), wrong_runtime).await,
+        "multica.runtime-offline",
+    );
+
+    // Request validation runs before readiness or any store access.
+    for remote_task_id in ["", "   "] {
+        let mut request = request();
+        request.locator.remote_task_id = remote_task_id.into();
+        expect_error(
+            record_local_manual_check(handle.clone(), request).await,
+            "delivery.invalid_request",
+        );
+    }
+    expect_error(
+        record_local_manual_check(
+            handle.clone(),
+            manual_check_request(&target, &registration_id, &operation_id, 0, "handled"),
+        )
+        .await,
+        "delivery.invalid_request",
+    );
+    for raw in [
+        String::new(),
+        "not-a-uuid".to_owned(),
+        operation_id.replace('-', ""),
+        "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA".to_owned(),
+        "00000000-0000-0000-0000-000000000000".to_owned(),
+    ] {
+        let error = record_local_manual_check(
+            handle.clone(),
+            manual_check_request(&target, &registration_id, &raw, 2, "handled"),
+        )
+        .await
+        .err()
+        .expect("expected structured failure");
+        assert_eq!(error.code, "delivery.invalid_request", "raw={raw:?}");
+    }
+    let long_note = "a".repeat(4097);
+    let long_utf8_note = "中".repeat(1366);
+    for note in ["", "  \t\n", long_note.as_str(), long_utf8_note.as_str()] {
+        expect_error(
+            record_local_manual_check(
+                handle.clone(),
+                manual_check_request(&target, &registration_id, &operation_id, 2, note),
+            )
+            .await,
+            "delivery.invalid_request",
+        );
+    }
+    assert!(gateway.calls.lock().unwrap().is_empty());
+
+    // Local readiness gates the command before store work.
+    gateway.set_ready(false);
+    expect_error(
+        record_local_manual_check(handle.clone(), request()).await,
+        "multica.runtime-offline",
+    );
+    assert_eq!(*gateway.calls.lock().unwrap(), ["ready"]);
+    gateway.set_ready(true);
+    gateway.calls.lock().unwrap().clear();
+
+    // A missing delivery record conflicts before consulting live authority.
+    expect_error(
+        record_local_manual_check(handle.clone(), request()).await,
+        "delivery.conflict",
+    );
+    assert_eq!(*gateway.calls.lock().unwrap(), ["ready"]);
+    gateway.calls.lock().unwrap().clear();
+
+    // Seed one published delivery with a pending verify operation.
+    let paths = app
+        .state::<DesktopState>()
+        .app()
+        .unwrap()
+        .paths
+        .clone();
+    let db_path = canonical_delivery_db(&paths);
+    let key = serde_json::to_vec(&(
+        &target.scope.origin.server,
+        &target.scope.origin.account,
+        target.scope.workspace_id.as_str(),
+        target.scope.runtime_id.as_str(),
+        REMOTE,
+    ))
+    .unwrap();
+    let scope = serde_json::to_vec(&(
+        &target.scope.origin.server,
+        &target.scope.origin.account,
+        target.scope.workspace_id.as_str(),
+        target.scope.runtime_id.as_str(),
+    ))
+    .unwrap();
+    let task = DeliveryTask {
+        owner: RemoteRetryOwner {
+            origin: RemoteTranscriptOrigin {
+                server: target.scope.origin.server.clone(),
+                account: target.scope.origin.account.clone(),
+            },
+            workspace_id: target.scope.workspace_id.clone(),
+            runtime_id: target.scope.runtime_id.clone(),
+            agent_id: "agent".into(),
+            issue_id: Some("issue".into()),
+            project_id: project.clone(),
+            task_uuid: "task-uuid".into(),
+            run_uuid: "run-uuid".into(),
+        },
+        remote_task_id: REMOTE.into(),
+        flow_run_id: "flow".into(),
+        flow_node_id: "dev".into(),
+        flow_round: 1,
+    };
+    let task = serde_json::to_vec(&task).unwrap();
+    let source: DeliverySource = serde_json::from_value(json!({
+        "locator": {
+            "projectId": project.clone(),
+            "taskId": "task-001",
+            "taskUuid": "task-uuid",
+            "runId": "run-001",
+            "roundId": "round-001",
+            "nodeId": "direct",
+            "attemptId": "attempt-001",
+            "branchId": "root",
+        },
+        "runUuid": "run-uuid",
+        "promptId": "prompt-1",
+        "promptEventId": "event-1",
+        "retryAttempt": 0,
+        "producer": {"direct": "initial"},
+    }))
+    .unwrap();
+    let source = serde_json::to_vec(&source).unwrap();
+    let pass_result: &[u8] = br#"{"conclusion":"pass"}"#;
+    {
+        let connection = rusqlite::Connection::open(&db_path).unwrap();
+        connection
+            .execute(
+                "INSERT INTO deliveries (task_key, task, output_schema, revision, source, result)
+                 VALUES (?1, ?2, NULL, 2, ?3, ?4)",
+                rusqlite::params![
+                    key.as_slice(),
+                    task.as_slice(),
+                    source.as_slice(),
+                    pass_result
+                ],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO delivery_operations
+                    (task_key,scope,remote_task_id,operation_id,revision,mode,step_field,step_ordinal,state,updated_at,ready_proof)
+                 VALUES (?1,?2,?3,?4,2,'automatic',NULL,NULL,'unknown',1,NULL)",
+                rusqlite::params![
+                    key.as_slice(),
+                    scope.as_slice(),
+                    REMOTE,
+                    operation_id
+                ],
+            )
+            .unwrap();
+    }
+
+    // Losing live authority reports authority_unavailable and writes nothing.
+    gateway.set_live(false);
+    expect_error(
+        record_local_manual_check(handle.clone(), request()).await,
+        "delivery.authority_unavailable",
+    );
+    gateway.set_live(true);
+    gateway.calls.lock().unwrap().clear();
+
+    let recorded = record_local_manual_check(handle.clone(), request())
+        .await
+        .expect("manual check should record");
+    let vm = json!(recorded);
+    assert_eq!(vm["remoteTaskId"], REMOTE);
+    assert_eq!(vm["operationId"], operation_id.as_str());
+    assert_eq!(vm["revision"], 2);
+    assert_eq!(vm["recorded"], true);
+    let calls = gateway.calls.lock().unwrap().clone();
+    assert!(
+        calls.iter().all(|call| *call == "ready" || *call == "live"),
+        "{calls:?}"
+    );
+    let connection = rusqlite::Connection::open(&db_path).unwrap();
+    let rows: u64 = connection
+        .query_row("SELECT COUNT(*) FROM delivery_manual_checks", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 1);
+    drop(connection);
+
+    // Registration replacement without the negotiated capability is unavailable.
+    gateway.calls.lock().unwrap().clear();
+    shared.lock().unwrap().set_runtime_id("ws", "runtime");
+    let no_capability = shared.lock().unwrap().runtime_ids["ws"]
+        .registration_id
+        .clone();
+    expect_error(
+        record_local_manual_check(
+            handle.clone(),
+            manual_check_request(&target, &no_capability, &operation_id, 2, "handled"),
         )
         .await,
         "multica.node-delivery-unavailable",
@@ -3009,6 +3295,251 @@ async fn local_delivery_edit_roundtrip_review_save_and_rejects_invalid_states() 
         .await,
         "delivery.conflict",
     );
+}
+
+#[tokio::test]
+#[ignore = "requires GB_TEST_CORE_ACP_EXE pointing to the gold-band libtest executable"]
+async fn local_manual_check_roundtrip_hides_verify_operation_and_rejects_conflicts() {
+    use tauri::Listener;
+    let exe = core_exe();
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    configure_storage_paths(StoragePathConfig {
+        config_dir_name: "repo/fixture-home",
+        ..active_storage_path_config()
+    });
+    let (app, project, target) = configured_desktop(
+        home,
+        fixture_adapter(exe, "direct-delivery-fail-defects"),
+        "http://127.0.0.1:1".into(),
+    );
+    let paths = app.state::<DesktopState>().app().unwrap().paths.clone();
+    let shared = app.state::<SharedMulticaState>().inner().clone();
+    let registration_id = shared.lock().unwrap().runtime_ids["ws"]
+        .registration_id
+        .clone();
+    let gateway = FixtureGateway::new(&target, &project, "direct fixture request");
+    let erased: Arc<dyn Gateway> = gateway.clone();
+    app.manage(erased);
+    app.manage(DeliveryTicketStore::default());
+    let start = StartRemoteTaskRequest {
+        locator: RemoteQueueLocator {
+            workspace_id: target.scope.workspace_id.clone(),
+            binding_generation: target.generation,
+            runtime_id: target.scope.runtime_id.clone(),
+            registration_id: registration_id.clone(),
+            remote_task_id: target.remote_task_id.clone(),
+        },
+        project_id: project.clone(),
+        mode: "direct".into(),
+        content: "direct fixture request".into(),
+        supplement: String::new(),
+        agent_type: Some(AGENT.into()),
+        workflow_template_id: None,
+    };
+    let started = start_remote_queued_task(app.handle().clone(), start).await;
+    let direct = gateway
+        .registered_task
+        .get()
+        .map(|id| client::close_direct_conversation(&project, id))
+        .transpose();
+    let workspace = client::close_workspace_connections_bounded(&paths.repo_root);
+    direct.unwrap();
+    workspace.unwrap();
+    let started = json!(started.expect("fail-defects direct run should succeed"));
+    assert_eq!(started["delivery"]["revision"], 2);
+    assert_eq!(started["delivery"]["conclusion"], "fail");
+
+    let db_path = canonical_delivery_db(&paths);
+    let operation_id = Uuid::new_v4().to_string();
+    let key = serde_json::to_vec(&(
+        &target.scope.origin.server,
+        &target.scope.origin.account,
+        target.scope.workspace_id.as_str(),
+        target.scope.runtime_id.as_str(),
+        REMOTE,
+    ))
+    .unwrap();
+    let scope = serde_json::to_vec(&(
+        &target.scope.origin.server,
+        &target.scope.origin.account,
+        target.scope.workspace_id.as_str(),
+        target.scope.runtime_id.as_str(),
+    ))
+    .unwrap();
+    {
+        let connection = rusqlite::Connection::open(&db_path).unwrap();
+        let inserted = connection
+            .execute(
+                "INSERT INTO delivery_operations
+                    (task_key,scope,remote_task_id,operation_id,revision,mode,step_field,step_ordinal,state,updated_at,ready_proof)
+                 VALUES (?1,?2,?3,?4,2,'automatic',NULL,NULL,'unknown',?5,NULL)",
+                rusqlite::params![key.as_slice(), scope.as_slice(), REMOTE, operation_id, 1i64],
+            )
+            .unwrap();
+        assert_eq!(inserted, 1);
+    }
+    let has_pending_verify = || -> bool {
+        let store = DeliveryStore::open(&paths).unwrap();
+        let current = || Some(target.scope.clone());
+        store
+            .pending_submissions(current, PendingCategory::Verify, None)
+            .unwrap()
+            .items
+            .iter()
+            .any(|item| item.remote_task_id == REMOTE)
+    };
+    assert!(has_pending_verify());
+
+    let (events_tx, events_rx) = mpsc::channel();
+    app.listen_any(crate::remote::REMOTE_TASKS_UPDATED_EVENT, move |_| {
+        let _ = events_tx.send(());
+    });
+    let request = || manual_check_request(&target, &registration_id, &operation_id, 2, "checked manually");
+    gateway.clear_calls();
+
+    let recorded = record_local_manual_check(app_handle(&app), request())
+        .await
+        .expect("manual check should record");
+    let vm = json!(recorded);
+    assert_eq!(vm["remoteTaskId"], REMOTE);
+    assert_eq!(vm["operationId"], operation_id.as_str());
+    assert_eq!(vm["revision"], 2);
+    assert_eq!(vm["recorded"], true);
+    assert!(!has_pending_verify());
+    {
+        let connection = rusqlite::Connection::open(&db_path).unwrap();
+        let (row_task_key, row_operation_id, row_revision, row_note): (Vec<u8>, String, u64, String) =
+            connection
+                .query_row(
+                    "SELECT task_key, operation_id, revision, note FROM delivery_manual_checks",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap();
+        assert_eq!(row_task_key, key);
+        assert_eq!(row_operation_id, operation_id);
+        assert_eq!(row_revision, 2);
+        assert_eq!(row_note, "checked manually");
+        let state: String = connection
+            .query_row(
+                "SELECT state FROM delivery_operations WHERE task_key=?1",
+                rusqlite::params![key.as_slice()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "unknown");
+    }
+
+    // Repeating the same operation/revision is idempotent and updates its note.
+    let repeated = record_local_manual_check(
+        app_handle(&app),
+        manual_check_request(
+            &target,
+            &registration_id,
+            &operation_id,
+            2,
+            "checked again",
+        ),
+    )
+    .await
+    .expect("repeat record should succeed");
+    assert_eq!(json!(repeated)["recorded"], true);
+    {
+        let connection = rusqlite::Connection::open(&db_path).unwrap();
+        let (count, note): (u64, String) = connection
+            .query_row(
+                "SELECT COUNT(*), MAX(note) FROM delivery_manual_checks",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(note, "checked again");
+    }
+
+    // Wrong operation or revision conflicts; losing live authority maps to
+    // authority_unavailable.
+    expect_error(
+        record_local_manual_check(
+            app_handle(&app),
+            manual_check_request(
+                &target,
+                &registration_id,
+                &Uuid::new_v4().to_string(),
+                2,
+                "wrong operation",
+            ),
+        )
+        .await,
+        "delivery.conflict",
+    );
+    expect_error(
+        record_local_manual_check(
+            app_handle(&app),
+            manual_check_request(&target, &registration_id, &operation_id, 1, "wrong revision"),
+        )
+        .await,
+        "delivery.conflict",
+    );
+    gateway.set_live(false);
+    expect_error(
+        record_local_manual_check(app_handle(&app), request()).await,
+        "delivery.authority_unavailable",
+    );
+    gateway.set_live(true);
+
+    // A non-verify operation (revise, then proven Ready/continue) conflicts.
+    {
+        let connection = rusqlite::Connection::open(&db_path).unwrap();
+        let updated = connection
+            .execute(
+                "UPDATE delivery_operations SET state='not_sent' WHERE task_key=?1",
+                rusqlite::params![key.as_slice()],
+            )
+            .unwrap();
+        assert_eq!(updated, 1);
+    }
+    expect_error(
+        record_local_manual_check(
+            app_handle(&app),
+            manual_check_request(&target, &registration_id, &operation_id, 2, "not verify"),
+        )
+        .await,
+        "delivery.conflict",
+    );
+    {
+        let connection = rusqlite::Connection::open(&db_path).unwrap();
+        let updated = connection
+            .execute(
+                "UPDATE delivery_operations
+                 SET state='ready', step_field='report', ready_proof=?2
+                 WHERE task_key=?1",
+                rusqlite::params![key.as_slice(), Some([7_u8; blake3::OUT_LEN])],
+            )
+            .unwrap();
+        assert_eq!(updated, 1);
+    }
+    expect_error(
+        record_local_manual_check(
+            app_handle(&app),
+            manual_check_request(&target, &registration_id, &operation_id, 2, "proven ready"),
+        )
+        .await,
+        "delivery.conflict",
+    );
+
+    // Manual checks never emit updates or call submission transport/resources.
+    assert_eq!(events_rx.try_iter().count(), 0);
+    let calls = gateway.calls.lock().unwrap().clone();
+    assert!(
+        calls.iter().all(|call| *call == "ready" || *call == "live"),
+        "{calls:?}"
+    );
+    assert!(!calls.contains(&"send"), "{calls:?}");
+    assert!(!calls.contains(&"upload"), "{calls:?}");
+    assert!(!calls.contains(&"create_defect"), "{calls:?}");
 }
 
 fn app_handle<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::AppHandle<R> {

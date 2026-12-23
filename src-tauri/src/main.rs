@@ -790,6 +790,7 @@ fn run() -> anyhow::Result<()> {
             multica::task::delivery_actions::save_local_delivery_revision,
             multica::task::delivery_actions::review_local_delivery_edit,
             multica::task::delivery_actions::save_local_delivery_edit,
+            multica::task::delivery_actions::record_local_manual_check,
             remove_remote_completed_task,
             get_remote_execution_summary,
             get_remote_execution_history,

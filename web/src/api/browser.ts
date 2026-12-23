@@ -3522,6 +3522,7 @@ export const browserApi: RuntimeApi = {
   listLocalPendingSubmissions: remoteTaskUnavailable,
   getLocalPendingDraft: remoteTaskUnavailable,
   continueLocalPendingSubmission: remoteTaskUnavailable,
+  recordLocalManualCheck: remoteTaskUnavailable,
   reviewLocalDeliveryDefects: remoteTaskUnavailable,
   confirmLocalDeliveryDefects: remoteTaskUnavailable,
   revokeLocalDeliveryDefects: remoteTaskUnavailable,

@@ -17,6 +17,8 @@ mod confirmation;
 pub use confirmation::*;
 mod defects;
 pub use defects::*;
+mod manual;
+pub use manual::*;
 mod pending;
 pub use pending::*;
 mod references;

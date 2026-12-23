@@ -84,7 +84,7 @@ pub(super) fn open(root: &Path) -> Result<Connection, StoreError> {
     )?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
-    if !(0..=10).contains(&version) {
+    if !(0..=11).contains(&version) {
         return Err(StoreError::Unavailable);
     }
     if version == 0 {
@@ -150,7 +150,21 @@ pub(super) fn open(root: &Path) -> Result<Connection, StoreError> {
         tx.execute_batch(
             "ALTER TABLE deliveries ADD COLUMN missing_result INTEGER NOT NULL DEFAULT 0;",
         )?;
-        tx.pragma_update(None, "user_version", 10)?;
+    }
+    if version < 11 {
+        // Local acknowledgement that a human handled one pending verify operation.
+        // The operation row stays untouched so pending listing can filter it out.
+        tx.execute_batch(
+            "CREATE TABLE delivery_manual_checks (
+                task_key BLOB NOT NULL,
+                operation_id TEXT NOT NULL,
+                revision INTEGER NOT NULL CHECK(revision > 0),
+                note TEXT NOT NULL CHECK(length(CAST(note AS BLOB)) > 0 AND length(CAST(note AS BLOB)) <= 4096),
+                recorded_at INTEGER NOT NULL CHECK(recorded_at >= 0),
+                PRIMARY KEY(task_key, operation_id)
+             ) STRICT, WITHOUT ROWID;",
+        )?;
+        tx.pragma_update(None, "user_version", 11)?;
     }
     tx.commit()?;
     Ok(conn)

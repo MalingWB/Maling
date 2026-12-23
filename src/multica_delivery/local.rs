@@ -359,6 +359,10 @@ const SUBMISSION_DETAIL_SQL: &str = delivery_detail_sql!(
     "confirmation_generation, defects_confirmed, snapshot_id"
 );
 const PENDING_REVIEW_SQL: &str = delivery_detail_sql!("result", "attachments");
+const MANUAL_CHECK_DETAIL_SQL: &str = delivery_detail_sql!(
+    "result",
+    "delivery_operations.category AS pending_category, defects_confirmed"
+);
 
 fn checked_missing(row: &rusqlite::Row<'_>) -> Result<bool, StoreError> {
     // The SQL projection returns NULL for an invalid flag or contradictory state.

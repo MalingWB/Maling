@@ -3592,6 +3592,7 @@
       "continueAction": "Continuar",
       "reviseAction": "Revisar",
       "continuing": "Continuando…",
+      "manualCheckAction": "Verificação manual",
       "state": {
         "intent": "Intenção registrada",
         "ready": "Aguardando continuação",
@@ -3647,6 +3648,15 @@
         "file": "Anexo",
         "material": "Material"
       }
+    },
+    "manualCheck": {
+      "title": "Verificação manual e encerrar acompanhamento",
+      "description": "Ao registrar a base da verificação, este dispositivo deixa de acompanhar esta entrega pendente. O status da tarefa remota não será alterado.",
+      "noteLabel": "Base da verificação",
+      "notePlaceholder": "Descreva o que foi verificado e a base da verificação",
+      "confirm": "Confirmar verificação",
+      "recording": "Registrando…",
+      "noteTooLong": "A justificativa não pode exceder 4096 bytes."
     },
     "queue": {
       "unavailable": "A prévia da tarefa está temporariamente indisponível.",

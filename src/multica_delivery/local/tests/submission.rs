@@ -175,6 +175,54 @@ fn v2_upgrade_preserves_the_published_file_and_quota_without_creating_an_intent(
 }
 
 #[test]
+fn v10_upgrade_creates_manual_check_table_and_preserves_pending_operation() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let (live, revision) = publish(&store, &task, None, PASS);
+    let submission = store
+        .submit(
+            command(&task, unedited(revision), Automatic),
+            || Some(live.clone()),
+            never_verify,
+            never_upload,
+            never_create,
+            |_| SubmissionReply::Unknown,
+        )
+        .unwrap();
+    restore_legacy(&store, 10);
+    let has_table = |store: &DeliveryStore| -> bool {
+        store
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master
+                 WHERE type='table' AND name='delivery_manual_checks')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert!(!has_table(&store));
+    drop(store);
+
+    let reopened = reopen_upgraded(&paths, 0);
+    assert!(has_table(&reopened));
+    assert_eq!(record(&reopened, &task).submission, Some(submission));
+    let scope = || {
+        Some(PendingScope {
+            origin: task.owner.origin.clone(),
+            workspace_id: task.owner.workspace_id.clone(),
+            runtime_id: task.owner.runtime_id.clone(),
+        })
+    };
+    let pending = reopened
+        .pending_submissions(scope, PendingCategory::Verify, None)
+        .unwrap();
+    assert_eq!(pending.items.len(), 1);
+    assert_eq!(pending.items[0].remote_task_id, task.remote_task_id);
+}
+
+#[test]
 fn admission_requires_confirmed_start_exact_schema_and_current_finished_source() {
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();

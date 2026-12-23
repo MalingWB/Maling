@@ -18,9 +18,9 @@ use gold_band::{
         BlockCategory, DefectSeverity, Delivery, FieldValue, FoundStage, NewDefect,
         local::{
             DefectReview, DefectReviewTicket, DeliveryStore, DeliveryVersion, EditCommand,
-            EditPreview, PendingScope, RevisionChanges, RevisionCommand,
-            RevisionConclusion, RevisionNote, RevisionReview, RevisionTicket, StoreError,
-            SubmissionAuthority, SubmissionCommand, SubmissionMode, SubmissionState,
+            EditPreview, MAX_MANUAL_CHECK_NOTE_BYTES, PendingScope, RevisionChanges,
+            RevisionCommand, RevisionConclusion, RevisionNote, RevisionReview, RevisionTicket,
+            StoreError, SubmissionAuthority, SubmissionCommand, SubmissionMode, SubmissionState,
             SupplementReview, SupplementTicket,
         },
         parse_delivery_v1,
@@ -398,6 +398,15 @@ pub(crate) struct SaveLocalDeliveryEditRequest {
     pub changes: RevisionChangesInput,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RecordLocalManualCheckRequest {
+    pub locator: RemoteQueueLocator,
+    pub operation_id: String,
+    pub revision: u64,
+    pub note: String,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SupplementFieldSpecVm {
@@ -553,6 +562,15 @@ pub(crate) struct SubmitLocalDeliveryVm {
     delivery: execute::DeliveryOutcomeVm,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LocalManualCheckVm {
+    remote_task_id: String,
+    operation_id: String,
+    revision: u64,
+    recorded: bool,
+}
+
 struct LocatorAuthorization {
     gateway: Arc<dyn Gateway>,
     shared: SharedMulticaState,
@@ -563,6 +581,13 @@ struct LocatorAuthorization {
 
 fn operation_store_error(error: StoreError) -> CommandErrorVm {
     pending::delivery_action_error(error)
+}
+
+fn manual_check_error(error: StoreError) -> CommandErrorVm {
+    match error {
+        StoreError::InvalidRevision => pending::invalid_request(),
+        other => operation_store_error(other),
+    }
 }
 
 fn gateway_unavailable() -> CommandErrorVm {
@@ -2328,6 +2353,106 @@ pub(crate) async fn save_local_delivery_edit<R: Runtime>(
         Ok::<LocalDeliveryEditResultVm, CommandErrorVm>(LocalDeliveryEditResultVm {
             remote_task_id: identity.task.remote_task_id.clone(),
             delivery: execute::delivery_vm(&record),
+        })
+    })
+    .await
+    .map_err(|_| gateway_unavailable())?
+}
+
+#[tauri::command]
+pub(crate) async fn record_local_manual_check<R: Runtime>(
+    app: AppHandle<R>,
+    request: RecordLocalManualCheckRequest,
+) -> CommandResult<LocalManualCheckVm> {
+    let RecordLocalManualCheckRequest {
+        locator,
+        operation_id,
+        revision,
+        note,
+    } = request;
+    let LocatorAuthorization {
+        gateway,
+        shared,
+        registration,
+        scope,
+        target,
+    } = authorize_locator(&app, &locator)?;
+    if locator.remote_task_id.trim().is_empty() || revision == 0 {
+        return Err(pending::invalid_request());
+    }
+    let operation_id = canonical_uuid(&operation_id).ok_or_else(pending::invalid_request)?;
+    if note.trim().is_empty() || note.len() > MAX_MANUAL_CHECK_NOTE_BYTES {
+        return Err(pending::invalid_request());
+    }
+    if !gateway.ready(&target) {
+        return Err(pending::ipc_error(MulticaError::RuntimeOffline));
+    }
+    let workspace_id = scope.workspace_id.clone();
+    let generation = target.generation;
+    let remote_task_id = locator.remote_task_id;
+    let worker_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let desktop = worker_app
+            .try_state::<DesktopState>()
+            .ok_or_else(gateway_unavailable)?;
+        let paths = desktop
+            .app()
+            .map_err(|_| gateway_unavailable())?
+            .paths;
+        let store = DeliveryStore::open(&paths).map_err(operation_store_error)?;
+        let mut current_scope = || {
+            with_registration(
+                &worker_app,
+                &shared,
+                &workspace_id,
+                generation,
+                Access::Required,
+                |origin, current, _| {
+                    (origin == scope.origin && Arc::ptr_eq(&current, &registration))
+                        .then(|| scope.clone())
+                },
+            )
+            .ok()
+            .flatten()
+        };
+        let identity = store
+            .delivery_identity(&mut current_scope, &remote_task_id)
+            .map_err(operation_store_error)?
+            .ok_or_else(pending::conflict)?;
+        if identity.revision != revision
+            || !identity.submission.as_ref().is_some_and(|submission| {
+                submission.operation_id == operation_id
+                    && submission.revision == revision
+                    && matches!(
+                        submission.state,
+                        SubmissionState::Intent | SubmissionState::Unknown | SubmissionState::Ready
+                    )
+            })
+        {
+            return Err(pending::conflict());
+        }
+        let task = identity.task.clone();
+        let source = identity.source.clone();
+        let output_schema = identity.output_schema.clone();
+        let mut live = || {
+            current_scope()?;
+            gateway
+                .live(&target, &task, output_schema.as_deref())
+                .then(|| SubmissionAuthority {
+                    task: task.clone(),
+                    source: source.clone(),
+                    output_schema: output_schema.clone(),
+                    start_confirmed: true,
+                })
+        };
+        store
+            .record_manual_check(&task, revision, operation_id, &note, &mut live)
+            .map_err(manual_check_error)?;
+        Ok::<LocalManualCheckVm, CommandErrorVm>(LocalManualCheckVm {
+            remote_task_id,
+            operation_id: operation_id.to_string(),
+            revision,
+            recorded: true,
         })
     })
     .await

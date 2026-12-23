@@ -3592,6 +3592,7 @@
       "continueAction": "続行",
       "reviseAction": "修正",
       "continuing": "続行中…",
+      "manualCheckAction": "手動確認",
       "state": {
         "intent": "意図を記録済み",
         "ready": "継続待ち",
@@ -3647,6 +3648,15 @@
         "file": "添付ファイル",
         "material": "資料"
       }
+    },
+    "manualCheck": {
+      "title": "手動確認して追跡を終了",
+      "description": "確認の根拠を記録すると、この端末はこの保留中の納品の追跡を終了します。リモートタスクの状態は変更されません。",
+      "noteLabel": "確認の根拠",
+      "notePlaceholder": "確認した内容と根拠を入力してください",
+      "confirm": "確認を記録",
+      "recording": "記録中…",
+      "noteTooLong": "確認内容は 4096 バイト以内にしてください。"
     },
     "queue": {
       "unavailable": "現在、タスクをプレビューできません。",

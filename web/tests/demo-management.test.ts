@@ -3,7 +3,7 @@ import { createDemoApi } from '../../marketing/demo/api';
 import { demoPageFromHash } from '../../marketing/demo/routes';
 import { demoSidebar } from '../../marketing/demo/fixtures';
 import { browserApi } from '../src/api/browser';
-import type { ContinueLocalSubmissionRequest, LocalDeliveryReviewRequest, LocalDeliveryRevisionRequest, LocalDeliveryEditReviewRequest, LocalDeliverySupplementReviewRequest, LocalPendingCategory, LocalPendingDraftQuery, LocalPendingQuery, SaveLocalDeliveryEditRequest, SaveLocalDeliveryRevisionRequest, SaveLocalDeliverySupplementRequest, SubmitLocalDeliveryRequest } from '../src/types';
+import type { ContinueLocalSubmissionRequest, RecordLocalManualCheckRequest, LocalDeliveryReviewRequest, LocalDeliveryRevisionRequest, LocalDeliveryEditReviewRequest, LocalDeliverySupplementReviewRequest, LocalPendingCategory, LocalPendingDraftQuery, LocalPendingQuery, SaveLocalDeliveryEditRequest, SaveLocalDeliveryRevisionRequest, SaveLocalDeliverySupplementRequest, SubmitLocalDeliveryRequest } from '../src/types';
 
 describe('demo management read contracts', () => {
   it('routes management pages and schedule creation without a server rewrite', () => {
@@ -147,6 +147,22 @@ describe('demo management read contracts', () => {
     await expect(api.continueLocalPendingSubmission({
       ...continueRequest, locator: { ...continueRequest.locator, registrationId: 'retired-registration' },
     })).rejects.toMatchObject({ code: 'demo.resource-not-found' });
+    const manualCheckRequest: RecordLocalManualCheckRequest = {
+      locator: {
+        workspaceId: 'demo-team', bindingGeneration: 0, runtimeId: 'demo-runtime',
+        registrationId: 'demo-registration', remoteTaskId: 'demo-statement',
+      },
+      operationId: '10000000-0000-4000-8000-000000000001', revision: 2, note: 'Verified manually',
+    };
+    await expect(api.recordLocalManualCheck(manualCheckRequest))
+      .rejects.toEqual({ code: 'delivery.authority_unavailable', params: {} });
+    for (const override of [
+      { workspaceId: 'other' }, { bindingGeneration: 1 }, { runtimeId: 'retired-runtime' }, { registrationId: 'retired-registration' },
+    ]) {
+      await expect(api.recordLocalManualCheck({
+        ...manualCheckRequest, locator: { ...manualCheckRequest.locator, ...override },
+      })).rejects.toMatchObject({ code: 'demo.resource-not-found' });
+    }
   });
   it('rejects local delivery review and submission stubs after validating the locator', async () => {
     const api = createDemoApi();
@@ -351,6 +367,10 @@ describe('demo management read contracts', () => {
     await expect(browserApi.continueLocalPendingSubmission({
       locator: { workspaceId: 'ws', bindingGeneration: 0, runtimeId: 'rt', registrationId: 'reg', remoteTaskId: 'task' },
       operationId: '10000000-0000-4000-8000-000000000001', revision: 2, step: 'conclusion',
+    })).rejects.toEqual({ code: 'multica.node-delivery-unavailable', params: {} });
+    await expect(browserApi.recordLocalManualCheck({
+      locator: { workspaceId: 'ws', bindingGeneration: 0, runtimeId: 'rt', registrationId: 'reg', remoteTaskId: 'task' },
+      operationId: '10000000-0000-4000-8000-000000000001', revision: 2, note: 'Verified manually',
     })).rejects.toEqual({ code: 'multica.node-delivery-unavailable', params: {} });
     const deliveryLocator = { workspaceId: 'ws', bindingGeneration: 0, runtimeId: 'rt', registrationId: 'reg', remoteTaskId: 'task' };
     await expect(browserApi.reviewLocalDeliveryDefects({ locator: deliveryLocator, revision: 2 }))

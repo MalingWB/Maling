@@ -139,7 +139,7 @@ impl DeliveryStore {
         let mut boundary = None;
         {
             let conn = self.connection()?;
-            let mut stmt = conn.prepare(&page_sql(after))?;
+            let mut stmt = conn.prepare(&page_sql(category, after))?;
             let mut rows = page_rows(&mut stmt, &key, category, after)?;
             // Count raw rows, not visible items. Even a fully hidden page must advance.
             for consumed in 1..=PAGE_SIZE {
@@ -210,9 +210,22 @@ fn read_summary(
 
 // A nullable-cursor OR would prevent a range seek on deep pages. Use the unique
 // primary key for ties, not the fallible remote_task_id projection.
-fn page_sql(after: Option<&PendingCursor>) -> String {
+fn page_sql(category: PendingCategory, after: Option<&PendingCursor>) -> String {
     let seek = if after.is_some() {
         "AND (updated_at, task_key) < (?3, ?4)"
+    } else {
+        ""
+    };
+    // A manual check only ends tracking while the operation is still pending
+    // verification. If that same operation later moves to continue/revise it
+    // must become actionable again, so other categories never consult the table.
+    let manual_filter = if category == PendingCategory::Verify {
+        " AND NOT EXISTS (
+             SELECT 1 FROM delivery_manual_checks c
+             WHERE c.task_key = delivery_operations.task_key
+               AND c.operation_id = delivery_operations.operation_id
+               AND c.revision = delivery_operations.revision
+           )"
     } else {
         ""
     };
@@ -221,7 +234,7 @@ fn page_sql(after: Option<&PendingCursor>) -> String {
     format!(
         "SELECT task_key, remote_task_id, operation_id, revision, mode, state,
                 step_field, step_ordinal, updated_at
-         FROM delivery_operations WHERE scope = ?1 AND category = ?2 {seek}
+         FROM delivery_operations WHERE scope = ?1 AND category = ?2 {seek}{manual_filter}
          ORDER BY updated_at DESC, task_key DESC LIMIT {limit}"
     )
 }

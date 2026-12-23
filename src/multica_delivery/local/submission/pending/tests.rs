@@ -326,6 +326,10 @@ fn allow_summary_only(db: &DeliveryStore) -> Arc<AtomicUsize> {
                     "scope" | "category" | "task_key" | "remote_task_id" | "operation_id" | "revision"
                     | "mode" | "state" | "step_field" | "step_ordinal" | "updated_at",
             } => Authorization::Allow,
+            AuthAction::Read {
+                table_name: "delivery_manual_checks",
+                ..
+            } => Authorization::Allow,
             _ => Authorization::Deny,
         }));
     select_authorizations
@@ -338,17 +342,26 @@ fn check_seek(
     after: Option<&PendingCursor>,
 ) {
     let conn = db.connection().unwrap();
-    let sql = page_sql(after);
+    let sql = page_sql(category, after);
     let mut explain = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
     let plan = page_rows(&mut explain, key, category, after)
         .unwrap()
         .mapped(|row| row.get::<_, String>(3))
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
+    let search = plan
+        .iter()
+        .find(|step| step.starts_with("SEARCH delivery_operations "))
+        .unwrap_or_else(|| panic!("missing pending index search: {plan:?}"));
     assert!(
-        matches!(plan.as_slice(), [step] if step.starts_with("SEARCH delivery_operations ")
-        && step.contains("delivery_operations_pending") && step.contains("scope=? AND category=?")
-        && (after.is_none() || step.contains("(updated_at,task_key)<(?,?)"))),
+        search.contains("delivery_operations_pending")
+            && search.contains("scope=? AND category=?")
+            && (after.is_none() || search.contains("(updated_at,task_key)<(?,?)")),
+        "{plan:?}"
+    );
+    assert!(
+        plan.iter()
+            .all(|step| !step.contains("SCAN ") && !step.contains("USE TEMP B-TREE")),
         "{plan:?}"
     );
 
@@ -407,7 +420,7 @@ fn five_thousand_mixed_operations_page_by_index_without_details_or_timestamp_gap
                 .pending_submissions(|| Some(scope(&owner)), category, cursor.as_ref())
                 .unwrap();
             let elapsed = start.elapsed();
-            assert_eq!(select_authorizations.load(Ordering::Relaxed), before + 1);
+            assert!(select_authorizations.load(Ordering::Relaxed) > before);
             if index == 0 || index + 2 == total {
                 eprintln!(
                     "pending rows=5000 {category:?} page={}/{} read={elapsed:?}",
@@ -1265,4 +1278,446 @@ fn delivery_identity_ignores_result_and_attachment_payloads() {
     assert!(identity.has_draft);
     assert_eq!(identity.revision, revision);
     assert_eq!(identity.submission, Some(submission));
+}
+
+fn task_with_id(task: &DeliveryTask, remote_task_id: &str) -> DeliveryTask {
+    DeliveryTask {
+        remote_task_id: remote_task_id.into(),
+        ..task.clone()
+    }
+}
+
+fn live_authority(store: &DeliveryStore, task: &DeliveryTask) -> SubmissionAuthority {
+    let record = store.load(&task.owner, &task.remote_task_id).unwrap().unwrap();
+    SubmissionAuthority {
+        task: task.clone(),
+        source: record.source,
+        output_schema: record.output_schema,
+        start_confirmed: true,
+    }
+}
+
+fn manual_check_row_count(store: &DeliveryStore) -> usize {
+    store
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM delivery_manual_checks",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn manual_check_hides_only_matching_verify_operation_and_is_idempotent() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let (submission, revision) = submit_pass(&store, &task, SubmissionReply::Unknown);
+    let other = task_with_id(&task, "remote-2");
+    let (other_submission, other_revision) =
+        submit_pass(&store, &other, SubmissionReply::Unknown);
+    let refused = task_with_id(&task, "remote-3");
+    let (refused_submission, _) = submit_pass(&store, &refused, SubmissionReply::Rejected);
+    assert_eq!(refused_submission.state, SubmissionState::Rejected);
+
+    let current = || Some(scope(&task.owner));
+    let verify_ids = |page: &PendingPage| {
+        page.items
+            .iter()
+            .map(|item| item.remote_task_id.clone())
+            .collect::<Vec<_>>()
+    };
+    let before = store.pending_submissions(current, Verify, None).unwrap();
+    let mut ids = verify_ids(&before);
+    ids.sort_unstable();
+    assert_eq!(ids, vec![task.remote_task_id.clone(), other.remote_task_id.clone()]);
+    let revise = store.pending_submissions(current, Revise, None).unwrap();
+    assert_eq!(revise.items.len(), 1);
+    assert_eq!(revise.items[0].remote_task_id, refused.remote_task_id);
+
+    let live = live_authority(&store, &task);
+    store
+        .record_manual_check(&task, revision, submission.operation_id, "  handled  ", || {
+            Some(live.clone())
+        })
+        .unwrap();
+
+    // Only this exact operation is hidden; the operation itself stays Unknown.
+    let after = store.pending_submissions(current, Verify, None).unwrap();
+    assert_eq!(
+        verify_ids(&after),
+        vec![other.remote_task_id.clone()],
+        "only the other verify task remains"
+    );
+    assert_eq!(
+        after.items[0].submission.as_ref().unwrap().operation_id,
+        other_submission.operation_id
+    );
+    assert_eq!(after.items[0].submission.as_ref().unwrap().revision, other_revision);
+    let revise = store.pending_submissions(current, Revise, None).unwrap();
+    assert_eq!(revise.items.len(), 1);
+    assert_eq!(revise.items[0].remote_task_id, refused.remote_task_id);
+    let state: String = store
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT state FROM delivery_operations WHERE remote_task_id=?1",
+            [&task.remote_task_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "unknown");
+
+    // The note is stored verbatim and repeat calls update the same row.
+    let (stored_note, stored_revision, recorded_at): (String, u64, i64) = store
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT note, revision, recorded_at FROM delivery_manual_checks",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(stored_note, "  handled  ");
+    assert_eq!(stored_revision, revision);
+    assert!(recorded_at >= 0);
+    store
+        .record_manual_check(&task, revision, submission.operation_id, "updated", || {
+            Some(live.clone())
+        })
+        .unwrap();
+    assert_eq!(manual_check_row_count(&store), 1);
+    let updated_note: String = store
+        .connection()
+        .unwrap()
+        .query_row("SELECT note FROM delivery_manual_checks", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(updated_note, "updated");
+}
+
+#[test]
+fn manual_check_validates_inputs_authority_and_operation_category() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let missing = store.record_manual_check(&task, 1, Uuid::new_v4(), "missing", || None);
+    assert!(matches!(missing, Err(StoreError::NotFound)), "{missing:?}");
+
+    let (submission, revision) = submit_pass(&store, &task, SubmissionReply::Unknown);
+    let live = live_authority(&store, &task);
+    let check = |note: &str,
+                 operation_id: Uuid,
+                 expected: u64,
+                 authority: Option<SubmissionAuthority>| {
+        store.record_manual_check(&task, expected, operation_id, note, move || {
+            authority.clone()
+        })
+    };
+    let too_long = "a".repeat(4097);
+    let too_long_utf8 = "中".repeat(1366);
+    for note in ["", "   \t\n", too_long.as_str(), too_long_utf8.as_str()] {
+        let result = check(note, submission.operation_id, revision, Some(live.clone()));
+        assert!(
+            matches!(result, Err(StoreError::InvalidRevision)),
+            "{note:?}: {result:?}"
+        );
+    }
+    for operation_id in [Uuid::new_v4(), Uuid::nil()] {
+        let result = check("note", operation_id, revision, Some(live.clone()));
+        assert!(matches!(result, Err(StoreError::Conflict)), "{result:?}");
+    }
+    for expected in [revision + 1, 0, u64::MAX] {
+        let result = check("note", submission.operation_id, expected, Some(live.clone()));
+        assert!(matches!(result, Err(StoreError::Conflict)), "{result:?}");
+    }
+    let none = check("note", submission.operation_id, revision, None);
+    assert!(matches!(none, Err(StoreError::InvalidClaim)), "{none:?}");
+    let mut unconfirmed = live.clone();
+    unconfirmed.start_confirmed = false;
+    let result = check(
+        "note",
+        submission.operation_id,
+        revision,
+        Some(unconfirmed),
+    );
+    assert!(matches!(result, Err(StoreError::InvalidClaim)), "{result:?}");
+    let mut wrong_source = live.clone();
+    wrong_source.source.run_uuid = "other-run".into();
+    let result = check(
+        "note",
+        submission.operation_id,
+        revision,
+        Some(wrong_source),
+    );
+    assert!(matches!(result, Err(StoreError::InvalidClaim)), "{result:?}");
+    let mut wrong_schema = live.clone();
+    wrong_schema.output_schema = Some(b"[]".to_vec());
+    let result = check(
+        "note",
+        submission.operation_id,
+        revision,
+        Some(wrong_schema),
+    );
+    assert!(matches!(result, Err(StoreError::InvalidClaim)), "{result:?}");
+    let mut wrong_task = live.clone();
+    wrong_task.task = task_with_id(&task, "other-remote");
+    let result = check("note", submission.operation_id, revision, Some(wrong_task));
+    assert!(matches!(result, Err(StoreError::InvalidClaim)), "{result:?}");
+
+    assert_eq!(manual_check_row_count(&store), 0);
+    let current = || Some(scope(&task.owner));
+    assert_eq!(
+        store
+            .pending_submissions(current, Verify, None)
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
+
+    let max_note = "a".repeat(crate::multica_delivery::local::MAX_MANUAL_CHECK_NOTE_BYTES);
+    check(&max_note, submission.operation_id, revision, Some(live)).unwrap();
+    assert_eq!(manual_check_row_count(&store), 1);
+    assert!(
+        store
+            .pending_submissions(current, Verify, None)
+            .unwrap()
+            .items
+            .is_empty()
+    );
+}
+
+#[test]
+fn manual_check_rejects_non_verify_operations_and_accepts_verify_ready_or_intent() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let current = || Some(scope(&task.owner));
+
+    // Rejected and Accepted operations are not listed as verify.
+    for (name, reply) in [
+        ("remote-rejected", SubmissionReply::Rejected),
+        ("remote-accepted", SubmissionReply::Accepted),
+    ] {
+        let other = task_with_id(&task, name);
+        let (operation, revision) = submit_pass(&store, &other, reply);
+        let live = live_authority(&store, &other);
+        let result = store.record_manual_check(
+            &other,
+            revision,
+            operation.operation_id,
+            "note",
+            || Some(live.clone()),
+        );
+        assert!(
+            matches!(result, Err(StoreError::Conflict)),
+            "{name}: {result:?}"
+        );
+    }
+
+    // NotSent is revise.
+    let not_sent = task_with_id(&task, "remote-not-sent");
+    let (operation, revision) = submit_pass(&store, &not_sent, SubmissionReply::Unknown);
+    let key = store::key(&not_sent.owner, &not_sent.remote_task_id).unwrap();
+    store
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE delivery_operations SET state='not_sent' WHERE task_key=?1",
+            params![key],
+        )
+        .unwrap();
+    let live = live_authority(&store, &not_sent);
+    let result = store.record_manual_check(
+        &not_sent,
+        revision,
+        operation.operation_id,
+        "note",
+        || Some(live.clone()),
+    );
+    assert!(matches!(result, Err(StoreError::Conflict)), "{result:?}");
+
+    // Ready with a proof is continue.
+    let proven = task_with_id(&task, "remote-proven-ready");
+    let (operation, revision) = submit_pass(&store, &proven, SubmissionReply::Unknown);
+    let key = store::key(&proven.owner, &proven.remote_task_id).unwrap();
+    store
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE delivery_operations
+             SET state='ready', step_field='report', ready_proof=?2
+             WHERE task_key=?1",
+            params![key, Some([9_u8; blake3::OUT_LEN])],
+        )
+        .unwrap();
+    let live = live_authority(&store, &proven);
+    let result = store.record_manual_check(
+        &proven,
+        revision,
+        operation.operation_id,
+        "note",
+        || Some(live.clone()),
+    );
+    assert!(matches!(result, Err(StoreError::Conflict)), "{result:?}");
+
+    // Ready without a proof and Intent remain verify.
+    for (name, state) in [
+        ("remote-unproven-ready", "ready"),
+        ("remote-intent", "intent"),
+    ] {
+        let other = task_with_id(&task, name);
+        let (operation, revision) = submit_pass(&store, &other, SubmissionReply::Unknown);
+        let key = store::key(&other.owner, &other.remote_task_id).unwrap();
+        if state == "ready" {
+            store
+                .connection()
+                .unwrap()
+                .execute(
+                    "UPDATE delivery_operations
+                     SET state='ready', step_field='report', ready_proof=NULL
+                     WHERE task_key=?1",
+                    params![key],
+                )
+                .unwrap();
+        } else {
+            store
+                .connection()
+                .unwrap()
+                .execute(
+                    "UPDATE delivery_operations SET state='intent' WHERE task_key=?1",
+                    params![key],
+                )
+                .unwrap();
+        }
+        let live = live_authority(&store, &other);
+        store
+            .record_manual_check(
+                &other,
+                revision,
+                operation.operation_id,
+                "verified",
+                || Some(live.clone()),
+            )
+            .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        let page = store.pending_submissions(current, Verify, None).unwrap();
+        assert!(page.items.iter().all(|item| item.remote_task_id != name));
+    }
+    assert_eq!(manual_check_row_count(&store), 2);
+}
+
+#[test]
+fn manual_check_only_hides_verify_until_same_operation_becomes_continue_or_revise() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let current = || Some(scope(&task.owner));
+    let (submission, revision) = submit_pass(&store, &task, SubmissionReply::Unknown);
+    let live = live_authority(&store, &task);
+    store
+        .record_manual_check(&task, revision, submission.operation_id, "handled", || {
+            Some(live.clone())
+        })
+        .unwrap();
+    let verify = store.pending_submissions(current, Verify, None).unwrap();
+    assert!(verify.items.is_empty());
+
+    let key = store::key(&task.owner, &task.remote_task_id).unwrap();
+    store
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE delivery_operations
+             SET state='ready', step_field='report', ready_proof=?2
+             WHERE task_key=?1",
+            params![key, Some([7_u8; blake3::OUT_LEN])],
+        )
+        .unwrap();
+    let continue_page = store.pending_submissions(current, Continue, None).unwrap();
+    assert_eq!(continue_page.items.len(), 1);
+    assert_eq!(continue_page.items[0].remote_task_id, task.remote_task_id);
+    assert_eq!(
+        continue_page.items[0].submission.as_ref().unwrap().operation_id,
+        submission.operation_id
+    );
+
+    store
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE delivery_operations SET state='not_sent' WHERE task_key=?1",
+            params![key],
+        )
+        .unwrap();
+    let revise = store.pending_submissions(current, Revise, None).unwrap();
+    assert_eq!(revise.items.len(), 1);
+    assert_eq!(revise.items[0].remote_task_id, task.remote_task_id);
+    assert_eq!(
+        revise.items[0].submission.as_ref().unwrap().operation_id,
+        submission.operation_id
+    );
+}
+
+#[test]
+fn manual_checks_are_filtered_before_page_limit_and_paging_continues() {
+    let (_tmp, paths, task) = setup();
+    let db = DeliveryStore::open(&paths).unwrap();
+    let owner = task.owner;
+    seed(&db, &owner, 130);
+    let current = || Some(scope(&owner));
+    let first = db.pending_submissions(current, Verify, None).unwrap();
+    assert_eq!(first.items.len(), PAGE_SIZE);
+    let target_id = first.items[0].remote_task_id.clone();
+    let (task_key, operation_id, revision): (Vec<u8>, String, i64) = db
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT task_key, operation_id, revision FROM delivery_operations
+             WHERE remote_task_id=?1",
+            [&target_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    let visible = |page: &PendingPage| -> Vec<String> {
+        page.items
+            .iter()
+            .map(|item| item.remote_task_id.clone())
+            .collect()
+    };
+
+    // A check for another revision does not hide this operation.
+    db.connection()
+        .unwrap()
+        .execute(
+            "INSERT INTO delivery_manual_checks (task_key, operation_id, revision, note, recorded_at)
+             VALUES (?1, ?2, ?3, 'manual', 1)",
+            params![task_key, operation_id, revision + 1],
+        )
+        .unwrap();
+    let still = db.pending_submissions(current, Verify, None).unwrap();
+    assert!(visible(&still).contains(&target_id));
+
+    // The matching revision is filtered before LIMIT: the first page stays full
+    // and the remaining rows still page correctly.
+    db.connection()
+        .unwrap()
+        .execute(
+            "UPDATE delivery_manual_checks SET revision=?1",
+            params![revision],
+        )
+        .unwrap();
+    let filtered = db.pending_submissions(current, Verify, None).unwrap();
+    assert_eq!(filtered.items.len(), PAGE_SIZE);
+    assert!(!visible(&filtered).contains(&target_id));
+    let mut seen = visible(&filtered);
+    let mut cursor = Some(filtered.next_cursor.expect("51 visible verify rows need a second page"));
+    while let Some(next) = cursor {
+        let page = db
+            .pending_submissions(current, Verify, Some(&next))
+            .unwrap();
+        seen.extend(visible(&page));
+        cursor = page.next_cursor;
+    }
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(seen.len(), 51);
+    assert!(!seen.contains(&target_id));
 }

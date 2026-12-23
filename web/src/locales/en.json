@@ -3592,6 +3592,7 @@
       "continueAction": "Continue",
       "reviseAction": "Revise",
       "continuing": "Continuing…",
+      "manualCheckAction": "Manual check",
       "state": {
         "intent": "Intent recorded",
         "ready": "Ready to continue",
@@ -3647,6 +3648,15 @@
         "file": "Attachment",
         "material": "Material"
       }
+    },
+    "manualCheck": {
+      "title": "Manual check and end tracking",
+      "description": "Once the verification basis is recorded, this device stops tracking this pending delivery. The remote task status will not change.",
+      "noteLabel": "Verification basis",
+      "notePlaceholder": "Describe what you verified and the basis for it",
+      "confirm": "Confirm check",
+      "recording": "Recording…",
+      "noteTooLong": "The verification note must not exceed 4096 bytes."
     },
     "queue": {
       "unavailable": "Task preview is temporarily unavailable.",

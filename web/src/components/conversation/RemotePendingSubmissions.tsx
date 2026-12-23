@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ChevronDown, Eye, Loader2, MessageSquare, Pencil, Play } from 'lucide-react';
+import { Check, ChevronDown, Eye, Loader2, MessageSquare, Pencil, Play } from 'lucide-react';
 import { continueLocalPendingSubmission, listLocalPendingSubmissions } from '@/api';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -13,6 +13,7 @@ import type {
 import { RemoteDeliveryReviewSheet } from './RemoteDeliveryReviewSheet';
 import { RemoteDeliveryRevisionSheet } from './RemoteDeliveryRevisionSheet';
 import { RemotePendingDraftSheet, type SubmissionItem, type TaskIdentity } from './RemotePendingDraftSheet';
+import { RemotePendingManualCheckDialog } from './RemotePendingManualCheckDialog';
 import { readFailure, type AccessLost } from './remoteTaskReads';
 
 const CATEGORIES: readonly LocalPendingCategory[] = ['verify', 'revise', 'continue'];
@@ -53,6 +54,12 @@ interface ContinueFailure {
 }
 
 interface RevisionTarget {
+  runtimeId: string;
+  registrationId: string;
+  item: SubmissionItem;
+}
+
+interface ManualCheckTarget {
   runtimeId: string;
   registrationId: string;
   item: SubmissionItem;
@@ -163,6 +170,7 @@ export function RemotePendingSubmissions({ workspaceId, bindingGeneration, regis
   pagesRef.current = pages;
   const [viewing, setViewing] = useState<ViewingDraft | null>(null);
   const [revisionTarget, setRevisionTarget] = useState<RevisionTarget | null>(null);
+  const [manualCheckTarget, setManualCheckTarget] = useState<ManualCheckTarget | null>(null);
   const [savedRevisions, setSavedRevisions] = useState<SavedRevision[]>([]);
   const [reviewingSaved, setReviewingSaved] = useState<SavedRevision | null>(null);
   const reviewSettledRef = useRef(false);
@@ -474,6 +482,7 @@ export function RemotePendingSubmissions({ workspaceId, bindingGeneration, regis
     // real id so R1 -> undefined -> R2 still resets while R1 -> undefined -> R1 does not.
     if (registrationId === undefined) {
       setViewing(null);
+      setManualCheckTarget(null);
       return;
     }
     const previous = lastRegistrationId.current;
@@ -481,6 +490,7 @@ export function RemotePendingSubmissions({ workspaceId, bindingGeneration, regis
     if (previous !== undefined && previous !== registrationId) {
       setViewing(null);
       setRevisionTarget(null);
+      setManualCheckTarget(null);
       setSavedRevisions([]);
       setReviewingSaved(null);
       reviewSettledRef.current = false;
@@ -531,6 +541,7 @@ export function RemotePendingSubmissions({ workspaceId, bindingGeneration, regis
   const onDraftStale = () => {
     setViewing(null);
     setRevisionTarget(null);
+    setManualCheckTarget(null);
     setSavedRevisions([]);
     setReviewingSaved(null);
     reviewSettledRef.current = false;
@@ -543,6 +554,9 @@ export function RemotePendingSubmissions({ workspaceId, bindingGeneration, regis
   };
   const openRevision = (target: RevisionTarget) => {
     setRevisionTarget(target);
+  };
+  const openManualCheck = (target: ManualCheckTarget) => {
+    setManualCheckTarget(target);
   };
   return <>
     <section data-testid="local-pending" className="min-w-0 border-b border-border/60 py-3">
@@ -568,7 +582,7 @@ export function RemotePendingSubmissions({ workspaceId, bindingGeneration, regis
           <PendingPageView page={page} category={active} taskIndex={taskIndex} runs={runs} onSelectRun={onSelectRun}
             continueError={continueFailure?.category === active ? continueFailure.error : null}
             continuingKey={continuingKey} onContinue={target => void continueSubmission(target)}
-            onRevise={openRevision}
+            onRevise={openRevision} onManualCheck={openManualCheck}
             onView={openViewing} onRetryFirst={() => void loadFirst(active)} onRefresh={() => void refreshActive()}
             onMore={cursor => void loadMore(active, cursor)} />
         </TabsContent>
@@ -620,6 +634,30 @@ export function RemotePendingSubmissions({ workspaceId, bindingGeneration, regis
         onAccessLost={reason => onAccessLostRef.current(reason)}
       />;
     })()}
+    {manualCheckTarget && (() => {
+      const locator: RemoteQueueLocator = {
+        workspaceId,
+        bindingGeneration,
+        runtimeId: manualCheckTarget.runtimeId,
+        registrationId: manualCheckTarget.registrationId,
+        remoteTaskId: manualCheckTarget.item.remoteTaskId,
+      };
+      return <RemotePendingManualCheckDialog
+        key={JSON.stringify([workspaceId, bindingGeneration, locator.runtimeId, locator.registrationId,
+          locator.remoteTaskId, manualCheckTarget.item.operationId, manualCheckTarget.item.revision])}
+        locator={locator}
+        operationId={manualCheckTarget.item.operationId}
+        revision={manualCheckTarget.item.revision}
+        onClose={() => setManualCheckTarget(null)}
+        onRecorded={() => {
+          const target = manualCheckTarget;
+          setManualCheckTarget(null);
+          if (!target || target.registrationId !== registrationId) return;
+          void refreshActive();
+        }}
+        onAccessLost={reason => onAccessLostRef.current(reason)}
+      />;
+    })()}
     {reviewingSaved && <RemoteDeliveryReviewSheet
       key={JSON.stringify([reviewingSaved.locator, reviewingSaved.revision])}
       locator={reviewingSaved.locator}
@@ -646,8 +684,8 @@ export function RemotePendingSubmissions({ workspaceId, bindingGeneration, regis
   </>;
 }
 
-function PendingPageView({ page, category, taskIndex, runs, onSelectRun, onView, onContinue, onRevise, continuingKey,
-  continueError, onRetryFirst, onRefresh, onMore }: {
+function PendingPageView({ page, category, taskIndex, runs, onSelectRun, onView, onContinue, onRevise, onManualCheck,
+  continuingKey, continueError, onRetryFirst, onRefresh, onMore }: {
   page: CategoryPage;
   category: LocalPendingCategory;
   taskIndex: Map<string, TaskIdentity>;
@@ -656,6 +694,7 @@ function PendingPageView({ page, category, taskIndex, runs, onSelectRun, onView,
   onView: (item: SubmissionItem, identity?: TaskIdentity) => void;
   onContinue: (target: ContinueSubmissionTarget) => void;
   onRevise: (target: RevisionTarget) => void;
+  onManualCheck: (target: ManualCheckTarget) => void;
   continuingKey: string | null;
   continueError: unknown;
   onRetryFirst: () => void;
@@ -688,6 +727,10 @@ function PendingPageView({ page, category, taskIndex, runs, onSelectRun, onView,
     if (page.runtimeId === null || page.registrationId === null) return;
     onRevise({ runtimeId: page.runtimeId, registrationId: page.registrationId, item });
   };
+  const manualCheckItem = (item: SubmissionItem) => {
+    if (page.runtimeId === null || page.registrationId === null) return;
+    onManualCheck({ runtimeId: page.runtimeId, registrationId: page.registrationId, item });
+  };
   return <div className="min-w-0">
     {continueError !== null && <p role="alert" data-testid="local-pending-continue-error"
       className="min-w-0 break-words py-2 text-sm text-destructive [overflow-wrap:anywhere]">
@@ -702,7 +745,7 @@ function PendingPageView({ page, category, taskIndex, runs, onSelectRun, onView,
     {page.items.length > 0 && <PendingItems items={page.items} category={category}
       runtimeId={page.runtimeId} registrationId={page.registrationId} taskIndex={taskIndex} runs={runs}
       onSelectRun={onSelectRun} onView={onView} onContinue={continueItem} onRevise={reviseItem}
-      continuingKey={continuingKey} refreshing={page.refreshing} />}
+      onManualCheck={manualCheckItem} continuingKey={continuingKey} refreshing={page.refreshing} />}
     {page.items.length === 0 && !page.nextCursor && !page.moreError && !page.refreshError && <p role="status"
       className="py-6 text-center text-sm text-muted-foreground">{t('remote.pending.empty')}</p>}
     {page.moreError && <div className="flex flex-wrap items-center justify-center gap-2 py-3 text-sm">
@@ -724,7 +767,7 @@ function PendingPageView({ page, category, taskIndex, runs, onSelectRun, onView,
 }
 
 function PendingItems({ items, category, runtimeId, registrationId, taskIndex, runs, onSelectRun, onView,
-  onContinue, onRevise, continuingKey, refreshing }: {
+  onContinue, onRevise, onManualCheck, continuingKey, refreshing }: {
   items: LocalPendingItemVm[];
   category: LocalPendingCategory;
   runtimeId: string | null;
@@ -735,6 +778,7 @@ function PendingItems({ items, category, runtimeId, registrationId, taskIndex, r
   onView: (item: SubmissionItem, identity?: TaskIdentity) => void;
   onContinue: (item: SubmissionItem) => void;
   onRevise: (item: SubmissionItem) => void;
+  onManualCheck: (item: SubmissionItem) => void;
   continuingKey: string | null;
   refreshing: boolean;
 }) {
@@ -742,12 +786,12 @@ function PendingItems({ items, category, runtimeId, registrationId, taskIndex, r
     {items.map(item => <PendingItem key={item.remoteTaskId} item={item} category={category}
       runtimeId={runtimeId} registrationId={registrationId} identity={taskIndex.get(item.remoteTaskId)}
       runs={runs} onSelectRun={onSelectRun} onView={onView} onContinue={onContinue} onRevise={onRevise}
-      continuingKey={continuingKey} refreshing={refreshing} />)}
+      onManualCheck={onManualCheck} continuingKey={continuingKey} refreshing={refreshing} />)}
   </ul>;
 }
 
 function PendingItem({ item, category, runtimeId, registrationId, identity, runs, onSelectRun, onView,
-  onContinue, onRevise, continuingKey, refreshing }: {
+  onContinue, onRevise, onManualCheck, continuingKey, refreshing }: {
   item: LocalPendingItemVm;
   category: LocalPendingCategory;
   runtimeId: string | null;
@@ -758,6 +802,7 @@ function PendingItem({ item, category, runtimeId, registrationId, identity, runs
   onView: (item: SubmissionItem, identity?: TaskIdentity) => void;
   onContinue: (item: SubmissionItem) => void;
   onRevise: (item: SubmissionItem) => void;
+  onManualCheck: (item: SubmissionItem) => void;
   continuingKey: string | null;
   refreshing: boolean;
 }) {
@@ -797,6 +842,13 @@ function PendingItem({ item, category, runtimeId, registrationId, identity, runs
           disabled={refreshing}
           onClick={() => onRevise(item)}>
           <Pencil />{t('remote.pending.reviseAction')}
+        </Button>}
+      {category === 'verify' && runtimeId !== null && registrationId !== null
+        && <Button type="button" variant="outline" size="sm"
+          data-testid={`local-pending-manual-check-${item.remoteTaskId}`}
+          disabled={refreshing}
+          onClick={() => onManualCheck(item)}>
+          <Check />{t('remote.pending.manualCheckAction')}
         </Button>}
       {runTarget && onSelectRun && <Button type="button" variant="ghost" size="sm"
         data-testid={`local-pending-open-${item.remoteTaskId}`}

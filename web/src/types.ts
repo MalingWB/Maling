@@ -375,6 +375,20 @@ export interface RemoteQueueLocator {
   remoteTaskId: string;
 }
 
+export interface RecordLocalManualCheckRequest {
+  locator: RemoteQueueLocator;
+  operationId: string;
+  revision: number;
+  note: string;
+}
+
+export interface LocalManualCheckVm {
+  remoteTaskId: string;
+  operationId: string;
+  revision: number;
+  recorded: boolean;
+}
+
 export interface RemoteQueuePreviewVm extends RemoteQueueLocator {
   goal: string;
   materials: string[];

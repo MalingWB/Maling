@@ -61,6 +61,7 @@ export function deferred<T>() {
 
 let root: Root;
 let host: HTMLElement;
+let mounted = false;
 beforeAll(() => {
   // Radix Select calls scrollIntoView, absent in jsdom.
   if (typeof HTMLElement.prototype.scrollIntoView === 'undefined') {
@@ -70,6 +71,7 @@ beforeAll(() => {
 });
 
 beforeEach(() => {
+  mounted = true;
   vi.resetAllMocks();
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
@@ -88,6 +90,7 @@ beforeEach(() => {
   }));
   reads.getLocalPendingDraft.mockRejectedValue(unavailable);
   reads.continueLocalPendingSubmission.mockRejectedValue(unavailable);
+  reads.recordLocalManualCheck.mockRejectedValue(unavailable);
   reads.reviewLocalDeliveryDefects.mockRejectedValue(unavailable);
   reads.confirmLocalDeliveryDefects.mockRejectedValue(unavailable);
   reads.revokeLocalDeliveryDefects.mockRejectedValue(unavailable);
@@ -106,7 +109,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  act(() => root.unmount());
+  if (mounted) act(() => root.unmount());
+  mounted = false;
   host.remove();
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -118,6 +122,12 @@ export async function renderPage(strict = false) {
   const view = <TooltipProvider><RemoteTaskManagementPage onSelectRun={onSelectRun} /></TooltipProvider>;
   await act(async () => root.render(strict ? <StrictMode>{view}</StrictMode> : view));
   return { host, onSelectRun };
+}
+
+export async function unmountPage() {
+  if (!mounted) return;
+  mounted = false;
+  await act(async () => root.unmount());
 }
 
 export function byId(id: string) {

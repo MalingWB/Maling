@@ -111,6 +111,8 @@ import type {
   LocalPendingDraftVm,
   ContinueLocalSubmissionRequest,
   ContinuedSubmissionVm,
+  RecordLocalManualCheckRequest,
+  LocalManualCheckVm,
   LocalDeliveryReviewRequest,
   LocalDeliveryReviewVm,
   LocalDeliverySupplementReviewRequest,
@@ -706,6 +708,7 @@ export interface RuntimeApi {
   listLocalPendingSubmissions(query: LocalPendingQuery): Promise<LocalPendingPageVm>;
   getLocalPendingDraft(query: LocalPendingDraftQuery): Promise<LocalPendingDraftVm>;
   continueLocalPendingSubmission(request: ContinueLocalSubmissionRequest): Promise<ContinuedSubmissionVm>;
+  recordLocalManualCheck(request: RecordLocalManualCheckRequest): Promise<LocalManualCheckVm>;
   reviewLocalDeliveryDefects(request: LocalDeliveryReviewRequest): Promise<LocalDeliveryReviewVm>;
   confirmLocalDeliveryDefects(request: LocalDeliveryTicketRequest): Promise<LocalDeliveryTicketVm>;
   revokeLocalDeliveryDefects(request: LocalDeliveryTicketRequest): Promise<LocalDeliveryTicketVm>;

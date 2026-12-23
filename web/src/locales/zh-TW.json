@@ -3592,6 +3592,7 @@
       "continueAction": "繼續",
       "reviseAction": "修訂",
       "continuing": "正在繼續…",
+      "manualCheckAction": "人工核實",
       "state": {
         "intent": "已記錄意圖",
         "ready": "等待繼續",
@@ -3647,6 +3648,15 @@
         "file": "附件",
         "material": "資料"
       }
+    },
+    "manualCheck": {
+      "title": "人工核實並結束追蹤",
+      "description": "記錄核實依據後，本機將結束對該未決交付的追蹤；不會變更遠端任務狀態。",
+      "noteLabel": "核實依據",
+      "notePlaceholder": "說明已核實的內容與依據",
+      "confirm": "確認核實",
+      "recording": "正在記錄…",
+      "noteTooLong": "核實依據不能超過 4096 位元組。"
     },
     "queue": {
       "unavailable": "暫時無法預覽任務",

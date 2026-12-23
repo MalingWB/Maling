@@ -3592,6 +3592,7 @@
       "continueAction": "Continuar",
       "reviseAction": "Revisar",
       "continuing": "Continuando…",
+      "manualCheckAction": "Verificación manual",
       "state": {
         "intent": "Intención registrada",
         "ready": "Esperando para continuar",
@@ -3647,6 +3648,15 @@
         "file": "Adjunto",
         "material": "Material"
       }
+    },
+    "manualCheck": {
+      "title": "Verificación manual y finalizar seguimiento",
+      "description": "Al registrar la base de la verificación, este dispositivo deja de seguir esta entrega pendiente. El estado de la tarea remota no cambiará.",
+      "noteLabel": "Base de la verificación",
+      "notePlaceholder": "Describe lo que verificaste y su base",
+      "confirm": "Confirmar verificación",
+      "recording": "Registrando…",
+      "noteTooLong": "La justificación no puede superar 4096 bytes."
     },
     "queue": {
       "unavailable": "La vista previa de la tarea no está disponible temporalmente.",
