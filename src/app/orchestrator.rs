@@ -15011,7 +15011,8 @@ fn build_dynamic_worker_invocation(
     });
     mcp_servers.extend(
         ctx.app
-            .connection_mcp_server_for_run(&ctx.task_id, &ctx.run_id),
+            .connection_mcp_server_for_run(&ctx.task_id, &ctx.run_id)
+            .map(crate::mcp::AcpMcpServer::from),
     );
     let workspace_file_roots = if !task_prompt_input.workspace_files.is_empty()
         || prompt_display

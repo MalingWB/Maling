@@ -2372,6 +2372,7 @@ struct AttachedSessionRuntime {
     model_bound_catalogs: BTreeMap<String, Value>,
     config_catalog_observed_at: Option<String>,
     config_fingerprint: u64,
+    mcp_exclusion: Option<McpExclusion>,
     provider_freshness: ProviderFreshnessBaseline,
     connection_key: AdapterConnectionKey,
     external_session_sync_enabled: bool,
@@ -2937,6 +2938,7 @@ struct AcpRuntime<'a> {
     stop_probe: Option<RuntimeStopProbe>,
     runtime_policy: AcpRuntimePolicy,
     attached_config_fingerprint: Option<u64>,
+    mcp_exclusion: Option<McpExclusion>,
     provider_freshness: ProviderFreshnessBaseline,
     sync_required: bool,
     retain_session_route: bool,
@@ -3555,7 +3557,7 @@ fn bump_connection_tools_reload_epoch(attempt_dir: &Utf8Path) -> u64 {
 /// 把当前 epoch 写入连接 MCP server 的 URL query（`?reload=<epoch>`）。仅改
 /// gold-band-connections 条目；epoch 为 0（未失联）时原样保留——正常轮次的
 /// 参数保持稳定，不触发任何重建。
-fn apply_connection_tools_reload_epoch(mcp_servers: &mut [Value], epoch: u64) {
+fn apply_connection_tools_reload_epoch(mcp_servers: &mut [crate::mcp::AcpMcpServer], epoch: u64) {
     if epoch == 0 {
         return;
     }
@@ -3568,7 +3570,7 @@ fn apply_connection_tools_reload_epoch(mcp_servers: &mut [Value], epoch: u64) {
         let Some(url) = server.get("url").and_then(Value::as_str) else {
             continue;
         };
-        server["url"] = Value::String(set_url_query_param(url, "reload", &epoch.to_string()));
+        server.wire["url"] = Value::String(set_url_query_param(url, "reload", &epoch.to_string()));
     }
 }
 
@@ -3626,7 +3628,7 @@ pub fn run_prompt(
     runtime_policy: AcpRuntimePolicy,
     lifecycle_owner: AcpLifecycleOwner,
     live_update: Option<&dyn Fn(&AcpUiEvent, AcpLiveTimelinePosition) -> Result<()>>,
-    mcp_servers: &[Value],
+    mcp_servers: &[crate::mcp::AcpMcpServer],
     session_update: Option<&dyn Fn(super::events::AcpPromptSessionUpdate) -> Result<()>>,
     prompt_accepted: Option<crate::provider::AcpPromptAccepted<'_>>,
     stop_probe: Option<RuntimeStopProbe>,
@@ -3697,7 +3699,7 @@ fn run_prompt_inner(
     runtime_policy: AcpRuntimePolicy,
     lifecycle_owner: AcpLifecycleOwner,
     live_update: Option<&dyn Fn(&AcpUiEvent, AcpLiveTimelinePosition) -> Result<()>>,
-    mcp_servers: &[Value],
+    mcp_servers: &[crate::mcp::AcpMcpServer],
     session_update: Option<&dyn Fn() -> Result<()>>,
     prompt_accepted: Option<crate::provider::AcpPromptAccepted<'_>>,
     stop_probe: Option<RuntimeStopProbe>,
@@ -4332,7 +4334,11 @@ fn cancel_pending_prompt_interactions(attempt_dir: &Utf8Path, decided_at: String
     cancel_pending_elicitation_requests(attempt_dir, decided_at)
 }
 
-fn session_new_params(cwd: &Utf8Path, system_prompt: &str, mcp_servers: &[Value]) -> Value {
+fn session_new_params(
+    cwd: &Utf8Path,
+    system_prompt: &str,
+    mcp_servers: &[crate::mcp::AcpMcpServer],
+) -> Value {
     let mut params = json!({
         "cwd": cwd.as_str(),
         "mcpServers": mcp_servers,
@@ -4345,6 +4351,81 @@ fn session_new_params(cwd: &Utf8Path, system_prompt: &str, mcp_servers: &[Value]
         });
     }
     params
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+enum McpStartupReason {
+    ConnectionOrToolSyncFailed,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct McpExclusion {
+    server_id: String,
+    reason: McpStartupReason,
+}
+
+fn classify_mcp_startup_failure(error: &anyhow::Error) -> Option<(&str, McpStartupReason)> {
+    let info = runtime_error_info(error)?;
+    if info.domain != RuntimeErrorDomain::Provider
+        || info.code_str() != "acp.session-request-failed"
+        || info.params.get("method")? != "session/new"
+    {
+        return None;
+    }
+    let raw = info.raw.as_ref()?;
+    if raw.get("code")?.as_i64()? != -32603 {
+        return None;
+    }
+    let name = raw
+        .pointer("/data/details")?
+        .as_str()?
+        .strip_prefix("mcp-client(")?
+        .strip_suffix("): initial connection or tool synchronization failed")?;
+    Some((name, McpStartupReason::ConnectionOrToolSyncFailed))
+}
+
+/// The reported name is matched by text, so the matched entry itself must be sent
+/// without an adapter-side rewrite and must spell the reported name exactly.
+fn is_canonical_mcp_protocol_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn plan_mcp_retry(
+    (name, reason): (&str, McpStartupReason),
+    accepted: &[crate::mcp::AcpMcpServer],
+) -> Option<(usize, McpExclusion)> {
+    let mut matched = None;
+    for (index, server) in accepted.iter().enumerate() {
+        let Some(wire) = server.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        // Only a case-insensitive name collision can make the reported name ambiguous.
+        // Whether an unrelated sibling would need name rewriting does not matter here.
+        if !wire.eq_ignore_ascii_case(name) {
+            continue;
+        }
+        if matched.is_some()
+            || wire != name
+            || !is_canonical_mcp_protocol_name(wire)
+            || server.optional_id.as_deref() != Some(name)
+        {
+            return None;
+        }
+        matched = Some((
+            index,
+            McpExclusion {
+                server_id: name.to_owned(),
+                reason,
+            },
+        ));
+    }
+    matched
 }
 
 fn is_auth_required_runtime_error(error: &anyhow::Error) -> bool {
@@ -4465,7 +4546,7 @@ fn session_load_params(
     cwd: &Utf8Path,
     session_id: &str,
     system_prompt: &str,
-    mcp_servers: &[Value],
+    mcp_servers: &[crate::mcp::AcpMcpServer],
 ) -> Value {
     let mut params = json!({
         "cwd": cwd.as_str(),
@@ -4486,7 +4567,7 @@ fn session_resume_params(
     cwd: &Utf8Path,
     session_id: &str,
     system_prompt: &str,
-    mcp_servers: &[Value],
+    mcp_servers: &[crate::mcp::AcpMcpServer],
 ) -> Value {
     let mut params = json!({
         "cwd": cwd.as_str(),
@@ -4507,12 +4588,16 @@ fn session_config_fingerprint(
     provider_id: &str,
     cwd: &Utf8Path,
     _system_prompt: &str,
-    mcp_servers: &[Value],
+    mcp_servers: &[crate::mcp::AcpMcpServer],
 ) -> Result<u64> {
     let mut normalized_mcp = mcp_servers
         .iter()
-        .cloned()
-        .map(canonicalize_json)
+        .map(|server| {
+            (
+                server.optional_id.as_deref(),
+                canonicalize_json(server.wire.clone()),
+            )
+        })
         .collect::<Vec<_>>();
     normalized_mcp.sort_by_key(|value| serde_json::to_string(value).unwrap_or_default());
     let canonical = json!({
@@ -5155,6 +5240,7 @@ impl<'a> AcpRuntime<'a> {
             stop_probe,
             runtime_policy,
             attached_config_fingerprint: None,
+            mcp_exclusion: None,
             provider_freshness: ProviderFreshnessBaseline::Unknown,
             sync_required: false,
             retain_session_route: false,
@@ -5356,7 +5442,7 @@ impl<'a> AcpRuntime<'a> {
         system_prompt: &str,
         strict_continue: bool,
         agent_capabilities: &Value,
-        mcp_servers: &[Value],
+        mcp_servers: &[crate::mcp::AcpMcpServer],
         skipped_mcp_servers: &[SkippedAcpMcpServer],
     ) -> Result<bool> {
         let adapter_system_prompt = if self.runtime_policy.supports_system_prompt {
@@ -5548,18 +5634,55 @@ impl<'a> AcpRuntime<'a> {
         model: Option<&str>,
         config_options: &BTreeMap<String, String>,
         adapter_system_prompt: &str,
-        mcp_servers: &[Value],
+        mcp_servers: &[crate::mcp::AcpMcpServer],
     ) -> Result<bool> {
         let session_new_started_at = Instant::now();
         let authentication_revision = self.connection.authentication_revision()?;
-        let session_new_params = session_new_params(cwd, adapter_system_prompt, mcp_servers);
-        let mut session_new_result = self.request("session/new", session_new_params.clone());
-        if let Err(trigger) = session_new_result.as_ref() {
-            if is_auth_required_runtime_error(trigger) {
-                self.authenticate_for_session(trigger, authentication_revision)?;
-                session_new_result = self.request("session/new", session_new_params);
+        let mut params = session_new_params(cwd, adapter_system_prompt, mcp_servers);
+        let mut authenticated = false;
+        let mut exclusion = None;
+        let mut attempt = 0;
+        let mut request_id;
+        let session_new_result = loop {
+            attempt += 1;
+            request_id = None;
+            let result = self.request_with_progress(
+                "session/new",
+                params.clone(),
+                None,
+                None,
+                true,
+                &mut request_id,
+            );
+            let Err(trigger) = &result else { break result };
+            if !authenticated && is_auth_required_runtime_error(trigger) {
+                if let Err(error) = self.authenticate_for_session(trigger, authentication_revision)
+                {
+                    break Err(error);
+                }
+                authenticated = true;
+                continue;
             }
-        }
+            if exclusion.is_some() || self.session_id.is_some() || self.doctor_deadline.is_some() {
+                break result;
+            }
+            let Some((index, excluded)) = classify_mcp_startup_failure(trigger)
+                .and_then(|failure| plan_mcp_retry(failure, mcp_servers))
+            else {
+                break result;
+            };
+            let Some(servers) = params["mcpServers"].as_array_mut() else {
+                break result;
+            };
+            servers.remove(index);
+            append_structured_diagnostic_best_effort(
+                &self.paths.diagnostics,
+                "warning",
+                "acp.mcp-startup-retry",
+                Some(json!({"attempt": attempt, "excluded": excluded, "requestId": request_id})),
+            );
+            exclusion = Some(excluded);
+        };
         info!(
             target: "gold_band::perf",
             provider_id,
@@ -5569,13 +5692,31 @@ impl<'a> AcpRuntime<'a> {
             status = if session_new_result.is_ok() { "ok" } else { "error" },
             "ACP session/new completed"
         );
+        let session_id = session_new_result
+            .as_ref()
+            .ok()
+            .and_then(|result| result.get("sessionId"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty());
+        if let Some(excluded) = &exclusion {
+            append_structured_diagnostic_best_effort(
+                &self.paths.diagnostics,
+                "info",
+                "acp.mcp-startup-retry-result",
+                Some(json!({
+                    "attempt": attempt, "excluded": excluded, "requestId": request_id,
+                    "created": session_id.is_some(),
+                    "elapsedMs": session_new_started_at.elapsed().as_millis(),
+                })),
+            );
+        }
+        let session_id = session_id.map(str::to_owned);
         let result = session_new_result?;
         self.config_catalog_refresh_required_at = None;
-        let session_id = result
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("ACP session/new response missing sessionId"))?;
-        self.set_session_id(session_id.to_string(), cwd);
+        let session_id =
+            session_id.ok_or_else(|| anyhow!("ACP session/new response missing sessionId"))?;
+        self.mcp_exclusion = exclusion;
+        self.set_session_id(session_id, cwd);
         self.capture_session_config(&result);
         self.session_update_phase = SessionUpdatePhase::Live;
         self.sync_required = false;
@@ -5756,6 +5897,7 @@ impl<'a> AcpRuntime<'a> {
             return Ok(false);
         }
 
+        self.mcp_exclusion = entry.mcp_exclusion.clone();
         self.apply_session_mode_options(permission_mode, model, config_options, false)?;
         // Configuration RPCs above may have drained only part of the retained
         // route. Consume the rest while the admission fence is still active.
@@ -6835,7 +6977,7 @@ impl<'a> AcpRuntime<'a> {
     }
 
     fn request(&mut self, method: &str, params: Value) -> Result<Value> {
-        self.request_with_progress(method, params, None, None, true)
+        self.request_with_progress(method, params, None, None, true, &mut None)
     }
 
     fn request_with_timeout(
@@ -6844,7 +6986,7 @@ impl<'a> AcpRuntime<'a> {
         params: Value,
         timeout: Option<Duration>,
     ) -> Result<Value> {
-        self.request_with_progress(method, params, timeout, None, true)
+        self.request_with_progress(method, params, timeout, None, true, &mut None)
     }
 
     fn check_doctor_cancellation(&self) -> Result<()> {
@@ -6880,7 +7022,7 @@ impl<'a> AcpRuntime<'a> {
         params: Value,
         timeout: Duration,
     ) -> Result<Value> {
-        self.request_with_progress(method, params, Some(timeout), None, false)
+        self.request_with_progress(method, params, Some(timeout), None, false, &mut None)
     }
 
     fn request_with_progress(
@@ -6890,6 +7032,7 @@ impl<'a> AcpRuntime<'a> {
         timeout: Option<Duration>,
         title_refresh: Option<(&Utf8Path, &str, bool, Option<String>, &Value)>,
         observe_attempt_cancellation: bool,
+        request_id: &mut Option<u64>,
     ) -> Result<Value> {
         self.check_doctor_cancellation()?;
         if let Some(deadline) = self.doctor_deadline {
@@ -6920,6 +7063,7 @@ impl<'a> AcpRuntime<'a> {
             }
             Err(error)
         })?;
+        *request_id = Some(request.id);
         self.append_outbound_frame(&request.frame);
         let started_at = Instant::now();
         let mut last_title_refresh_at = Instant::now();
@@ -6991,6 +7135,12 @@ impl<'a> AcpRuntime<'a> {
                         self.observe_prompt_cancel_request()?;
                         return Err(anyhow!(AcpCancelled));
                     }
+                    if method == "session/new"
+                        && value.get("result").is_some()
+                        && value.get("error").is_some()
+                    {
+                        bail!("conflicting ACP session/new response");
+                    }
                     if let Some(error) = value.get("error") {
                         self.append_timing_diagnostic(
                             "acp_rpc_end",
@@ -7000,7 +7150,7 @@ impl<'a> AcpRuntime<'a> {
                                 "requestId": request.id,
                                 "elapsedMs": diagnostic_started_at.elapsed().as_millis(),
                                 "status": "error",
-                                "error": error,
+                                "errorCode": error.get("code").and_then(Value::as_i64),
                                 "sessionId": self.session_id,
                             }),
                         );
@@ -9797,6 +9947,7 @@ impl<'a> AcpRuntime<'a> {
             model_bound_catalogs: self.model_bound_catalogs.clone(),
             config_catalog_observed_at: self.config_catalog_observed_at.clone(),
             config_fingerprint,
+            mcp_exclusion: self.mcp_exclusion.clone(),
             provider_freshness: self.provider_freshness.clone(),
             connection_key,
             external_session_sync_enabled: self.runtime_policy.external_session_sync_enabled,
@@ -12538,6 +12689,29 @@ mod tests {
         let mut cancelling_prompt = None;
         for line in std::io::stdin().lock().lines() {
             let frame: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            if stall_method == "optional-mcp"
+                && matches!(
+                    frame["method"].as_str(),
+                    Some("session/new" | "session/prompt")
+                )
+            {
+                let mut trace = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open("mcp-trace")
+                    .unwrap();
+                writeln!(trace, "{frame}").unwrap();
+                if frame["method"] == "session/new"
+                    && frame["params"]["mcpServers"][0]["name"] == "graph"
+                {
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","id":frame["id"],"error":{"code":-32603,"message":"Internal error","data":{"details":"mcp-client(graph): initial connection or tool synchronization failed"}}})
+                    );
+                    std::io::stdout().flush().unwrap();
+                    continue;
+                }
+            }
             if frame["method"] == "session/cancel"
                 && let Some(id) = cancelling_prompt.take()
             {
@@ -12598,7 +12772,9 @@ mod tests {
             {
                 std::fs::write("wire-prompt.json", frame["params"]["prompt"].to_string()).unwrap();
                 json!({"result":{"stopReason":"end_turn"}})
-            } else if stall_method == "healthy-no-usage" && frame["method"] == "session/prompt" {
+            } else if matches!(stall_method.as_str(), "healthy-no-usage" | "optional-mcp")
+                && frame["method"] == "session/prompt"
+            {
                 json!({"result":{"stopReason":"end_turn"}})
             } else if stall_method.starts_with("journal-fault-")
                 && frame["method"] == "session/prompt"
@@ -12827,7 +13003,7 @@ mod tests {
             "headers": []
         });
         // epoch 0：原样透传，正常轮次参数保持稳定。
-        let mut servers = vec![connection.clone(), other.clone()];
+        let mut servers = vec![connection.clone().into(), other.clone().into()];
         apply_connection_tools_reload_epoch(&mut servers, 0);
         assert_eq!(servers[0]["url"], connection["url"]);
         // epoch>0：仅改连接 server 的 URL，其余参数原样保留。
@@ -12858,14 +13034,14 @@ mod tests {
             "claude-acp",
             &Utf8PathBuf::from("/w"),
             "",
-            std::slice::from_ref(&original),
+            &[original.into()],
         )
         .expect("fingerprint");
         let right = session_config_fingerprint(
             "claude-acp",
             &Utf8PathBuf::from("/w"),
             "",
-            std::slice::from_ref(&reloaded),
+            &[reloaded.into()],
         )
         .expect("fingerprint");
         assert_ne!(
@@ -13327,6 +13503,44 @@ mod tests {
         assert!(terminal["turnError"].is_null());
     }
 
+    #[test]
+    fn optional_mcp_retries_new_once_without_replaying_prompt() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = Utf8PathBuf::from_path_buf(root.path().to_path_buf()).unwrap();
+        crate::acp::branches::initialize_standalone_agent_timeline_storage(&cwd.join("attempt"))
+            .unwrap();
+        let (result, _, _) = run_terminal_fixture_turn(&cwd, "optional-mcp", "turn-fixture");
+        let frames = std::fs::read_to_string(cwd.join("mcp-trace"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| f["method"] == "session/new")
+                .count(),
+            2,
+            "{:?}",
+            result.as_ref().err()
+        );
+        result.unwrap();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(
+            frames[0]["params"]["mcpServers"][0],
+            optional_server("graph").wire
+        );
+        // 无关的同级中文名服务既不能阻断降级，也不能在重试时被一并丢弃。
+        let first_servers = frames[0]["params"]["mcpServers"].as_array().unwrap();
+        assert_eq!(first_servers.len(), 3);
+        assert!(first_servers.iter().any(|server| server["name"] == "高德地图"));
+        assert_eq!(frames[2]["method"], "session/prompt");
+        assert_ne!(frames[0]["id"], frames[1]["id"]);
+        let mut expected = frames[0]["params"].clone();
+        expected["mcpServers"].as_array_mut().unwrap().remove(0);
+        assert_eq!(expected, frames[1]["params"]);
+    }
+
     fn run_terminal_fixture(
         fixture: &str,
     ) -> (anyhow::Result<super::AcpPromptRun>, Value, Vec<Value>) {
@@ -13462,6 +13676,15 @@ mod tests {
             }
             Ok(())
         };
+        let servers = if fixture == "optional-mcp" {
+            vec![
+                optional_server("graph"),
+                json!({"name":"required","command":"fixture"}).into(),
+                json!({"name":"高德地图","command":"fixture"}).into(),
+            ]
+        } else {
+            vec![]
+        };
         let result = super::run_prompt(
             "prompt-failure-fixture",
             &doctor_fixture_config(fixture),
@@ -13483,7 +13706,7 @@ mod tests {
             AcpRuntimePolicy::default(),
             owner.clone(),
             Some(&on_live),
-            &[],
+            &servers,
             Some(&on_update),
             Some(&on_accepted),
             None,
@@ -15281,6 +15504,14 @@ mod tests {
             json!({ "command": "server", "name": "a" }),
             json!({ "env": { "A": "1", "B": "2" }, "name": "b" }),
         ];
+        let first = first
+            .into_iter()
+            .map(crate::mcp::AcpMcpServer::from)
+            .collect::<Vec<_>>();
+        let second = second
+            .into_iter()
+            .map(crate::mcp::AcpMcpServer::from)
+            .collect::<Vec<_>>();
         assert_eq!(
             session_config_fingerprint("claude-acp", cwd, "stable-a", &first).unwrap(),
             session_config_fingerprint("claude-acp", cwd, "stable-b", &second).unwrap()
@@ -15292,6 +15523,14 @@ mod tests {
         let cwd = camino::Utf8Path::new("D:/repo");
         let first = vec![json!({ "name": "server", "command": "one" })];
         let second = vec![json!({ "name": "server", "command": "two" })];
+        let first = first
+            .into_iter()
+            .map(crate::mcp::AcpMcpServer::from)
+            .collect::<Vec<_>>();
+        let second = second
+            .into_iter()
+            .map(crate::mcp::AcpMcpServer::from)
+            .collect::<Vec<_>>();
         assert_ne!(
             session_config_fingerprint("claude-acp", cwd, "", &first).unwrap(),
             session_config_fingerprint("claude-acp", cwd, "", &second).unwrap()
@@ -17260,13 +17499,16 @@ do {
                         .push(crate::storage::read_json::<Value>(&snapshot)?);
                     Ok(())
                 };
-                let mcp_server = connection_mcp.as_ref().map(|endpoint| {
-                    endpoint.server_config(&crate::app::ConnectionRunLocator {
-                        project_id: "test-project".into(),
-                        task_id: "task-001".into(),
-                        run_id: "run-001".into(),
+                let mcp_server = connection_mcp
+                    .as_ref()
+                    .map(|endpoint| {
+                        endpoint.server_config(&crate::app::ConnectionRunLocator {
+                            project_id: "test-project".into(),
+                            task_id: "task-001".into(),
+                            run_id: "run-001".into(),
+                        })
                     })
-                });
+                    .map(crate::mcp::AcpMcpServer::from);
                 let result = super::run_prompt(
                     "upgrade-terminal",
                     &config,
@@ -19188,6 +19430,10 @@ do {
                 "sse": false
             }
         });
+        let servers = servers
+            .into_iter()
+            .map(crate::mcp::AcpMcpServer::from)
+            .collect::<Vec<_>>();
         let prepared = prepare_acp_mcp_servers(&servers, Some(&capabilities));
 
         let new_params = session_new_params(camino::Utf8Path::new("/repo"), "", &prepared.accepted);
@@ -20603,6 +20849,146 @@ do {
             .collect()
     }
 
+    fn optional_server(name: &str) -> crate::mcp::AcpMcpServer {
+        crate::mcp::AcpMcpServer {
+            wire: json!({"name":name, "type":"http", "url":"http://localhost/graph"}),
+            optional_id: Some(name.to_owned()),
+        }
+    }
+
+    #[test]
+    fn optional_mcp_requires_unique_trusted_wire_identity() {
+        let graph = optional_server("graph");
+        let plan = |servers: &[crate::mcp::AcpMcpServer]| {
+            super::plan_mcp_retry(
+                ("graph", super::McpStartupReason::ConnectionOrToolSyncFailed),
+                servers,
+            )
+        };
+        assert!(plan(std::slice::from_ref(&graph)).is_some());
+        for sibling in ["graph", "GRAPH"] {
+            assert!(plan(&[graph.clone(), json!({"name":sibling}).into()]).is_none());
+        }
+        let mut required = graph.clone();
+        required.require();
+        assert!(plan(std::slice::from_ref(&required)).is_none());
+        let fingerprint = |server| {
+            session_config_fingerprint("fixture", camino::Utf8Path::new("/w"), "", &[server])
+                .unwrap()
+        };
+        assert_ne!(fingerprint(graph), fingerprint(required));
+    }
+
+    #[test]
+    fn optional_mcp_retry_ignores_unrelated_sibling_names() {
+        let graph = optional_server("graph");
+        let plan = |name: &str, servers: &[crate::mcp::AcpMcpServer]| {
+            super::plan_mcp_retry(
+                (name, super::McpStartupReason::ConnectionOrToolSyncFailed),
+                servers,
+            )
+        };
+        // 同级服务是否需要改写名称与本项无关，不得因此放弃降级。
+        for sibling in ["g raph", "graph.", "高德地图", "GitHub MCP", "fs.local"] {
+            let servers = vec![json!({"name": sibling}).into(), graph.clone()];
+            let (index, excluded) = plan("graph", &servers).expect(sibling);
+            assert_eq!(index, 1, "{sibling}");
+            assert_eq!(excluded.server_id, "graph");
+        }
+        // 命中项自身仍须是发送时无需改写的规范名称。
+        let non_canonical = optional_server("g raph");
+        assert!(plan("g raph", std::slice::from_ref(&non_canonical)).is_none());
+    }
+
+    #[test]
+    fn optional_mcp_healthy_path_uses_one_request_at_each_scale() {
+        for size in [0, 3, 100] {
+            let (_root, cwd, mut runtime) = auth_fixture_runtime(true);
+            std::fs::write(cwd.join("mcp-scenario"), "healthy").unwrap();
+            let servers = (0..size)
+                .map(|index| optional_server(&format!("server-{index}")))
+                .collect::<Vec<_>>();
+            let start = std::time::Instant::now();
+            runtime
+                .start_new_session(
+                    "auth-fixture",
+                    &cwd,
+                    None,
+                    None,
+                    &Default::default(),
+                    "",
+                    &servers,
+                )
+                .unwrap();
+            eprintln!("healthy MCP count={size} elapsed={:?}", start.elapsed());
+            assert!(runtime.mcp_exclusion.is_none());
+            assert_eq!(
+                auth_fixture_trace(&cwd)
+                    .iter()
+                    .filter(|line| *line == "session/new")
+                    .count(),
+                1
+            );
+            runtime.shutdown();
+        }
+    }
+
+    #[test]
+    fn optional_mcp_auth_interleaving_and_failure_boundaries() {
+        for (scenario, attempts, auth, succeeds) in [
+            ("auth-first", 3, 1, true),
+            ("mcp-first", 3, 1, true),
+            ("second-mcp", 2, 0, false),
+            ("conflict", 1, 0, false),
+            ("unknown", 1, 0, false),
+            ("strict", 1, 0, false),
+        ] {
+            let (_root, cwd, mut runtime) = auth_fixture_runtime(true);
+            std::fs::write(cwd.join("mcp-scenario"), scenario).unwrap();
+            let mut graph = optional_server("graph");
+            if scenario == "strict" {
+                graph.require();
+            }
+            let result = runtime.start_new_session(
+                "auth-fixture",
+                &cwd,
+                None,
+                None,
+                &Default::default(),
+                "",
+                &[graph, optional_server("other")],
+            );
+            assert_eq!(result.is_ok(), succeeds, "{scenario} {result:?}");
+            assert_eq!(
+                runtime
+                    .mcp_exclusion
+                    .as_ref()
+                    .map(|item| item.server_id.as_str()),
+                succeeds.then_some("graph")
+            );
+            let trace = auth_fixture_trace(&cwd);
+            assert_eq!(
+                trace.iter().filter(|line| *line == "session/new").count(),
+                attempts,
+                "{scenario}"
+            );
+            assert_eq!(
+                trace.iter().filter(|line| *line == "authenticate").count(),
+                auth,
+                "{scenario}"
+            );
+            if scenario == "second-mcp" {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("mcp-client(other)")
+                );
+            }
+            runtime.shutdown();
+        }
+    }
+
     #[test]
     fn session_new_auth_required_authenticates_once_and_retries() {
         let (_root, cwd, mut runtime) = auth_fixture_runtime(true);
@@ -20798,13 +21184,40 @@ do {
                 }}),
                 "session/new" => {
                     session_new_calls += 1;
-                    match session_new_calls {
-                        1 => {
-                            json!({"error": {"code": -32000, "message": "Authentication required"}})
+                    let scenario = std::fs::read_to_string("mcp-scenario");
+                    if scenario.as_deref().ok() == Some("healthy") {
+                        json!({"result":{"sessionId":"fixture-session"}})
+                    } else if let Ok(mode) = scenario {
+                        let servers = &frame["params"]["mcpServers"];
+                        let name = servers[0]["name"].as_str().unwrap();
+                        let mut rejection = json!({"error":{"code":-32603,"message":"Internal error","data":{"details":format!("mcp-client({name}): initial connection or tool synchronization failed")}}});
+                        match (mode.as_str(), session_new_calls) {
+                            ("auth-first", 1) | ("mcp-first", 2) => {
+                                json!({"error":{"code":-32000,"message":"Authentication required"}})
+                            }
+                            ("auth-first" | "mcp-first", 3) => {
+                                assert_eq!(name, "other");
+                                assert_eq!(servers.as_array().unwrap().len(), 1);
+                                json!({"result":{"sessionId":"fixture-session"}})
+                            }
+                            ("conflict", _) => {
+                                rejection["result"] = json!({"sessionId":"ambiguous"});
+                                rejection
+                            }
+                            ("unknown", _) => {
+                                json!({"error":{"code":-32603,"message":"Internal error","data":{"details":"HTTP 502"}}})
+                            }
+                            _ => rejection,
                         }
-                        2 => json!({"result": {"sessionId": "auth-fixture-session"}}),
-                        _ => {
-                            json!({"error": {"code": -32603, "message": "session/new retried more than once"}})
+                    } else {
+                        match session_new_calls {
+                            1 => {
+                                json!({"error": {"code": -32000, "message": "Authentication required"}})
+                            }
+                            2 => json!({"result": {"sessionId": "auth-fixture-session"}}),
+                            _ => {
+                                json!({"error": {"code": -32603, "message": "session/new retried more than once"}})
+                            }
                         }
                     }
                 }

@@ -495,7 +495,7 @@ pub struct WorkerInvocation {
     pub user_input_attachment_paths: Vec<String>,
     pub attachment_projection_policy: AttachmentProjectionPolicy,
     #[serde(default)]
-    pub mcp_servers: Vec<serde_json::Value>,
+    pub mcp_servers: Vec<crate::mcp::AcpMcpServer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduled_context: Option<ScheduledTaskContextInfo>,
     /// Registered workspace roots used to resolve the turn's workspace files.
@@ -1589,7 +1589,7 @@ pub struct SkippedAcpMcpServer {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AcpMcpPreparationResult {
-    pub accepted: Vec<Value>,
+    pub accepted: Vec<crate::mcp::AcpMcpServer>,
     pub skipped: Vec<SkippedAcpMcpServer>,
 }
 
@@ -1597,7 +1597,7 @@ pub struct AcpMcpPreparationResult {
 /// Missing `mcpCapabilities` means the Agent did not declare remote transport
 /// support, so the existing list is preserved instead of guessing.
 pub fn prepare_acp_mcp_servers(
-    servers: &[Value],
+    servers: &[crate::mcp::AcpMcpServer],
     agent_capabilities: Option<&Value>,
 ) -> AcpMcpPreparationResult {
     let Some(mcp_capabilities) =
@@ -5018,6 +5018,10 @@ mod tests {
             }
         });
 
+        let servers = servers
+            .into_iter()
+            .map(crate::mcp::AcpMcpServer::from)
+            .collect::<Vec<_>>();
         let prepared = prepare_acp_mcp_servers(&servers, Some(&capabilities));
 
         assert_eq!(prepared.accepted.len(), 2);
@@ -5035,6 +5039,10 @@ mod tests {
             "url": "https://example.com/sse"
         })];
 
+        let servers = servers
+            .into_iter()
+            .map(crate::mcp::AcpMcpServer::from)
+            .collect::<Vec<_>>();
         let prepared = prepare_acp_mcp_servers(&servers, Some(&serde_json::json!({})));
 
         assert_eq!(prepared.accepted, servers);
@@ -5054,6 +5062,10 @@ mod tests {
             }
         });
 
+        let servers = servers
+            .into_iter()
+            .map(crate::mcp::AcpMcpServer::from)
+            .collect::<Vec<_>>();
         let prepared = prepare_acp_mcp_servers(&servers, Some(&capabilities));
 
         assert_eq!(prepared.accepted, servers);
@@ -5073,6 +5085,10 @@ mod tests {
             }
         });
 
+        let servers = servers
+            .into_iter()
+            .map(crate::mcp::AcpMcpServer::from)
+            .collect::<Vec<_>>();
         let prepared = prepare_acp_mcp_servers(&servers, Some(&capabilities));
 
         assert_eq!(prepared.accepted, vec![servers[1].clone()]);

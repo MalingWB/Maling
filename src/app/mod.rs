@@ -1728,7 +1728,7 @@ pub struct PreparedAcpPrompt {
     pub prompt: PromptBundle,
     pub adapter_workspace_dir: Utf8PathBuf,
     pub session_workspace_dir: Utf8PathBuf,
-    pub mcp_servers: Vec<serde_json::Value>,
+    pub mcp_servers: Vec<crate::mcp::AcpMcpServer>,
 }
 
 impl App {
@@ -4007,7 +4007,7 @@ impl App {
         self.mcp_manager().enabled_servers()
     }
 
-    pub fn acp_mcp_servers(&self) -> Result<Vec<serde_json::Value>> {
+    pub fn acp_mcp_servers(&self) -> Result<Vec<crate::mcp::AcpMcpServer>> {
         self.mcp_manager().configured_acp_mcp_servers()
     }
 

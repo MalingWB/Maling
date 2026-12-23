@@ -945,7 +945,10 @@ pub(crate) fn build_worker_invocation(
         warn!(%e, "failed to load MCP servers for ACP session, falling back to empty list");
         Vec::new()
     });
-    mcp_servers.extend(app.connection_mcp_server_for_run(task_id, run_id));
+    mcp_servers.extend(
+        app.connection_mcp_server_for_run(task_id, run_id)
+            .map(crate::mcp::AcpMcpServer::from),
+    );
     info!(
         target: "gold_band::perf",
         task_id,

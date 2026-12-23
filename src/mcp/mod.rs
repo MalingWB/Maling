@@ -38,6 +38,78 @@ const MCP_SESSION_HEADER: &str = "mcp-session-id";
 /// streamable HTTP Accept 头：服务端可返回 application/json 或 text/event-stream。
 const ACCEPT_STREAMABLE: &str = "application/json, text/event-stream";
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum McpStartupPolicy {
+    #[default]
+    Required,
+    Optional,
+}
+
+// Build-channel definitions are process-wide and immutable. No runtime failures
+// or user preferences are stored here.
+static OPTIONAL_BUILTINS: std::sync::OnceLock<BTreeMap<String, McpTransportConfig>> =
+    std::sync::OnceLock::new();
+
+pub fn install_builtin_mcp_policies(
+    definitions: impl IntoIterator<Item = (McpServerConfig, McpStartupPolicy)>,
+) -> Result<()> {
+    let mut optional = BTreeMap::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (server, policy) in definitions {
+        anyhow::ensure!(seen.insert(server.id.clone()), "duplicate builtin MCP ID");
+        if server.managed && policy == McpStartupPolicy::Optional {
+            optional.insert(server.id, server.transport);
+        }
+    }
+    OPTIONAL_BUILTINS
+        .set(optional)
+        .map_err(|_| anyhow::anyhow!("MCP policies already installed"))
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AcpMcpServer {
+    pub(crate) wire: Value,
+    // Deserialized requests and dynamically added servers are always required.
+    #[serde(skip)]
+    pub(crate) optional_id: Option<String>,
+}
+
+impl AcpMcpServer {
+    pub(crate) fn configured(
+        server: &McpServerConfig,
+        optional: Option<&BTreeMap<String, McpTransportConfig>>,
+    ) -> Self {
+        let trusted = server.managed
+            && optional.and_then(|defs| defs.get(&server.id)) == Some(&server.transport);
+        Self {
+            wire: mcp_server_to_acp_json(server),
+            optional_id: trusted.then(|| server.id.clone()),
+        }
+    }
+
+    pub fn require(&mut self) {
+        self.optional_id = None;
+    }
+}
+
+impl From<Value> for AcpMcpServer {
+    fn from(wire: Value) -> Self {
+        Self {
+            wire,
+            optional_id: None,
+        }
+    }
+}
+
+impl std::ops::Deref for AcpMcpServer {
+    type Target = Value;
+    fn deref(&self) -> &Value {
+        &self.wire
+    }
+}
+
 /// 对标 Zed ContextServerStore — MCP 服务器的中枢管理器
 pub struct McpManager {
     settings_path: Utf8PathBuf,
@@ -286,11 +358,11 @@ impl McpManager {
     ///
     /// 会话启动路径只负责传递用户配置，不执行网络请求或子进程探活；健康状态由
     /// `check_health` 等诊断入口独立维护，避免诊断生命周期阻塞会话生命周期。
-    pub fn configured_acp_mcp_servers(&self) -> Result<Vec<Value>> {
+    pub fn configured_acp_mcp_servers(&self) -> Result<Vec<AcpMcpServer>> {
         Ok(self
             .enabled_servers()?
             .into_iter()
-            .map(|server| mcp_server_to_acp_json(&server))
+            .map(|server| AcpMcpServer::configured(&server, OPTIONAL_BUILTINS.get()))
             .collect())
     }
 
@@ -1578,6 +1650,24 @@ mod tests {
             "managed": true
         }))
         .unwrap();
+        let definitions = BTreeMap::from([(graph.id.clone(), graph.transport.clone())]);
+        let project =
+            |server: &McpServerConfig| super::AcpMcpServer::configured(server, Some(&definitions));
+        let trusted = project(&graph);
+        assert_eq!(trusted.optional_id.as_deref(), Some(graph.id.as_str()));
+        let wire = serde_json::to_value(&trusted).unwrap();
+        assert_eq!(wire, mcp_server_to_acp_json(&graph));
+        assert!(
+            serde_json::from_value::<super::AcpMcpServer>(wire)
+                .unwrap()
+                .optional_id
+                .is_none()
+        );
+        let mut impostor = graph.clone();
+        impostor.managed = false;
+        impostor.name = graph.id.clone();
+        assert!(project(&impostor).optional_id.is_none());
+        assert_eq!(channel["builtinMcpServers"][0]["startupPolicy"], "optional");
         let memory = crate::memory::mcp::managed_server_config("memory-server".into());
         manager
             .reconcile_managed_config(graph.clone(), true)
@@ -1593,6 +1683,7 @@ mod tests {
             url: "https://example.test/sse".into(),
             headers: BTreeMap::new(),
         };
+        assert!(project(&graph).optional_id.is_none());
         manager.reconcile_managed_config(graph, true).unwrap();
         assert_eq!(
             manager.configured_acp_mcp_servers().unwrap()[0]["name"],
