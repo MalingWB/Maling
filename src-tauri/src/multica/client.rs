@@ -1197,15 +1197,23 @@ impl MulticaClient {
     /// `GET /api/daemon/workspaces/{workspace_id}/projects` —— B2 项目选项（不分页）。
     ///
     /// 响应容错：裸数组，或对象含 `projects` / `items` 数组。状态码：401→TokenInvalid；
-    /// 403→AuthFailed；404→TaskNotFound（不把不存在的 workspace 误判为撤权，B1 负责权限判定）；
-    /// 其它→NetworkFailed。
+    /// 403/404→AuthFailed（契约答复二.6：该端点无项目路径参数，404 只可能是 workspace
+    /// 不可见/无权限）；其它→NetworkFailed。
     pub async fn daemon_projects(
         &self,
         workspace_id: &str,
     ) -> Result<Vec<DaemonProject>, MulticaError> {
         let path = format!("/api/daemon/workspaces/{workspace_id}/projects");
         let resp = self.daemon_get(&path, &[]).await?;
-        map_daemon_options_status(&path, resp.status())?;
+        // Contract reply 二.6: a 404 on the workspace project list can only
+        // mean the workspace is invisible, unlike a missing single project.
+        if !resp.status().is_success() {
+            return Err(match resp.status().as_u16() {
+                401 => MulticaError::TokenInvalid(format!("{path}: HTTP {}", resp.status())),
+                403 | 404 => MulticaError::AuthFailed(format!("{path}: HTTP {}", resp.status())),
+                _ => MulticaError::NetworkFailed(format!("{path}: HTTP {}", resp.status())),
+            });
+        }
         let value: serde_json::Value = resp
             .json()
             .await
@@ -1228,7 +1236,9 @@ impl MulticaClient {
     ///
     /// 响应容错：对象含 `release_plans` / `plans` / `items` 数组或裸数组为 items；
     /// `next_cursor`（或 `nextCursor`）为游标；行内 `id` 接受字符串或整数并转字符串保真，
-    /// 缺失/空/非整数数字 id 视为解析失败（不静默丢行）。状态码映射同 [`daemon_projects`]。
+    /// 缺失/空/非整数数字 id 视为解析失败（不静默丢行）。状态码：401→TokenInvalid；
+    /// 403→AuthFailed；404→TaskNotFound（契约答复二.6：项目不存在，区别于项目列表的 workspace 不可见）；
+    /// 其它→NetworkFailed。
     pub async fn daemon_release_plans(
         &self,
         workspace_id: &str,
@@ -2085,7 +2095,7 @@ fn map_daemon_preview_status(path: &str, status: StatusCode) -> Result<(), Multi
     })
 }
 
-/// B2 选项状态码映射：401 令牌失效、403 权限不足、404 资源/workspace 不存在走 TaskNotFound。
+/// B2 发布计划状态码映射：401 令牌失效、403 权限不足、404 项目不存在（TaskNotFound）。
 fn map_daemon_options_status(path: &str, status: StatusCode) -> Result<(), MulticaError> {
     if status.is_success() {
         return Ok(());
@@ -3692,7 +3702,7 @@ pub(crate) mod tests {
         }
         assert_status!(401, MulticaError::TokenInvalid(_));
         assert_status!(403, MulticaError::AuthFailed(_));
-        assert_status!(404, MulticaError::TaskNotFound);
+        assert_status!(404, MulticaError::AuthFailed(_));
     }
 
     #[tokio::test]

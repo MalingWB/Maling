@@ -9,8 +9,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
-    io::Read,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -47,6 +49,9 @@ use crate::{
 
 /// Server-side `mat_` task-token lifetime (contract reply 1.2.3: 24h).
 pub(super) const CLAIM_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Contract reply 一.7.2: claim gives a 45s prepare lease; renew every ~30s
+/// until start is confirmed so a slow local prepare is not swept and re-queued.
+pub(super) const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(30);
 /// In-memory upper bound for claimed-but-not-yet-finalized tasks.
 pub(super) const CLAIM_CAPACITY: usize = 256;
 
@@ -95,6 +100,13 @@ pub(super) struct StoredClaim {
     pub(super) schema: Option<Vec<u8>>,
     pub(super) registered: Option<RegisteredMapping>,
     pub(super) expires_at: Instant,
+    pub(super) lease_stop: Arc<AtomicBool>,
+}
+
+impl StoredClaim {
+    fn stop_lease(&self) {
+        self.lease_stop.store(true, Ordering::SeqCst);
+    }
 }
 
 impl fmt::Debug for StoredClaim {
@@ -133,7 +145,14 @@ impl TokenTable {
     }
 
     pub(super) fn prune_expired(&mut self, now: Instant) {
-        self.entries.retain(|_, claim| now < claim.expires_at);
+        self.entries.retain(|_, claim| {
+            if now < claim.expires_at {
+                true
+            } else {
+                claim.stop_lease();
+                false
+            }
+        });
     }
 
     pub(super) fn insert(&mut self, key: TokenKey, claim: StoredClaim, now: Instant) {
@@ -147,11 +166,15 @@ impl TokenTable {
                 .iter()
                 .min_by_key(|(_, claim)| claim.expires_at)
                 .map(|(key, _)| key.clone());
-            if let Some(victim) = victim {
-                self.entries.remove(&victim);
+            if let Some(victim) = victim
+                && let Some(evicted) = self.entries.remove(&victim)
+            {
+                evicted.stop_lease();
             }
         }
-        self.entries.insert(key, claim);
+        if let Some(replaced) = self.entries.insert(key, claim) {
+            replaced.stop_lease();
+        }
     }
 
     pub(super) fn get(&mut self, key: &TokenKey, now: Instant) -> Option<&StoredClaim> {
@@ -165,7 +188,17 @@ impl TokenTable {
     }
 
     pub(super) fn remove(&mut self, key: &TokenKey) -> Option<StoredClaim> {
-        self.entries.remove(key)
+        let removed = self.entries.remove(key);
+        if let Some(claim) = &removed {
+            claim.stop_lease();
+        }
+        removed
+    }
+
+    pub(super) fn stop_lease(&mut self, key: &TokenKey) {
+        if let Some(claim) = self.entries.get(key) {
+            claim.stop_lease();
+        }
     }
 }
 
@@ -254,6 +287,7 @@ pub(super) fn map_claim(
         schema,
         registered: None,
         expires_at: now + ttl,
+        lease_stop: Arc::new(AtomicBool::new(false)),
     };
     Ok((claim, stored))
 }
@@ -641,6 +675,39 @@ impl<R: Runtime> HttpGateway<R> {
         }
     }
 
+    fn stop_lease(&self, target: &Target) {
+        if let Ok(mut table) = self.claims.lock() {
+            table.stop_lease(&TokenKey::from_target(target));
+        }
+    }
+
+    /// Renew the 45s prepare lease every ~30s until start is confirmed or the
+    /// claim is released/expired. A rejected renewal means the task left the
+    /// prepare gate and stops the loop; transient failures retry next tick.
+    fn spawn_lease_renewal(
+        client: MulticaClient,
+        runtime_id: String,
+        task_id: String,
+        stop: Arc<AtomicBool>,
+        expires_at: Instant,
+    ) {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::time::sleep(LEASE_RENEW_INTERVAL).await;
+                if stop.load(Ordering::SeqCst) || Instant::now() >= expires_at {
+                    break;
+                }
+                match client.daemon_prepare_lease(&runtime_id, &task_id).await {
+                    DaemonWriteOutcome::Accepted | DaemonWriteOutcome::Unknown => {}
+                    DaemonWriteOutcome::Rejected => break,
+                }
+            }
+        });
+    }
+
     /// Pinned task-token client and issue id for one started task. The claim
     /// table lock is never held across network I/O.
     fn started_task_client(
@@ -699,6 +766,7 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
             }
         };
         let key = TokenKey::from_target(target);
+        let lease_stop = stored.lease_stop.clone();
         let inserted = match self.claims.lock() {
             Ok(mut table) => {
                 table.insert(key, stored, now);
@@ -707,6 +775,13 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
             Err(_) => false,
         };
         if inserted {
+            Self::spawn_lease_renewal(
+                client.clone(),
+                target.scope.runtime_id.clone(),
+                target.remote_task_id.clone(),
+                lease_stop,
+                now + CLAIM_TTL,
+            );
             Some(claim)
         } else {
             let _ = tauri::async_runtime::block_on(
@@ -737,6 +812,8 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
                 return false;
             };
             if !started_task_matches(stored, target, task) {
+                drop(table);
+                self.remove_claim(target);
                 return false;
             }
         }
@@ -760,7 +837,10 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
             }
         };
         match action {
-            StartAction::Confirmed => true,
+            StartAction::Confirmed => {
+                self.stop_lease(target);
+                true
+            }
             StartAction::Release => {
                 let _ = tauri::async_runtime::block_on(
                     client.daemon_release_task(&target.scope.runtime_id, &target.remote_task_id),
@@ -916,7 +996,7 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
         // server also reads the multipart body fully into memory, so the local
         // peak matches the server's. Read failures or a size mismatch happen
         // before transport and therefore reject without sending.
-        let mut data = Vec::new();
+        let mut data = Vec::with_capacity(usize::try_from(request.bytes).unwrap_or(0));
         if request.reader.read_to_end(&mut data).is_err() || data.len() as u64 != request.bytes {
             return UploadReply::Rejected;
         }

@@ -149,7 +149,52 @@ fn token_claim(token: &str, expires_at: Instant) -> StoredClaim {
         schema: Some(b"[]".to_vec()),
         registered: None,
         expires_at,
+        lease_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     }
+}
+
+#[test]
+fn token_table_stops_lease_on_remove_evict_replace_and_prune() {
+    use std::sync::atomic::Ordering;
+    let now = Instant::now();
+    let mut table = TokenTable::new(2);
+    let a = TokenKey::from_target(&target_with("ws", "runtime", 0, "task-a"));
+    let b = TokenKey::from_target(&target_with("ws", "runtime", 0, "task-b"));
+    let c = TokenKey::from_target(&target_with("ws", "runtime", 0, "task-c"));
+    let stored_a = token_claim("a", now + Duration::from_secs(10));
+    let stop_a = stored_a.lease_stop.clone();
+    table.insert(a.clone(), stored_a, now);
+    // Replacing the same key stops the old lease.
+    let replaced = token_claim("a2", now + Duration::from_secs(15));
+    let stop_replaced = replaced.lease_stop.clone();
+    table.insert(a.clone(), replaced, now);
+    assert!(stop_a.load(Ordering::SeqCst));
+    assert!(!stop_replaced.load(Ordering::SeqCst));
+    // Capacity eviction stops the earliest-expiring entry's lease.
+    let stored_b = token_claim("b", now + Duration::from_secs(20));
+    let stop_b = stored_b.lease_stop.clone();
+    table.insert(b.clone(), stored_b, now);
+    let stored_c = token_claim("c", now + Duration::from_secs(30));
+    let stop_c = stored_c.lease_stop.clone();
+    table.insert(c.clone(), stored_c, now);
+    // Capacity eviction removes the earliest-expiring entry (a2, 15s) and stops its lease.
+    assert!(stop_replaced.load(Ordering::SeqCst));
+    assert!(!stop_b.load(Ordering::SeqCst));
+    assert!(!stop_c.load(Ordering::SeqCst));
+    assert!(table.get_mut(&c, now).is_some());
+    // Explicit stop (used when start is confirmed) stops the lease without removing the claim.
+    table.stop_lease(&c);
+    assert!(stop_c.load(Ordering::SeqCst));
+    assert!(table.get_mut(&c, now).is_some());
+    // Removal stops the lease.
+    table.remove(&c);
+    assert!(stop_c.load(Ordering::SeqCst));
+    // Expiry pruning stops the lease of expired entries.
+    let expired = token_claim("old", now);
+    let stop_expired = expired.lease_stop.clone();
+    table.insert(a, expired, now);
+    table.prune_expired(now + Duration::from_secs(1));
+    assert!(stop_expired.load(Ordering::SeqCst));
 }
 
 fn rejected(task: DaemonTask) -> ClaimRejection {
@@ -803,8 +848,9 @@ fn start_fails_closed_without_registered_claim_or_pat_client() {
     let mut wrong_issue = task.clone();
     wrong_issue.owner.issue_id = Some("other-issue".into());
     assert!(!gateway.start(&target, &wrong_issue));
+    assert!(gateway.claims.lock().unwrap().get(&key, now).is_none());
 
-    let mut stored = gateway.claims.lock().unwrap().remove(&key).unwrap();
+    let (_, mut stored) = map_claim(&target, daemon_task(), now, CLAIM_TTL).unwrap();
     assert!(apply_registration(&mut stored, &target, &task));
     gateway
         .claims
