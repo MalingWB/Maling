@@ -7,9 +7,12 @@ use crate::multica::task::{
     board::RemoteQueueLocator,
     delivery_actions::{
         DeliveryTicketOwner, DeliveryTicketRequest, DeliveryTicketStore,
-        ReviewLocalDeliveryDefectsRequest, SubmitLocalDeliveryRequest, TICKET_CAPACITY,
-        TicketTable, confirm_local_delivery_defects, review_local_delivery_defects,
-        revoke_local_delivery_defects, submit_local_delivery,
+        ReviewLocalDeliveryDefectsRequest, ReviewLocalDeliverySupplementRequest,
+        SaveLocalDeliverySupplementRequest, SubmitLocalDeliveryRequest,
+        SupplementDeliveryInput, TICKET_CAPACITY, TicketTable,
+        confirm_local_delivery_defects, review_local_delivery_defects,
+        review_local_delivery_supplement, revoke_local_delivery_defects,
+        save_local_delivery_supplement, submit_local_delivery,
     },
     execute::{StartRemoteTaskRequest, start_remote_queued_task},
 };
@@ -92,6 +95,43 @@ fn submit_request(
         revision,
         edit_generation,
         confirmation_handle,
+    }
+}
+
+fn supplement_review_request(
+    target: &Target,
+    registration_id: &str,
+    revision: u64,
+) -> ReviewLocalDeliverySupplementRequest {
+    ReviewLocalDeliverySupplementRequest {
+        locator: locator(target, registration_id),
+        revision,
+    }
+}
+
+fn supplement_input(conclusion: &str) -> SupplementDeliveryInput {
+    SupplementDeliveryInput {
+        conclusion: conclusion.into(),
+        fields: Default::default(),
+        note: None,
+        reason: None,
+        defects: Vec::new(),
+        bug_ids: Vec::new(),
+        category: None,
+        block_issue_id: None,
+    }
+}
+
+fn supplement_save_request(
+    target: &Target,
+    registration_id: &str,
+    handle: &str,
+    delivery: SupplementDeliveryInput,
+) -> SaveLocalDeliverySupplementRequest {
+    SaveLocalDeliverySupplementRequest {
+        locator: locator(target, registration_id),
+        handle: handle.into(),
+        delivery,
     }
 }
 
@@ -503,10 +543,264 @@ async fn local_delivery_commands_require_gateway_ticket_store_and_valid_request(
     assert!(gateway.calls.lock().unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn local_delivery_supplement_commands_require_gateway_ticket_store_and_valid_request() {
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let (app, _project, target) = desktop(home);
+    let handle = app.handle().clone();
+    let shared = app.state::<SharedMulticaState>().inner().clone();
+    let registration_id = shared.lock().unwrap().runtime_ids["ws"]
+        .registration_id
+        .clone();
+    let valid_handle = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_owned();
+
+    // Without an installed trusted Gateway both supplement commands stay unavailable.
+    expect_error(
+        review_local_delivery_supplement(
+            handle.clone(),
+            supplement_review_request(&target, &registration_id, 2),
+        )
+        .await,
+        "multica.node-delivery-unavailable",
+    );
+    expect_error(
+        save_local_delivery_supplement(
+            handle.clone(),
+            supplement_save_request(
+                &target,
+                &registration_id,
+                &valid_handle,
+                supplement_input("pass"),
+            ),
+        )
+        .await,
+        "multica.node-delivery-unavailable",
+    );
+
+    let gateway = GatingGateway::new(&target);
+    let erased: Arc<dyn Gateway> = gateway.clone();
+    app.manage(erased);
+
+    // Missing managed ticket store is unavailable for both commands.
+    expect_error(
+        review_local_delivery_supplement(
+            handle.clone(),
+            supplement_review_request(&target, &registration_id, 2),
+        )
+        .await,
+        "multica.node-delivery-unavailable",
+    );
+    expect_error(
+        save_local_delivery_supplement(
+            handle.clone(),
+            supplement_save_request(
+                &target,
+                &registration_id,
+                &valid_handle,
+                supplement_input("pass"),
+            ),
+        )
+        .await,
+        "multica.node-delivery-unavailable",
+    );
+    app.manage(DeliveryTicketStore::default());
+
+    // Registration and capability fencing mirrors the existing delivery actions.
+    let mut stale_generation = supplement_review_request(&target, &registration_id, 2);
+    stale_generation.locator.binding_generation += 1;
+    expect_error(
+        review_local_delivery_supplement(handle.clone(), stale_generation).await,
+        "multica.auth-failed",
+    );
+    let mut retired_registration = supplement_review_request(&target, &registration_id, 2);
+    retired_registration.locator.registration_id = "retired-registration".into();
+    expect_error(
+        review_local_delivery_supplement(handle.clone(), retired_registration).await,
+        "multica.runtime-offline",
+    );
+    let mut wrong_runtime = supplement_review_request(&target, &registration_id, 2);
+    wrong_runtime.locator.runtime_id = "other-runtime".into();
+    expect_error(
+        review_local_delivery_supplement(handle.clone(), wrong_runtime).await,
+        "multica.runtime-offline",
+    );
+
+    // Request validation runs before readiness or any store access.
+    expect_error(
+        review_local_delivery_supplement(
+            handle.clone(),
+            supplement_review_request(&target, &registration_id, 0),
+        )
+        .await,
+        "delivery.invalid_request",
+    );
+    for remote_task_id in ["", "   "] {
+        let mut request = supplement_review_request(&target, &registration_id, 2);
+        request.locator.remote_task_id = remote_task_id.into();
+        expect_error(
+            review_local_delivery_supplement(handle.clone(), request).await,
+            "delivery.invalid_request",
+        );
+        let mut request = supplement_save_request(
+            &target,
+            &registration_id,
+            &valid_handle,
+            supplement_input("pass"),
+        );
+        request.locator.remote_task_id = remote_task_id.into();
+        expect_error(
+            save_local_delivery_supplement(handle.clone(), request).await,
+            "delivery.invalid_request",
+        );
+    }
+    let simple = valid_handle.replace('-', "");
+    let uppercase = valid_handle.to_uppercase();
+    for raw in [
+        String::new(),
+        "not-a-uuid".to_owned(),
+        simple.clone(),
+        uppercase.clone(),
+        "00000000-0000-0000-0000-000000000000".to_owned(),
+    ] {
+        expect_error(
+            save_local_delivery_supplement(
+                handle.clone(),
+                supplement_save_request(&target, &registration_id, &raw, supplement_input("pass")),
+            )
+            .await,
+            "delivery.invalid_request",
+        );
+    }
+    assert!(gateway.calls.lock().unwrap().is_empty());
+
+    // No published record is a conflict for review and for an unknown handle.
+    expect_error(
+        review_local_delivery_supplement(
+            handle.clone(),
+            supplement_review_request(&target, &registration_id, 2),
+        )
+        .await,
+        "delivery.conflict",
+    );
+    expect_error(
+        save_local_delivery_supplement(
+            handle.clone(),
+            supplement_save_request(
+                &target,
+                &registration_id,
+                &valid_handle,
+                supplement_input("pass"),
+            ),
+        )
+        .await,
+        "delivery.conflict",
+    );
+
+    // Conclusion-specific members are validated by the v1 parser.
+    let mut pass_with_reason = supplement_input("pass");
+    pass_with_reason.reason = Some("unexpected".into());
+    expect_error(
+        save_local_delivery_supplement(
+            handle.clone(),
+            supplement_save_request(
+                &target,
+                &registration_id,
+                &valid_handle,
+                pass_with_reason,
+            ),
+        )
+        .await,
+        "delivery.invalid_request",
+    );
+    expect_error(
+        save_local_delivery_supplement(
+            handle.clone(),
+            supplement_save_request(
+                &target,
+                &registration_id,
+                &valid_handle,
+                supplement_input("fail"),
+            ),
+        )
+        .await,
+        "delivery.invalid_request",
+    );
+    expect_error(
+        save_local_delivery_supplement(
+            handle.clone(),
+            supplement_save_request(
+                &target,
+                &registration_id,
+                &valid_handle,
+                supplement_input("blocked"),
+            ),
+        )
+        .await,
+        "delivery.invalid_request",
+    );
+
+    // Local readiness gates both commands before store work.
+    gateway.set_ready(false);
+    expect_error(
+        review_local_delivery_supplement(
+            handle.clone(),
+            supplement_review_request(&target, &registration_id, 2),
+        )
+        .await,
+        "multica.runtime-offline",
+    );
+    expect_error(
+        save_local_delivery_supplement(
+            handle.clone(),
+            supplement_save_request(
+                &target,
+                &registration_id,
+                &valid_handle,
+                supplement_input("pass"),
+            ),
+        )
+        .await,
+        "multica.runtime-offline",
+    );
+    gateway.set_ready(true);
+    gateway.calls.lock().unwrap().clear();
+
+    // Registration replacement without the negotiated capability is unavailable.
+    shared.lock().unwrap().set_runtime_id("ws", "runtime");
+    let no_capability = shared.lock().unwrap().runtime_ids["ws"]
+        .registration_id
+        .clone();
+    expect_error(
+        review_local_delivery_supplement(
+            handle.clone(),
+            supplement_review_request(&target, &no_capability, 2),
+        )
+        .await,
+        "multica.node-delivery-unavailable",
+    );
+    expect_error(
+        save_local_delivery_supplement(
+            handle.clone(),
+            supplement_save_request(
+                &target,
+                &no_capability,
+                &valid_handle,
+                supplement_input("pass"),
+            ),
+        )
+        .await,
+        "multica.node-delivery-unavailable",
+    );
+    assert!(gateway.calls.lock().unwrap().is_empty());
+}
+
 struct FixtureGateway {
     target: Target,
     project_id: String,
     content: String,
+    output_schema: Option<Vec<u8>>,
     ready: AtomicBool,
     live: AtomicBool,
     calls: Mutex<Vec<&'static str>>,
@@ -516,10 +810,20 @@ struct FixtureGateway {
 
 impl FixtureGateway {
     fn new(target: &Target, project_id: &str, content: &str) -> Arc<Self> {
+        Self::new_with_schema(target, project_id, content, None)
+    }
+
+    fn new_with_schema(
+        target: &Target,
+        project_id: &str,
+        content: &str,
+        output_schema: Option<Vec<u8>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             target: target.clone(),
             project_id: project_id.into(),
             content: content.into(),
+            output_schema,
             ready: AtomicBool::new(true),
             live: AtomicBool::new(true),
             calls: Mutex::new(Vec::new()),
@@ -553,7 +857,7 @@ impl Gateway for FixtureGateway {
             flow_node_id: "dev".into(),
             flow_round: 1,
             content: self.content.clone(),
-            output_schema: None,
+            output_schema: self.output_schema.clone(),
         })
     }
 
@@ -1015,6 +1319,359 @@ async fn local_delivery_review_and_submit_accepts_no_defect_draft_without_ticket
         review_local_delivery_defects(
             app_handle(&app),
             review_request(&target, &registration_id, 2),
+        )
+        .await,
+        "delivery.conflict",
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires GB_TEST_CORE_ACP_EXE pointing to the gold-band libtest executable"]
+async fn local_delivery_supplement_roundtrip_saves_manual_draft_and_submits() {
+    use tauri::Listener;
+    let exe = core_exe();
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    configure_storage_paths(StoragePathConfig {
+        config_dir_name: "repo/fixture-home",
+        ..active_storage_path_config()
+    });
+    let schema = r#"[{"key":"summary","name":"Summary","type":"text","required":false}]"#
+        .as_bytes()
+        .to_vec();
+    let (app, project, target) = configured_desktop(
+        home,
+        fixture_adapter(exe, "direct-delivery-fail-defects"),
+        "http://127.0.0.1:1".into(),
+    );
+    let paths = app.state::<DesktopState>().app().unwrap().paths.clone();
+    let shared = app.state::<SharedMulticaState>().inner().clone();
+    let registration_id = shared.lock().unwrap().runtime_ids["ws"]
+        .registration_id
+        .clone();
+    let gateway = FixtureGateway::new_with_schema(
+        &target,
+        &project,
+        "direct fixture request",
+        Some(schema.clone()),
+    );
+    let erased: Arc<dyn Gateway> = gateway.clone();
+    app.manage(erased);
+    app.manage(DeliveryTicketStore::default());
+    let start = StartRemoteTaskRequest {
+        locator: RemoteQueueLocator {
+            workspace_id: target.scope.workspace_id.clone(),
+            binding_generation: target.generation,
+            runtime_id: target.scope.runtime_id.clone(),
+            registration_id: registration_id.clone(),
+            remote_task_id: target.remote_task_id.clone(),
+        },
+        project_id: project.clone(),
+        mode: "direct".into(),
+        content: "direct fixture request".into(),
+        supplement: String::new(),
+        agent_type: Some(AGENT.into()),
+        workflow_template_id: None,
+    };
+    let started = start_remote_queued_task(app.handle().clone(), start).await;
+    let direct = gateway
+        .registered_task
+        .get()
+        .map(|id| client::close_direct_conversation(&project, id))
+        .transpose();
+    let workspace = client::close_workspace_connections_bounded(&paths.repo_root);
+    direct.unwrap();
+    workspace.unwrap();
+    let started = json!(started.expect("fail-defects direct run should succeed"));
+    assert_eq!(started["delivery"]["revision"], 2);
+    assert_eq!(started["delivery"]["conclusion"], "fail");
+    assert!(started["delivery"]["submission"].is_null());
+
+    // A published draft is not a confirmed missing result.
+    expect_error(
+        review_local_delivery_supplement(
+            app_handle(&app),
+            supplement_review_request(&target, &registration_id, 2),
+        )
+        .await,
+        "delivery.conflict",
+    );
+
+    // Rewrite the published fail draft into the v10 confirmed-missing shape
+    // while keeping the original task/source/schema binding intact.
+    let root = std::fs::canonicalize(
+        paths
+            .user_gold_band_dir()
+            .as_std_path()
+            .join("multica-delivery"),
+    )
+    .unwrap();
+    let db = root.join("delivery.db");
+    let db = match db.strip_prefix(r"\\?\") {
+        Ok(stripped) => stripped.to_path_buf(),
+        Err(_) => db,
+    };
+    let connection = rusqlite::Connection::open(db).unwrap();
+    let key = serde_json::to_vec(&(
+        &target.scope.origin.server,
+        &target.scope.origin.account,
+        target.scope.workspace_id.as_str(),
+        target.scope.runtime_id.as_str(),
+        REMOTE,
+    ))
+    .unwrap();
+    let changed = connection
+        .execute(
+            "UPDATE deliveries SET result=NULL, missing_result=1, attachments=NULL, snapshot_id=NULL
+             WHERE task_key=?1",
+            rusqlite::params![key.as_slice()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let preserved: (bool, bool, Option<Vec<u8>>, u64, u64) = connection
+        .query_row(
+            "SELECT task IS NOT NULL, source IS NOT NULL, output_schema, revision, edit_generation
+             FROM deliveries WHERE task_key=?1",
+            rusqlite::params![key.as_slice()],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert!(preserved.0 && preserved.1);
+    assert_eq!(preserved.2.as_deref(), Some(schema.as_slice()));
+    assert_eq!((preserved.3, preserved.4), (2, 0));
+    drop(connection);
+
+    let (events_tx, events_rx) = mpsc::channel();
+    app.listen_any(crate::remote::REMOTE_TASKS_UPDATED_EVENT, move |_| {
+        let _ = events_tx.send(());
+    });
+
+    // Losing live authority is authority_unavailable and issues no ticket.
+    gateway.set_live(false);
+    expect_error(
+        review_local_delivery_supplement(
+            app_handle(&app),
+            supplement_review_request(&target, &registration_id, 2),
+        )
+        .await,
+        "delivery.authority_unavailable",
+    );
+    gateway.set_live(true);
+
+    let reviewed = review_local_delivery_supplement(
+        app_handle(&app),
+        supplement_review_request(&target, &registration_id, 2),
+    )
+    .await
+    .expect("missing-result review should succeed");
+    let reviewed_vm = json!(reviewed);
+    let supplement_handle = reviewed_vm["handle"].as_str().unwrap().to_owned();
+    let parsed = Uuid::try_parse(&supplement_handle).expect("opaque v4 UUID handle");
+    assert_eq!(parsed.get_variant(), uuid::Variant::RFC4122);
+    assert_eq!(parsed.get_version_num(), 4);
+    assert_eq!(parsed.to_string(), supplement_handle);
+    assert_eq!(reviewed_vm["remoteTaskId"], REMOTE);
+    assert_eq!(reviewed_vm["revision"], 2);
+    assert_eq!(reviewed_vm["editGeneration"], 0);
+    let fields = reviewed_vm["fields"].as_array().unwrap();
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0]["key"], "summary");
+    assert_eq!(fields[0]["name"], "Summary");
+    assert_eq!(fields[0]["kind"], "text");
+    assert_eq!(fields[0]["required"], false);
+    assert!(fields[0]["options"].as_array().unwrap().is_empty());
+
+    // Invalid inputs fail before touching the ticket, so the handle stays usable.
+    let mut pass_with_reason = supplement_input("pass");
+    pass_with_reason.reason = Some("unexpected".into());
+    expect_error(
+        save_local_delivery_supplement(
+            app_handle(&app),
+            supplement_save_request(
+                &target,
+                &registration_id,
+                &supplement_handle,
+                pass_with_reason,
+            ),
+        )
+        .await,
+        "delivery.invalid_request",
+    );
+    expect_error(
+        save_local_delivery_supplement(
+            app_handle(&app),
+            supplement_save_request(
+                &target,
+                &registration_id,
+                &supplement_handle,
+                supplement_input("fail"),
+            ),
+        )
+        .await,
+        "delivery.invalid_request",
+    );
+    expect_error(
+        save_local_delivery_supplement(
+            app_handle(&app),
+            supplement_save_request(
+                &target,
+                &registration_id,
+                &supplement_handle,
+                supplement_input("blocked"),
+            ),
+        )
+        .await,
+        "delivery.invalid_request",
+    );
+    // Schema validation failures are request errors (not a version conflict)
+    // and must leave the reviewed ticket usable for a corrected submission.
+    let mut wrong_kind = supplement_input("pass");
+    wrong_kind.fields.insert("summary".into(), json!(123));
+    expect_error(
+        save_local_delivery_supplement(
+            app_handle(&app),
+            supplement_save_request(
+                &target,
+                &registration_id,
+                &supplement_handle,
+                wrong_kind,
+            ),
+        )
+        .await,
+        "delivery.invalid_request",
+    );
+
+    let unknown_handle = "22222222-2222-4222-8222-222222222222".to_owned();
+    expect_error(
+        save_local_delivery_supplement(
+            app_handle(&app),
+            supplement_save_request(
+                &target,
+                &registration_id,
+                &unknown_handle,
+                supplement_input("pass"),
+            ),
+        )
+        .await,
+        "delivery.conflict",
+    );
+
+    // Losing live authority also preserves the issued ticket.
+    gateway.set_live(false);
+    expect_error(
+        save_local_delivery_supplement(
+            app_handle(&app),
+            supplement_save_request(
+                &target,
+                &registration_id,
+                &supplement_handle,
+                supplement_input("pass"),
+            ),
+        )
+        .await,
+        "delivery.authority_unavailable",
+    );
+    gateway.set_live(true);
+
+    let mut manual_pass = supplement_input("pass");
+    manual_pass
+        .fields
+        .insert("summary".into(), json!("人工补交"));
+    manual_pass.note = Some("manual".into());
+    let saved = save_local_delivery_supplement(
+        app_handle(&app),
+        supplement_save_request(
+            &target,
+            &registration_id,
+            &supplement_handle,
+            manual_pass,
+        ),
+    )
+    .await
+    .expect("valid manual supplement should save");
+    let saved_vm = json!(saved);
+    assert_eq!(saved_vm["remoteTaskId"], REMOTE);
+    assert_eq!(saved_vm["delivery"]["revision"], 3);
+    assert_eq!(saved_vm["delivery"]["conclusion"], "pass");
+    assert_eq!(saved_vm["delivery"]["editGeneration"], 2);
+    assert_eq!(saved_vm["delivery"]["missingResult"], false);
+    assert_eq!(saved_vm["delivery"]["manualOnly"], true);
+    assert!(saved_vm["delivery"]["submission"].is_null());
+    // Local draft saves never emit remote-task updates.
+    assert_eq!(events_rx.try_iter().count(), 0);
+
+    // The successful save consumed the handle and left a published draft.
+    expect_error(
+        save_local_delivery_supplement(
+            app_handle(&app),
+            supplement_save_request(
+                &target,
+                &registration_id,
+                &supplement_handle,
+                supplement_input("pass"),
+            ),
+        )
+        .await,
+        "delivery.conflict",
+    );
+    for revision in [2, 3] {
+        expect_error(
+            review_local_delivery_supplement(
+                app_handle(&app),
+                supplement_review_request(&target, &registration_id, revision),
+            )
+            .await,
+            "delivery.conflict",
+        );
+    }
+
+    // The saved manual pass continues through the standard review/defect flow.
+    let defects_review = review_local_delivery_defects(
+        app_handle(&app),
+        review_request(&target, &registration_id, 3),
+    )
+    .await
+    .expect("manual pass review should succeed");
+    let defects_vm = json!(defects_review);
+    assert_eq!(defects_vm["conclusion"], "pass");
+    assert!(defects_vm["defects"].as_array().unwrap().is_empty());
+    assert_eq!(defects_vm["handle"], "");
+    assert_eq!(defects_vm["revision"], 3);
+    assert_eq!(defects_vm["editGeneration"], 2);
+
+    gateway.clear_calls();
+    let submitted = submit_local_delivery(
+        app_handle(&app),
+        submit_request(&target, &registration_id, 3, 2, None),
+    )
+    .await
+    .expect("manual pass should submit explicitly");
+    let submitted_vm = json!(submitted);
+    assert_eq!(submitted_vm["remoteTaskId"], REMOTE);
+    assert_eq!(submitted_vm["delivery"]["revision"], 3);
+    assert_eq!(submitted_vm["delivery"]["conclusion"], "pass");
+    assert_eq!(submitted_vm["delivery"]["editGeneration"], 2);
+    assert_eq!(submitted_vm["delivery"]["submission"]["mode"], "explicit");
+    assert_eq!(submitted_vm["delivery"]["submission"]["state"], "accepted");
+    let calls = gateway.calls.lock().unwrap().clone();
+    assert!(calls.contains(&"send"), "{calls:?}");
+    assert!(!calls.contains(&"create_defect"), "{calls:?}");
+    assert!(!calls.contains(&"upload"), "{calls:?}");
+    assert_eq!(events_rx.try_iter().count(), 1);
+
+    expect_error(
+        review_local_delivery_supplement(
+            app_handle(&app),
+            supplement_review_request(&target, &registration_id, 3),
         )
         .await,
         "delivery.conflict",

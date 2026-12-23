@@ -3691,7 +3691,43 @@
       "resultNoDraft": "No delivery draft generated"
     },
     "result": {
-      "reviewAction": "Review and submit"
+      "reviewAction": "Review and submit",
+      "supplementAction": "Supplement delivery"
+    },
+    "supplement": {
+      "reviewTitle": "Supplement delivery",
+      "loading": "Loading supplement details…",
+      "reviewFailed": "Could not load supplement details.",
+      "conclusionRequired": "Select a conclusion.",
+      "fieldRequired": "Fields marked * are required.",
+      "invalidFormat": "Check the field formats and complete all required fields, then try again.",
+      "chooseOption": "Select an option",
+      "reasonPlaceholder": "Describe the reason",
+      "addDefect": "Add defect",
+      "removeDefect": "Remove",
+      "defectTitle": "Defect title",
+      "defectSeverity": "Severity",
+      "defectFoundStage": "Found stage",
+      "bugIdsLabel": "Existing defect references",
+      "bugIdsPlaceholder": "Enter defect UUIDs, one per line or comma-separated",
+      "categoryLabel": "Block category",
+      "chooseCategory": "Select a block category",
+      "blockIssueLabel": "Linked Issue ID",
+      "blockIssuePlaceholder": "Enter the Issue UUID",
+      "save": "Save supplement",
+      "saving": "Saving…",
+      "fieldKind": {
+        "number": "Number",
+        "text": "Text",
+        "long": "Long text",
+        "enum": "Enum",
+        "date": "Date",
+        "link": "Link",
+        "file": "File"
+      },
+      "fieldLinkPlaceholder": "https://...",
+      "fieldFilePlaceholder": "HTTP(S) link or existing attachment UUID",
+      "fieldDatePlaceholder": "YYYY-MM-DD"
     },
     "taskManagement": {
       "title": "Requirements",

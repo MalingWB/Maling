@@ -346,6 +346,8 @@ export interface LocalPendingDraftVm {
   bugIdCount: number;
 }
 
+export type LocalPendingBlockCategory = 'upstream' | 'issue' | 'other';
+
 export interface ContinueLocalSubmissionRequest {
   locator: RemoteQueueLocator;
   operationId: string;
@@ -456,6 +458,55 @@ export interface SubmitLocalDeliveryRequest {
 }
 
 export interface SubmitLocalDeliveryVm {
+  remoteTaskId: string;
+  delivery: RemoteDeliveryOutcomeVm;
+}
+
+export interface LocalDeliverySupplementReviewRequest {
+  locator: RemoteQueueLocator;
+  revision: number;
+}
+
+export interface LocalSupplementFieldSpecVm {
+  key: string;
+  name?: string;
+  kind: 'number' | 'text' | 'long' | 'enum' | 'date' | 'link' | 'file';
+  required: boolean;
+  options: string[];
+}
+
+export interface LocalDeliverySupplementReviewVm {
+  handle: string;
+  remoteTaskId: string;
+  revision: number;
+  editGeneration: number;
+  fields: LocalSupplementFieldSpecVm[];
+}
+
+export interface SupplementDefectInput {
+  title: string;
+  severity: LocalPendingDefectSeverity;
+  foundStage: LocalPendingFoundStage;
+}
+
+export interface SupplementDeliveryInput {
+  conclusion: LocalPendingConclusion;
+  fields?: Record<string, string | number>;
+  note?: string;
+  reason?: string;
+  defects?: SupplementDefectInput[];
+  bugIds?: string[];
+  category?: LocalPendingBlockCategory;
+  blockIssueId?: string;
+}
+
+export interface SaveLocalDeliverySupplementRequest {
+  locator: RemoteQueueLocator;
+  handle: string;
+  delivery: SupplementDeliveryInput;
+}
+
+export interface LocalSupplementSavedVm {
   remoteTaskId: string;
   delivery: RemoteDeliveryOutcomeVm;
 }

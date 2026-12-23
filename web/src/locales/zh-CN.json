@@ -3691,7 +3691,43 @@
       "resultNoDraft": "未生成交付稿"
     },
     "result": {
-      "reviewAction": "核对并提交"
+      "reviewAction": "核对并提交",
+      "supplementAction": "补交交付稿"
+    },
+    "supplement": {
+      "reviewTitle": "补交交付稿",
+      "loading": "正在加载补交信息…",
+      "reviewFailed": "补交信息加载失败",
+      "conclusionRequired": "请选择结论",
+      "fieldRequired": "带 * 的字段为必填项",
+      "invalidFormat": "请检查字段格式，并补全必填项后重试。",
+      "chooseOption": "请选择",
+      "reasonPlaceholder": "说明原因",
+      "addDefect": "添加缺陷",
+      "removeDefect": "移除",
+      "defectTitle": "缺陷标题",
+      "defectSeverity": "严重程度",
+      "defectFoundStage": "发现阶段",
+      "bugIdsLabel": "已有缺陷引用",
+      "bugIdsPlaceholder": "每行或逗号分隔，填写缺陷 UUID",
+      "categoryLabel": "受阻类别",
+      "chooseCategory": "选择受阻类别",
+      "blockIssueLabel": "关联 Issue ID",
+      "blockIssuePlaceholder": "填写 Issue UUID",
+      "save": "保存补交",
+      "saving": "正在保存…",
+      "fieldKind": {
+        "number": "数字",
+        "text": "文本",
+        "long": "长文本",
+        "enum": "枚举",
+        "date": "日期",
+        "link": "链接",
+        "file": "附件"
+      },
+      "fieldLinkPlaceholder": "https://...",
+      "fieldFilePlaceholder": "HTTP(S) 链接或已有附件 UUID",
+      "fieldDatePlaceholder": "YYYY-MM-DD"
     },
     "taskManagement": {
       "title": "需求管理",

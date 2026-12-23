@@ -1,10 +1,12 @@
 import type { RuntimeApi } from '@/api/client';
 import type {
   ContinueLocalSubmissionRequest, ContinuedSubmissionVm, DesktopLanguage, LocalDeliveryReviewRequest, LocalDeliveryReviewVm,
+  LocalDeliverySupplementReviewRequest, LocalDeliverySupplementReviewVm,
   LocalDeliveryTicketRequest, LocalDeliveryTicketVm, LocalPendingCategory, LocalPendingDraftQuery, LocalPendingDraftVm, LocalPendingItemVm,
-  LocalPendingOperationVm, RemoteBoardTaskVm, RemoteQueueLocator, RemoteQueuePreviewVm,
+  LocalPendingOperationVm, LocalSupplementSavedVm, RemoteBoardTaskVm, RemoteQueueLocator, RemoteQueuePreviewVm,
   RemoteSkillListItemVm, RemoteSkillPullItemResultVm, RemoteTaskBoardQuery, RemoteTaskGroupVm,
   RemoteTaskOptionsQuery, RemoteTaskVm,
+  SaveLocalDeliverySupplementRequest,
   ScheduledOccurrenceVm, ScheduledTaskVm, SubmitLocalDeliveryRequest, SubmitLocalDeliveryVm,
 } from '@/types';
 import { DEMO_PROJECT_ID, DEMO_RUN_ID, demoTitle } from './fixtures';
@@ -511,6 +513,14 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
       throw { code: 'delivery.authority_unavailable', params: {} };
     },
     async submitLocalDelivery(request: SubmitLocalDeliveryRequest): Promise<SubmitLocalDeliveryVm> {
+      checkScope(request.locator);
+      throw { code: 'delivery.authority_unavailable', params: {} };
+    },
+    async reviewLocalDeliverySupplement(request: LocalDeliverySupplementReviewRequest): Promise<LocalDeliverySupplementReviewVm> {
+      checkScope(request.locator);
+      throw { code: 'delivery.authority_unavailable', params: {} };
+    },
+    async saveLocalDeliverySupplement(request: SaveLocalDeliverySupplementRequest): Promise<LocalSupplementSavedVm> {
       checkScope(request.locator);
       throw { code: 'delivery.authority_unavailable', params: {} };
     },

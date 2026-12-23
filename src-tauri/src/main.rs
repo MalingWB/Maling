@@ -784,6 +784,8 @@ fn run() -> anyhow::Result<()> {
             multica::task::delivery_actions::confirm_local_delivery_defects,
             multica::task::delivery_actions::revoke_local_delivery_defects,
             multica::task::delivery_actions::submit_local_delivery,
+            multica::task::delivery_actions::review_local_delivery_supplement,
+            multica::task::delivery_actions::save_local_delivery_supplement,
             remove_remote_completed_task,
             get_remote_execution_summary,
             get_remote_execution_history,

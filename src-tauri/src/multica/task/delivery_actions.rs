@@ -7,16 +7,21 @@
 //! leaves this module (nor appears in any VM or log).
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use gold_band::{
     app::multica_task::{Gateway, Target},
-    multica_delivery::local::{
-        DefectReview, DefectReviewTicket, DeliveryStore, DeliveryVersion, PendingScope, StoreError,
-        SubmissionAuthority, SubmissionCommand, SubmissionMode,
+    multica_delivery::{
+        Delivery,
+        local::{
+            DefectReview, DefectReviewTicket, DeliveryStore, DeliveryVersion, EditCommand,
+            PendingScope, StoreError, SubmissionAuthority, SubmissionCommand, SubmissionMode,
+            SupplementReview, SupplementTicket,
+        },
+        parse_delivery_v1,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -148,12 +153,14 @@ impl<T> TicketTable<T> {
 
 pub(crate) struct DeliveryTicketStore {
     table: Mutex<TicketTable<DefectReviewTicket>>,
+    supplements: Mutex<TicketTable<SupplementTicket>>,
 }
 
 impl Default for DeliveryTicketStore {
     fn default() -> Self {
         Self {
             table: Mutex::new(TicketTable::new(TICKET_CAPACITY, TICKET_TTL)),
+            supplements: Mutex::new(TicketTable::new(TICKET_CAPACITY, TICKET_TTL)),
         }
     }
 }
@@ -195,6 +202,36 @@ impl DeliveryTicketStore {
             .remove(handle, Instant::now())
             .map(|entry| entry.ticket))
     }
+
+    fn insert_supplement(
+        &self,
+        handle: String,
+        ticket: SupplementTicket,
+        owner: DeliveryTicketOwner,
+    ) -> Result<(), ()> {
+        self.supplements
+            .lock()
+            .map_err(|_| ())?
+            .insert(handle, ticket, owner, Instant::now());
+        Ok(())
+    }
+
+    fn get_supplement(
+        &self,
+        handle: &str,
+    ) -> Result<Option<(SupplementTicket, DeliveryTicketOwner)>, ()> {
+        let mut table = self.supplements.lock().map_err(|_| ())?;
+        Ok(table
+            .get(handle, Instant::now())
+            .map(|entry| (entry.ticket.clone(), entry.owner.clone())))
+    }
+
+    fn remove_supplement(&self, handle: &str) -> Result<Option<SupplementTicket>, ()> {
+        let mut table = self.supplements.lock().map_err(|_| ())?;
+        Ok(table
+            .remove(handle, Instant::now())
+            .map(|entry| entry.ticket))
+    }
 }
 
 #[derive(Deserialize)]
@@ -217,6 +254,77 @@ pub(crate) struct SubmitLocalDeliveryRequest {
     pub revision: u64,
     pub edit_generation: u64,
     pub confirmation_handle: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ReviewLocalDeliverySupplementRequest {
+    pub locator: RemoteQueueLocator,
+    pub revision: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SupplementDefectInput {
+    pub title: String,
+    pub severity: String,
+    pub found_stage: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SupplementDeliveryInput {
+    pub conclusion: String,
+    #[serde(default)]
+    pub fields: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub defects: Vec<SupplementDefectInput>,
+    #[serde(default, alias = "bug_ids")]
+    pub bug_ids: Vec<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default, alias = "block_issue_id")]
+    pub block_issue_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SaveLocalDeliverySupplementRequest {
+    pub locator: RemoteQueueLocator,
+    pub handle: String,
+    pub delivery: SupplementDeliveryInput,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SupplementFieldSpecVm {
+    key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    kind: &'static str,
+    required: bool,
+    options: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LocalDeliverySupplementReviewVm {
+    handle: String,
+    remote_task_id: String,
+    revision: u64,
+    edit_generation: u64,
+    fields: Vec<SupplementFieldSpecVm>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LocalSupplementSavedVm {
+    remote_task_id: String,
+    delivery: execute::DeliveryOutcomeVm,
 }
 
 #[derive(Serialize)]
@@ -281,6 +389,156 @@ fn canonical_handle(raw: &str) -> Option<String> {
         && id.get_version_num() == 4
         && id.to_string() == raw)
         .then(|| id.to_string())
+}
+
+fn supplement_delivery_value(input: &SupplementDeliveryInput) -> serde_json::Value {
+    let mut root = serde_json::Map::new();
+    root.insert(
+        "conclusion".to_owned(),
+        serde_json::Value::String(input.conclusion.clone()),
+    );
+    if !input.fields.is_empty() {
+        let fields = input
+            .fields
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        root.insert("fields".to_owned(), serde_json::Value::Object(fields));
+    }
+    if let Some(note) = &input.note {
+        root.insert("note".to_owned(), note.clone().into());
+    }
+    if let Some(reason) = &input.reason {
+        root.insert("reason".to_owned(), reason.clone().into());
+    }
+    if !input.defects.is_empty() {
+        let defects = input
+            .defects
+            .iter()
+            .map(|defect| {
+                let mut entry = serde_json::Map::new();
+                entry.insert("title".to_owned(), defect.title.clone().into());
+                entry.insert("severity".to_owned(), defect.severity.clone().into());
+                entry.insert(
+                    "found_stage".to_owned(),
+                    defect.found_stage.clone().into(),
+                );
+                serde_json::Value::Object(entry)
+            })
+            .collect();
+        root.insert(
+            "defects".to_owned(),
+            serde_json::Value::Array(defects),
+        );
+    }
+    if !input.bug_ids.is_empty() {
+        let bug_ids = input
+            .bug_ids
+            .iter()
+            .cloned()
+            .map(serde_json::Value::String)
+            .collect();
+        root.insert(
+            "bug_ids".to_owned(),
+            serde_json::Value::Array(bug_ids),
+        );
+    }
+    if let Some(category) = &input.category {
+        root.insert("category".to_owned(), category.clone().into());
+    }
+    if let Some(issue_id) = &input.block_issue_id {
+        root.insert("block_issue_id".to_owned(), issue_id.clone().into());
+    }
+    serde_json::Value::Object(root)
+}
+
+fn parse_supplement_delivery(input: SupplementDeliveryInput) -> CommandResult<Delivery> {
+    let value = supplement_delivery_value(&input);
+    let bytes = serde_json::to_vec(&value).map_err(|_| pending::invalid_request())?;
+    parse_delivery_v1(&bytes).map_err(|_| pending::invalid_request())
+}
+
+fn supplement_schema_error() -> CommandErrorVm {
+    operation_store_error(StoreError::Corrupt)
+}
+
+fn supplement_field_kind(raw: &str) -> Option<&'static str> {
+    Some(match raw {
+        "number" => "number",
+        "text" => "text",
+        "long" => "long",
+        "enum" => "enum",
+        "date" => "date",
+        "link" => "link",
+        "file" => "file",
+        _ => return None,
+    })
+}
+
+fn supplement_field_specs(
+    output_schema: Option<&[u8]>,
+) -> CommandResult<Vec<SupplementFieldSpecVm>> {
+    let Some(bytes) = output_schema else {
+        return Ok(Vec::new());
+    };
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| supplement_schema_error())?;
+    let serde_json::Value::Array(items) = value else {
+        return Err(supplement_schema_error());
+    };
+    items
+        .into_iter()
+        .map(|item| {
+            let serde_json::Value::Object(mut object) = item else {
+                return Err(supplement_schema_error());
+            };
+            if object
+                .keys()
+                .any(|key| !matches!(key.as_str(), "key" | "name" | "type" | "required" | "options"))
+            {
+                return Err(supplement_schema_error());
+            }
+            let key = match object.remove("key") {
+                Some(serde_json::Value::String(key)) => key,
+                _ => return Err(supplement_schema_error()),
+            };
+            let name = match object.remove("name") {
+                None => None,
+                Some(serde_json::Value::String(name)) => Some(name),
+                Some(_) => return Err(supplement_schema_error()),
+            };
+            let kind = object
+                .remove("type")
+                .and_then(|value| match value {
+                    serde_json::Value::String(raw) => supplement_field_kind(&raw),
+                    _ => None,
+                })
+                .ok_or_else(supplement_schema_error)?;
+            let required = match object.remove("required") {
+                None => false,
+                Some(serde_json::Value::Bool(required)) => required,
+                Some(_) => return Err(supplement_schema_error()),
+            };
+            let options = match object.remove("options") {
+                None => Vec::new(),
+                Some(serde_json::Value::Array(items)) => items
+                    .into_iter()
+                    .map(|option| match option {
+                        serde_json::Value::String(option) => Ok(option),
+                        _ => Err(supplement_schema_error()),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                Some(_) => return Err(supplement_schema_error()),
+            };
+            Ok(SupplementFieldSpecVm {
+                key,
+                name,
+                kind,
+                required,
+                options,
+            })
+        })
+        .collect()
 }
 
 fn authorize_locator<R: Runtime>(
@@ -781,4 +1039,240 @@ pub(crate) async fn submit_local_delivery<R: Runtime>(
     .map_err(|_| gateway_unavailable())??;
     bridge::emit_remote_tasks_updated(&app);
     Ok(vm)
+}
+
+#[tauri::command]
+pub(crate) async fn review_local_delivery_supplement<R: Runtime>(
+    app: AppHandle<R>,
+    request: ReviewLocalDeliverySupplementRequest,
+) -> CommandResult<LocalDeliverySupplementReviewVm> {
+    let ReviewLocalDeliverySupplementRequest { locator, revision } = request;
+    let LocatorAuthorization {
+        gateway,
+        shared,
+        registration,
+        scope,
+        target,
+    } = authorize_locator(&app, &locator)?;
+    if locator.remote_task_id.trim().is_empty() || revision == 0 {
+        return Err(pending::invalid_request());
+    }
+    require_ticket_store(&app)?;
+    if !gateway.ready(&target) {
+        return Err(pending::ipc_error(MulticaError::RuntimeOffline));
+    }
+    let workspace_id = scope.workspace_id.clone();
+    let generation = target.generation;
+    let remote_task_id = locator.remote_task_id;
+    let worker_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let desktop = worker_app
+            .try_state::<DesktopState>()
+            .ok_or_else(gateway_unavailable)?;
+        let paths = desktop
+            .app()
+            .map_err(|_| gateway_unavailable())?
+            .paths;
+        let store = DeliveryStore::open(&paths).map_err(operation_store_error)?;
+        let tickets = worker_app
+            .try_state::<DeliveryTicketStore>()
+            .ok_or_else(gateway_unavailable)?;
+        let mut current_scope = || {
+            with_registration(
+                &worker_app,
+                &shared,
+                &workspace_id,
+                generation,
+                Access::Required,
+                |origin, current, _| {
+                    (origin == scope.origin && Arc::ptr_eq(&current, &registration))
+                        .then(|| scope.clone())
+                },
+            )
+            .ok()
+            .flatten()
+        };
+        let identity = store
+            .delivery_identity(&mut current_scope, &remote_task_id)
+            .map_err(operation_store_error)?
+            .ok_or_else(pending::conflict)?;
+        if identity.revision != revision
+            || !identity.missing_result
+            || identity.has_draft
+            || identity.submission.is_some()
+        {
+            return Err(pending::conflict());
+        }
+        let mut live = || {
+            current_scope()?;
+            gateway
+                .live(&target, &identity.task, identity.output_schema.as_deref())
+                .then(|| SubmissionAuthority {
+                    task: identity.task.clone(),
+                    source: identity.source.clone(),
+                    output_schema: identity.output_schema.clone(),
+                    start_confirmed: true,
+                })
+        };
+        let SupplementReview { record, ticket } = store
+            .review_supplement(
+                EditCommand {
+                    task: &identity.task,
+                    expected_revision: revision,
+                    expected_edit_generation: identity.edit_generation,
+                },
+                &mut live,
+            )
+            .map_err(operation_store_error)?;
+        // Parse the borrowed schema before issuing a ticket so a malformed
+        // definition can never leave an unusable handle behind.
+        let fields = supplement_field_specs(record.output_schema.as_deref())?;
+        let handle = Uuid::new_v4().to_string();
+        let owner = DeliveryTicketOwner {
+            workspace_id: workspace_id.clone(),
+            binding_generation: generation,
+            runtime_id: registration.runtime_id.clone(),
+            registration_id: registration.registration_id.clone(),
+            remote_task_id: record.task.remote_task_id.clone(),
+            revision: record.revision,
+            edit_generation: record.edit_generation,
+        };
+        tickets
+            .insert_supplement(handle.clone(), ticket, owner)
+            .map_err(|_| gateway_unavailable())?;
+        Ok::<LocalDeliverySupplementReviewVm, CommandErrorVm>(
+            LocalDeliverySupplementReviewVm {
+                handle,
+                remote_task_id: record.task.remote_task_id.clone(),
+                revision: record.revision,
+                edit_generation: record.edit_generation,
+                fields,
+            },
+        )
+    })
+    .await
+    .map_err(|_| gateway_unavailable())?
+}
+
+#[tauri::command]
+pub(crate) async fn save_local_delivery_supplement<R: Runtime>(
+    app: AppHandle<R>,
+    request: SaveLocalDeliverySupplementRequest,
+) -> CommandResult<LocalSupplementSavedVm> {
+    let SaveLocalDeliverySupplementRequest {
+        locator,
+        handle,
+        delivery,
+    } = request;
+    let LocatorAuthorization {
+        gateway,
+        shared,
+        registration,
+        scope,
+        target,
+    } = authorize_locator(&app, &locator)?;
+    if locator.remote_task_id.trim().is_empty() {
+        return Err(pending::invalid_request());
+    }
+    let handle = canonical_handle(&handle).ok_or_else(pending::invalid_request)?;
+    require_ticket_store(&app)?;
+    if !gateway.ready(&target) {
+        return Err(pending::ipc_error(MulticaError::RuntimeOffline));
+    }
+    let delivery = parse_supplement_delivery(delivery)?;
+    let workspace_id = scope.workspace_id.clone();
+    let generation = target.generation;
+    let remote_task_id = locator.remote_task_id;
+    let worker_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let desktop = worker_app
+            .try_state::<DesktopState>()
+            .ok_or_else(gateway_unavailable)?;
+        let paths = desktop
+            .app()
+            .map_err(|_| gateway_unavailable())?
+            .paths;
+        let store = DeliveryStore::open(&paths).map_err(operation_store_error)?;
+        let tickets = worker_app
+            .try_state::<DeliveryTicketStore>()
+            .ok_or_else(gateway_unavailable)?;
+        let mut current_scope = || {
+            with_registration(
+                &worker_app,
+                &shared,
+                &workspace_id,
+                generation,
+                Access::Required,
+                |origin, current, _| {
+                    (origin == scope.origin && Arc::ptr_eq(&current, &registration))
+                        .then(|| scope.clone())
+                },
+            )
+            .ok()
+            .flatten()
+        };
+        let identity = store
+            .delivery_identity(&mut current_scope, &remote_task_id)
+            .map_err(operation_store_error)?
+            .ok_or_else(pending::conflict)?;
+        if !identity.missing_result || identity.has_draft || identity.submission.is_some() {
+            return Err(pending::conflict());
+        }
+        let (ticket, owner) = tickets
+            .get_supplement(&handle)
+            .map_err(|_| gateway_unavailable())?
+            .ok_or_else(pending::conflict)?;
+        let owner_matches = owner.workspace_id == workspace_id
+            && owner.binding_generation == generation
+            && owner.runtime_id == scope.runtime_id
+            && owner.registration_id == registration.registration_id
+            && owner.remote_task_id == remote_task_id
+            && owner.remote_task_id == identity.task.remote_task_id
+            && owner.revision == identity.revision
+            && owner.edit_generation == identity.edit_generation;
+        if !owner_matches {
+            return Err(pending::conflict());
+        }
+        let mut live = || {
+            current_scope()?;
+            gateway
+                .live(&target, &identity.task, identity.output_schema.as_deref())
+                .then(|| SubmissionAuthority {
+                    task: identity.task.clone(),
+                    source: identity.source.clone(),
+                    output_schema: identity.output_schema.clone(),
+                    start_confirmed: true,
+                })
+        };
+        let saved = store
+            .save_supplement(&ticket, delivery, &mut live)
+            .map_err(|error| match error {
+                // Schema/content validation failures are request errors, not a
+                // version conflict; a real version race is reported as Conflict.
+                StoreError::InvalidRevision => pending::invalid_request(),
+                other => operation_store_error(other),
+            })?;
+        // The publish committed a new revision; the old supplement handle can no
+        // longer be used regardless of the result reload below.
+        let _ = tickets.remove_supplement(&handle);
+        let record = store
+            .load(&identity.task.owner, &identity.task.remote_task_id)
+            .map_err(operation_store_error)?
+            .ok_or_else(pending::conflict)?;
+        if record.task != identity.task
+            || record.revision != saved.revision
+            || record.edit_generation != saved.edit_generation
+        {
+            return Err(pending::conflict());
+        }
+        if record.draft.is_none() || record.has_missing_result() {
+            return Err(operation_store_error(StoreError::Corrupt));
+        }
+        Ok::<LocalSupplementSavedVm, CommandErrorVm>(LocalSupplementSavedVm {
+            remote_task_id: identity.task.remote_task_id.clone(),
+            delivery: execute::delivery_vm(&record),
+        })
+    })
+    .await
+    .map_err(|_| gateway_unavailable())?
 }

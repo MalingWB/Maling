@@ -3706,7 +3706,43 @@
       "title": "接続アドレス"
     },
     "result": {
-      "reviewAction": "確認して送信"
+      "reviewAction": "確認して送信",
+      "supplementAction": "納品稿を追加提出"
+    },
+    "supplement": {
+      "reviewTitle": "納品稿を追加提出",
+      "loading": "追加提出の情報を読み込み中…",
+      "reviewFailed": "追加提出の情報を読み込めませんでした",
+      "conclusionRequired": "結論を選択してください",
+      "fieldRequired": "* は必須項目です",
+      "invalidFormat": "入力形式と必須項目を確認してから、もう一度お試しください。",
+      "chooseOption": "選択してください",
+      "reasonPlaceholder": "理由を入力",
+      "addDefect": "不具合を追加",
+      "removeDefect": "削除",
+      "defectTitle": "不具合のタイトル",
+      "defectSeverity": "重要度",
+      "defectFoundStage": "発見段階",
+      "bugIdsLabel": "既存の不具合参照",
+      "bugIdsPlaceholder": "不具合 UUID を1行ずつ、またはカンマ区切りで入力",
+      "categoryLabel": "ブロック分類",
+      "chooseCategory": "ブロック分類を選択",
+      "blockIssueLabel": "関連 Issue ID",
+      "blockIssuePlaceholder": "Issue の UUID を入力",
+      "save": "追加提出を保存",
+      "saving": "保存中…",
+      "fieldKind": {
+        "number": "数値",
+        "text": "テキスト",
+        "long": "長文",
+        "enum": "選択肢",
+        "date": "日付",
+        "link": "リンク",
+        "file": "ファイル"
+      },
+      "fieldLinkPlaceholder": "https://...",
+      "fieldFilePlaceholder": "HTTP(S) リンクまたは既存の添付ファイル UUID",
+      "fieldDatePlaceholder": "YYYY-MM-DD"
     },
     "taskManagement": {
       "account": {

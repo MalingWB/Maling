@@ -3,7 +3,7 @@ import { createDemoApi } from '../../marketing/demo/api';
 import { demoPageFromHash } from '../../marketing/demo/routes';
 import { demoSidebar } from '../../marketing/demo/fixtures';
 import { browserApi } from '../src/api/browser';
-import type { ContinueLocalSubmissionRequest, LocalDeliveryReviewRequest, LocalPendingCategory, LocalPendingDraftQuery, LocalPendingQuery, SubmitLocalDeliveryRequest } from '../src/types';
+import type { ContinueLocalSubmissionRequest, LocalDeliveryReviewRequest, LocalDeliverySupplementReviewRequest, LocalPendingCategory, LocalPendingDraftQuery, LocalPendingQuery, SaveLocalDeliverySupplementRequest, SubmitLocalDeliveryRequest } from '../src/types';
 
 describe('demo management read contracts', () => {
   it('routes management pages and schedule creation without a server rewrite', () => {
@@ -174,6 +174,26 @@ describe('demo management read contracts', () => {
     await expect(api.submitLocalDelivery({
       ...submitRequest, locator: { ...locator, runtimeId: 'retired-runtime' },
     })).rejects.toMatchObject({ code: 'demo.resource-not-found' });
+    const supplementReviewRequest: LocalDeliverySupplementReviewRequest = { locator, revision: 4 };
+    await expect(api.reviewLocalDeliverySupplement(supplementReviewRequest)).rejects.toEqual(unavailable);
+    for (const override of [
+      { workspaceId: 'other' }, { bindingGeneration: 1 }, { runtimeId: 'retired-runtime' }, { registrationId: 'retired-registration' },
+    ]) {
+      await expect(api.reviewLocalDeliverySupplement({
+        ...supplementReviewRequest, locator: { ...locator, ...override },
+      })).rejects.toMatchObject({ code: 'demo.resource-not-found' });
+    }
+    const supplementSaveRequest: SaveLocalDeliverySupplementRequest = {
+      locator, handle: 'supplement-handle', delivery: { conclusion: 'pass' },
+    };
+    await expect(api.saveLocalDeliverySupplement(supplementSaveRequest)).rejects.toEqual(unavailable);
+    for (const override of [
+      { workspaceId: 'other' }, { bindingGeneration: 1 }, { runtimeId: 'retired-runtime' }, { registrationId: 'retired-registration' },
+    ]) {
+      await expect(api.saveLocalDeliverySupplement({
+        ...supplementSaveRequest, locator: { ...locator, ...override },
+      })).rejects.toMatchObject({ code: 'demo.resource-not-found' });
+    }
   });
   it('serves read-only pending drafts matching each item and rejects stale or mismatched identities', async () => {
     const api = createDemoApi();
@@ -299,6 +319,11 @@ describe('demo management read contracts', () => {
       .rejects.toEqual({ code: 'multica.node-delivery-unavailable', params: {} });
     await expect(browserApi.submitLocalDelivery({ locator: deliveryLocator, revision: 2, editGeneration: 0 }))
       .rejects.toEqual({ code: 'multica.node-delivery-unavailable', params: {} });
+    await expect(browserApi.reviewLocalDeliverySupplement({ locator: deliveryLocator, revision: 2 }))
+      .rejects.toEqual({ code: 'multica.node-delivery-unavailable', params: {} });
+    await expect(browserApi.saveLocalDeliverySupplement({
+      locator: deliveryLocator, handle: 'handle-1', delivery: { conclusion: 'pass' },
+    })).rejects.toEqual({ code: 'multica.node-delivery-unavailable', params: {} });
     await expect(browserApi.startRemoteQueuedTask({
       locator: { workspaceId: 'ws', bindingGeneration: 0, runtimeId: 'rt', registrationId: 'reg', remoteTaskId: 'task' },
       projectId: 'project', mode: 'direct', content: 'prompt', supplement: '', agentType: 'agent-a',

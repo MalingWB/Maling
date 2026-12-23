@@ -260,6 +260,15 @@ describe('local delivery defect review and submission', () => {
     expect(document.querySelector('[data-testid="remote-result-review-submit"]')).toBeNull();
   });
 
+  it('hides the review action when the result is missing a draft', async () => {
+    await startDraft(started({
+      runStatus: 'completed', runOutcome: 'success',
+      delivery: { revision: 4, conclusion: null, missingResult: true, manualOnly: false, editGeneration: 1, submission: null },
+    }));
+    expect(document.querySelector('[data-testid="remote-result-review-submit"]')).toBeNull();
+    expect(byId('remote-result-supplement')).toBeTruthy();
+  });
+
   it('submits without a confirmation handle when no defects are proposed', async () => {
     review.mockResolvedValue(reviewVm({ handle: '', revision: 4, editGeneration: 4 }));
     submit.mockResolvedValue({ remoteTaskId: 'two', delivery: acceptedDelivery });

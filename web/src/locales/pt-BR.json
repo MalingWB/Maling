@@ -3706,7 +3706,43 @@
       "title": "Endereço de conexão"
     },
     "result": {
-      "reviewAction": "Revisar e enviar"
+      "reviewAction": "Revisar e enviar",
+      "supplementAction": "Complementar entrega"
+    },
+    "supplement": {
+      "reviewTitle": "Complementar entrega",
+      "loading": "Carregando dados da entrega complementar…",
+      "reviewFailed": "Não foi possível carregar os dados da entrega complementar.",
+      "conclusionRequired": "Selecione uma conclusão.",
+      "fieldRequired": "Campos com * são obrigatórios.",
+      "invalidFormat": "Verifique os formatos dos campos e preencha os obrigatórios antes de tentar novamente.",
+      "chooseOption": "Selecione uma opção",
+      "reasonPlaceholder": "Descreva o motivo",
+      "addDefect": "Adicionar defeito",
+      "removeDefect": "Remover",
+      "defectTitle": "Título do defeito",
+      "defectSeverity": "Gravidade",
+      "defectFoundStage": "Etapa de descoberta",
+      "bugIdsLabel": "Referências a defeitos existentes",
+      "bugIdsPlaceholder": "Informe UUIDs de defeitos, um por linha ou separados por vírgula",
+      "categoryLabel": "Categoria do bloqueio",
+      "chooseCategory": "Selecione uma categoria de bloqueio",
+      "blockIssueLabel": "ID da Issue relacionada",
+      "blockIssuePlaceholder": "Informe o UUID da Issue",
+      "save": "Salvar complemento",
+      "saving": "Salvando…",
+      "fieldKind": {
+        "number": "Número",
+        "text": "Texto",
+        "long": "Texto longo",
+        "enum": "Enum",
+        "date": "Data",
+        "link": "Link",
+        "file": "Arquivo"
+      },
+      "fieldLinkPlaceholder": "https://...",
+      "fieldFilePlaceholder": "Link HTTP(S) ou UUID de anexo existente",
+      "fieldDatePlaceholder": "YYYY-MM-DD"
     },
     "taskManagement": {
       "account": {

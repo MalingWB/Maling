@@ -3706,7 +3706,43 @@
       "title": "連線網址設定"
     },
     "result": {
-      "reviewAction": "核對並提交"
+      "reviewAction": "核對並提交",
+      "supplementAction": "補交交付稿"
+    },
+    "supplement": {
+      "reviewTitle": "補交交付稿",
+      "loading": "正在載入補交資訊…",
+      "reviewFailed": "補交資訊載入失敗",
+      "conclusionRequired": "請選擇結論",
+      "fieldRequired": "帶 * 的欄位為必填項",
+      "invalidFormat": "請檢查欄位格式，並補全必填項後再試。",
+      "chooseOption": "請選擇",
+      "reasonPlaceholder": "說明原因",
+      "addDefect": "新增缺陷",
+      "removeDefect": "移除",
+      "defectTitle": "缺陷標題",
+      "defectSeverity": "嚴重程度",
+      "defectFoundStage": "發現階段",
+      "bugIdsLabel": "已有缺陷引用",
+      "bugIdsPlaceholder": "每行或逗號分隔，填寫缺陷 UUID",
+      "categoryLabel": "受阻類別",
+      "chooseCategory": "選擇受阻類別",
+      "blockIssueLabel": "關聯 Issue ID",
+      "blockIssuePlaceholder": "填寫 Issue UUID",
+      "save": "儲存補交",
+      "saving": "正在儲存…",
+      "fieldKind": {
+        "number": "數字",
+        "text": "文字",
+        "long": "長文字",
+        "enum": "列舉",
+        "date": "日期",
+        "link": "連結",
+        "file": "附件"
+      },
+      "fieldLinkPlaceholder": "https://...",
+      "fieldFilePlaceholder": "HTTP(S) 連結或已有附件 UUID",
+      "fieldDatePlaceholder": "YYYY-MM-DD"
     },
     "taskManagement": {
       "account": {

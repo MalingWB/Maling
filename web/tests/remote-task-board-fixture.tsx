@@ -92,6 +92,8 @@ beforeEach(() => {
   reads.confirmLocalDeliveryDefects.mockRejectedValue(unavailable);
   reads.revokeLocalDeliveryDefects.mockRejectedValue(unavailable);
   reads.submitLocalDelivery.mockRejectedValue(unavailable);
+  reads.reviewLocalDeliverySupplement.mockRejectedValue(unavailable);
+  reads.saveLocalDeliverySupplement.mockRejectedValue(unavailable);
   reads.getRemoteExecutionSummary.mockImplementation(async workspaceId => ({ ...scope, workspaceId, syncComplete: true, tasks: [] }));
   reads.getRemoteExecutionHistory.mockImplementation(async workspaceId => ({ ...scope, workspaceId, syncComplete: true, tasks: [] }));
   reads.getAgentRegistry.mockResolvedValue(agentRegistry);
