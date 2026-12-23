@@ -1615,7 +1615,7 @@ impl MulticaClient {
         }
     }
 
-    /// `POST /api/upload-file` —— 附件上传（成员面，单次请求不重试）。
+    /// `POST /api/upload-file` —— 附件上传（成员面，单次请求不重试；内存字节入口，供既有调用与测试）。
     ///
     /// multipart 携带 `issue_id` 文本字段与 `file` 文件字段（不走 `task_id` 通道）；
     /// Bearer `self.token` + `X-Workspace-ID`。200 且 `id` 非空 → Confirmed；
@@ -1628,13 +1628,48 @@ impl MulticaClient {
         filename: &str,
         bytes: Vec<u8>,
     ) -> UploadFileOutcome {
-        let path = "/api/upload-file";
         let form = reqwest::multipart::Form::new()
             .text("issue_id", issue_id.to_owned())
             .part(
                 "file",
                 reqwest::multipart::Part::bytes(bytes).file_name(filename.to_owned()),
             );
+        self.send_upload_form(workspace_id, form).await
+    }
+
+    /// `POST /api/upload-file` —— 流式附件上传（单次请求不重试）。
+    ///
+    /// 从异步 reader 按 `length` 流式写入 multipart，不在本层整体缓冲文件；
+    /// 响应与状态码映射与 [`upload_attachment`](Self::upload_attachment) 相同。
+    pub(crate) async fn upload_attachment_stream<R>(
+        &self,
+        workspace_id: &str,
+        issue_id: &str,
+        filename: &str,
+        length: u64,
+        reader: R,
+    ) -> UploadFileOutcome
+    where
+        R: tokio::io::AsyncRead + Send + Unpin + 'static,
+    {
+        let stream = tokio_util::io::ReaderStream::new(reader);
+        let part = reqwest::multipart::Part::stream_with_length(
+            reqwest::Body::wrap_stream(stream),
+            length,
+        )
+        .file_name(filename.to_owned());
+        let form = reqwest::multipart::Form::new()
+            .text("issue_id", issue_id.to_owned())
+            .part("file", part);
+        self.send_upload_form(workspace_id, form).await
+    }
+
+    async fn send_upload_form(
+        &self,
+        workspace_id: &str,
+        form: reqwest::multipart::Form,
+    ) -> UploadFileOutcome {
+        let path = "/api/upload-file";
         let mut req = self.http.request(Method::POST, self.url(path));
         if let Some(t) = self.token.as_deref().filter(|t| !t.is_empty()) {
             req = req.bearer_auth(t);
@@ -4845,6 +4880,112 @@ pub(crate) mod tests {
             CreateBugOutcome::Unknown
         );
         check!(0, "", CreateBugOutcome::Unknown);
+    }
+
+    struct TestAsyncReader {
+        data: Vec<u8>,
+        pos: usize,
+    }
+
+    impl tokio::io::AsyncRead for TestAsyncReader {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let available = self.data.len() - self.pos;
+            let n = buf.remaining().min(available);
+            let start = self.pos;
+            buf.put_slice(&self.data[start..start + n]);
+            self.pos += n;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_attachment_stream_posts_same_multipart_body() {
+        let payload = b"<html>streamed report</html>".to_vec();
+        let (base, handle) = mock_http_responses(vec![(
+            200,
+            r#"{
+                "id":"44444444-4444-4444-4444-444444444444",
+                "filename":"stream.html"
+            }"#,
+        )]);
+        let client = test_client(base).with_token("mat_member_token");
+        let length = payload.len() as u64;
+        let outcome = client
+            .upload_attachment_stream(
+                "ws-1",
+                "issue-2222",
+                "stream.html",
+                length,
+                TestAsyncReader {
+                    data: payload,
+                    pos: 0,
+                },
+            )
+            .await;
+        assert_eq!(
+            outcome,
+            UploadFileOutcome::Confirmed("44444444-4444-4444-4444-444444444444".into())
+        );
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert!(
+            request.starts_with("POST /api/upload-file HTTP/1.1\r\n"),
+            "{request}"
+        );
+        let lower = request.to_lowercase();
+        assert!(lower.contains("x-workspace-id: ws-1"), "{request}");
+        assert!(
+            lower.contains("authorization: bearer mat_member_token"),
+            "{request}"
+        );
+        assert!(
+            lower.contains("content-type: multipart/form-data; boundary="),
+            "{request}"
+        );
+        let body = request_body(request);
+        assert!(body.contains("name=\"issue_id\""), "{body}");
+        assert!(body.contains("issue-2222"), "{body}");
+        assert!(
+            body.contains("name=\"file\"; filename=\"stream.html\""),
+            "{body}"
+        );
+        assert!(body.contains("<html>streamed report</html>"), "{body}");
+        assert!(!body.contains("name=\"task_id\""), "{body}");
+    }
+
+    #[tokio::test]
+    async fn upload_attachment_stream_sends_empty_file() {
+        let (base, handle) = mock_http_responses(vec![(
+            200,
+            r#"{"id":"55555555-5555-4555-8555-555555555555","filename":"empty.txt"}"#,
+        )]);
+        let client = test_client(base).with_token("mat_member_token");
+        let outcome = client
+            .upload_attachment_stream(
+                "ws-1",
+                "issue-3333",
+                "empty.txt",
+                0,
+                TestAsyncReader {
+                    data: Vec::new(),
+                    pos: 0,
+                },
+            )
+            .await;
+        assert_eq!(
+            outcome,
+            UploadFileOutcome::Confirmed("55555555-5555-4555-8555-555555555555".into())
+        );
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        let body = request_body(&requests[0]);
+        assert!(body.contains("name=\"file\"; filename=\"empty.txt\""), "{body}");
+        assert!(body.contains("issue-3333"), "{body}");
     }
 
     #[tokio::test]

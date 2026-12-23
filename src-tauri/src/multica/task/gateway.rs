@@ -9,10 +9,13 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
+    io,
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
@@ -57,6 +60,68 @@ pub(super) const CLAIM_CAPACITY: usize = 256;
 /// 结论提交 409 锁竞争超时零写入，可在同一发送调用内有限退避重试。
 pub(super) const LOCK_TIMEOUT_MAX_RETRIES: u32 = 2;
 pub(super) const LOCK_TIMEOUT_RETRY_BASE_MS: u64 = 100;
+/// 附件上传流式桥接：生产者线程按块读取本地快照，队列有界避免整体载入内存。
+const UPLOAD_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const UPLOAD_STREAM_QUEUE_CHUNKS: usize = 2;
+
+/// Bridges a bounded channel from the blocking snapshot reader into the async
+/// multipart body without buffering the whole attachment or blocking the IO
+/// runtime on file reads.
+struct ChannelReader {
+    rx: tokio::sync::mpsc::Receiver<Result<Vec<u8>, io::Error>>,
+    pending: Vec<u8>,
+    offset: usize,
+}
+
+impl ChannelReader {
+    fn new(rx: tokio::sync::mpsc::Receiver<Result<Vec<u8>, io::Error>>) -> Self {
+        Self {
+            rx,
+            pending: Vec::new(),
+            offset: 0,
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for ChannelReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let this = &mut *self;
+        if this.offset < this.pending.len() {
+            let n = buf.remaining().min(this.pending.len() - this.offset);
+            buf.put_slice(&this.pending[this.offset..this.offset + n]);
+            this.offset += n;
+            if this.offset == this.pending.len() {
+                this.pending.clear();
+                this.offset = 0;
+            }
+            return Poll::Ready(Ok(()));
+        }
+        loop {
+            match this.rx.poll_recv(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Ready(Some(Ok(chunk))) if chunk.is_empty() => continue,
+                Poll::Ready(Some(Ok(chunk))) => {
+                    let n = buf.remaining().min(chunk.len());
+                    buf.put_slice(&chunk[..n]);
+                    if n < chunk.len() {
+                        this.pending = chunk;
+                        this.offset = n;
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Some(Err(error))) => return Poll::Ready(Err(error)),
+            }
+        }
+    }
+}
 
 /// Full edge identity for one claimed remote task. Different workspace,
 /// runtime, registration generation, account/server or task never collide.
@@ -1167,32 +1232,89 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
         })
     }
 
-    fn upload(&self, target: &Target, mut request: UploadRequest<'_>) -> UploadReply {
+    fn upload(&self, target: &Target, request: UploadRequest<'_>) -> UploadReply {
         let (task_client, issue_id) = match self.started_task_client(target, request.task) {
             Ok(value) => value,
             Err(TaskClientFailure::Unavailable) => return UploadReply::Unknown,
             Err(TaskClientFailure::Refused) => return UploadReply::Rejected,
         };
-        // Contract reply 一.3.4: a single file is capped at 100 MiB and the
-        // server also reads the multipart body fully into memory, so the local
-        // peak matches the server's. Read failures or a size mismatch happen
-        // before transport and therefore reject without sending.
-        let mut data = Vec::with_capacity(usize::try_from(request.bytes).unwrap_or(0));
-        if request.reader.read_to_end(&mut data).is_err() || data.len() as u64 != request.bytes {
-            return UploadReply::Rejected;
-        }
-        let outcome = tauri::async_runtime::block_on(task_client.upload_attachment(
-            &target.scope.workspace_id,
-            &issue_id,
-            request.name,
-            data,
-        ));
+        let response_task = request.task.clone();
+        let revision = request.revision;
+        let operation_id = request.operation_id;
+        let field = request.field.to_owned();
+        let name = request.name.to_owned();
+        let length = request.bytes;
+        let reader = request.reader;
+        // Stream the frozen file in bounded chunks instead of loading up to
+        // 100 MiB into memory. Local read failures before or during transport
+        // surface as a failed request (Unknown), which is never replayed.
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, io::Error>>(
+            UPLOAD_STREAM_QUEUE_CHUNKS,
+        );
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let outcome = std::thread::scope(|scope| {
+            let producer_cancelled = Arc::clone(&cancelled);
+            scope.spawn(move || {
+                let send = |mut item: Result<Vec<u8>, io::Error>| -> bool {
+                    loop {
+                        if producer_cancelled.load(Ordering::SeqCst) {
+                            return false;
+                        }
+                        match tx.try_send(item) {
+                            Ok(()) => return true,
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) => {
+                                item = returned;
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                return false;
+                            }
+                        }
+                    }
+                };
+                let mut buffer = vec![0_u8; UPLOAD_STREAM_CHUNK_BYTES];
+                let mut remaining = length;
+                while remaining > 0 {
+                    let want = buffer.len().min(usize::try_from(remaining).unwrap_or(usize::MAX));
+                    match reader.read(&mut buffer[..want]) {
+                        Ok(0) => {
+                            let _ = send(Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "upload snapshot ended before declared length",
+                            )));
+                            return;
+                        }
+                        Ok(n) => {
+                            remaining -= n as u64;
+                            if !send(Ok(buffer[..n].to_vec())) {
+                                return;
+                            }
+                        }
+                        Err(error) => {
+                            let _ = send(Err(error));
+                            return;
+                        }
+                    }
+                }
+            });
+            let outcome = tauri::async_runtime::block_on(task_client.upload_attachment_stream(
+                &target.scope.workspace_id,
+                &issue_id,
+                &name,
+                length,
+                ChannelReader::new(rx),
+            ));
+            // A response may arrive before the request body drains. Stop the
+            // producer promptly so the scoped join cannot wait on backpressure.
+            cancelled.store(true, Ordering::SeqCst);
+            outcome
+        });
         match parse_upload_reply(outcome) {
             ResourceReply::Confirmed(attachment_id) => UploadReply::Confirmed(UploadConfirmation {
-                task: request.task.clone(),
-                revision: request.revision,
-                operation_id: request.operation_id,
-                field: request.field.to_owned(),
+                task: response_task,
+                revision,
+                operation_id,
+                field,
                 attachment_id,
             }),
             ResourceReply::Rejected => UploadReply::Rejected,
@@ -1244,5 +1366,43 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
             client.daemon_release_task(&target.scope.runtime_id, &target.remote_task_id),
         );
         matches!(outcome, DaemonWriteOutcome::Accepted)
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::ChannelReader;
+    use std::io;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn channel_reader_preserves_pending_skips_empty_and_surfaces_errors() {
+        let (tx, rx) = tokio::sync::mpsc::channel(3);
+        tx.send(Ok(vec![b'a'; 5000])).await.unwrap();
+        tx.send(Ok(Vec::new())).await.unwrap();
+        tx.send(Err(io::Error::new(io::ErrorKind::BrokenPipe, "boom")))
+            .await
+            .unwrap();
+        drop(tx);
+        let mut reader = ChannelReader::new(rx);
+        let mut empty = [];
+        assert_eq!(reader.read(&mut empty).await.unwrap(), 0);
+        let mut first = vec![0_u8; 4096];
+        assert_eq!(reader.read(&mut first).await.unwrap(), 4096);
+        assert!(first.iter().all(|byte| *byte == b'a'));
+        let mut rest = vec![0_u8; 4096];
+        assert_eq!(reader.read(&mut rest).await.unwrap(), 904);
+        assert!(rest[..904].iter().all(|byte| *byte == b'a'));
+        let error = reader.read(&mut rest).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test]
+    async fn channel_reader_reports_eof_after_clean_close() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, io::Error>>(1);
+        drop(tx);
+        let mut reader = ChannelReader::new(rx);
+        let mut buf = [0_u8; 8];
+        assert_eq!(reader.read(&mut buf).await.unwrap(), 0);
     }
 }

@@ -25,7 +25,7 @@ pub struct UploadRequest<'a> {
     pub field: &'a str,
     pub name: &'a str,
     pub bytes: u64,
-    pub reader: &'a mut dyn Read,
+    pub reader: &'a mut (dyn Read + Send),
 }
 
 pub enum UploadReply {

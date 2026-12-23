@@ -439,7 +439,9 @@ fn http_gateway_verifies_uploads_and_creates_defects_over_contract_http() {
             .all(|binding| binding.issue_id == "issue-1")
     );
 
-    let mut reader = std::io::Cursor::new(b"report-bytes".to_vec());
+    let mut payload = b"report-bytes".to_vec();
+    payload.resize(150 * 1024, b'x');
+    let mut reader = std::io::Cursor::new(payload);
     let uploaded_reply = gateway.upload(
         &target,
         UploadRequest {
@@ -448,7 +450,7 @@ fn http_gateway_verifies_uploads_and_creates_defects_over_contract_http() {
             operation_id: Uuid::new_v4(),
             field: "report",
             name: "report.pdf",
-            bytes: 12,
+            bytes: 150 * 1024,
             reader: &mut reader,
         },
     );
@@ -750,4 +752,74 @@ fn http_gateway_anchor_mismatch_stops_and_clears_claim_without_retry() {
         "anchor mismatch terminates the old task authority without retry"
     );
     assert_eq!(server.join().unwrap().len(), 2);
+}
+
+#[test]
+fn http_gateway_upload_early_response_does_not_wait_for_producer() {
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        fn read_headers(stream: &mut std::net::TcpStream) -> String {
+            let mut raw = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buffer).unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buffer[..n]);
+            }
+            String::from_utf8_lossy(&raw).to_string()
+        }
+        let (mut claim, _) = listener.accept().unwrap();
+        claim
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let _ = read_headers(&mut claim);
+        let body = claim_response("direct fixture request");
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        claim.write_all(response.as_bytes()).unwrap();
+        drop(claim);
+
+        let (mut upload, _) = listener.accept().unwrap();
+        upload
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let headers = read_headers(&mut upload);
+        assert!(headers.starts_with("POST /api/upload-file HTTP/1.1"));
+        upload
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let _ = upload.shutdown(std::net::Shutdown::Both);
+    });
+    let (gateway, target, task, _) = claim_pass_gateway(home, format!("http://{address}"));
+    let payload = vec![b'x'; 8 * 1024 * 1024];
+    let mut reader = std::io::Cursor::new(payload);
+    let started = Instant::now();
+    let reply = gateway.upload(
+        &target,
+        UploadRequest {
+            task: &task,
+            revision: 2,
+            operation_id: Uuid::new_v4(),
+            field: "report",
+            name: "report.pdf",
+            bytes: 8 * 1024 * 1024,
+            reader: &mut reader,
+        },
+    );
+    assert!(matches!(reply, UploadReply::Rejected | UploadReply::Unknown));
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "early response must cancel producer promptly: {:?}",
+        started.elapsed()
+    );
+    server.join().unwrap();
 }
