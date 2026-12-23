@@ -165,6 +165,8 @@ export function forgeRepairText(t: TFunction, state: ForgeRepairState): string |
           return t('forge.repair.invalidDelta');
         case 'compile-failed':
           return t('forge.repair.compileFailed');
+        case 'superseded':
+          return t('forge.repair.superseded');
         case 'aborted':
           return t('forge.repair.aborted');
         default:

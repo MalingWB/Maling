@@ -28,6 +28,8 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, Default)]
 struct Provider {
     calls: Arc<Mutex<Vec<String>>>,
+    /// The last invocation, so tests can assert on the resolved MCP list itself.
+    invocations: Arc<Mutex<Vec<WorkerInvocation>>>,
     retry_once: bool,
     fail_once: bool,
     interrupt_once: bool,
@@ -60,6 +62,7 @@ impl ProviderAdapter for Provider {
     fn run_worker(&self, invocation: WorkerInvocation) -> anyhow::Result<ProviderRunResult> {
         let mut calls = self.calls.lock().unwrap();
         calls.push(render_prompt_bundle(&invocation)?.user_prompt);
+        self.invocations.lock().unwrap().push(invocation.clone());
         if self.pause_once && calls.len() == 1 {
             use gold_band::runtime_error::{
                 RuntimeErrorDomain, manual_runtime_error_info, runtime_error,
@@ -1554,6 +1557,71 @@ fn check_required_document(remove: bool) {
         events.contains(&format!(r#""dependencyId":"{}""#, doc.id)),
         "{events}"
     );
+}
+
+/// A worker whose required MCP is executed by the host must not drop the user's
+/// other enabled servers. Only the server the host actually took over is withheld.
+#[test]
+fn host_managed_mcp_keeps_the_other_enabled_servers_available_to_the_agent() {
+    let (_dir, app, provider) = fixture(false);
+    let (task, target) = save(&app, workflow(&app, vec![mcp_dep()], false));
+    let marker = mcp_fixture::install(&app, mcp_fixture::CallReply::Empty, "empty");
+    // Give the host-executed server a display name that differs from its stable id. The
+    // agent's ACP list carries that display name, so withholding must match on `id`.
+    let mut settings = app.load_settings().unwrap();
+    settings
+        .context_servers
+        .as_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|s| s.id == "fixture")
+        .unwrap()
+        .name = "Friendly Fixture".to_string();
+    app.save_settings(&settings).unwrap();
+    app.add_mcp_server(
+        &json!({"other-tool":{"command":"other-binary","args":["--serve"]}}).to_string(),
+    )
+    .unwrap();
+    let servers = gold_band::mcp::McpManager::new(app.paths.user_settings_file())
+        .enabled_servers()
+        .unwrap();
+    let other_id = servers
+        .iter()
+        .find(|s| s.name == "other-tool" || s.id == "other-tool")
+        .map(|s| s.id.clone())
+        .expect("the unrelated server is enabled");
+    app.grant_dependency(&target, mcp_grant("empty"), None)
+        .unwrap();
+    let run = app.run_start(&task, None).unwrap();
+    assert_eq!(run.outcome, Some(RunOutcome::Success), "{run:?}");
+    assert_eq!(
+        mcp_fixture::calls(&marker),
+        1,
+        "the host did not invoke its own server"
+    );
+    let invocations = provider.invocations.lock().unwrap();
+    assert_eq!(invocations.len(), 1);
+    // Resolve the ACP `name` the same way the manager projects a managed/non-managed server.
+    // Copy the names so the lock guard is released before the run is torn down.
+    let names: Vec<String> = invocations[0]
+        .mcp_servers
+        .iter()
+        .filter_map(|server| server["name"].as_str().map(str::to_owned))
+        .collect();
+    drop(invocations);
+    assert!(
+        !names
+            .iter()
+            .any(|name| name == "fixture" || name == "Friendly Fixture"),
+        "the host-managed server leaked into the agent's MCP list: {names:?}"
+    );
+    assert!(
+        names
+            .iter()
+            .any(|name| name == &other_id || name == "other-tool"),
+        "an unrelated enabled server was dropped from the agent's MCP list: {names:?}"
+    );
+    app.revoke_dependency(&target).unwrap();
 }
 
 fn mcp_grant(key: &str) -> DependencyGrant {

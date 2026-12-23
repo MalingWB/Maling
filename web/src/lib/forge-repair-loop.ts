@@ -34,6 +34,8 @@ export type ForgeRepairStopReason =
   | 'invalid-delta'
   /** 重新编译时命令失败。 */
   | 'compile-failed'
+  /** 编译结果描述的是一份已被更新草稿取代的版本；不再把它发给模型。 */
+  | 'superseded'
   /** 用户手动停止。 */
   | 'aborted';
 
@@ -65,6 +67,7 @@ export type ForgeRepairEvent =
   | RepairTerminal
   | { type: 'recompiled'; promptId: string; outcome: 'saved' }
   | { type: 'recompiled'; promptId: string; outcome: 'failed' }
+  | { type: 'recompiled'; promptId: string; outcome: 'superseded' }
   | { type: 'recompiled'; promptId: string; outcome: 'repairable'; nextPromptId: string; errors: ForgeErrorVm[]; prompt: string }
   | { type: 'abort' };
 
@@ -138,6 +141,9 @@ export function forgeRepairReducer(state: ForgeRepairState, event: ForgeRepairEv
     case 'recompiled': {
       if (state.status !== 'recompiling' || state.promptId !== event.promptId) return state;
       if (event.outcome === 'saved') return { status: 'idle' };
+      if (event.outcome === 'superseded') {
+        return { status: 'stopped', reason: 'superseded', attempt: state.nextAttempt - 1, errors: [] };
+      }
       if (event.outcome === 'failed') {
         return { status: 'stopped', reason: 'compile-failed', attempt: state.nextAttempt - 1, errors: [] };
       }

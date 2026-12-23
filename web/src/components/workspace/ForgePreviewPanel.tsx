@@ -3,7 +3,7 @@ import { flushSync } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { Check, ChevronDown, FlaskConical, Loader2, Pencil, Square, TriangleAlert } from 'lucide-react';
-import { forgeConfirmGeneration, forgeReviewDependencies, forgeSetGroupFailure, forgeSetStageFailure, forgeStartTrial, forgeLaunchTrial } from '../../api';
+import { forgeConfirmGeneration, forgeReviewDependencies, forgeSetGroupFailure, forgeSetStageFailure } from '../../api';
 import { ForgeDependencyReview } from './ForgeDependencyReview';
 import { useForgePreviewSession, type ForgePreviewSession } from './forge-preview-session';
 import { ForgePublicationStatus } from './ForgePublicationStatus';
@@ -157,7 +157,6 @@ function ForgePreviewView({
   const pendingReview = useRef(false);
   /** 反投影草稿没有样例需求（intent 为空）时，试运行前先向用户收集一次样例。 */
   const [sampleTemplateId, setSampleTemplateId] = useState<string | null>(null);
-  const pendingTrial = useRef<symbol | null>(null);
   /** 蓝图与卡片之间联动的选中阶段。 */
   const [focusedStageId, setFocusedStageId] = useState<string | null>(null);
   /** 已经发给对话的「采用推荐」：在草稿更新前保持等待态，避免重复发送。 */
@@ -222,13 +221,25 @@ function ForgePreviewView({
   // The host keys this panel by project/task. Within it the form and its request
   // belong to the displayed template, not the revision the user is reviewing.
   const trialTemplateId = converged && !needsSave && !reviewBlocked ? reviewedTrial?.templateId : undefined;
-  useLayoutEffect(() => () => {
-    setSampleTemplateId(null);
-    if (pendingTrial.current !== null) {
-      pendingTrial.current = null;
-      setBusy(null);
-    }
-  }, [trialTemplateId]);
+  // A sample form belongs to one template. When the reviewed template changes, drop the
+  // half-entered sample; it is not input for the replacement. This never touches a trial
+  // request already in flight, which the session owns until it settles.
+  useLayoutEffect(() => setSampleTemplateId(null), [trialTemplateId]);
+  // A trial this session already started may finish while this panel is unmounted. On return,
+  // collect its result so the navigation or the reason is never silently dropped.
+  useEffect(() => {
+    if (session.trialPending) return;
+    const result = session.takeTrialResult();
+    if (!result) return;
+    if (result.status === 'started') {
+      setSampleTemplateId(null);
+      onTrialSessionStarted?.(result.locator);
+    } else if (result.status === 'stale') {
+      if (initialTrial) setReconfirmedTrial({ original: initialTrial.revision, current: result.current });
+      setActionError(t('forge.preview.trialChanged'));
+    } else setActionError(displayAppError(t, result.error));
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- collect once per pending transition
+  }, [session.trialPending]);
   const repairActive = forgeRepairActive(repair);
   const repairErrors: ForgeErrorVm[] = 'errors' in repair ? repair.errors : [];
   const repairText = forgeRepairText(t, repair);
@@ -262,34 +273,7 @@ function ForgePreviewView({
   };
 
   /** 启动试运行。样例需求 = 草稿里的 intent；反投影草稿没有样例时由表单收集。 */
-  const startTrial = async (review: ForgeTrialInfo, intent: string) => {
-    if (busy || pendingTrial.current !== null) return;
-    const request = Symbol();
-    pendingTrial.current = request;
-    setBusy('trial');
-    setActionError(null);
-    try {
-      const trial = await forgeStartTrial(resource.projectId, review.templateId, review.revision, intent);
-      // 创建回执确认了本次用户操作；即使原预览已离开，也要启动原项目中的这个任务。
-      const run = await forgeLaunchTrial(trial.projectId, trial.taskId, trial.taskUuid);
-      if (pendingTrial.current !== request) return;
-      setSampleTemplateId(null);
-      onTrialSessionStarted?.({ projectId: trial.projectId, taskId: trial.taskId, taskUuid: trial.taskUuid, runId: run.id });
-    } catch (error) {
-      if (pendingTrial.current !== request) return;
-      const stale = error as { code?: string; params?: { current?: ForgeTrialInfo } } | null;
-      const current = stale?.params?.current;
-      if (stale?.code === 'forge/stale-trial' && current?.templateId === review.templateId) {
-        if (initialTrial) setReconfirmedTrial({ original: initialTrial.revision, current });
-        setActionError(t('forge.preview.trialChanged'));
-      } else setActionError(displayAppError(t, error));
-    } finally {
-      if (pendingTrial.current === request) {
-        pendingTrial.current = null;
-        setBusy(null);
-      }
-    }
-  };
+  const startTrial = (review: ForgeTrialInfo, intent: string) => session.startTrial(review, intent);
 
   /** 试运行入口：草稿有样例需求时一键直达；没有时先收集，空白样例不发起。 */
   const handleStartTrial = () => {
@@ -567,14 +551,14 @@ function ForgePreviewView({
                 {reviewedTrial && reviewedTrial.templateId === sampleTemplateId ? (
                 <ForgeTrialSampleForm
                   key={sampleTemplateId}
-                  disabled={busy !== null}
+                  disabled={busy !== null || session.trialPending === reviewedTrial.templateId}
                   actionLabel={t(trialGroup ? 'forge.preview.startGroupTrial' : 'forge.preview.startTrial')}
                   onCancel={() => { setSampleTemplateId(null); setActionError(null); }}
                   onStart={sample => void startTrial(reviewedTrial, sample)}
                 />
               ) : (
-                <Button size="sm" className="h-7 gap-1 px-2.5 text-xs" disabled={!reviewedTrial || busy !== null} onClick={handleStartTrial}>
-                  {busy === 'trial' ? <Loader2 className="size-3 animate-spin" /> : <FlaskConical className="size-3" />}
+                <Button data-forge-trial size="sm" className="h-7 gap-1 px-2.5 text-xs" disabled={!reviewedTrial || busy !== null || session.trialPending === reviewedTrial?.templateId} onClick={handleStartTrial}>
+                  {reviewedTrial && session.trialPending === reviewedTrial.templateId ? <Loader2 className="size-3 animate-spin" /> : <FlaskConical className="size-3" />}
                   {t(trialGroup ? 'forge.preview.startGroupTrial' : 'forge.preview.startTrial')}
                 </Button>
                 )}

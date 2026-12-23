@@ -952,17 +952,22 @@ pub(crate) fn build_worker_invocation(
 
     let mcp_resolution_started_at = Instant::now();
     let mcp_mgr = crate::mcp::McpManager::new(app.paths.user_settings_file());
-    // A host-managed tool must not also be handed to the model through
-    // ambient user MCP config, including a replacement granted during launch.
-    let mut mcp_servers = if matches!(node_dsl, NodeDsl::Worker(worker) if crate::workflow_dependency::execution::host_manages_mcp(worker))
-    {
-        Vec::new()
-    } else {
-        mcp_mgr.configured_acp_mcp_servers().unwrap_or_else(|e| {
+    // A tool the host itself calls must not also reach the model as an ambient
+    // server, including a replacement granted during launch. Withhold exactly the
+    // servers the host took over, matched by stable id; every other enabled server
+    // stays available.
+    let host_managed_mcp = match node_dsl {
+        NodeDsl::Worker(worker) => {
+            crate::workflow_dependency::runner::host_managed_mcp_server_ids(app, worker)
+        }
+        _ => Default::default(),
+    };
+    let mut mcp_servers = mcp_mgr
+        .configured_acp_mcp_servers_except(&host_managed_mcp)
+        .unwrap_or_else(|e| {
             warn!(%e, "failed to load MCP servers for ACP session, falling back to empty list");
             Vec::new()
-        })
-    };
+        });
     mcp_servers.extend(app.connection_mcp_server_for_run(task_id, run_id));
     info!(
         target: "gold_band::perf",

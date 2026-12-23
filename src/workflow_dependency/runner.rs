@@ -560,6 +560,38 @@ fn match_authority(
     Ok(active)
 }
 
+/// The MCP server IDs this host executes on behalf of `worker` right now, taken
+/// from the active (already verified) grants rather than from the definition.
+/// A definition may *declare* a required MCP, but only a confirmed grant makes
+/// the host its caller. The caller withholds exactly these from the agent's
+/// ambient MCP list, so every other enabled server stays reachable. The project
+/// scope is part of the match: a same-numbered worker in another project must
+/// never silence a server here.
+pub(crate) fn host_managed_mcp_server_ids(app: &App, worker: &WorkerNode) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    for dep in worker
+        .dependencies
+        .iter()
+        .filter(|d| d.usage == DependencyUsage::Required)
+    {
+        if dep.kind != Kind::Mcp {
+            continue;
+        }
+        let active = GRANTS.lock().iter().find_map(|(scope, slot)| {
+            let active = slot.active.as_ref()?;
+            (scope.project == app.paths.project_id
+                && scope.worker == worker.id
+                && scope.dependency == dep.id)
+                .then(|| Arc::clone(active))
+        });
+        // Borrow: the grant also carries an arguments map that this lookup never needs.
+        if let Some(DependencyGrant::Mcp { server_id, .. }) = active.as_ref().map(|a| &a.grant) {
+            ids.insert(server_id.clone());
+        }
+    }
+    ids
+}
+
 // Immutable borrows bound memoization to one inspection pass. Never cache an
 // invocation or trust a previous pass as proof that a binary still matches.
 #[derive(Default)]

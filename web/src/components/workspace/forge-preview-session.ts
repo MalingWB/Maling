@@ -1,15 +1,21 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useReducer, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
-import { forgeCompile, forgeGetSpec, subscribeForgeTurnSettled } from '@/api';
+import { forgeCompile, forgeGetSpec, forgeLaunchTrial, forgeStartTrial, subscribeForgeTurnSettled } from '@/api';
 import type { ForgeTurnSettledEventVm } from '@/api/client';
 import { createAcpPromptId } from '@/lib/acp-event-normalization';
 import { forgeRepairActive, forgeRepairReducer, initialForgeRepairState, isDependencyError, type ForgeRepairEvent, type ForgeRepairState } from '@/lib/forge-repair-loop';
 import { changedForgeStageIds, forgeSpecContentKey } from '@/lib/forge-spec';
 import { RefreshSingleFlight } from '@/lib/refresh-single-flight';
 import type { AcpPromptSubmitResult } from '@/components/acp/ACPChatDialog';
-import type { ForgeCompileOutcomeVm, ForgeSpecVm, WorkflowTemplateStore } from '@/types';
+import type { ForgeCompileOutcomeVm, ForgeSpecVm, ForgeTrialInfo, WorkflowTemplateStore } from '@/types';
 
 export type ForgeCompileSaved = Extract<ForgeCompileOutcomeVm, { status: 'saved' }>;
 type FirstCompile = { catchUp?: Promise<boolean> };
+
+/** What a finished trial request resolved to; the panel decides how to present it. */
+export type ForgeTrialResult =
+  | { status: 'started'; locator: { projectId: string; taskId: string; taskUuid: string; runId: string } }
+  | { status: 'stale'; current: ForgeTrialInfo }
+  | { status: 'failed'; error: unknown };
 
 /** 会话内互斥的操作进行态：保存、试运行、确认生成、依赖审核、改失败策略。 */
 export type ForgePreviewBusy = 'compile' | 'trial' | 'confirm' | 'dependencies' | 'stage' | 'draft-repair' | null;
@@ -22,6 +28,18 @@ export interface ForgeQuestionCountProjection {
   status: 'loading' | 'ready' | 'error';
   count: number | null;
   revision: number | null;
+}
+
+/**
+ * True when the summary has already seen a newer draft revision than the body on screen.
+ * The old body stays readable, but nothing that depends on it may be sent: a recommendation
+ * written against revision 2 is not an answer to the question list of revision 3. It clears
+ * as soon as the body catches up.
+ */
+export function forgeBodyLagging(spec: ForgeSpecVm | null | undefined, summary: ForgeQuestionCountProjection): boolean {
+  const body = spec?.revision;
+  const known = summary.revision;
+  return body !== undefined && known !== null && body < known;
 }
 
 export interface ForgePreviewSessionInput {
@@ -81,6 +99,8 @@ export interface ForgePreviewSession {
   repair: ForgeRepairState;
   dispatchRepair: Dispatch<ForgeRepairEvent>;
   questionCount: ForgeQuestionCountProjection;
+  /** The on-screen body is older than a revision the summary already knows about. */
+  bodyLagging: boolean;
   /** 定位待澄清区的请求水位：头部/图标入口每次打开预览时 +1，面板滚动到首个问题。 */
   questionFocusNonce: number;
   requestQuestionFocus: () => void;
@@ -95,6 +115,20 @@ export interface ForgePreviewSession {
   stopRepair: () => void;
   copyTarget: string | null;
   setCopyTarget: Dispatch<SetStateAction<string | null>>;
+  /**
+   * The template a trial this user started is still creating or launching for, or null.
+   * A request for another template does not block this one: each trial belongs to one
+   * reviewed template revision, so a stale in-flight request never locks a replacement.
+   */
+  trialPending: string | null;
+  /**
+   * Start one trial for an already reviewed template revision. The request belongs to the
+   * task session, not the visible tab: switching away never releases it, so the same user
+   * action cannot create a second task or spend model quota twice.
+   */
+  startTrial: (review: ForgeTrialInfo, intent: string) => Promise<void>;
+  /** Result of the latest trial request, for the caller to navigate or show a reason. */
+  takeTrialResult: () => ForgeTrialResult | null;
   /** 阶段 CAS 冲突后的重读与报错：面板卡片经此回调收敛。 */
   onStageConflict: (error: unknown) => Promise<void>;
 }
@@ -124,6 +158,12 @@ export function useForgePreviewSession(input: ForgePreviewSessionInput | null, s
   const [compileResult, setCompileResult] = useState<ForgeCompileSaved | null>(null);
   const [compiledSpecKey, setCompiledSpecKey] = useState<string | null>(null);
   const [busy, setBusy] = useState<ForgePreviewBusy>(null);
+  // Synchronous mirror: call-time guards must see the value before React commits a re-render.
+  const busyRef = useRef<ForgePreviewBusy>(null);
+  busyRef.current = busy;
+  // Declared before any operation that reports into this session: a result that arrives
+  // after the session owner unmounted belongs to no task and must be dropped.
+  const ownerMounted = useRef(true);
   // A commit observed during validation must be reconciled before sending its repair prompt.
   const firstCompile = useRef<FirstCompile | null>(null);
   const [copyTarget, setCopyTarget] = useState<string | null>(null);
@@ -132,6 +172,12 @@ export function useForgePreviewSession(input: ForgePreviewSessionInput | null, s
   const [repair, dispatchRepair] = useReducer(forgeRepairReducer, initialForgeRepairState);
   const [changedStageIds, setChangedStageIds] = useState<ReadonlySet<string>>(() => new Set());
   const [adoption, setAdoption] = useState<ForgePreviewAdoptionState>(NO_FORGE_ADOPTION);
+  // One in-flight trial per task session. It outlives the preview tab, so a tab switch
+  // can neither release the request nor let the user launch the same trial twice. The
+  // value is the template the request is for, so another template stays launchable.
+  const [trialPending, setTrialPending] = useState<string | null>(null);
+  const trialPendingRef = useRef<string | null>(null);
+  const trialResult = useRef<ForgeTrialResult | null>(null);
   const [questionCount, setQuestionCount] = useState<ForgeQuestionCountProjection>({ status: 'loading', count: null, revision: null });
   const [questionFocusNonce, setQuestionFocusNonce] = useState(0);
   const requestQuestionFocus = useCallback(() => setQuestionFocusNonce(n => n + 1), []);
@@ -242,7 +288,10 @@ export function useForgePreviewSession(input: ForgePreviewSessionInput | null, s
   );
 
   // 订阅与回路步骤在宿主存活期间只读最新值,不因回调身份变化重新订阅或重复执行。
-  const submitTurn = input?.submitPrompt && turnSync === 'ready' && !loadError ? input.submitPrompt : undefined;
+  // A body behind the known revision may be read, but nothing may be sent from it. Every
+  // send goes through this one gate, so recommendations and repair prompts cannot escape it.
+  const submitTurn = input?.submitPrompt && turnSync === 'ready' && !loadError && !forgeBodyLagging(snapshot.spec, questionCount)
+    ? input.submitPrompt : undefined;
   const submitPromptRef = useRef(submitTurn);
   submitPromptRef.current = submitTurn;
   const onWorkflowTemplatesChangeRef = useRef(input?.onWorkflowTemplatesChange);
@@ -329,6 +378,50 @@ export function useForgePreviewSession(input: ForgePreviewSessionInput | null, s
   }, [acceptDefinition, busy, compileSpec, repair, showSaved]);
   const showSavedRef = useRef(showSaved);
   showSavedRef.current = showSaved;
+
+  // Read the live scope at call time. `input` is a fresh object per render and the task
+  // can change under a long-lived session; a captured first-render scope would send a
+  // trial to the previous project.
+  const inputRef = useRef(input);
+  inputRef.current = input;
+  const startTrial = useCallback(async (review: ForgeTrialInfo, intent: string) => {
+    const scope = inputRef.current;
+    if (!scope) return;
+    // Re-read the live flags at call time: a double click fires twice before React re-renders.
+    // A trial for the same template that is already in flight is the same user action.
+    if (trialPendingRef.current === review.templateId || busyRef.current !== null) return;
+    trialPendingRef.current = review.templateId;
+    setTrialPending(review.templateId);
+    setActionError(null);
+    let result: ForgeTrialResult;
+    try {
+      // Creation confirms this user action even if the preview is no longer visible.
+      const trial = await forgeStartTrial(scope.projectId, review.templateId, review.revision, intent);
+      const run = await forgeLaunchTrial(trial.projectId, trial.taskId, trial.taskUuid);
+      result = { status: 'started', locator: { projectId: trial.projectId, taskId: trial.taskId, taskUuid: trial.taskUuid, runId: run.id } };
+    } catch (error) {
+      const stale = error as { code?: string; params?: { current?: ForgeTrialInfo } } | null;
+      result = stale?.code === 'forge/stale-trial' && stale.params?.current?.templateId === review.templateId
+        ? { status: 'stale', current: stale.params.current }
+        : { status: 'failed', error };
+    } finally {
+      // Always release the lock: a settled request is settled even if its panel went away.
+      // Only the result delivery below is scoped to a live owner. Release only this
+      // request's own lock so a concurrent trial for another template keeps its own.
+      if (trialPendingRef.current === review.templateId) {
+        trialPendingRef.current = null;
+        setTrialPending(null);
+      }
+    }
+    // A result that outlived its session owner, or arrived after the task changed, is
+    // dropped; it must not reach another task. Compare stable identity, not object
+    // identity: a fresh `input` object for the same task is still the same task.
+    const now = inputRef.current;
+    const sameTask = now !== null && now !== undefined
+      && now.projectId === scope.projectId && now.taskId === scope.taskId && now.taskUuid === scope.taskUuid;
+    if (!ownerMounted.current || !sameTask) return;
+    trialResult.current = result;
+  }, []);
 
   // 轮次收口:重读存档刷新投影,标出这一轮改动的阶段,并把结果交给修正回路(只在回路
   // 等待这一轮时生效)。收口也同步头部的待澄清数(同 revision 的已读事实)。
@@ -418,6 +511,8 @@ export function useForgePreviewSession(input: ForgePreviewSessionInput | null, s
   }, [acceptQuestionCount, listenProjectId, listenTaskId, listenTaskUuid, reader, reads, summaryKey]);
   const scopeActiveRef = useRef(active);
   scopeActiveRef.current = active;
+  // One derived fact shared by the send gate, the repair loop and the panel.
+  const bodyLagging = forgeBodyLagging(snapshot.spec, questionCount);
   useEffect(() => {
     if (!shouldListen || !listenProjectId || !listenTaskId || !listenTaskUuid) return;
     let active = true;
@@ -469,13 +564,14 @@ export function useForgePreviewSession(input: ForgePreviewSessionInput | null, s
     repairStepRef.current = null;
     dispatchRepair({ type: 'abort' });
   }, []);
-  const ownerMounted = useRef(false);
   useLayoutEffect(() => {
     ownerMounted.current = true;
     return () => {
       ownerMounted.current = false;
       confirmingPrompt.current = null;
       draftTurn.current = null;
+      trialPendingRef.current = null;
+      trialResult.current = null;
       ++loadGenerationRef.current;
       reads.invalidate(keyedScope);
       reads.invalidate(summaryKey);
@@ -492,14 +588,19 @@ export function useForgePreviewSession(input: ForgePreviewSessionInput | null, s
     const step = `${repair.status}:${repair.promptId}`;
     // 同一步只执行一次(开发态 StrictMode 会把 effect 跑两遍)。
     if (repairStepRef.current === step) return;
+    if (repair.status === 'submitting' && !submitPromptRef.current) {
+      // Distinguish "cannot send at all" from "the body is behind, wait for it". The
+      // first is a real stop; the second must not consume this step, so the effect runs
+      // again once the caught-up body restores the submit gate.
+      if (forgeBodyLagging(snapshotRef.current.spec, questionCountRef.current)) return;
+      repairStepRef.current = step;
+      dispatchRepair({ type: 'submit-settled', promptId: repair.promptId, result: 'unavailable' });
+      return;
+    }
+    // Both asynchronous steps mark the same way; a held-back step never reaches this line.
     repairStepRef.current = step;
     if (repair.status === 'submitting') {
-      const submit = submitPromptRef.current;
-      if (!submit) {
-        dispatchRepair({ type: 'submit-settled', promptId: repair.promptId, result: 'unavailable' });
-        return;
-      }
-      submit(repair.prompt, repair.promptId).then(
+      submitPromptRef.current!(repair.prompt, repair.promptId).then(
         (result) => dispatchRepair({ type: 'submit-settled', promptId: repair.promptId, result }),
         () => dispatchRepair({ type: 'submit-settled', promptId: repair.promptId, result: 'unavailable' }),
       );
@@ -526,6 +627,17 @@ export function useForgePreviewSession(input: ForgePreviewSessionInput | null, s
           showSavedRef.current(outcome, forgeSpecContentKey(latest));
           dispatchRepair({ type: 'recompiled', promptId: repair.promptId, outcome: 'saved' });
         } else {
+          // The compile ran on `latest`, but the draft may have moved on while it was in
+          // flight. Re-read before turning its errors into a prompt: errors from an older
+          // revision are not instructions for the newer draft. The summary is not refreshed
+          // while a repair is active, so the archive is the only authority here.
+          const settled = await loadSpecRef.current();
+          if (repairStepRef.current !== step) return;
+          if (settled && (settled.revision ?? 0) > (latest.revision ?? 0)) {
+            setActionError({ code: 'forge/revision-conflict' });
+            dispatchRepair({ type: 'recompiled', promptId: repair.promptId, outcome: 'superseded' });
+            return;
+          }
           setCompileResult(null);
           setCompiledSpecKey(null);
           dispatchRepair({
@@ -543,7 +655,8 @@ export function useForgePreviewSession(input: ForgePreviewSessionInput | null, s
         void loadSpecRef.current(); // A failed batch may still have committed earlier members.
       }
     })();
-  }, [repair]);
+    // `bodyLagging` re-runs a submitting step that was held back, once the body catches up.
+  }, [repair, bodyLagging]);
 
   return useMemo<ForgePreviewSession>(() => ({
     key: input?.key ?? '',
@@ -575,6 +688,7 @@ export function useForgePreviewSession(input: ForgePreviewSessionInput | null, s
     repair,
     dispatchRepair,
     questionCount,
+    bodyLagging,
     questionFocusNonce,
     requestQuestionFocus,
     consumeQuestionFocus,
@@ -585,6 +699,13 @@ export function useForgePreviewSession(input: ForgePreviewSessionInput | null, s
     stopRepair,
     copyTarget,
     setCopyTarget,
+    trialPending,
+    startTrial,
+    takeTrialResult: () => {
+      const result = trialResult.current;
+      trialResult.current = null;
+      return result;
+    },
     onStageConflict,
-  }), [repairDraft, acceptDefinition, acceptSpec, actionError, adoption, busy, changedStageIds, compileResult, compiledSpecKey, save, stopRepair, copyTarget, deltaNotice, loadError, loadSpec, onStageConflict, questionCount, questionFocusNonce, requestQuestionFocus, consumeQuestionFocus, repair, showSaved, snapshot.spec, snapshot.needsPreview, submitTurn, turnSync]);
+  }), [repairDraft, acceptDefinition, acceptSpec, actionError, adoption, bodyLagging, busy, changedStageIds, compileResult, compiledSpecKey, save, startTrial, stopRepair, copyTarget, deltaNotice, loadError, loadSpec, onStageConflict, questionCount, questionFocusNonce, requestQuestionFocus, consumeQuestionFocus, repair, showSaved, snapshot.spec, snapshot.needsPreview, submitTurn, trialPending, turnSync]);
 }

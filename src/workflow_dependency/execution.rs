@@ -554,10 +554,6 @@ pub(crate) fn preflight_snapshot(
     preflight(app, workflow, &authority, Inspection::Snapshot)
 }
 
-pub(crate) fn host_manages_mcp(worker: &WorkerNode) -> bool {
-    required(worker).any(|dep| dep.kind == DependencyKind::Mcp)
-}
-
 fn digest(value: &impl Serialize) -> Result<String> {
     let mut hash = blake3::Hasher::new();
     serde_json::to_writer(&mut hash, value)?;

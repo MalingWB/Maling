@@ -4139,6 +4139,7 @@
       "turnFailed": "The repair round failed to run — you can compile again.",
       "noChange": "This repair round produced no usable change — say in the conversation what should change.",
       "compileFailed": "Recompiling failed — you can retry.",
+      "superseded": "The draft changed while this repair ran, so it was stopped. Review the latest draft before saving.",
       "aborted": "Automatic repair stopped.",
       "invalidDelta": "The Spec delta the model produced this round is malformed and was not applied. Compile again to retry."
     },

@@ -4139,6 +4139,7 @@
       "turnFailed": "La ronda de corrección falló al ejecutarse — puedes compilar de nuevo.",
       "noChange": "Esta ronda de corrección no produjo un cambio utilizable — di en la conversa qué debe cambiar.",
       "compileFailed": "La recompilación falló — puedes reintentar.",
+      "superseded": "El borrador cambió mientras se ejecutaba esta corrección, así que se detuvo. Revisa el borrador más reciente antes de guardar.",
       "aborted": "Corrección automática detenida.",
       "invalidDelta": "El incremento del Spec que generó el modelo en esta ronda tiene un formato no válido y no se aplicó. Vuelve a compilar para reintentar."
     },

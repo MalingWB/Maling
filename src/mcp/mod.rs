@@ -10,7 +10,7 @@
 //   - 长期进程管理（Agent 通过 ACP mcpServers 自行管理）
 //   - SettingsStore 变更监听（Gold-Band 用 Tauri commands 手动触发）
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
 use std::process::Stdio;
 use std::sync::mpsc;
@@ -290,6 +290,22 @@ impl McpManager {
         Ok(self
             .enabled_servers()?
             .into_iter()
+            .map(|server| mcp_server_to_acp_json(&server))
+            .collect())
+    }
+
+    /// Like [`Self::configured_acp_mcp_servers`], but withholds the servers whose stable
+    /// `id` is in `withheld`. Matching is by `id`, never by the ACP `name`: a non-managed
+    /// server's `name` is a localizable display name that may differ from its `id`, so a
+    /// name comparison would let a host-executed server leak back to the agent.
+    pub fn configured_acp_mcp_servers_except(
+        &self,
+        withheld: &BTreeSet<String>,
+    ) -> Result<Vec<Value>> {
+        Ok(self
+            .enabled_servers()?
+            .into_iter()
+            .filter(|server| !withheld.contains(&server.id))
             .map(|server| mcp_server_to_acp_json(&server))
             .collect())
     }

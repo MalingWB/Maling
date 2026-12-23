@@ -4139,6 +4139,7 @@
       "turnFailed": "A rodada de correção falhou ao executar — você pode compilar de novo.",
       "noChange": "Esta rodada de correção não produziu uma alteração utilizável — diga na conversa o que deve mudar.",
       "compileFailed": "A recompilação falhou — você pode tentar de novo.",
+      "superseded": "O rascunho mudou enquanto este reparo rodava, então ele foi interrompido. Revise o rascunho mais recente antes de salvar.",
       "aborted": "Correção automática interrompida.",
       "invalidDelta": "O incremento do Spec que o modelo gerou nesta rodada está malformado e não foi aplicado. Compile de novo para tentar outra vez."
     },
