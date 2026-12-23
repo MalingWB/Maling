@@ -3561,6 +3561,20 @@
       "history": "本机执行历史",
       "recent": "已结束任务仅显示近 30 天"
     },
+    "delivery": {
+      "reviewTitle": "核对交付稿",
+      "loading": "正在加载交付稿…",
+      "reviewFailed": "交付稿加载失败",
+      "confirmDefects": "确认拟新增缺陷",
+      "revokeDefects": "撤销确认",
+      "confirming": "正在确认…",
+      "revoking": "正在撤销…",
+      "submit": "提交交付",
+      "submitting": "正在提交…",
+      "confirmRequired": "请先确认以上拟新增缺陷",
+      "noReferences": "无",
+      "staleResult": "交付稿已变更，请从本机待处理查看最新状态。"
+    },
     "pending": {
       "title": "本机待处理",
       "tab": {
@@ -3675,6 +3689,9 @@
       "resultMissing": "确认缺稿",
       "resultDraft": "已生成交付稿，尚未提交",
       "resultNoDraft": "未生成交付稿"
+    },
+    "result": {
+      "reviewAction": "核对并提交"
     },
     "taskManagement": {
       "title": "需求管理",

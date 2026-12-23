@@ -3561,6 +3561,20 @@
       "history": "この端末の実行履歴",
       "recent": "終了済みのタスクは過去30日分のみ表示されます。"
     },
+    "delivery": {
+      "reviewTitle": "納品内容を確認",
+      "loading": "納品用の下書きを読み込み中…",
+      "reviewFailed": "納品用の下書きを読み込めませんでした",
+      "confirmDefects": "作成予定の不具合を確認",
+      "revokeDefects": "確認を取り消す",
+      "confirming": "確認中…",
+      "revoking": "取り消し中…",
+      "submit": "納品を送信",
+      "submitting": "送信中…",
+      "confirmRequired": "送信する前に、上記の作成予定の不具合を確認してください。",
+      "noReferences": "なし",
+      "staleResult": "納品稿が変更されました。最新の状態はこの端末の保留中データで確認してください。"
+    },
     "pending": {
       "title": "この端末で保留中",
       "tab": {
@@ -3690,6 +3704,9 @@
       "restoring": "復元中…",
       "save": "保存",
       "title": "接続アドレス"
+    },
+    "result": {
+      "reviewAction": "確認して送信"
     },
     "taskManagement": {
       "account": {

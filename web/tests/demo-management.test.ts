@@ -3,7 +3,7 @@ import { createDemoApi } from '../../marketing/demo/api';
 import { demoPageFromHash } from '../../marketing/demo/routes';
 import { demoSidebar } from '../../marketing/demo/fixtures';
 import { browserApi } from '../src/api/browser';
-import type { ContinueLocalSubmissionRequest, LocalPendingCategory, LocalPendingDraftQuery, LocalPendingQuery } from '../src/types';
+import type { ContinueLocalSubmissionRequest, LocalDeliveryReviewRequest, LocalPendingCategory, LocalPendingDraftQuery, LocalPendingQuery, SubmitLocalDeliveryRequest } from '../src/types';
 
 describe('demo management read contracts', () => {
   it('routes management pages and schedule creation without a server rewrite', () => {
@@ -148,6 +148,33 @@ describe('demo management read contracts', () => {
       ...continueRequest, locator: { ...continueRequest.locator, registrationId: 'retired-registration' },
     })).rejects.toMatchObject({ code: 'demo.resource-not-found' });
   });
+  it('rejects local delivery review and submission stubs after validating the locator', async () => {
+    const api = createDemoApi();
+    const locator = {
+      workspaceId: 'demo-team', bindingGeneration: 0, runtimeId: 'demo-runtime',
+      registrationId: 'demo-registration', remoteTaskId: 'demo-statement',
+    };
+    const unavailable = { code: 'delivery.authority_unavailable', params: {} };
+    const reviewRequest: LocalDeliveryReviewRequest = { locator, revision: 3 };
+    await expect(api.reviewLocalDeliveryDefects(reviewRequest)).rejects.toEqual(unavailable);
+    for (const override of [
+      { workspaceId: 'other' }, { bindingGeneration: 1 }, { runtimeId: 'retired-runtime' }, { registrationId: 'retired-registration' },
+    ]) {
+      await expect(api.reviewLocalDeliveryDefects({
+        ...reviewRequest, locator: { ...locator, ...override },
+      })).rejects.toMatchObject({ code: 'demo.resource-not-found' });
+    }
+    await expect(api.confirmLocalDeliveryDefects({ handle: 'handle-1' })).rejects.toEqual(unavailable);
+    await expect(api.revokeLocalDeliveryDefects({ handle: 'handle-1' })).rejects.toEqual(unavailable);
+    const submitRequest: SubmitLocalDeliveryRequest = { locator, revision: 3, editGeneration: 2 };
+    await expect(api.submitLocalDelivery(submitRequest)).rejects.toEqual(unavailable);
+    await expect(api.submitLocalDelivery({
+      ...submitRequest, locator: { ...locator, workspaceId: 'other' },
+    })).rejects.toMatchObject({ code: 'demo.resource-not-found' });
+    await expect(api.submitLocalDelivery({
+      ...submitRequest, locator: { ...locator, runtimeId: 'retired-runtime' },
+    })).rejects.toMatchObject({ code: 'demo.resource-not-found' });
+  });
   it('serves read-only pending drafts matching each item and rejects stale or mismatched identities', async () => {
     const api = createDemoApi();
     const base = {
@@ -263,6 +290,15 @@ describe('demo management read contracts', () => {
       locator: { workspaceId: 'ws', bindingGeneration: 0, runtimeId: 'rt', registrationId: 'reg', remoteTaskId: 'task' },
       operationId: '10000000-0000-4000-8000-000000000001', revision: 2, step: 'conclusion',
     })).rejects.toEqual({ code: 'multica.node-delivery-unavailable', params: {} });
+    const deliveryLocator = { workspaceId: 'ws', bindingGeneration: 0, runtimeId: 'rt', registrationId: 'reg', remoteTaskId: 'task' };
+    await expect(browserApi.reviewLocalDeliveryDefects({ locator: deliveryLocator, revision: 2 }))
+      .rejects.toEqual({ code: 'multica.node-delivery-unavailable', params: {} });
+    await expect(browserApi.confirmLocalDeliveryDefects({ handle: 'handle-1' }))
+      .rejects.toEqual({ code: 'multica.node-delivery-unavailable', params: {} });
+    await expect(browserApi.revokeLocalDeliveryDefects({ handle: 'handle-1' }))
+      .rejects.toEqual({ code: 'multica.node-delivery-unavailable', params: {} });
+    await expect(browserApi.submitLocalDelivery({ locator: deliveryLocator, revision: 2, editGeneration: 0 }))
+      .rejects.toEqual({ code: 'multica.node-delivery-unavailable', params: {} });
     await expect(browserApi.startRemoteQueuedTask({
       locator: { workspaceId: 'ws', bindingGeneration: 0, runtimeId: 'rt', registrationId: 'reg', remoteTaskId: 'task' },
       projectId: 'project', mode: 'direct', content: 'prompt', supplement: '', agentType: 'agent-a',

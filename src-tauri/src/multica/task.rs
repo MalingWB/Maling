@@ -30,6 +30,7 @@ use super::{
 use crate::state::DesktopState;
 
 pub(crate) mod board;
+pub(crate) mod delivery_actions;
 pub(crate) mod execute;
 pub(crate) mod gateway;
 pub(crate) mod operations;

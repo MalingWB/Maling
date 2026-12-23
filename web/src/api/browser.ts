@@ -3522,6 +3522,10 @@ export const browserApi: RuntimeApi = {
   listLocalPendingSubmissions: remoteTaskUnavailable,
   getLocalPendingDraft: remoteTaskUnavailable,
   continueLocalPendingSubmission: remoteTaskUnavailable,
+  reviewLocalDeliveryDefects: remoteTaskUnavailable,
+  confirmLocalDeliveryDefects: remoteTaskUnavailable,
+  revokeLocalDeliveryDefects: remoteTaskUnavailable,
+  submitLocalDelivery: remoteTaskUnavailable,
   getRemoteExecutionSummary(workspaceId) {
     return Promise.resolve({ bindingGeneration: 0, workspaceId, tasks: [], syncComplete: false });
   },

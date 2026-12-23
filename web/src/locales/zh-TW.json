@@ -3561,6 +3561,20 @@
       "history": "本機執行記錄",
       "recent": "僅顯示近 30 天內結束的任務"
     },
+    "delivery": {
+      "reviewTitle": "核對交付稿",
+      "loading": "正在載入交付稿…",
+      "reviewFailed": "交付稿載入失敗",
+      "confirmDefects": "確認擬新增缺陷",
+      "revokeDefects": "撤銷確認",
+      "confirming": "正在確認…",
+      "revoking": "正在撤銷…",
+      "submit": "提交交付",
+      "submitting": "正在提交…",
+      "confirmRequired": "請先確認以上擬新增缺陷",
+      "noReferences": "無",
+      "staleResult": "交付稿已變更，請從本機待處理查看最新狀態。"
+    },
     "pending": {
       "title": "本機待處理",
       "tab": {
@@ -3690,6 +3704,9 @@
       "restoring": "還原中…",
       "save": "儲存",
       "title": "連線網址設定"
+    },
+    "result": {
+      "reviewAction": "核對並提交"
     },
     "taskManagement": {
       "account": {

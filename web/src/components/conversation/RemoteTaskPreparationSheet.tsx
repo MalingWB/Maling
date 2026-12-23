@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Loader2 } from 'lucide-react';
 import {
@@ -14,6 +14,7 @@ import type {
   AgentRegistryVm, ConversationWorkspaceVm, RemoteBoardTaskVm, RemoteQueueLocator, RemoteQueuePreviewVm,
   RemoteTaskGroupVm, StartRemoteTaskRequest, StartRemoteTaskVm, WorkflowTemplateStore,
 } from '@/types';
+import { RemoteDeliveryReviewSheet } from './RemoteDeliveryReviewSheet';
 import { checkBoardScope, readFailure, useTaskRead, type AccessLost, type ReadState } from './remoteTaskReads';
 
 type ExecutionMode = 'direct' | 'workflow';
@@ -40,15 +41,20 @@ function PreparationSession({ locator, group, task, onClose, onAccessLost, onSta
   const { state: agents, load: readAgents } = useTaskRead<AgentRegistryVm>(onAccessLost);
   const { state: templates, load: readTemplates } = useTaskRead<WorkflowTemplateStore>(onAccessLost);
   const opener = useRef<HTMLElement | null>(null);
-  const supplement = useRef<HTMLTextAreaElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const savedScroll = useRef(0);
+  const restoreScroll = useRef(false);
   const startingRef = useRef(false);
   const mountedRef = useRef(true);
   const [projectId, setProjectId] = useState('');
   const [mode, setMode] = useState<ExecutionMode>('direct');
   const [agentType, setAgentType] = useState('');
   const [templateId, setTemplateId] = useState('');
+  const [supplement, setSupplement] = useState('');
   const [starting, setStarting] = useState(false);
   const [result, setResult] = useState<StartRemoteTaskVm | null>(null);
+  const [reviewing, setReviewing] = useState(false);
+  const [staleDelivery, setStaleDelivery] = useState(false);
   const [startFailure, setStartFailure] = useState<{ error: unknown } | null>(null);
   const { workspaceId, bindingGeneration, runtimeId, registrationId, remoteTaskId } = locator;
   const loadPreview = useCallback(() => readPreview('preview', async () => {
@@ -74,6 +80,11 @@ function PreparationSession({ locator, group, task, onClose, onAccessLost, onSta
     if (mode === 'direct' && !agents) void loadAgents();
     else if (mode === 'workflow' && !templates) void loadTemplates();
   }, [previewValue, mode, agents, templates, loadAgents, loadTemplates]);
+  useLayoutEffect(() => {
+    if (reviewing || !restoreScroll.current) return;
+    restoreScroll.current = false;
+    if (scrollRef.current) scrollRef.current.scrollTop = savedScroll.current;
+  }, [reviewing]);
 
   const canExecute = !!previewValue?.canExecute;
   const required = mode === 'direct' ? agentType : templateId;
@@ -96,7 +107,7 @@ function PreparationSession({ locator, group, task, onClose, onAccessLost, onSta
       projectId,
       mode,
       content: previewValue.content,
-      supplement: supplement.current?.value ?? '',
+      supplement,
       ...(mode === 'direct' ? { agentType } : { workflowTemplateId: templateId }),
     };
     try {
@@ -104,6 +115,7 @@ function PreparationSession({ locator, group, task, onClose, onAccessLost, onSta
       startingRef.current = false;
       if (!mountedRef.current) return;
       setResult(next);
+      setStaleDelivery(false);
       setStarting(false);
       onStarted?.();
     } catch (error) {
@@ -115,13 +127,42 @@ function PreparationSession({ locator, group, task, onClose, onAccessLost, onSta
     }
   }
 
+  const openReview = () => {
+    savedScroll.current = scrollRef.current?.scrollTop ?? 0;
+    restoreScroll.current = true;
+    setReviewing(true);
+  };
+  const markDeliveryStale = () => {
+    setReviewing(false);
+    setStaleDelivery(true);
+    onStarted?.();
+  };
+
+  if (reviewing && result?.delivery) {
+    return <RemoteDeliveryReviewSheet
+      locator={locator}
+      revision={result.delivery.revision}
+      onClose={() => setReviewing(false)}
+      onStale={markDeliveryStale}
+      onSubmitted={delivery => {
+        setResult(previous => previous ? { ...previous, delivery } : previous);
+        onStarted?.();
+      }}
+      onAccessLost={onAccessLost}
+    />;
+  }
+
   return (
     <Sheet open onOpenChange={open => { if (!open) onClose(); }}>
       <SheetContent
         data-testid="remote-queue-sheet" aria-describedby={undefined} closeLabel={t('common.close')}
         resizeStorageKey="remote-task-preparation" minSize={320} defaultSize={560} maxSize={960}
         className="min-h-0 min-w-0 gap-0 overflow-hidden"
-        onOpenAutoFocus={() => { opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; }}
+        onOpenAutoFocus={() => {
+          if (!opener.current || !opener.current.isConnected) {
+            opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+          }
+        }}
         onCloseAutoFocus={event => {
           if (opener.current?.isConnected) {
             event.preventDefault();
@@ -132,7 +173,7 @@ function PreparationSession({ locator, group, task, onClose, onAccessLost, onSta
         <SheetHeader className="shrink-0 pr-12">
           <SheetTitle className="[overflow-wrap:anywhere]">{t('remote.queue.preview')}</SheetTitle>
         </SheetHeader>
-        <div className="min-h-0 min-w-0 flex-1 space-y-5 overflow-x-hidden overflow-y-auto px-4 pb-4 text-sm [overflow-wrap:anywhere]">
+        <div ref={scrollRef} className="min-h-0 min-w-0 flex-1 space-y-5 overflow-x-hidden overflow-y-auto px-4 pb-4 text-sm [overflow-wrap:anywhere]">
           <div className="space-y-1">
             <h3 className="font-medium"><span className="mr-2 break-all text-xs text-muted-foreground">{group.issueKey ?? group.issueId}</span>{group.issueTitle}</h3>
             <p>{task.nodeName}</p>
@@ -151,9 +192,9 @@ function PreparationSession({ locator, group, task, onClose, onAccessLost, onSta
               mode={mode} onModeChange={setMode}
               agentType={agentType} onAgentChange={setAgentType}
               templateId={templateId} onTemplateChange={setTemplateId}
-              locked={locked} supplementRef={supplement}
+              locked={locked} supplement={supplement} onSupplementChange={setSupplement}
             />
-            {result && <ResultView result={result} />}
+            {result && <ResultView result={result} stale={staleDelivery} onReview={openReview} />}
           </> : preview?.status === 'unavailable' ? <p role="status">{t('remote.queue.unavailable')}</p>
             : preview?.status === 'error' ? <ReadError text={t('remote.queue.previewFailed')} retry={loadPreview} />
             : <p role="status" className="flex items-center gap-2 text-muted-foreground"><Loader2 className="size-4 animate-spin" />{t('remote.queue.loadingPreview')}</p>}
@@ -228,13 +269,14 @@ interface PreparationFormProps {
   templateId: string;
   onTemplateChange: (templateId: string) => void;
   locked: boolean;
-  supplementRef: RefObject<HTMLTextAreaElement | null>;
+  supplement: string;
+  onSupplementChange: (value: string) => void;
 }
 
 function Preparation({
   projects, retryProjects, agents, retryAgents, templates, retryTemplates,
   projectId, onProjectChange, mode, onModeChange, agentType, onAgentChange,
-  templateId, onTemplateChange, locked, supplementRef,
+  templateId, onTemplateChange, locked, supplement, onSupplementChange,
 }: PreparationFormProps) {
   const { t } = useTranslation();
   return <div className="space-y-4 border-t border-border/60 pt-4">
@@ -275,8 +317,9 @@ function Preparation({
         onChange={onTemplateChange} locked={locked} />}
     <div className="space-y-2">
       <Label htmlFor="remote-queue-supplement">{t('remote.queue.supplement')}</Label>
-      <Textarea id="remote-queue-supplement" data-testid="remote-queue-supplement" ref={supplementRef}
+      <Textarea id="remote-queue-supplement" data-testid="remote-queue-supplement"
         className="resize-y" maxLength={500} disabled={locked}
+        value={supplement} onChange={event => onSupplementChange(event.target.value)}
         placeholder={t('remote.queue.supplementPlaceholder')} />
     </div>
   </div>;
@@ -339,7 +382,7 @@ function TemplateField({ templates, retry, value, onChange, locked }: {
   </div>;
 }
 
-function ResultView({ result }: { result: StartRemoteTaskVm }) {
+function ResultView({ result, stale, onReview }: { result: StartRemoteTaskVm; stale: boolean; onReview: () => void }) {
   const { t } = useTranslation();
   const runText = result.runOutcome === 'success' ? t('remote.queue.resultSuccess')
     : result.runStatus === 'paused' ? t('remote.queue.resultPaused')
@@ -354,9 +397,16 @@ function ResultView({ result }: { result: StartRemoteTaskVm }) {
     ?? (result.delivery?.missingResult ? t('remote.queue.resultMissing')
       : result.delivery?.conclusion ? t('remote.queue.resultDraft')
       : t('remote.queue.resultNoDraft'));
+  const canReview = !stale && !!(result.delivery && !result.delivery.submission && !result.delivery.missingResult
+    && result.delivery.conclusion);
   return <section data-testid="remote-queue-result" className="space-y-2 border-t border-border/60 pt-4">
     <h3 className="font-medium">{t('remote.queue.resultTitle')}</h3>
     <p className="min-w-0 [overflow-wrap:anywhere]">{runText}</p>
     <p className="min-w-0 [overflow-wrap:anywhere]">{deliveryText}</p>
+    {stale && <p role="status" data-testid="remote-result-stale" className="min-w-0 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+      {t('remote.delivery.staleResult')}
+    </p>}
+    {canReview && <Button type="button" variant="outline" size="sm" data-testid="remote-result-review-submit"
+      onClick={onReview}>{t('remote.result.reviewAction')}</Button>}
   </section>;
 }

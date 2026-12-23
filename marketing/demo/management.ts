@@ -1,10 +1,11 @@
 import type { RuntimeApi } from '@/api/client';
 import type {
-  ContinueLocalSubmissionRequest, ContinuedSubmissionVm, DesktopLanguage, LocalPendingCategory, LocalPendingDraftQuery, LocalPendingDraftVm, LocalPendingItemVm,
+  ContinueLocalSubmissionRequest, ContinuedSubmissionVm, DesktopLanguage, LocalDeliveryReviewRequest, LocalDeliveryReviewVm,
+  LocalDeliveryTicketRequest, LocalDeliveryTicketVm, LocalPendingCategory, LocalPendingDraftQuery, LocalPendingDraftVm, LocalPendingItemVm,
   LocalPendingOperationVm, RemoteBoardTaskVm, RemoteQueueLocator, RemoteQueuePreviewVm,
   RemoteSkillListItemVm, RemoteSkillPullItemResultVm, RemoteTaskBoardQuery, RemoteTaskGroupVm,
   RemoteTaskOptionsQuery, RemoteTaskVm,
-  ScheduledOccurrenceVm, ScheduledTaskVm,
+  ScheduledOccurrenceVm, ScheduledTaskVm, SubmitLocalDeliveryRequest, SubmitLocalDeliveryVm,
 } from '@/types';
 import { DEMO_PROJECT_ID, DEMO_RUN_ID, demoTitle } from './fixtures';
 import { missing } from './history-query';
@@ -496,6 +497,20 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
       return pendingDraft(item, language() === 'en');
     },
     async continueLocalPendingSubmission(request: ContinueLocalSubmissionRequest): Promise<ContinuedSubmissionVm> {
+      checkScope(request.locator);
+      throw { code: 'delivery.authority_unavailable', params: {} };
+    },
+    async reviewLocalDeliveryDefects(request: LocalDeliveryReviewRequest): Promise<LocalDeliveryReviewVm> {
+      checkScope(request.locator);
+      throw { code: 'delivery.authority_unavailable', params: {} };
+    },
+    async confirmLocalDeliveryDefects(_request: LocalDeliveryTicketRequest): Promise<LocalDeliveryTicketVm> {
+      throw { code: 'delivery.authority_unavailable', params: {} };
+    },
+    async revokeLocalDeliveryDefects(_request: LocalDeliveryTicketRequest): Promise<LocalDeliveryTicketVm> {
+      throw { code: 'delivery.authority_unavailable', params: {} };
+    },
+    async submitLocalDelivery(request: SubmitLocalDeliveryRequest): Promise<SubmitLocalDeliveryVm> {
       checkScope(request.locator);
       throw { code: 'delivery.authority_unavailable', params: {} };
     },

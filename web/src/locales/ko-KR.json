@@ -3561,6 +3561,20 @@
       "history": "이 기기의 실행 기록",
       "recent": "종료된 작업은 최근 30일분만 표시됩니다."
     },
+    "delivery": {
+      "reviewTitle": "결과물 검토",
+      "loading": "결과물 초안을 불러오는 중…",
+      "reviewFailed": "결과물 초안을 불러오지 못했습니다.",
+      "confirmDefects": "생성할 결함 확인",
+      "revokeDefects": "확인 취소",
+      "confirming": "확인 중…",
+      "revoking": "취소 중…",
+      "submit": "결과물 제출",
+      "submitting": "제출 중…",
+      "confirmRequired": "제출하기 전에 위의 생성할 결함을 확인하세요.",
+      "noReferences": "없음",
+      "staleResult": "전달 초안이 변경되었습니다. 최신 상태는 이 기기의 대기 항목에서 확인하세요."
+    },
     "pending": {
       "title": "이 기기의 대기 항목",
       "tab": {
@@ -3690,6 +3704,9 @@
       "restoring": "복원 중…",
       "save": "저장",
       "title": "연결 주소 설정"
+    },
+    "result": {
+      "reviewAction": "검토 후 제출"
     },
     "taskManagement": {
       "account": {

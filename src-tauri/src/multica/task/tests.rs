@@ -31,6 +31,7 @@ use std::time::Duration;
 use tauri::{Manager, test::MockRuntime};
 
 mod board;
+mod delivery_actions;
 mod execute;
 mod gateway;
 mod gateway_http;

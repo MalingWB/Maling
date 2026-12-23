@@ -68,6 +68,8 @@ pub(crate) struct DeliveryOutcomeVm {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SubmissionOutcomeVm {
+    // Kept crate-visible with `DeliveryOutcomeVm` so local delivery commands
+    // can reuse the exact same outcome projection.
     revision: u64,
     mode: &'static str,
     state: &'static str,
@@ -122,7 +124,7 @@ fn submission_vm(submission: &Submission) -> SubmissionOutcomeVm {
     }
 }
 
-fn delivery_vm(record: &DeliveryRecord) -> DeliveryOutcomeVm {
+pub(crate) fn delivery_vm(record: &DeliveryRecord) -> DeliveryOutcomeVm {
     DeliveryOutcomeVm {
         revision: record.revision,
         conclusion: record.draft.as_ref().map(|delivery| match delivery {

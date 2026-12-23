@@ -3561,6 +3561,20 @@
       "history": "Local execution history",
       "recent": "Finished tasks: last 30 days only."
     },
+    "delivery": {
+      "reviewTitle": "Review delivery",
+      "loading": "Loading delivery draft…",
+      "reviewFailed": "Could not load the delivery draft.",
+      "confirmDefects": "Confirm defects to create",
+      "revokeDefects": "Revoke confirmation",
+      "confirming": "Confirming…",
+      "revoking": "Revoking…",
+      "submit": "Submit delivery",
+      "submitting": "Submitting…",
+      "confirmRequired": "Confirm the defects to create above before submitting.",
+      "noReferences": "None",
+      "staleResult": "The delivery draft has changed. Check Local pending for the latest state."
+    },
     "pending": {
       "title": "Local pending",
       "tab": {
@@ -3675,6 +3689,9 @@
       "resultMissing": "Missing delivery draft confirmed",
       "resultDraft": "Delivery draft generated, not yet submitted",
       "resultNoDraft": "No delivery draft generated"
+    },
+    "result": {
+      "reviewAction": "Review and submit"
     },
     "taskManagement": {
       "title": "Requirements",

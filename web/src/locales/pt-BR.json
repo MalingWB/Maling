@@ -3561,6 +3561,20 @@
       "history": "Histórico de execuções deste dispositivo",
       "recent": "Tarefas encerradas: apenas as dos últimos 30 dias."
     },
+    "delivery": {
+      "reviewTitle": "Revisar entrega",
+      "loading": "Carregando rascunho de entrega…",
+      "reviewFailed": "Não foi possível carregar o rascunho de entrega.",
+      "confirmDefects": "Confirmar defeitos a criar",
+      "revokeDefects": "Revogar confirmação",
+      "confirming": "Confirmando…",
+      "revoking": "Revogando…",
+      "submit": "Enviar entrega",
+      "submitting": "Enviando…",
+      "confirmRequired": "Confirme os defeitos a criar acima antes de enviar.",
+      "noReferences": "Nenhum",
+      "staleResult": "O rascunho de entrega foi alterado. Verifique as pendências locais para o estado mais recente."
+    },
     "pending": {
       "title": "Pendências locais",
       "tab": {
@@ -3690,6 +3704,9 @@
       "restoring": "Restaurando…",
       "save": "Salvar",
       "title": "Endereço de conexão"
+    },
+    "result": {
+      "reviewAction": "Revisar e enviar"
     },
     "taskManagement": {
       "account": {

@@ -414,6 +414,52 @@ export interface RemoteDeliveryOutcomeVm {
   submission: RemoteSubmissionOutcomeVm | null;
 }
 
+export interface LocalDeliveryReviewRequest {
+  locator: RemoteQueueLocator;
+  revision: number;
+}
+
+export interface LocalDeliveryReviewVm {
+  handle: string;
+  remoteTaskId: string;
+  revision: number;
+  editGeneration: number;
+  conclusion: LocalPendingConclusion;
+  fields: LocalPendingFieldVm[];
+  reason?: string;
+  note?: string;
+  blockCategory?: 'upstream' | 'issue' | 'other';
+  blockIssueId?: string;
+  attachments: LocalPendingAttachmentVm[];
+  defects: LocalPendingDefectVm[];
+  bugIds: string[];
+  bugIdCount: number;
+  confirmed: boolean;
+}
+
+export interface LocalDeliveryTicketRequest {
+  handle: string;
+}
+
+export interface LocalDeliveryTicketVm {
+  handle: string;
+  confirmed: boolean;
+  revision: number;
+  editGeneration: number;
+}
+
+export interface SubmitLocalDeliveryRequest {
+  locator: RemoteQueueLocator;
+  revision: number;
+  editGeneration: number;
+  confirmationHandle?: string;
+}
+
+export interface SubmitLocalDeliveryVm {
+  remoteTaskId: string;
+  delivery: RemoteDeliveryOutcomeVm;
+}
+
 export interface StartRemoteTaskVm {
   remoteTaskId: string;
   runId: string;

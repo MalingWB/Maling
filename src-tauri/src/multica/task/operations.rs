@@ -48,13 +48,7 @@ pub(crate) struct ContinuedSubmissionVm {
 }
 
 fn operation_store_error(error: StoreError) -> CommandErrorVm {
-    match error {
-        StoreError::InvalidClaim => {
-            CommandErrorVm::new("delivery.authority_unavailable", serde_json::json!({}))
-        }
-        StoreError::Conflict | StoreError::NotFound => pending::conflict(),
-        error => CommandErrorVm::new(error.to_string(), serde_json::json!({})),
-    }
+    pending::delivery_action_error(error)
 }
 
 #[tauri::command]

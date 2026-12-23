@@ -7,7 +7,8 @@ use std::sync::Arc;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gold_band::multica_delivery::local::{
     DeliveryStore, PendingCategory, PendingCursor, PendingDraftCommand, PendingDraftReview,
-    PendingScope, StoreError, Submission, SubmissionMode, SubmissionState, SubmissionStep,
+    PendingScope, ReviewAttachment, StoreError, Submission, SubmissionMode, SubmissionState,
+    SubmissionStep,
 };
 use gold_band::multica_delivery::{
     BlockCategory, DefectSeverity, Delivery, FieldValue, FoundStage, MAX_NEW_DEFECTS, NewDefect,
@@ -126,27 +127,41 @@ struct PendingOperationVm {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PendingFieldVm {
-    key: String,
-    kind: &'static str,
-    value: String,
+pub(crate) struct PendingFieldVm {
+    pub(crate) key: String,
+    pub(crate) kind: &'static str,
+    pub(crate) value: String,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PendingAttachmentVm {
-    field: String,
-    name: String,
-    bytes: u64,
+pub(crate) struct PendingAttachmentVm {
+    pub(crate) field: String,
+    pub(crate) name: String,
+    pub(crate) bytes: u64,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PendingDefectVm {
-    ordinal: u64,
-    title: String,
-    severity: &'static str,
-    found_stage: &'static str,
+pub(crate) struct PendingDefectVm {
+    pub(crate) ordinal: u64,
+    pub(crate) title: String,
+    pub(crate) severity: &'static str,
+    pub(crate) found_stage: &'static str,
+}
+
+/// Shared projection of one published draft, reused by pending and explicit
+/// local delivery review/submission views so the mappings never diverge.
+pub(crate) struct DraftParts {
+    pub(crate) conclusion: &'static str,
+    pub(crate) fields: Vec<PendingFieldVm>,
+    pub(crate) reason: Option<String>,
+    pub(crate) note: Option<String>,
+    pub(crate) block_category: Option<&'static str>,
+    pub(crate) block_issue_id: Option<String>,
+    pub(crate) defects: Vec<PendingDefectVm>,
+    pub(crate) bug_ids: Vec<String>,
+    pub(crate) bug_id_count: u64,
 }
 
 pub(crate) fn ipc_error(error: MulticaError) -> CommandErrorVm {
@@ -165,6 +180,22 @@ fn store_error(error: StoreError) -> CommandErrorVm {
     match error {
         StoreError::InvalidClaim => ipc_error(MulticaError::RuntimeOffline),
         StoreError::Conflict | StoreError::NotFound => conflict(),
+        error => CommandErrorVm::new(error.to_string(), serde_json::json!({})),
+    }
+}
+
+/// Structured error projection for explicit local delivery actions. The claim
+/// is required by those commands, so InvalidClaim maps to authority-unavailable;
+/// file/io/sqlite variants collapse to their stable localized delivery codes.
+pub(crate) fn delivery_action_error(error: StoreError) -> CommandErrorVm {
+    match error {
+        StoreError::InvalidClaim => {
+            CommandErrorVm::new("delivery.authority_unavailable", serde_json::json!({}))
+        }
+        StoreError::Conflict | StoreError::NotFound => conflict(),
+        StoreError::File(_) => CommandErrorVm::new("delivery.file", serde_json::json!({})),
+        StoreError::Io(_) => CommandErrorVm::new("delivery.io", serde_json::json!({})),
+        StoreError::Sqlite(_) => CommandErrorVm::new("delivery.sqlite", serde_json::json!({})),
         error => CommandErrorVm::new(error.to_string(), serde_json::json!({})),
     }
 }
@@ -279,26 +310,7 @@ fn defect_vms(defects: &[NewDefect]) -> Vec<PendingDefectVm> {
         .collect()
 }
 
-fn draft_vm(review: PendingDraftReview) -> LocalPendingDraftVm {
-    let PendingDraftReview {
-        remote_task_id,
-        operation,
-        edit_generation,
-        manual_only,
-        draft,
-        attachments,
-    } = review;
-    let revision = operation.revision;
-    let (step, field, ordinal) = step_parts(&operation.step);
-    let operation_vm = PendingOperationVm {
-        operation_id: operation.operation_id.to_string(),
-        revision,
-        mode: mode_str(operation.mode),
-        state: state_str(operation.state),
-        step,
-        field,
-        ordinal,
-    };
+pub(crate) fn draft_parts(draft: Delivery) -> DraftParts {
     let mut fields = Vec::new();
     let mut reason = None;
     let mut note = None;
@@ -351,6 +363,58 @@ fn draft_vm(review: PendingDraftReview) -> LocalPendingDraftVm {
             "blocked"
         }
     };
+    DraftParts {
+        conclusion,
+        fields,
+        reason,
+        note,
+        block_category,
+        block_issue_id,
+        defects,
+        bug_ids,
+        bug_id_count,
+    }
+}
+
+pub(crate) fn attachment_vm(attachment: ReviewAttachment) -> PendingAttachmentVm {
+    PendingAttachmentVm {
+        field: attachment.field,
+        name: attachment.name,
+        bytes: attachment.bytes,
+    }
+}
+
+fn draft_vm(review: PendingDraftReview) -> LocalPendingDraftVm {
+    let PendingDraftReview {
+        remote_task_id,
+        operation,
+        edit_generation,
+        manual_only,
+        draft,
+        attachments,
+    } = review;
+    let revision = operation.revision;
+    let (step, field, ordinal) = step_parts(&operation.step);
+    let operation_vm = PendingOperationVm {
+        operation_id: operation.operation_id.to_string(),
+        revision,
+        mode: mode_str(operation.mode),
+        state: state_str(operation.state),
+        step,
+        field,
+        ordinal,
+    };
+    let DraftParts {
+        conclusion,
+        fields,
+        reason,
+        note,
+        block_category,
+        block_issue_id,
+        defects,
+        bug_ids,
+        bug_id_count,
+    } = draft_parts(draft);
     LocalPendingDraftVm {
         remote_task_id,
         revision,
@@ -363,14 +427,7 @@ fn draft_vm(review: PendingDraftReview) -> LocalPendingDraftVm {
         note,
         block_category,
         block_issue_id,
-        attachments: attachments
-            .into_iter()
-            .map(|attachment| PendingAttachmentVm {
-                field: attachment.field,
-                name: attachment.name,
-                bytes: attachment.bytes,
-            })
-            .collect(),
+        attachments: attachments.into_iter().map(attachment_vm).collect(),
         defects,
         bug_ids,
         bug_id_count,

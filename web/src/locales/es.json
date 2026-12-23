@@ -3561,6 +3561,20 @@
       "history": "Historial de ejecuciones de este equipo",
       "recent": "De las tareas finalizadas, solo se muestran las de los últimos 30 días."
     },
+    "delivery": {
+      "reviewTitle": "Revisar entrega",
+      "loading": "Cargando borrador de entrega…",
+      "reviewFailed": "No se pudo cargar el borrador de entrega.",
+      "confirmDefects": "Confirmar defectos a crear",
+      "revokeDefects": "Revocar confirmación",
+      "confirming": "Confirmando…",
+      "revoking": "Revocando…",
+      "submit": "Enviar entrega",
+      "submitting": "Enviando…",
+      "confirmRequired": "Confirma los defectos a crear arriba antes de enviar.",
+      "noReferences": "Ninguno",
+      "staleResult": "El borrador de entrega ha cambiado. Consulta las pendientes locales para ver el estado más reciente."
+    },
     "pending": {
       "title": "Pendientes locales",
       "tab": {
@@ -3690,6 +3704,9 @@
       "restoring": "Restaurando…",
       "save": "Guardar",
       "title": "Dirección de conexión"
+    },
+    "result": {
+      "reviewAction": "Revisar y enviar"
     },
     "taskManagement": {
       "account": {

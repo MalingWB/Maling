@@ -1,0 +1,784 @@
+//! Explicit local delivery review, defect-confirmation and submission commands.
+//!
+//! The opaque handle only addresses an in-memory, expiring ticket bound to the
+//! exact local registration and published revision it was reviewed under. The
+//! store still owns every state transition and rechecks authority through the
+//! injected `Gateway`; the handle never carries authority and the ticket never
+//! leaves this module (nor appears in any VM or log).
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use gold_band::{
+    app::multica_task::{Gateway, Target},
+    multica_delivery::local::{
+        DefectReview, DefectReviewTicket, DeliveryStore, DeliveryVersion, PendingScope, StoreError,
+        SubmissionAuthority, SubmissionCommand, SubmissionMode,
+    },
+};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Manager, Runtime};
+use uuid::Uuid;
+
+use super::{
+    Access, MulticaError, board::RemoteQueueLocator, bridge, execute, pending, with_registration,
+};
+use crate::{
+    commands::{CommandErrorVm, CommandResult},
+    multica::{
+        client::RUNTIME_TASK_DELIVERY_V1,
+        state::{RuntimeRegistration, SharedMulticaState},
+    },
+    state::DesktopState,
+};
+
+pub(crate) const TICKET_TTL: Duration = Duration::from_secs(30 * 60);
+pub(crate) const TICKET_CAPACITY: usize = 256;
+
+/// Exact authority anchor of one issued defect-review ticket. A handle is only
+/// usable while every field still matches the current local identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DeliveryTicketOwner {
+    pub(crate) workspace_id: String,
+    pub(crate) binding_generation: u64,
+    pub(crate) runtime_id: String,
+    pub(crate) registration_id: String,
+    pub(crate) remote_task_id: String,
+    pub(crate) revision: u64,
+    pub(crate) edit_generation: u64,
+}
+
+pub(crate) struct TicketEntry<T> {
+    pub(crate) ticket: T,
+    pub(crate) owner: DeliveryTicketOwner,
+    pub(crate) expires_at: Instant,
+}
+
+/// Bounded, expiring table. Every insert/read prunes expired entries; an
+/// insertion over capacity evicts the earliest-expiring entry. The lock is
+/// never held across store or network work.
+pub(crate) struct TicketTable<T> {
+    entries: HashMap<String, TicketEntry<T>>,
+    capacity: usize,
+    ttl: Duration,
+}
+
+impl<T> TicketTable<T> {
+    pub(crate) fn new(capacity: usize, ttl: Duration) -> Self {
+        Self {
+            entries: HashMap::new(),
+            capacity,
+            ttl,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn prune_expired(&mut self, now: Instant) {
+        self.entries.retain(|_, entry| now < entry.expires_at);
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        handle: String,
+        ticket: T,
+        owner: DeliveryTicketOwner,
+        now: Instant,
+    ) {
+        if self.capacity == 0 {
+            return;
+        }
+        self.prune_expired(now);
+        if !self.entries.contains_key(&handle) && self.entries.len() >= self.capacity {
+            let victim = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires_at)
+                .map(|(handle, _)| handle.clone());
+            if let Some(victim) = victim {
+                self.entries.remove(&victim);
+            }
+        }
+        self.entries.insert(
+            handle,
+            TicketEntry {
+                ticket,
+                owner,
+                expires_at: now + self.ttl,
+            },
+        );
+    }
+
+    pub(crate) fn get(&mut self, handle: &str, now: Instant) -> Option<&TicketEntry<T>> {
+        self.prune_expired(now);
+        self.entries.get(handle)
+    }
+
+    /// Replace only the exact owner still holding this handle; a missing entry
+    /// or a different owner is refused.
+    pub(crate) fn replace(
+        &mut self,
+        handle: &str,
+        ticket: T,
+        owner: DeliveryTicketOwner,
+        now: Instant,
+    ) -> bool {
+        self.prune_expired(now);
+        let Some(entry) = self.entries.get_mut(handle) else {
+            return false;
+        };
+        if entry.owner != owner {
+            return false;
+        }
+        entry.ticket = ticket;
+        entry.expires_at = now + self.ttl;
+        true
+    }
+
+    pub(crate) fn remove(&mut self, handle: &str, now: Instant) -> Option<TicketEntry<T>> {
+        self.prune_expired(now);
+        self.entries.remove(handle)
+    }
+}
+
+pub(crate) struct DeliveryTicketStore {
+    table: Mutex<TicketTable<DefectReviewTicket>>,
+}
+
+impl Default for DeliveryTicketStore {
+    fn default() -> Self {
+        Self {
+            table: Mutex::new(TicketTable::new(TICKET_CAPACITY, TICKET_TTL)),
+        }
+    }
+}
+
+impl DeliveryTicketStore {
+    fn insert(
+        &self,
+        handle: String,
+        ticket: DefectReviewTicket,
+        owner: DeliveryTicketOwner,
+    ) -> Result<(), ()> {
+        self.table
+            .lock()
+            .map_err(|_| ())?
+            .insert(handle, ticket, owner, Instant::now());
+        Ok(())
+    }
+
+    fn get(&self, handle: &str) -> Result<Option<(DefectReviewTicket, DeliveryTicketOwner)>, ()> {
+        let mut table = self.table.lock().map_err(|_| ())?;
+        Ok(table
+            .get(handle, Instant::now())
+            .map(|entry| (entry.ticket.clone(), entry.owner.clone())))
+    }
+
+    fn replace(
+        &self,
+        handle: &str,
+        ticket: DefectReviewTicket,
+        owner: DeliveryTicketOwner,
+    ) -> Result<bool, ()> {
+        let mut table = self.table.lock().map_err(|_| ())?;
+        Ok(table.replace(handle, ticket, owner, Instant::now()))
+    }
+
+    fn remove(&self, handle: &str) -> Result<Option<DefectReviewTicket>, ()> {
+        let mut table = self.table.lock().map_err(|_| ())?;
+        Ok(table
+            .remove(handle, Instant::now())
+            .map(|entry| entry.ticket))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ReviewLocalDeliveryDefectsRequest {
+    pub locator: RemoteQueueLocator,
+    pub revision: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct DeliveryTicketRequest {
+    pub handle: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SubmitLocalDeliveryRequest {
+    pub locator: RemoteQueueLocator,
+    pub revision: u64,
+    pub edit_generation: u64,
+    pub confirmation_handle: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LocalDeliveryReviewVm {
+    handle: String,
+    remote_task_id: String,
+    revision: u64,
+    edit_generation: u64,
+    conclusion: &'static str,
+    fields: Vec<pending::PendingFieldVm>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    block_category: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    block_issue_id: Option<String>,
+    attachments: Vec<pending::PendingAttachmentVm>,
+    defects: Vec<pending::PendingDefectVm>,
+    bug_ids: Vec<String>,
+    bug_id_count: u64,
+    confirmed: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LocalDeliveryTicketVm {
+    handle: String,
+    confirmed: bool,
+    revision: u64,
+    edit_generation: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SubmitLocalDeliveryVm {
+    remote_task_id: String,
+    delivery: execute::DeliveryOutcomeVm,
+}
+
+struct LocatorAuthorization {
+    gateway: Arc<dyn Gateway>,
+    shared: SharedMulticaState,
+    registration: Arc<RuntimeRegistration>,
+    scope: PendingScope,
+    target: Target,
+}
+
+fn operation_store_error(error: StoreError) -> CommandErrorVm {
+    pending::delivery_action_error(error)
+}
+
+fn gateway_unavailable() -> CommandErrorVm {
+    pending::ipc_error(MulticaError::NodeDeliveryUnavailable)
+}
+
+fn canonical_handle(raw: &str) -> Option<String> {
+    let id = Uuid::try_parse(raw).ok()?;
+    (id.get_variant() == uuid::Variant::RFC4122
+        && id.get_version_num() == 4
+        && id.to_string() == raw)
+        .then(|| id.to_string())
+}
+
+fn authorize_locator<R: Runtime>(
+    app: &AppHandle<R>,
+    locator: &RemoteQueueLocator,
+) -> CommandResult<LocatorAuthorization> {
+    let gateway = app
+        .try_state::<Arc<dyn Gateway>>()
+        .map(|state| state.inner().clone())
+        .ok_or_else(gateway_unavailable)?;
+    let shared = bridge::shared_multica_state(app).ok_or_else(gateway_unavailable)?;
+    let (origin, registration) = with_registration(
+        app,
+        &shared,
+        &locator.workspace_id,
+        locator.binding_generation,
+        Access::Required,
+        |origin, registration, _| (origin, registration),
+    )
+    .map_err(pending::ipc_error)?;
+    if locator.runtime_id != registration.runtime_id
+        || locator.registration_id != registration.registration_id
+    {
+        return Err(pending::ipc_error(MulticaError::RuntimeOffline));
+    }
+    if !registration.has_capability(RUNTIME_TASK_DELIVERY_V1) {
+        return Err(gateway_unavailable());
+    }
+    let scope = PendingScope {
+        origin,
+        workspace_id: locator.workspace_id.clone(),
+        runtime_id: registration.runtime_id.clone(),
+    };
+    let target = Target {
+        scope: scope.clone(),
+        generation: locator.binding_generation,
+        remote_task_id: locator.remote_task_id.clone(),
+    };
+    Ok(LocatorAuthorization {
+        gateway,
+        shared,
+        registration,
+        scope,
+        target,
+    })
+}
+
+fn require_ticket_store<R: Runtime>(app: &AppHandle<R>) -> CommandResult<()> {
+    app.try_state::<DeliveryTicketStore>()
+        .map(|_| ())
+        .ok_or_else(gateway_unavailable)
+}
+
+#[tauri::command]
+pub(crate) async fn review_local_delivery_defects<R: Runtime>(
+    app: AppHandle<R>,
+    request: ReviewLocalDeliveryDefectsRequest,
+) -> CommandResult<LocalDeliveryReviewVm> {
+    let ReviewLocalDeliveryDefectsRequest { locator, revision } = request;
+    let LocatorAuthorization {
+        gateway,
+        shared,
+        registration,
+        scope,
+        target,
+    } = authorize_locator(&app, &locator)?;
+    if locator.remote_task_id.trim().is_empty() || revision == 0 {
+        return Err(pending::invalid_request());
+    }
+    require_ticket_store(&app)?;
+    // Same local readiness gate as execution start: do not reach the store or
+    // retained claim when the source is disconnected or capability is stale.
+    if !gateway.ready(&target) {
+        return Err(pending::ipc_error(MulticaError::RuntimeOffline));
+    }
+    let workspace_id = scope.workspace_id.clone();
+    let generation = target.generation;
+    let remote_task_id = locator.remote_task_id;
+    let worker_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let desktop = worker_app
+            .try_state::<DesktopState>()
+            .ok_or_else(gateway_unavailable)?;
+        let paths = desktop
+            .app()
+            .map_err(|_| gateway_unavailable())?
+            .paths;
+        let store = DeliveryStore::open(&paths).map_err(operation_store_error)?;
+        let tickets = worker_app
+            .try_state::<DeliveryTicketStore>()
+            .ok_or_else(gateway_unavailable)?;
+        // Recheck the exact registration before/after every store boundary and
+        // before any transport. with_registration only takes non-blocking locks
+        // and reads in-memory config; no DB or network work happens here.
+        let mut current_scope = || {
+            with_registration(
+                &worker_app,
+                &shared,
+                &workspace_id,
+                generation,
+                Access::Required,
+                |origin, current, _| {
+                    (origin == scope.origin && Arc::ptr_eq(&current, &registration))
+                        .then(|| scope.clone())
+                },
+            )
+            .ok()
+            .flatten()
+        };
+        let identity = store
+            .delivery_identity(&mut current_scope, &remote_task_id)
+            .map_err(operation_store_error)?
+            .ok_or_else(pending::conflict)?;
+        if identity.revision != revision || !identity.has_draft || identity.submission.is_some() {
+            return Err(pending::conflict());
+        }
+        let mut live = || {
+            current_scope()?;
+            gateway
+                .live(&target, &identity.task, identity.output_schema.as_deref())
+                .then(|| SubmissionAuthority {
+                    task: identity.task.clone(),
+                    source: identity.source.clone(),
+                    output_schema: identity.output_schema.clone(),
+                    start_confirmed: true,
+                })
+        };
+        // Only a Fail draft with proposed defects can issue a confirmation
+        // ticket. Other drafts use the read-only draft review and are submitted
+        // without a confirmation handle.
+        let (record, attachments, ticket, confirmed) = match store.review_defects(
+            &identity.task,
+            revision,
+            &mut live,
+        ) {
+            Ok(DefectReview {
+                record,
+                attachments,
+                ticket,
+                ..
+            }) => {
+                let confirmed = ticket.is_confirmed();
+                (record, attachments, Some(ticket), confirmed)
+            }
+            Err(StoreError::UnsupportedSubmission) => {
+                let review = store
+                    .review_draft(&identity.task, revision, &mut live)
+                    .map_err(operation_store_error)?;
+                if review.record.is_editing() {
+                    return Err(pending::conflict());
+                }
+                (review.record, review.attachments, None, false)
+            }
+            Err(error) => return Err(operation_store_error(error)),
+        };
+        let revision = record.revision;
+        let edit_generation = record.edit_generation;
+        let remote_task_id = record.task.remote_task_id.clone();
+        let draft = record.draft.ok_or_else(pending::conflict)?;
+        let parts = pending::draft_parts(draft);
+        if ticket.is_none() && !parts.defects.is_empty() {
+            // Only a proposal-free draft may use the no-ticket fallback.
+            return Err(operation_store_error(StoreError::Corrupt));
+        }
+        let handle = match ticket {
+            Some(ticket) => {
+                let handle = Uuid::new_v4().to_string();
+                let owner = DeliveryTicketOwner {
+                    workspace_id: workspace_id.clone(),
+                    binding_generation: generation,
+                    runtime_id: registration.runtime_id.clone(),
+                    registration_id: registration.registration_id.clone(),
+                    remote_task_id: remote_task_id.clone(),
+                    revision,
+                    edit_generation,
+                };
+                tickets
+                    .insert(handle.clone(), ticket, owner)
+                    .map_err(|_| gateway_unavailable())?;
+                handle
+            }
+            // No proposals: no confirmation ticket is issued or required.
+            None => String::new(),
+        };
+        Ok::<LocalDeliveryReviewVm, CommandErrorVm>(LocalDeliveryReviewVm {
+            handle,
+            remote_task_id,
+            revision,
+            edit_generation,
+            conclusion: parts.conclusion,
+            fields: parts.fields,
+            reason: parts.reason,
+            note: parts.note,
+            block_category: parts.block_category,
+            block_issue_id: parts.block_issue_id,
+            attachments: attachments.into_iter().map(pending::attachment_vm).collect(),
+            defects: parts.defects,
+            bug_ids: parts.bug_ids,
+            bug_id_count: parts.bug_id_count,
+            confirmed,
+        })
+    })
+    .await
+    .map_err(|_| gateway_unavailable())?
+}
+
+async fn change_local_delivery_defects<R: Runtime>(
+    app: AppHandle<R>,
+    request: DeliveryTicketRequest,
+    confirm: bool,
+) -> CommandResult<LocalDeliveryTicketVm> {
+    let gateway = app
+        .try_state::<Arc<dyn Gateway>>()
+        .map(|state| state.inner().clone())
+        .ok_or_else(gateway_unavailable)?;
+    let shared = bridge::shared_multica_state(&app).ok_or_else(gateway_unavailable)?;
+    let handle = canonical_handle(&request.handle).ok_or_else(pending::invalid_request)?;
+    let (ticket, owner) = {
+        let tickets = app
+            .try_state::<DeliveryTicketStore>()
+            .ok_or_else(gateway_unavailable)?;
+        tickets
+            .get(&handle)
+            .map_err(|_| gateway_unavailable())?
+            .ok_or_else(pending::conflict)?
+    };
+    let (origin, registration) = with_registration(
+        &app,
+        &shared,
+        &owner.workspace_id,
+        owner.binding_generation,
+        Access::Required,
+        |origin, registration, _| (origin, registration),
+    )
+    .map_err(pending::ipc_error)?;
+    if registration.runtime_id != owner.runtime_id
+        || registration.registration_id != owner.registration_id
+    {
+        return Err(pending::ipc_error(MulticaError::RuntimeOffline));
+    }
+    if !registration.has_capability(RUNTIME_TASK_DELIVERY_V1) {
+        return Err(gateway_unavailable());
+    }
+    let scope = PendingScope {
+        origin,
+        workspace_id: owner.workspace_id.clone(),
+        runtime_id: owner.runtime_id.clone(),
+    };
+    let target = Target {
+        scope: scope.clone(),
+        generation: owner.binding_generation,
+        remote_task_id: owner.remote_task_id.clone(),
+    };
+    if !gateway.ready(&target) {
+        return Err(pending::ipc_error(MulticaError::RuntimeOffline));
+    }
+    let workspace_id = scope.workspace_id.clone();
+    let generation = target.generation;
+    let ticket_owner = owner.clone();
+    let worker_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let desktop = worker_app
+            .try_state::<DesktopState>()
+            .ok_or_else(gateway_unavailable)?;
+        let paths = desktop
+            .app()
+            .map_err(|_| gateway_unavailable())?
+            .paths;
+        let store = DeliveryStore::open(&paths).map_err(operation_store_error)?;
+        let tickets = worker_app
+            .try_state::<DeliveryTicketStore>()
+            .ok_or_else(gateway_unavailable)?;
+        let mut current_scope = || {
+            with_registration(
+                &worker_app,
+                &shared,
+                &workspace_id,
+                generation,
+                Access::Required,
+                |origin, current, _| {
+                    (origin == scope.origin && Arc::ptr_eq(&current, &registration))
+                        .then(|| scope.clone())
+                },
+            )
+            .ok()
+            .flatten()
+        };
+        let identity = store
+            .delivery_identity(&mut current_scope, &owner.remote_task_id)
+            .map_err(operation_store_error)?
+            .ok_or_else(pending::conflict)?;
+        if identity.task.remote_task_id != owner.remote_task_id
+            || identity.revision != owner.revision
+            || identity.edit_generation != owner.edit_generation
+        {
+            return Err(pending::conflict());
+        }
+        let live = || {
+            current_scope()?;
+            gateway
+                .live(&target, &identity.task, identity.output_schema.as_deref())
+                .then(|| SubmissionAuthority {
+                    task: identity.task.clone(),
+                    source: identity.source.clone(),
+                    output_schema: identity.output_schema.clone(),
+                    start_confirmed: true,
+                })
+        };
+        let next = if confirm {
+            store.confirm_defects(&ticket, live)
+        } else {
+            store.revoke_defect_confirmation(&ticket, live)
+        }
+        .map_err(operation_store_error)?;
+        let confirmed = next.is_confirmed();
+        let version = next.version();
+        let stored = tickets
+            .replace(&handle, next, ticket_owner)
+            .map_err(|_| gateway_unavailable())?;
+        if !stored {
+            return Err(pending::conflict());
+        }
+        Ok::<LocalDeliveryTicketVm, CommandErrorVm>(LocalDeliveryTicketVm {
+            handle,
+            confirmed,
+            revision: version.revision,
+            edit_generation: version.edit_generation,
+        })
+    })
+    .await
+    .map_err(|_| gateway_unavailable())?
+}
+
+#[tauri::command]
+pub(crate) async fn confirm_local_delivery_defects<R: Runtime>(
+    app: AppHandle<R>,
+    request: DeliveryTicketRequest,
+) -> CommandResult<LocalDeliveryTicketVm> {
+    change_local_delivery_defects(app, request, true).await
+}
+
+#[tauri::command]
+pub(crate) async fn revoke_local_delivery_defects<R: Runtime>(
+    app: AppHandle<R>,
+    request: DeliveryTicketRequest,
+) -> CommandResult<LocalDeliveryTicketVm> {
+    change_local_delivery_defects(app, request, false).await
+}
+
+#[tauri::command]
+pub(crate) async fn submit_local_delivery<R: Runtime>(
+    app: AppHandle<R>,
+    request: SubmitLocalDeliveryRequest,
+) -> CommandResult<SubmitLocalDeliveryVm> {
+    let SubmitLocalDeliveryRequest {
+        locator,
+        revision,
+        edit_generation,
+        confirmation_handle,
+    } = request;
+    let LocatorAuthorization {
+        gateway,
+        shared,
+        registration,
+        scope,
+        target,
+    } = authorize_locator(&app, &locator)?;
+    if locator.remote_task_id.trim().is_empty() || revision == 0 {
+        return Err(pending::invalid_request());
+    }
+    if confirmation_handle
+        .as_deref()
+        .is_some_and(|handle| canonical_handle(handle).is_none())
+    {
+        return Err(pending::invalid_request());
+    }
+    require_ticket_store(&app)?;
+    if !gateway.ready(&target) {
+        return Err(pending::ipc_error(MulticaError::RuntimeOffline));
+    }
+    let workspace_id = scope.workspace_id.clone();
+    let generation = target.generation;
+    let remote_task_id = locator.remote_task_id;
+    let worker_app = app.clone();
+    let vm = tauri::async_runtime::spawn_blocking(move || {
+        let desktop = worker_app
+            .try_state::<DesktopState>()
+            .ok_or_else(gateway_unavailable)?;
+        let paths = desktop
+            .app()
+            .map_err(|_| gateway_unavailable())?
+            .paths;
+        let store = DeliveryStore::open(&paths).map_err(operation_store_error)?;
+        let tickets = worker_app
+            .try_state::<DeliveryTicketStore>()
+            .ok_or_else(gateway_unavailable)?;
+        let mut current_scope = || {
+            with_registration(
+                &worker_app,
+                &shared,
+                &workspace_id,
+                generation,
+                Access::Required,
+                |origin, current, _| {
+                    (origin == scope.origin && Arc::ptr_eq(&current, &registration))
+                        .then(|| scope.clone())
+                },
+            )
+            .ok()
+            .flatten()
+        };
+        let identity = store
+            .delivery_identity(&mut current_scope, &remote_task_id)
+            .map_err(operation_store_error)?
+            .ok_or_else(pending::conflict)?;
+        if identity.revision != revision
+            || identity.edit_generation != edit_generation
+            || !identity.has_draft
+        {
+            return Err(pending::conflict());
+        }
+        let confirmation = match confirmation_handle.as_deref() {
+            Some(handle) => {
+                let (ticket, owner) = tickets
+                    .get(handle)
+                    .map_err(|_| gateway_unavailable())?
+                    .ok_or_else(pending::conflict)?;
+                let matches = owner.workspace_id == workspace_id
+                    && owner.binding_generation == generation
+                    && owner.runtime_id == scope.runtime_id
+                    && owner.registration_id == registration.registration_id
+                    && owner.remote_task_id == remote_task_id
+                    && owner.revision == revision
+                    && owner.edit_generation == edit_generation;
+                if !matches {
+                    return Err(pending::conflict());
+                }
+                Some(ticket)
+            }
+            None => None,
+        };
+        let live = || {
+            current_scope()?;
+            gateway
+                .live(&target, &identity.task, identity.output_schema.as_deref())
+                .then(|| SubmissionAuthority {
+                    task: identity.task.clone(),
+                    source: identity.source.clone(),
+                    output_schema: identity.output_schema.clone(),
+                    start_confirmed: true,
+                })
+        };
+        let submission = store
+            .submit(
+                SubmissionCommand {
+                    task: &identity.task,
+                    expected: DeliveryVersion {
+                        revision,
+                        edit_generation,
+                    },
+                    mode: SubmissionMode::Explicit,
+                    confirmation: confirmation.as_ref(),
+                },
+                live,
+                |request| gateway.verify(&target, request),
+                |request| gateway.upload(&target, request),
+                |request| gateway.create_defect(&target, request),
+                |request| gateway.send(&target, request),
+            )
+            .map_err(operation_store_error)?;
+        let record = store
+            .load(&identity.task.owner, &identity.task.remote_task_id)
+            .map_err(operation_store_error)?
+            .ok_or_else(|| operation_store_error(StoreError::Conflict))?;
+        // The reload must still be the same task/version and the operation this
+        // call committed. A concurrent replacement must not be reported as the
+        // result of this submission, and the handle is consumed only once the
+        // complete result is verified.
+        if record.task != identity.task
+            || record.revision != revision
+            || record.edit_generation != edit_generation
+            || record
+                .submission
+                .as_ref()
+                .is_none_or(|current| current.operation_id != submission.operation_id)
+        {
+            return Err(operation_store_error(StoreError::Conflict));
+        }
+        if let Some(handle) = confirmation_handle.as_deref() {
+            let _ = tickets.remove(handle);
+        }
+        Ok::<SubmitLocalDeliveryVm, CommandErrorVm>(SubmitLocalDeliveryVm {
+            remote_task_id: identity.task.remote_task_id.clone(),
+            delivery: execute::delivery_vm(&record),
+        })
+    })
+    .await
+    .map_err(|_| gateway_unavailable())??;
+    bridge::emit_remote_tasks_updated(&app);
+    Ok(vm)
+}
