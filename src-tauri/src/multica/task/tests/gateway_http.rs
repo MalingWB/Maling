@@ -6,17 +6,27 @@ use crate::commands::CommandResult;
 use crate::multica::task::{
     board::RemoteQueueLocator,
     execute::{StartRemoteTaskRequest, start_remote_queued_task},
-    gateway::HttpGateway,
+    gateway::{HttpGateway, TokenKey, apply_registration},
 };
 use gold_band::{
     acp::client,
+    config::RemoteRetryOwner,
+    multica_delivery::{
+        DefectSeverity, FoundStage, NewDefect,
+        local::{
+            CreateDefectReply, CreateDefectRequest, ResourceRef, UploadReply, UploadRequest,
+            VerificationRequest,
+        },
+    },
     storage::{StoragePathConfig, active_storage_path_config, configure_storage_paths},
 };
 use serde_json::json;
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::time::Instant;
 use tauri::test::MockRuntime;
+use uuid::Uuid;
 
 fn core_exe() -> String {
     std::env::var("GB_TEST_CORE_ACP_EXE")
@@ -332,4 +342,191 @@ async fn http_gateway_claim_content_mismatch_releases_over_contract_http() {
         Some("Bearer fixture-only")
     );
     assert!(!shared.lock().unwrap().active_runs.contains_key(REMOTE));
+}
+
+#[test]
+fn http_gateway_verifies_uploads_and_creates_defects_over_contract_http() {
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let attachment = Uuid::parse_str("33333333-3333-4333-8333-333333333333").unwrap();
+    let defect_ref = Uuid::parse_str("55555555-5555-4555-8555-555555555555").unwrap();
+    let blocking = Uuid::parse_str("88888888-8888-4888-8888-888888888888").unwrap();
+    let uploaded = Uuid::parse_str("44444444-4444-4444-8444-444444444444").unwrap();
+    let created = Uuid::parse_str("66666666-6666-4666-8666-666666666666").unwrap();
+    let (base, server) = mock_http(vec![
+        (200, claim_response("direct fixture request")),
+        (
+            200,
+            json!({
+                "id": "issue-1",
+                "status_category": "in_progress",
+                "attachments": [{
+                    "id": attachment.to_string(),
+                    "filename": "report.pdf",
+                    "content_type": "application/pdf"
+                }]
+            })
+            .to_string(),
+        ),
+        (
+            200,
+            json!({"issues": [{
+                "id": defect_ref.to_string(),
+                "status": "todo",
+                "status_category": "todo"
+            }]})
+            .to_string(),
+        ),
+        (200, json!({"id": blocking.to_string()}).to_string()),
+        (200, json!({"id": uploaded.to_string()}).to_string()),
+        (
+            201,
+            json!({"issue": {"id": created.to_string()}}).to_string(),
+        ),
+    ]);
+    let adapter = offline_adapter(&home);
+    let (app, _, target) = configured_desktop(home, adapter, base);
+    let gateway = HttpGateway::<MockRuntime>::new(app.handle().clone());
+    let claim = gateway.claim_queued(&target).expect("claim over HTTP");
+    assert_eq!(claim.content, "direct fixture request");
+    let task = DeliveryTask {
+        owner: RemoteRetryOwner {
+            origin: target.scope.origin.clone(),
+            workspace_id: target.scope.workspace_id.clone(),
+            runtime_id: target.scope.runtime_id.clone(),
+            agent_id: claim.agent_id.clone(),
+            issue_id: Some(claim.issue_id.clone()),
+            project_id: "local-project".into(),
+            task_uuid: "task-uuid".into(),
+            run_uuid: "run-uuid".into(),
+        },
+        remote_task_id: target.remote_task_id.clone(),
+        flow_run_id: claim.flow_run_id.clone(),
+        flow_node_id: claim.flow_node_id.clone(),
+        flow_round: claim.flow_round,
+    };
+    {
+        let mut table = gateway.claims.lock().unwrap();
+        let stored = table
+            .get_mut(&TokenKey::from_target(&target), Instant::now())
+            .expect("claimed token stored");
+        assert!(apply_registration(stored, &target, &task));
+    }
+
+    let references = BTreeSet::from([
+        ResourceRef::Attachment(attachment),
+        ResourceRef::Defect(defect_ref),
+        ResourceRef::BlockingIssue(blocking),
+    ]);
+    let evidence = gateway
+        .verify(
+            &target,
+            VerificationRequest {
+                task: &task,
+                revision: 2,
+                references: &references,
+            },
+        )
+        .expect("verification over HTTP");
+    assert_eq!(evidence.task, task);
+    assert_eq!(evidence.revision, 2);
+    assert_eq!(evidence.bindings.len(), 3);
+    assert!(
+        evidence
+            .bindings
+            .iter()
+            .all(|binding| binding.issue_id == "issue-1")
+    );
+
+    let mut reader = std::io::Cursor::new(b"report-bytes".to_vec());
+    let uploaded_reply = gateway.upload(
+        &target,
+        UploadRequest {
+            task: &task,
+            revision: 2,
+            operation_id: Uuid::new_v4(),
+            field: "report",
+            name: "report.pdf",
+            bytes: 12,
+            reader: &mut reader,
+        },
+    );
+    assert!(matches!(
+        uploaded_reply,
+        UploadReply::Confirmed(confirmation)
+            if confirmation.attachment_id == uploaded && confirmation.field == "report"
+    ));
+
+    let defect = NewDefect {
+        title: "Fixture bug".into(),
+        severity: DefectSeverity::Major,
+        found_stage: FoundStage::Test,
+    };
+    let created_reply = gateway.create_defect(
+        &target,
+        CreateDefectRequest {
+            task: &task,
+            revision: 2,
+            operation_id: Uuid::new_v4(),
+            ordinal: 0,
+            defect: &defect,
+        },
+    );
+    assert!(matches!(
+        created_reply,
+        CreateDefectReply::Confirmed(confirmation)
+            if confirmation.defect_id == created && confirmation.ordinal == 0
+    ));
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 6, "{requests:?}");
+    assert!(
+        requests[1].starts_with("GET /api/issues/issue-1 HTTP/1.1"),
+        "{}",
+        requests[1]
+    );
+    assert!(
+        requests[2].starts_with("GET /api/issues/issue-1/children HTTP/1.1"),
+        "{}",
+        requests[2]
+    );
+    assert!(
+        requests[3].starts_with(&format!("GET /api/issues/{blocking} HTTP/1.1")),
+        "{}",
+        requests[3]
+    );
+    assert!(
+        requests[4].starts_with("POST /api/upload-file HTTP/1.1"),
+        "{}",
+        requests[4]
+    );
+    assert!(
+        requests[5].starts_with("POST /api/issues HTTP/1.1"),
+        "{}",
+        requests[5]
+    );
+    for request in &requests[1..] {
+        assert_eq!(
+            header(request, "authorization"),
+            Some("Bearer mat_http_fixture")
+        );
+        assert_eq!(header(request, "x-workspace-id"), Some("ws"));
+    }
+    let upload_body = request_body(&requests[4]);
+    assert!(upload_body.contains("name=\"issue_id\""), "{upload_body}");
+    assert!(upload_body.contains("issue-1"), "{upload_body}");
+    assert!(
+        upload_body.contains("filename=\"report.pdf\""),
+        "{upload_body}"
+    );
+    assert!(upload_body.contains("report-bytes"), "{upload_body}");
+    assert!(!upload_body.contains("name=\"task_id\""), "{upload_body}");
+    let create: serde_json::Value = serde_json::from_str(request_body(&requests[5])).unwrap();
+    assert_eq!(create["type"], "bug");
+    assert_eq!(create["title"], "Fixture bug");
+    assert_eq!(create["severity"], "major");
+    assert_eq!(create["found_stage"], "test");
+    assert_eq!(create["parent_issue_id"], "issue-1");
+    assert_eq!(create["allow_duplicate"], true);
 }
