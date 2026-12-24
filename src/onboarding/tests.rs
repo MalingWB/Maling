@@ -882,7 +882,7 @@ fn setup_fresh_install_discovers_local_agents_without_saved_instances_or_npx_cac
         ("codex-acp", "codex-acp", vec![]),
         ("gemini", "gemini", vec!["--acp"]),
         ("codebuddy-code", "codebuddy", vec!["--acp"]),
-        ("qwen-code", "qwen", vec!["--acp", "--experimental-skills"]),
+        ("qwen-code", "qwen", vec!["--acp"]),
         ("pi-acp", "pi-acp", vec![]),
         ("zcode-acp", "zcode-acp-server", vec![]),
     ] {
