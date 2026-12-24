@@ -631,7 +631,7 @@ impl TerminalSessionManager {
     /// The failure code that ended `session_id`, if it already terminated.
     /// Lets a consumer that saw the session disappear (the agent's `read_output`
     /// tool) still report *why* it failed.
-    pub fn recent_failure_code(&self, session_id: &str) -> Option<String> {
+    pub fn recent_failure_code(&self, session_id: &str) -> Option<&'static str> {
         self.remote.recent_failure_code(session_id)
     }
 
@@ -639,7 +639,7 @@ impl TerminalSessionManager {
     /// connect flow's failure path (`fail_session`); exposed within the crate so
     /// a consumer's failure-reporting can be exercised without a live SSH target.
     #[cfg(test)]
-    pub(crate) fn record_terminal_failure(&self, session_id: &str, code: &str) {
+    pub(crate) fn record_terminal_failure(&self, session_id: &str, code: &'static str) {
         self.remote.record_terminal_failure(session_id, code);
     }
 

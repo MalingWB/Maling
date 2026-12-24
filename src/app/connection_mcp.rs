@@ -302,7 +302,7 @@ pub(crate) fn settle_terminal_session(
     manager: &Arc<TerminalSessionManager>,
     session_id: &str,
     timeout: std::time::Duration,
-) -> std::result::Result<TerminalSessionView, String> {
+) -> std::result::Result<TerminalSessionView, &'static str> {
     let deadline = std::time::Instant::now() + timeout;
     loop {
         // Each pass re-reads the manager so the loop both observes the
@@ -328,7 +328,7 @@ pub(crate) fn settle_terminal_session(
             None => {
                 let code = manager
                     .recent_failure_code(session_id)
-                    .unwrap_or_else(|| "terminal.connect-timeout".to_string());
+                    .unwrap_or_else(|| super::SshSessionCommandError::ConnectTimeout.code());
                 return Err(code);
             }
             Some(view) => {
@@ -352,6 +352,11 @@ pub struct ConnectionToolError {
 }
 
 impl ConnectionToolError {
+    fn not_owned() -> Self {
+        const CODE: &str = "terminal.session-not-owned";
+        Self::new(CODE, CODE)
+    }
+
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
@@ -367,7 +372,18 @@ impl From<anyhow::Error> for ConnectionToolError {
             Err(other) => {
                 let code = other
                     .downcast_ref::<super::ServerConnectionCommandError>()
-                    .map_or("tool.internal", super::ServerConnectionCommandError::code);
+                    .map(super::ServerConnectionCommandError::code)
+                    .or_else(|| {
+                        other
+                            .downcast_ref::<super::SshSessionCommandError>()
+                            .map(super::SshSessionCommandError::code)
+                    })
+                    .or_else(|| {
+                        other
+                            .downcast_ref::<super::TerminalSessionCommandError>()
+                            .map(super::TerminalSessionCommandError::code)
+                    })
+                    .unwrap_or("tool.internal");
                 Self::new(code, format!("{other:#}"))
             }
         }
@@ -583,7 +599,7 @@ struct OpenedSession {
 impl RunOwner {
     fn check(&self) -> Result<()> {
         if self.revoked.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(anyhow!("terminal.session-not-owned"));
+            return Err(ConnectionToolError::not_owned().into());
         }
         Ok(())
     }
@@ -694,6 +710,7 @@ impl AppConnectionMcpRuntime {
         }
     }
 
+    #[cfg(test)]
     fn session_is_open(&self, session_id: &str) -> bool {
         self.manager.list().iter().any(|view| {
             view.session_id == session_id && view.status != TerminalSessionStatus::Closed
@@ -792,7 +809,10 @@ impl AppConnectionMcpRuntime {
     /// consistency that the rest of the runtime already assumes. Revisit if
     /// the 30s exposure ever matters in practice; tighten then, with a test
     /// asserting per-round rechecks.
-    fn ensure_session_owned(&self, session_id: &str) -> Result<&ConnectionSpec> {
+    fn ensure_session_owned(
+        &self,
+        session_id: &str,
+    ) -> Result<(&ConnectionSpec, Option<TerminalSessionStatus>)> {
         // 【01】The opening connection must still be bound. Looked up through
         // the shared opened-sessions registry so the check survives the
         // per-request runtime rebuild.
@@ -810,33 +830,33 @@ impl AppConnectionMcpRuntime {
             // Same error as an unknown session: unbinding must be
             // indistinguishable from the session never having existed, so the
             // rejection does not leak which ids are (or were) real.
-            return Err(anyhow!("terminal.session-not-owned: {session_id}"));
+            return Err(ConnectionToolError::not_owned().into());
         };
         // R3-1: no outer manager lock — direct `&self` calls.
-        // C4-5（评审 round 4）：`live_owned` 故意**不**过滤 `status == Closed`：
-        // 这里判的是「所有权」而不是「存活」——死会话仍允许开启方读取最终输出
-        // 与失败码（T03 post-mortem 契约）；存活判定只用于 `session_is_open`
-        // 与容量 sweep。三处语义不同是刻意的。
-        let live_owned = self.manager.list().iter().any(|view| {
-            view.session_id == session_id
-                && view
-                    .origin
-                    .as_ref()
-                    .is_some_and(|origin| origin == &self.origin)
-        });
+        // Closed entries remain readable by their owner for final output and errors.
+        if let Some(view) = self
+            .manager
+            .list()
+            .into_iter()
+            .find(|view| view.session_id == session_id)
+        {
+            if view.origin.as_ref() != Some(&self.origin) {
+                return Err(ConnectionToolError::not_owned().into());
+            }
+            return Ok((bound, Some(view.status)));
+        }
         // A closed / failed session has left the live map, but its final output
         // and failure code are exactly what the opening run still needs to
         // read — ownership recorded at open time outlives the entry.
-        let owned = live_owned
-            || self
-                .manager
-                .ended_session_origin_matches(session_id, &self.origin);
-        if owned {
-            Ok(bound)
+        if self
+            .manager
+            .ended_session_origin_matches(session_id, &self.origin)
+        {
+            Ok((bound, None))
         } else {
             // Deliberately the same error as an unknown session: do not leak
             // whether the id exists but belongs to someone else.
-            Err(anyhow!("terminal.session-not-owned: {session_id}"))
+            Err(ConnectionToolError::not_owned().into())
         }
     }
 }
@@ -1046,31 +1066,26 @@ impl ConnectionMcpRuntime for AppConnectionMcpRuntime {
                 // it (the sweep otherwise only runs after a SUCCESSFUL open, so
                 // a run that keeps failing never triggers collection).
                 self.evict_ended_opened_sessions();
-                Err(anyhow!("{failure_code}"))
+                Err(ConnectionToolError::new(failure_code, failure_code).into())
             }
         }
     }
 
     fn send_input(&self, session_id: &str, input: &str) -> Result<()> {
         // T03: only the opening run may write to a session.
-        let bound = self.ensure_session_owned(session_id)?;
+        let (bound, _) = self.ensure_session_owned(session_id)?;
         self.checked_target(bound)?;
         self.owner.check()?;
         // R3-1: no outer manager lock — direct `&self` calls.
         let encoded =
             base64::engine::general_purpose::STANDARD.encode(with_exec_newline(input).as_bytes());
-        if self.manager.write(session_id, &encoded).is_err() {
-            // 会话消失时带出此前的结构化失败码（如 terminal.auth-required），
-            // agent 据此自动重试 open_connection，而不是拿到裸 session-not-found。
-            let reason = self
-                .manager
-                .recent_failure_code(session_id)
-                .map(|code| format!(" (session ended earlier: {code})"))
-                .unwrap_or_default();
-            return Err(anyhow!("terminal.session-not-found{reason}")
-                .context(format!("send_input `{session_id}` failed")));
-        }
-        Ok(())
+        self.manager.write(session_id, &encoded).map_err(|error| {
+            if let Some(code) = self.manager.recent_failure_code(session_id) {
+                ConnectionToolError::new(code, format!("{error}: {code}")).into()
+            } else {
+                error.context("send_input failed")
+            }
+        })
     }
 
     fn read_output(
@@ -1079,7 +1094,9 @@ impl ConnectionMcpRuntime for AppConnectionMcpRuntime {
         from_offset: Option<u64>,
     ) -> Result<ConnectionOutputChunk> {
         // T03: only the opening run may read a session's output.
-        self.ensure_session_owned(session_id)?;
+        // Sample status before history. If the shell exits during this read, the
+        // next poll can still drain the tail before reporting EOF.
+        let (_, state) = self.ensure_session_owned(session_id)?;
         // T13: `fromOffset` is an ABSOLUTE stream cursor, not a buffer index —
         // the buffer is bounded and trims from the front, so buffer indices
         // drift while the absolute cursor stays stable across the session's
@@ -1109,29 +1126,25 @@ impl ConnectionMcpRuntime for AppConnectionMcpRuntime {
                 None => (String::new(), from_offset.unwrap_or(0), false),
             }
         };
-        let open = self.session_is_open(session_id);
-        let status = open
-            .then(|| {
-                self.manager
-                    .list()
-                    .iter()
-                    .find(|view| view.session_id == session_id)
-                    .map(|view| match view.status {
-                        TerminalSessionStatus::Connecting => "connecting",
-                        TerminalSessionStatus::AwaitingAuth => "awaiting-auth",
-                        TerminalSessionStatus::Connected => "connected",
-                        TerminalSessionStatus::Closed => "closed",
-                    })
-                    .map(str::to_string)
+        let status = state
+            .and_then(|state| match state {
+                TerminalSessionStatus::Connecting => Some("connecting"),
+                TerminalSessionStatus::AwaitingAuth => Some("awaiting-auth"),
+                TerminalSessionStatus::Connected => Some("connected"),
+                TerminalSessionStatus::Closed => None,
             })
-            .flatten();
+            .map(str::to_owned);
+        let open = status.is_some();
         // A terminated session's entry is removed; recover the reason it died so
         // the agent can act on it instead of just seeing a bare `eof`.
         let error_code = if open {
             None
         } else {
-            self.manager.recent_failure_code(session_id)
+            self.manager
+                .recent_failure_code(session_id)
+                .map(str::to_owned)
         };
+        self.owner.check()?;
         Ok(ConnectionOutputChunk {
             text,
             eof: !open,
@@ -1962,6 +1975,46 @@ mod tests {
         assert_eq!(with_exec_newline("ls /data\n"), "ls /data\n");
         // 控制字符（如 Ctrl+C 中断菜单）不被追加行尾。
         assert_eq!(with_exec_newline("\u{3}"), "\u{3}");
+    }
+
+    #[test]
+    fn rpc_preserves_terminal_error_codes() {
+        let (mut rt, id, _temp) = runtime_harness();
+        let open = handle_jsonrpc(
+            &call_req(1, "open_connection", json!({"connectionId":id})),
+            &mut rt,
+        );
+        let read = handle_jsonrpc(
+            &call_req(2, "read_output", json!({"sessionId":"missing"})),
+            &mut rt,
+        );
+        live(&rt, &id);
+        let send = |rt: &mut AppConnectionMcpRuntime| {
+            handle_jsonrpc(
+                &call_req(3, "send_input", json!({"sessionId":"old","input":"pwd"})),
+                rt,
+            )
+        };
+        let no_channel = send(&mut rt);
+        rt.manager
+            .record_terminal_failure("old", "terminal.auth-required");
+        rt.manager.close("old").unwrap();
+        let ended = send(&mut rt);
+        let codes = [open, read, no_channel, ended].map(|response| {
+            response["error"]["data"]["code"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        });
+        assert_eq!(
+            codes,
+            [
+                "terminal.connection-lost",
+                "terminal.session-not-owned",
+                "terminal.session-not-found",
+                "terminal.auth-required"
+            ]
+        );
     }
 
     #[test]
