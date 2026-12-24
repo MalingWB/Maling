@@ -565,7 +565,7 @@ export interface RuntimeApi {
   listTerminalSessions(): Promise<TerminalSessionVm[]>;
   pickDirectory(): Promise<string | null>;
   openLocalTerminal(cwd?: string | null, scopeKey?: string | null): Promise<TerminalSessionVm>;
-  openRemoteTerminal(connectionId: string): Promise<TerminalSessionVm>;
+  openRemoteTerminal(connectionId: string, scopeKey?: string | null): Promise<TerminalSessionVm>;
   provideTerminalAuth(sessionId: string, answers: string[]): Promise<void>;
   openDetachedWindow(kind: import('../types').DetachedWindowKind, sessionId?: string | null): Promise<import('../types').DetachedWindowVm>;
   closeDetachedWindow(label: string): Promise<void>;

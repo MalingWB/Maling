@@ -15,7 +15,7 @@ import {
  * 只对 authPrompt 干预事件触发；普通输出不打断用户当前的工作区状态。
  * 必须挂在 `RightWorkspaceProvider` 内部（依赖 openResource / scopeKey）。
  */
-export function TerminalAuthAutoOpen() {
+export function TerminalAuthAutoOpen({ terminalScope = null }: { terminalScope?: string | null }) {
   const { t } = useTranslation();
   const { openResource, scopeKey } = useRightWorkspace();
 
@@ -23,7 +23,7 @@ export function TerminalAuthAutoOpen() {
     let disposed = false;
     let unlisten: (() => void) | null = null;
     void subscribeTerminalEvents((event) => {
-      if (event.event !== 'authPrompt') return;
+      if (disposed || event.event !== 'authPrompt' || (event.scopeKey ?? null) !== terminalScope) return;
       void (async () => {
         try {
           await openResource({
@@ -45,7 +45,7 @@ export function TerminalAuthAutoOpen() {
       disposed = true;
       unlisten?.();
     };
-  }, [openResource, scopeKey, t]);
+  }, [openResource, scopeKey, terminalScope, t]);
 
   return null;
 }

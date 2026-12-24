@@ -4092,6 +4092,7 @@ pub async fn open_remote_terminal(
     state: State<'_, DesktopState>,
     terminal_state: State<'_, TerminalSessionState>,
     connection_id: String,
+    scope_key: Option<String>,
 ) -> CommandResult<TerminalSessionView> {
     ensure_remote_connections_enabled()?;
     // Resolve the connection + its credential (from the OS keyring) into a
@@ -4106,9 +4107,10 @@ pub async fn open_remote_terminal(
         let connection = app
             .get_server_connection(&connection_id)
             .map_err(command_error)?;
-        let request = app
+        let mut request = app
             .resolve_ssh_request(&connection_id)
             .map_err(command_error)?;
+        request.scope_key = scope_key;
         let recent = (
             connection.id.clone(),
             connection.host.clone(),
@@ -19892,6 +19894,7 @@ mod tests {
                 auth_method: ConnectionAuthMethod::PublicKey,
                 env: ConnectionEnvironment::Prod,
                 jump_ref: None,
+                gateway: None,
             }],
         };
         write_json(&app.paths.run_file("task-001", "run-001"), &run).unwrap();

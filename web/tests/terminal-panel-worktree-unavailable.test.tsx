@@ -48,7 +48,7 @@ vi.mock('@/api', () => ({
     return Promise.resolve(session);
   },
   openRemoteTerminal: () => Promise.reject(new Error('not used')),
-  closeTerminalSession: () => Promise.resolve(),
+  closeTerminalSession: vi.fn().mockResolvedValue(undefined),
   openDetachedWindow: vi.fn().mockResolvedValue(undefined),
   pickDirectory: () => {
     h.state.pickCalls += 1;
@@ -131,10 +131,57 @@ const render = async (props: Parameters<typeof TerminalPanel>[0]) => {
   });
 };
 
+it('drops stale auth when returning to an already connected workspace', async () => {
+  const session = { sessionId: 'quiet', kind: 'remote', scopeKey: 'quiet-root', status: 'AwaitingAuth' };
+  h.setSessionList([session]);
+  try {
+    await render({ scopeKey: 'quiet-root' });
+    await act(async () => h.emit({ event: 'authPrompt', sessionId: 'quiet', prompts: [{ text: 'Old code', echo: false }] }));
+    expect(host.textContent).toContain('Old code');
+    await render({ scopeKey: 'away' });
+    h.setSessionList([{ ...session, status: 'Connected' }]);
+    await render({ scopeKey: 'quiet-root' });
+    expect(host.querySelector('[data-terminal-auth-prompt]')).toBeNull();
+  } finally { await act(async () => root.unmount()); }
+});
+
+it('ignores a late close failure after switching workspace', async () => {
+  let reject!: (error: Error) => void;
+  const close = vi.mocked((await import('@/api')).closeTerminalSession);
+  close.mockReturnValueOnce(new Promise<void>((_, fail) => { reject = fail; }));
+  h.setSessionList(['old', 'new'].map(id => ({ sessionId: id, scopeKey: id, kind: 'remote', status: 'Connected' })));
+  try {
+    await render({ scopeKey: 'old' });
+    await act(async () => host.querySelector<HTMLElement>('[aria-label="terminal.close"]')!.click());
+    expect(close).toHaveBeenCalledWith('old');
+    await render({ scopeKey: 'new' });
+    await act(async () => reject(new Error('late')));
+    expect(host.querySelector('[aria-label="terminal.dismissError"]')).toBeNull();
+  } finally { await act(async () => root.unmount()); }
+});
+
+it('isolates remote history, auth and selection across workspace switches', async () => {
+  const history = vi.mocked((await import('@/api')).getTerminalHistory);
+  history.mockClear();
+  const action = vi.fn(() => null);
+  h.setSessionList(['A', 'B', 'A-tree'].map(id => ({ sessionId: id, kind: 'remote', status: 'Connected', scopeKey: id, label: `server-${id}` })));
+  try {
+    await render({ scopeKey: 'A', windowAction: action });
+    expect.soft(history.mock.calls.map(([id]) => id)).toEqual(['A']);
+    await render({ scopeKey: 'B', windowAction: action });
+    h.setSessionList(h.state.sessionList.map(item => item.sessionId === 'A' ? { ...item, status: 'AwaitingAuth' } : item));
+    await act(async () => h.emit({ event: 'authPrompt', sessionId: 'A', scopeKey: 'A', prompts: [{ text: 'Private code', echo: false }] }));
+    expect.soft(action).toHaveBeenLastCalledWith('B', false);
+    expect.soft(host.textContent).not.toContain('Private code');
+    await render({ scopeKey: 'A', windowAction: action });
+    expect(action).toHaveBeenLastCalledWith('A', true);
+  } finally { await act(async () => root.unmount()); }
+});
+
 it('keeps a single controller across two panels and hands off on release', async () => {
   const history = vi.mocked((await import('@/api')).getTerminalHistory);
   history.mockClear();
-  h.setSessionList([{ sessionId: 'one', kind: 'local', status: 'Connected', scopeKey: 'same' }, { sessionId: 'ssh', kind: 'remote', status: 'Connected' }]);
+  h.setSessionList([{ sessionId: 'one', kind: 'local', status: 'Connected', scopeKey: 'same' }, { sessionId: 'ssh', kind: 'remote', status: 'Connected', scopeKey: 'same' }]);
   await render({ detached: true, scopeKey: 'same' });
   const second = createRoot(document.body.appendChild(document.createElement('div')));
   try {

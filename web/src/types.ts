@@ -2867,6 +2867,7 @@ export type TerminalEventVm =
    *  可为空字符串；`prompts` 按序对应提交的 answers；为 0 时前端立即发空数组。 */
   | {
       event: 'authPrompt';
+      scopeKey?: string | null;
       sessionId: string;
       /** 连接名（标题展示），旧负载没有；缺失时回退会话标签。 */
       name?: string | null;
@@ -2874,7 +2875,7 @@ export type TerminalEventVm =
       prompts: TerminalAuthPromptVm[];
       origin?: ConnectionRunLocatorVm | null;
     }
-  | { event: 'failed'; sessionId: string; code: string; params: Record<string, unknown> };
+  | { event: 'failed'; sessionId: string; scopeKey?: string | null; code: string; params: Record<string, unknown> };
 
 /**
  * T14: a terminal-history snapshot with its ABSOLUTE stream cursors.
