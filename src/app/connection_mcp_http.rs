@@ -521,9 +521,6 @@ mod tests {
                 error_code: None,
             })
         }
-        fn close_connection(&self, _session_id: &str) -> Result<()> {
-            Ok(())
-        }
     }
 
     fn request(method: &str, path: &str, body: &str) -> HttpRequest {
@@ -720,7 +717,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_returns_five_connection_tools() {
+    fn tools_list_returns_four_connection_tools() {
         let mut rt = FakeRuntime::default();
         let resp = respond(
             &mut rt,
@@ -732,7 +729,7 @@ mod tests {
         );
         assert_eq!(resp.status, 200);
         assert!(resp.body.contains("\"list_connections\""));
-        assert!(resp.body.contains("\"close_connection\""));
+        assert!(!resp.body.contains("\"close_connection\""));
     }
 
     #[test]
@@ -1285,7 +1282,6 @@ mod tests {
                 "open_connection",
                 "send_input",
                 "read_output",
-                "close_connection"
             ]
         );
 

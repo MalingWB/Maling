@@ -1,6 +1,6 @@
 //! MCP 连接工具 server（连接→对话 阶段4）。
 //!
-//! 以内置 streamable-HTTP MCP server 暴露连接工具（list/open/send/read/close），
+//! 以内置 streamable-HTTP MCP server 暴露连接工具（list/open/send/read），
 //! 供 ACP 适配器（claude-code）驱动 agent 连接操控；密钥永不出应用，agent 不重造 SSH。
 //! 本模块固定**工具契约 + JSON-RPC 分发**（进程内可测，无需真实 agent）；HTTP 传输与
 //! 桌面接线（`ServerConnectionStore` + `TerminalSessionManager`/`SshSessionManager`）在后续
@@ -226,7 +226,6 @@ pub trait ConnectionMcpRuntime: Send {
         session_id: &str,
         from_offset: Option<u64>,
     ) -> Result<ConnectionOutputChunk>;
-    fn close_connection(&self, session_id: &str) -> Result<()>;
 }
 
 /// `read_output` 的一帧有界输出（复用后端历史视角，不无界；`eof`=true 表示无后续）。
@@ -337,7 +336,8 @@ pub(crate) fn settle_terminal_session(
 }
 
 /// 结构化工具错误：后端只回 `code`，前端/agent 侧本地化文案，不拼对客文案。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{code}: {message}")]
 pub struct ConnectionToolError {
     pub code: &'static str,
     pub message: String,
@@ -354,11 +354,14 @@ impl ConnectionToolError {
 
 impl From<anyhow::Error> for ConnectionToolError {
     fn from(error: anyhow::Error) -> Self {
-        Self::new("tool.internal", format!("{error:#}"))
+        match error.downcast::<Self>() {
+            Ok(typed) => typed,
+            Err(other) => Self::new("tool.internal", format!("{other:#}")),
+        }
     }
 }
 
-/// `tools/list` 的 5 个工具 schema。
+/// `tools/list` 仅暴露连接使用能力，断开由用户在终端操作。
 pub fn connection_tools_schema() -> Vec<Value> {
     vec![
         tool(
@@ -368,7 +371,7 @@ pub fn connection_tools_schema() -> Vec<Value> {
         ),
         tool(
             "open_connection",
-            "打开到指定连接的远程 shell 会话，返回 sessionId。",
+            "优先复用当前对话中该连接的远程 shell，返回 sessionId 和当前状态。先读屏确认上下文，任务结束保留连接，由用户断开。",
             json!({
                 "type": "object",
                 "properties": {
@@ -402,16 +405,6 @@ pub fn connection_tools_schema() -> Vec<Value> {
                     "sessionId": { "type": "string" },
                     "fromOffset": { "type": "integer", "minimum": 0 },
                 },
-                "required": ["sessionId"],
-                "additionalProperties": false,
-            }),
-        ),
-        tool(
-            "close_connection",
-            "关闭已打开会话。R3C-1 契约钉死：关闭后该会话不可再被 read_output 读取（返回 session-not-owned 结构化错误）——如需留存最终输出，请在关闭前读取。",
-            json!({
-                "type": "object",
-                "properties": { "sessionId": { "type": "string" } },
                 "required": ["sessionId"],
                 "additionalProperties": false,
             }),
@@ -479,13 +472,6 @@ pub fn handle_tools_call(
                 .read_output(session_id, from_offset)
                 .map_err(ConnectionToolError::from)?;
             json_result(serde_json::to_string(&chunk).unwrap_or_else(|_| "{}".to_string()))
-        }
-        "close_connection" => {
-            let session_id = required_string(arguments, "sessionId")?;
-            runtime
-                .close_connection(session_id)
-                .map_err(ConnectionToolError::from)?;
-            json_result("ok".to_string())
         }
         _ => {
             return Err(ConnectionToolError::new(
@@ -581,16 +567,35 @@ pub struct AppConnectionMcpRuntime {
     /// 会话操作上。
     manager: Arc<TerminalSessionManager>,
     history: Arc<Mutex<HashMap<String, BoundedTerminalHistory>>>,
-    /// 【01】本 run 已打开的会话 → 打开时用的 connection id。与 factory 共享
+    /// 【01】本 run 已打开的会话 → 打开时的非敏感连接快照。与 factory 共享
     /// （`Arc<Mutex<…>>`），跨请求存活：会话生命周期长于单个 HTTP 请求的 runtime，
     /// 解绑断权检查要能查到「这个会话是谁开的」。
-    opened_sessions: Arc<Mutex<HashMap<String, String>>>,
+    opened_sessions: Arc<Mutex<HashMap<String, ConnectionSpec>>>,
     /// 发起本次调用的对话 run。打开会话时写入会话条目，口令提示据此把输入界面
     /// 路由回该对话（会话内输入框），而不是终端面板弹窗。
     origin: ConnectionRunLocator,
 }
 
 impl AppConnectionMcpRuntime {
+    // Recheck at both side-effect boundaries, never on output polling.
+    fn checked_target(&self, bound: &ConnectionSpec) -> Result<super::ServerConnection> {
+        let target = self
+            .app
+            .get_server_connection(&bound.id)
+            .context("connection lookup failed")?;
+        if &target.spec() != bound {
+            return Err(ConnectionToolError::new(
+                "connection.config-changed",
+                format!(
+                    "{}:{} -> {}:{}; re-attach the connection before use",
+                    bound.host, bound.port, target.host, target.port
+                ),
+            )
+            .into());
+        }
+        Ok(target)
+    }
+
     pub fn new(
         app: App,
         bound_specs: Vec<ConnectionSpec>,
@@ -616,7 +621,7 @@ impl AppConnectionMcpRuntime {
         bound_specs: Vec<ConnectionSpec>,
         manager: Arc<TerminalSessionManager>,
         history: Arc<Mutex<HashMap<String, BoundedTerminalHistory>>>,
-        opened_sessions: Arc<Mutex<HashMap<String, String>>>,
+        opened_sessions: Arc<Mutex<HashMap<String, ConnectionSpec>>>,
         origin: ConnectionRunLocator,
     ) -> Self {
         Self {
@@ -633,27 +638,6 @@ impl AppConnectionMcpRuntime {
         self.manager.list().iter().any(|view| {
             view.session_id == session_id && view.status != TerminalSessionStatus::Closed
         })
-    }
-
-    /// 【P2-1】Removes a session's entry from the shared opened-sessions
-    /// registry. Called when the agent explicitly closes the session — at that
-    /// point the run is done with it and the post-mortem `read_output` path
-    /// (final output + failure code) has no legitimate consumer left, so the
-    /// entry can go immediately instead of waiting for capacity pressure.
-    fn forget_opened_session(&self, session_id: &str) {
-        if let Ok(mut registry) = self.opened_sessions.lock() {
-            registry.remove(session_id);
-        } else {
-            // P2-2: a poisoned lock is permanent (std Mutex never recovers);
-            // failing to record the removal means later opens of the same
-            // session id would still be silently accepted from a stale entry.
-            // Best-effort removal must not fail the close, but it must be
-            // observable in the logs.
-            tracing::warn!(
-                target: "gold_band::app::connection_mcp",
-                "opened-sessions registry lock poisoned; stale entry for `{session_id}` not removed"
-            );
-        }
     }
 
     /// 【P2-1】Bounds the shared opened-sessions registry. Insert-only growth
@@ -674,10 +658,14 @@ impl AppConnectionMcpRuntime {
             );
             return;
         };
+        self.sweep_registry(&mut registry);
+    }
+
+    fn sweep_registry(&self, registry: &mut HashMap<String, ConnectionSpec>) {
         if registry.len() < OPENED_SESSIONS_CAPACITY {
             return;
         }
-        let ended = self.ended_opened_session_ids(&registry);
+        let ended = self.ended_opened_session_ids(registry);
         // `HashMap` iteration order is unspecified, so this is not a
         // strict LRU — dropping dead entries until the registry fits
         // just closes their post-mortem windows. Live sessions are
@@ -704,7 +692,7 @@ impl AppConnectionMcpRuntime {
     /// specific dead entry removed?" unassertable in a single pass.
     /// R3-1: no manager lock — the manager is interior-mutable, so the
     /// caller's registry guard is the only lock in play.
-    fn ended_opened_session_ids(&self, registry: &HashMap<String, String>) -> Vec<String> {
+    fn ended_opened_session_ids(&self, registry: &HashMap<String, ConnectionSpec>) -> Vec<String> {
         // Materialize the views first: `live` borrows `&str` slices out of
         // them, so the Vec must outlive the set (E0716).
         let views = self.manager.list();
@@ -726,7 +714,7 @@ impl AppConnectionMcpRuntime {
     /// terminals carry `origin: None` and are never reachable from the tools.
     /// 【01】On top of the origin check, the connection the session was opened
     /// from must still be bound to the run (`run.connection_specs`): unbinding
-    /// mid-conversation revokes access immediately — send/read/close on the
+    /// mid-conversation revokes access immediately — send/read on the
     /// still-live session all fail with the same non-leaking error as an
     /// unknown session; re-binding restores access. Anything else is a
     /// structured rejection — cross-run access, takeover of user sessions, and
@@ -744,25 +732,25 @@ impl AppConnectionMcpRuntime {
     /// consistency that the rest of the runtime already assumes. Revisit if
     /// the 30s exposure ever matters in practice; tighten then, with a test
     /// asserting per-round rechecks.
-    fn ensure_session_owned(&self, session_id: &str) -> Result<()> {
+    fn ensure_session_owned(&self, session_id: &str) -> Result<&ConnectionSpec> {
         // 【01】The opening connection must still be bound. Looked up through
         // the shared opened-sessions registry so the check survives the
         // per-request runtime rebuild.
-        let opening_connection = self
-            .opened_sessions
-            .lock()
-            .map_err(|_| anyhow!("opened-sessions lock poisoned"))?
-            .get(session_id)
-            .cloned();
-        let still_bound = opening_connection.is_some_and(|connection_id| {
-            self.bound_specs.iter().any(|spec| spec.id == connection_id)
-        });
-        if !still_bound {
+        let bound = {
+            let registry = self
+                .opened_sessions
+                .lock()
+                .map_err(|_| anyhow!("opened-sessions lock poisoned"))?;
+            registry
+                .get(session_id)
+                .and_then(|opened| self.bound_specs.iter().find(|spec| *spec == opened))
+        };
+        let Some(bound) = bound else {
             // Same error as an unknown session: unbinding must be
             // indistinguishable from the session never having existed, so the
             // rejection does not leak which ids are (or were) real.
             return Err(anyhow!("terminal.session-not-owned: {session_id}"));
-        }
+        };
         // R3-1: no outer manager lock — direct `&self` calls.
         // C4-5（评审 round 4）：`live_owned` 故意**不**过滤 `status == Closed`：
         // 这里判的是「所有权」而不是「存活」——死会话仍允许开启方读取最终输出
@@ -783,7 +771,7 @@ impl AppConnectionMcpRuntime {
                 .manager
                 .ended_session_origin_matches(session_id, &self.origin);
         if owned {
-            Ok(())
+            Ok(bound)
         } else {
             // Deliberately the same error as an unknown session: do not leak
             // whether the id exists but belongs to someone else.
@@ -805,7 +793,7 @@ pub struct ConnectionMcpRuntimeFactory {
     history: Arc<Mutex<HashMap<String, BoundedTerminalHistory>>>,
     /// 【01】所有 run 共享的「已打开会话 → 打开时所用连接」注册表。runtime 每
     /// 请求现建，但会话跨请求存活，解绑断权检查必须能跨请求查到归属。
-    opened_sessions: Arc<Mutex<HashMap<String, String>>>,
+    opened_sessions: Arc<Mutex<HashMap<String, ConnectionSpec>>>,
     endpoint: ConnectionMcpEndpoint,
     /// Resolves a URL `projectId` to the workspace-scoped paths that own the
     /// run's data. Runs live under per-workspace data dirs
@@ -895,59 +883,52 @@ impl ConnectionMcpRuntime for AppConnectionMcpRuntime {
         // Never silently dial the new target — reject with a structured error
         // so the agent tells the user to re-confirm or re-attach the
         // connection (display must match the dialed target).
-        let current = self
-            .app
-            .get_server_connection(connection_id)
-            .context("connection lookup failed")?
-            .spec();
-        if current != bound {
-            let jump =
-                |spec: &ConnectionSpec| spec.jump_ref.clone().unwrap_or_else(|| "-".to_string());
-            return Err(anyhow!(
-                "connection.config-changed: bound `{}` ({}:{} user={} via-jump={}) differs from the current configuration `{}` ({}:{} user={} via-jump={}); re-attach the connection to this conversation before opening",
-                bound.name,
-                bound.host,
-                bound.port,
-                bound.username,
-                jump(&bound),
-                current.name,
-                current.host,
-                current.port,
-                current.username,
-                jump(&current),
-            ));
+        let target = self.checked_target(&bound)?;
+        // The factory shares this registry across per-request runtimes. Only
+        // live terminals are candidates; ended entries serve final reads only.
+        let reusable = |registry: &HashMap<String, ConnectionSpec>| {
+            self.manager.list().into_iter().find(|view| {
+                view.origin.as_ref() == Some(&self.origin)
+                    && matches!(
+                        view.status,
+                        TerminalSessionStatus::Connected
+                            | TerminalSessionStatus::Connecting
+                            | TerminalSessionStatus::AwaitingAuth
+                    )
+                    && registry.get(&view.session_id) == Some(&bound)
+            })
+        };
+        let lock = || {
+            self.opened_sessions
+                .lock()
+                .map_err(|_| anyhow!("opened-sessions lock poisoned"))
+        };
+        {
+            let registry = lock()?;
+            if let Some(view) = reusable(&registry) {
+                return Ok(view);
+            }
         }
+        // Never consult the keychain under the registry lock or on a hit.
         let request = self
             .app
-            .resolve_ssh_request(connection_id)?
+            .resolve_ssh_target(target)?
             .with_origin(self.origin.clone());
-        // R3-1: no outer manager lock — the manager is interior-mutable.
-        let view = self
-            .manager
-            .open_remote(request)
-            .with_context(|| format!("open_connection `{connection_id}` failed"))?;
-        // 【P2-1】Bound the shared registry before growing it: once it hits
-        // capacity, entries for already-ended sessions are swept so the next
-        // insert fits. Best-effort — an insertion that still lands on a full
-        // registry is functionally identical to before this fix.
-        self.evict_ended_opened_sessions();
-        // 【01】Record which connection opened this session through the shared
-        // registry — the unbind-revokes-access check in ensure_session_owned
-        // reads it on every later send/read/close.
-        // P2-2: registration failure must stay non-fatal (the session IS
-        // established), but a poisoned lock is permanent — every later
-        // operation on this session would be rejected as session-not-owned
-        // with no way to recover. That gap between "established" and
-        // "operable" must be observable; warn loudly.
-        if let Ok(mut registry) = self.opened_sessions.lock() {
-            registry.insert(view.session_id.clone(), connection_id.to_string());
-        } else {
-            tracing::warn!(
-                target: "gold_band::app::connection_mcp",
-                "opened-sessions registry lock poisoned; session `{}` established but will be inoperable (all tool calls rejected as session-not-owned)",
-                view.session_id,
-            );
-        }
+        let view = {
+            let mut registry = lock()?;
+            if let Some(view) = reusable(&registry) {
+                return Ok(view);
+            }
+            self.sweep_registry(&mut registry);
+            // open_remote registers Connecting synchronously and spawns the SSH
+            // exchange. Publish before unlocking; settle outside the lock.
+            let view = self
+                .manager
+                .open_remote(request)
+                .with_context(|| format!("open_connection `{connection_id}` failed"))?;
+            registry.insert(view.session_id.clone(), bound.clone());
+            view
+        };
         // 有界等待首个有意义状态（连接成功 / 等待口令 / 失败），让工具结果对 agent
         // 可行动：Connecting 直接返回会让 agent 无从知晓该提醒用户输 OTP 还是轮询。
         let settled = settle_terminal_session(
@@ -997,7 +978,8 @@ impl ConnectionMcpRuntime for AppConnectionMcpRuntime {
 
     fn send_input(&self, session_id: &str, input: &str) -> Result<()> {
         // T03: only the opening run may write to a session.
-        self.ensure_session_owned(session_id)?;
+        let bound = self.ensure_session_owned(session_id)?;
+        self.checked_target(bound)?;
         // R3-1: no outer manager lock — direct `&self` calls.
         let encoded =
             base64::engine::general_purpose::STANDARD.encode(with_exec_newline(input).as_bytes());
@@ -1082,25 +1064,6 @@ impl ConnectionMcpRuntime for AppConnectionMcpRuntime {
             status,
             error_code,
         })
-    }
-
-    fn close_connection(&self, session_id: &str) -> Result<()> {
-        // T03: only the opening run may close a session.
-        self.ensure_session_owned(session_id)?;
-        // R3-1 (review round 3): the previous "drop the guard BEFORE `close`
-        // runs" comment was wrong — the guard drops at the END of the block,
-        // so the ConPTY/SSH teardown inside `close` ran while the outer lock
-        // was still held, serializing every other session's operations behind
-        // a seconds-long Windows freeze. Structural fix: no outer lock exists
-        // anymore (`TerminalSessionManager` is interior-mutable), so the slow
-        // teardown is lock-free by construction.
-        let result = self.manager.close(session_id);
-        // 【P2-1】The run said goodbye explicitly: drop the registry entry now
-        // instead of waiting for capacity pressure to sweep it.
-        if result.is_ok() {
-            self.forget_opened_session(session_id);
-        }
-        result.with_context(|| format!("close_connection `{session_id}` failed"))
     }
 }
 
@@ -1270,9 +1233,6 @@ mod tests {
                     error_code: None,
                 }))
         }
-        fn close_connection(&self, _session_id: &str) -> Result<()> {
-            Ok(())
-        }
     }
 
     fn spec() -> ConnectionSpec {
@@ -1312,7 +1272,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_returns_the_five_connection_tools() {
+    fn tools_list_returns_the_four_connection_tools() {
         let mut rt = FakeRuntime::default();
         let resp = handle_jsonrpc(
             &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
@@ -1330,7 +1290,6 @@ mod tests {
                 "open_connection",
                 "send_input",
                 "read_output",
-                "close_connection"
             ]
         );
     }
@@ -1467,6 +1426,10 @@ mod tests {
         std::sync::atomic::AtomicUsize::new(0);
 
     fn runtime_harness() -> (AppConnectionMcpRuntime, String, tempfile::TempDir) {
+        runtime_harness_at(1)
+    }
+
+    fn runtime_harness_at(port: u16) -> (AppConnectionMcpRuntime, String, tempfile::TempDir) {
         let temp = tempfile::TempDir::new().expect("tempdir");
         let repo_root =
             camino::Utf8PathBuf::from_path_buf(temp.path().join("repo")).expect("utf8 path");
@@ -1496,7 +1459,7 @@ mod tests {
         let input = ServerConnectionInput {
             name: "wb".to_string(),
             host: "127.0.0.1".to_string(),
-            port: 1, // unreachable: open_remote returns a Connecting view immediately
+            port,
             username: "ops".to_string(),
             auth_method: ConnectionAuthMethod::Password,
             key_path: None,
@@ -1536,11 +1499,15 @@ mod tests {
         session_id: &str,
         connection_id: &str,
     ) {
-        runtime
-            .opened_sessions
-            .lock()
-            .unwrap()
-            .insert(session_id.to_string(), connection_id.to_string());
+        runtime.opened_sessions.lock().unwrap().insert(
+            session_id.to_string(),
+            runtime
+                .bound_specs
+                .iter()
+                .find(|spec| spec.id == connection_id)
+                .unwrap()
+                .clone(),
+        );
     }
 
     #[test]
@@ -1636,6 +1603,80 @@ mod tests {
             Ok(_) => panic!("expected build_for_run to fail for a missing run"),
             Err(error) => assert!(error.to_string().contains("run-missing")),
         }
+    }
+
+    #[test]
+    fn agent_reuses_live_connection() {
+        let (mut runtime, id, _temp) = runtime_harness();
+        runtime
+            .manager
+            .register_session_with_origin("live", "wb", Some(runtime.origin.clone()))
+            .unwrap();
+        register_opened_session(&runtime, "live", &id);
+        for status in [
+            TerminalSessionStatus::Connecting,
+            TerminalSessionStatus::AwaitingAuth,
+            TerminalSessionStatus::Connected,
+        ] {
+            runtime.manager.set_status_for_test("live", status);
+            let view = runtime.open_connection(&id, None, None).unwrap();
+            assert_eq!(view.session_id, "live");
+            assert_eq!(view.status, status);
+        }
+        runtime.manager.close("live").unwrap();
+        assert!(runtime.open_connection(&id, None, None).is_err());
+    }
+
+    #[test]
+    fn concurrent_opens_share_one_pending_dial_across_runtimes() {
+        // A loopback listener without a banner holds the SSH handshake open.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (runtime, id, _temp) = runtime_harness_at(listener.local_addr().unwrap().port());
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                let mut caller = AppConnectionMcpRuntime::with_opened_sessions(
+                    runtime.app.clone_for_background(),
+                    runtime.bound_specs.clone(),
+                    runtime.manager.clone(),
+                    runtime.history.clone(),
+                    runtime.opened_sessions.clone(),
+                    runtime.origin.clone(),
+                );
+                let (gate, tx, id) = (gate.clone(), tx.clone(), id.clone());
+                scope.spawn(move || {
+                    gate.wait();
+                    tx.send(caller.open_connection(&id, None, None)).unwrap();
+                });
+            }
+            let pending = rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            assert_eq!(pending.status, TerminalSessionStatus::Connecting);
+            assert_eq!(runtime.manager.list().len(), 1);
+            runtime
+                .manager
+                .set_status_for_test(&pending.session_id, TerminalSessionStatus::AwaitingAuth);
+            let first = rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            assert_eq!(first.session_id, pending.session_id);
+            assert_eq!(first.status, TerminalSessionStatus::AwaitingAuth);
+            runtime.manager.close(&pending.session_id).unwrap();
+        });
+    }
+
+    #[test]
+    fn agent_cannot_disconnect() {
+        let mut rt = FakeRuntime::default();
+        let resp = handle_jsonrpc(
+            &call_req(9, "close_connection", json!({"sessionId":"live"})),
+            &mut rt,
+        );
+        assert_eq!(resp["error"]["data"]["code"], "tool.not-found", "{resp}");
     }
 
     #[test]
@@ -1778,15 +1819,8 @@ mod tests {
     }
 
     #[test]
-    fn read_output_after_agent_close_is_session_not_owned() {
-        // R3C-1 (review round 3) contract pin: an EXPLICIT agent close drops
-        // the opened-sessions registry entry immediately (P2-1), so a later
-        // read_output on the same session is rejected with the non-leaking
-        // session-not-owned error — NOT the dead-session eof read that a
-        // naturally-ended session still allows. The agent-facing
-        // close_connection tool description spells this out; this test pins
-        // the runtime behavior so the contract cannot silently regress.
-        let (runtime, id, _temp) = runtime_harness();
+    fn rejected_agent_close_preserves_session_and_output() {
+        let (mut runtime, id, _temp) = runtime_harness();
         runtime
             .manager
             .register_session_with_origin("sess-postmortem", "wb", Some(runtime.origin.clone()))
@@ -1800,19 +1834,19 @@ mod tests {
             },
         );
 
-        // The agent explicitly closes through the tool path: the registry
-        // entry goes with it.
-        runtime.close_connection("sess-postmortem").unwrap();
-
-        let error = runtime.read_output("sess-postmortem", None).unwrap_err();
-        let message = format!("{error:#}");
-        assert!(
-            message.contains("terminal.session-not-owned"),
-            "a post-explicit-close read is rejected as not owned: {message}"
+        let resp = handle_jsonrpc(
+            &call_req(
+                9,
+                "close_connection",
+                json!({"sessionId":"sess-postmortem"}),
+            ),
+            &mut runtime,
         );
-        assert!(
-            !message.contains("eof"),
-            "the dead-session eof read path must NOT answer after an explicit close: {message}"
+        assert_eq!(resp["error"]["data"]["code"], "tool.not-found");
+        assert!(runtime.session_is_open("sess-postmortem"));
+        assert_eq!(
+            runtime.read_output("sess-postmortem", None).unwrap().text,
+            "final output"
         );
     }
 
@@ -1869,10 +1903,10 @@ mod tests {
     }
 
     #[test]
-    fn runtime_send_and_close_unknown_session_are_errors() {
+    fn runtime_send_and_read_unknown_session_are_errors() {
         let (runtime, _id, _temp) = runtime_harness();
         assert!(runtime.send_input("nope", "ls").is_err());
-        assert!(runtime.close_connection("nope").is_err());
+        assert!(runtime.read_output("nope", None).is_err());
     }
 
     #[test]
@@ -1950,7 +1984,7 @@ mod tests {
             "cross-run read is rejected: {error}"
         );
         assert!(runtime.send_input("sess-other-run", "ls").is_err());
-        assert!(runtime.close_connection("sess-other-run").is_err());
+        assert!(runtime.session_is_open("sess-other-run"));
     }
 
     #[test]
@@ -1976,11 +2010,11 @@ mod tests {
             "manual-terminal read is rejected: {error}"
         );
         assert!(runtime.send_input("sess-manual", "ls").is_err());
-        assert!(runtime.close_connection("sess-manual").is_err());
+        assert!(runtime.session_is_open("sess-manual"));
     }
 
     #[test]
-    fn tool_sessions_allow_the_owning_run_to_read_and_close() {
+    fn tool_sessions_allow_the_owning_run_to_read() {
         let (runtime, _id, _temp) = runtime_harness();
         runtime.history.lock().unwrap().insert(
             "sess-own".to_string(),
@@ -2009,7 +2043,7 @@ mod tests {
                 .contains("terminal.session-not-owned"),
             "owning run passes the ownership check: {send_error}"
         );
-        runtime.close_connection("sess-own").unwrap();
+        runtime.manager.close("sess-own").unwrap();
     }
 
     // ── T04 binding snapshot consistency ──
@@ -2020,6 +2054,11 @@ mod tests {
         // connection at host B. Opening must refuse rather than silently dial
         // the new target (T04).
         let (mut runtime, id, _temp) = runtime_harness();
+        runtime
+            .manager
+            .register_session_with_origin("before-edit", "wb", Some(runtime.origin.clone()))
+            .unwrap();
+        register_opened_session(&runtime, "before-edit", &id);
         // Repoint the connection at a different host through the real store.
         let updated = crate::app::ServerConnectionInput {
             name: "wb".to_string(),
@@ -2045,6 +2084,29 @@ mod tests {
             message.contains("10.9.9.9"),
             "the error names the new target so the user can decide: {message}"
         );
+        let open = handle_jsonrpc(
+            &call_req(10, "open_connection", json!({"connectionId":id})),
+            &mut runtime,
+        );
+        let send = handle_jsonrpc(
+            &call_req(
+                11,
+                "send_input",
+                json!({"sessionId":"before-edit","input":"pwd"}),
+            ),
+            &mut runtime,
+        );
+        assert_eq!(
+            (
+                open["error"]["data"]["code"].as_str(),
+                send["error"]["data"]["code"].as_str()
+            ),
+            (
+                Some("connection.config-changed"),
+                Some("connection.config-changed")
+            ),
+            "{open} {send}"
+        );
     }
 
     // ── Unbind revokes access to already-opened sessions ──
@@ -2053,7 +2115,7 @@ mod tests {
     fn unbound_connection_closes_access_to_its_opened_sessions() {
         // The user unbinds the connection mid-conversation; the agent's
         // already-open session must become inoperable immediately (unbind =
-        // revoke access): send/read/close are all rejected with the same
+        // revoke access): send/read are all rejected with the same
         // non-leaking error as an unknown session.
         let (mut runtime, id, _temp) = runtime_harness();
         let view = {
@@ -2068,7 +2130,7 @@ mod tests {
                 .opened_sessions
                 .lock()
                 .unwrap()
-                .insert("sess-unbound".to_string(), id.clone());
+                .insert("sess-unbound".to_string(), runtime.bound_specs[0].clone());
             TerminalSessionView {
                 session_id: "sess-unbound".to_string(),
                 kind: TerminalSessionKind::Remote,
@@ -2096,11 +2158,7 @@ mod tests {
             error.to_string().contains("terminal.session-not-owned"),
             "read after unbind is rejected: {error}"
         );
-        let error = runtime.close_connection("sess-unbound").unwrap_err();
-        assert!(
-            error.to_string().contains("terminal.session-not-owned"),
-            "close after unbind is rejected: {error}"
-        );
+        assert!(runtime.open_connection(&id, None, None).is_err());
     }
 
     #[test]
@@ -2116,7 +2174,7 @@ mod tests {
             .opened_sessions
             .lock()
             .unwrap()
-            .insert("sess-rebind".to_string(), id.clone());
+            .insert("sess-rebind".to_string(), runtime.bound_specs[0].clone());
         runtime.bound_specs.clear();
         assert!(runtime.send_input("sess-rebind", "ls").is_err());
 
@@ -2138,16 +2196,23 @@ mod tests {
         // Only the unbound connection's sessions lose access; a session opened
         // from a still-bound connection keeps working.
         let (mut runtime, id, _temp) = runtime_harness();
-        let other_spec = crate::app::ConnectionSpec {
-            id: "conn-other".to_string(),
-            name: "wb-other".to_string(),
-            host: "10.0.0.6".to_string(),
-            port: 22,
-            username: "ops".to_string(),
-            auth_method: ConnectionAuthMethod::PublicKey,
-            env: ConnectionEnvironment::Prod,
-            jump_ref: None,
-        };
+        let other_spec = runtime
+            .app
+            .create_server_connection(ServerConnectionInput {
+                name: "wb-other".into(),
+                host: "127.0.0.1".into(),
+                port: 22,
+                username: "ops".into(),
+                auth_method: ConnectionAuthMethod::Password,
+                key_path: None,
+                env: ConnectionEnvironment::Test,
+                jump_ref: None,
+                secret: None,
+                clear_secret: false,
+            })
+            .unwrap()
+            .connection
+            .spec();
         runtime.bound_specs.push(other_spec);
         runtime
             .manager
@@ -2157,7 +2222,7 @@ mod tests {
             .opened_sessions
             .lock()
             .unwrap()
-            .insert("sess-kept".to_string(), "conn-other".to_string());
+            .insert("sess-kept".to_string(), runtime.bound_specs[1].clone());
         runtime
             .manager
             .register_session_with_origin("sess-dropped", "wb", Some(runtime.origin.clone()))
@@ -2166,7 +2231,7 @@ mod tests {
             .opened_sessions
             .lock()
             .unwrap()
-            .insert("sess-dropped".to_string(), id.clone());
+            .insert("sess-dropped".to_string(), runtime.bound_specs[0].clone());
 
         runtime.bound_specs.retain(|spec| spec.id != id);
 
@@ -2177,44 +2242,42 @@ mod tests {
         );
         let send_error = runtime.send_input("sess-kept", "ls").unwrap_err();
         assert!(
-            !send_error
-                .to_string()
-                .contains("terminal.session-not-owned"),
-            "the still-bound connection's session keeps access: {send_error}"
+            format!("{send_error:#}").contains("terminal.session-not-found"),
+            "the still-bound connection must reach the mock terminal writer: {send_error}"
         );
     }
 
     // ── P2-1: the opened-sessions registry stays bounded and honors closes ──
 
     #[test]
-    fn close_connection_drops_the_opened_sessions_registry_entry() {
-        // The agent said goodbye explicitly: the registry entry must go away
-        // right then, not wait for capacity pressure to sweep it.
-        let (runtime, id, _temp) = runtime_harness();
+    fn open_skips_other_runs_closed_sessions_and_changed_bindings() {
+        let (mut runtime, id, _temp) = runtime_harness();
+        let mut other = runtime.origin.clone();
+        other.run_id.push_str("-other");
+        for (sid, origin) in [
+            ("other", Some(other)),
+            ("manual", None),
+            ("ended", Some(runtime.origin.clone())),
+            ("old", Some(runtime.origin.clone())),
+        ] {
+            runtime
+                .manager
+                .register_session_with_origin(sid, "wb", origin)
+                .unwrap();
+            register_opened_session(&runtime, sid, &id);
+        }
         runtime
             .manager
-            .register_session_with_origin("sess-close", "wb", Some(runtime.origin.clone()))
-            .unwrap();
-        register_opened_session(&runtime, "sess-close", &id);
-        assert!(
-            runtime
-                .opened_sessions
-                .lock()
-                .unwrap()
-                .contains_key("sess-close"),
-            "the entry exists before the close"
-        );
-
-        runtime.close_connection("sess-close").unwrap();
-
-        assert!(
-            !runtime
-                .opened_sessions
-                .lock()
-                .unwrap()
-                .contains_key("sess-close"),
-            "an explicit close removes the registry entry"
-        );
+            .set_status_for_test("ended", TerminalSessionStatus::Closed);
+        runtime
+            .opened_sessions
+            .lock()
+            .unwrap()
+            .get_mut("old")
+            .unwrap()
+            .host = "old.invalid".into();
+        assert!(runtime.read_output("old", None).is_err());
+        assert!(runtime.open_connection(&id, None, None).is_err());
     }
 
     #[test]
@@ -2231,7 +2294,8 @@ mod tests {
                 .register_session_with_origin(&session_id, "wb", Some(runtime.origin.clone()))
                 .unwrap();
             register_opened_session(&runtime, &session_id, &id);
-            runtime.close_connection(&session_id).unwrap();
+            runtime.manager.close(&session_id).unwrap();
+            runtime.evict_ended_opened_sessions();
         }
         let registry = runtime.opened_sessions.lock().unwrap();
         assert!(
@@ -2328,7 +2392,7 @@ mod tests {
         // Filler entries with no manager session at all: also ended.
         {
             let mut registry = runtime.opened_sessions.lock().unwrap();
-            registry.insert("sess-filler".to_string(), "other-conn".to_string());
+            registry.insert("sess-filler".to_string(), spec());
         }
 
         let registry = runtime.opened_sessions.lock().unwrap();
@@ -2363,7 +2427,7 @@ mod tests {
         {
             let poison_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut guard = runtime.opened_sessions.lock().unwrap();
-                guard.insert("sess-poison".to_string(), id.clone());
+                guard.insert("sess-poison".to_string(), spec());
                 panic!("poison the registry lock");
             }));
             assert!(poison_result.is_err(), "the poisoning panic must propagate");

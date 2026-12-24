@@ -255,7 +255,7 @@ Gold Band 是 EXE 桌面产品，主路径保持任务编排 / 会话心智，�
 
 「新建连接」只保存到连接列表；成功后回到候选，新项不自动选中。保存回执显示在输入框引用区，关闭菜单后仍可见；仅手动选中的连接显示为可移除的具名标签，移除标签不删除连接配置。管理页和对话内表单共享同一个保存动作，短窗口仅滚动字段区，保存与取消始终留在弹窗内。
 - **核心**：只给 agent 一个**非密钥连接 spec**（标识 + 目标），由**应用暴露的工具（MCP）**驱动 agent 连接操控；密钥永不出应用，agent 不重造 SSH。
-- **工具承载**：作为附加 MCP server 注入该 run（复用 `WorkerInvocation.mcp_servers` 槽）：`list_connections`/`open_connection`/`send_input`/`read_output`/`close_connection`。
+- **工具承载**：作为附加 MCP server 注入该 run（复用 `WorkerInvocation.mcp_servers` 槽）：`list_connections`/`open_connection`/`send_input`/`read_output`。
 - **会话级默认上下文**：连接绑定为该对话的持久上下文，每轮经 `WorkerInvocation.extra_hidden_sections` 注入隐藏上下文；会话顶部显示常驻「连接参考」卡（Popover 悬浮看完整 spec），可移除（移除=从上下文剔除）。
 - **新/已有对话**：新=创建时绑定；已有=立即绑定为该对话默认。
 - **agent 打开的会话与应用共享**（同一 `TerminalSessionManager`，用户可审阅/接管）。
@@ -267,12 +267,12 @@ Gold Band 是 EXE 桌面产品，主路径保持任务编排 / 会话心智，�
 
 - 应用内的 streamable-HTTP MCP server 复用 `WorkerInvocation.mcp_servers` 槽位向 ACP 注入 `gold-band-connections`。工具回调在桌面进程内访问 `ServerConnectionStore`、`TerminalSessionManager`、`SshSessionManager` 和 OTP 事件总线。
 - **协议**：MCP JSON-RPC 2.0（`initialize` → `notifications/initialized` → `tools/list` → `tools/call`），复用 `mcp/mod.rs` 既有请求/响应结构（`build_initialize_request`/`build_tools_list_request`/`parse_tools_list_response` 等）与 `McpTransportConfig::Http` 传输面。客户端为 ACP 适配器（claude-code），须对齐其 streamable-HTTP 握手（`MCP-Protocol-Version` 头、`mcp-session-id`）。
-- **工具 schema（5）**：
+- **工具 schema（4）**：
   - `list_connections` → 返回非密钥 `ConnectionSpec[]`（复用 `describe()`）。
-  - `open_connection`：入参 `{ connectionId, cols?, rows? }` → `ServerConnectionStore::resolve_ssh_request(id)` → `SshSessionManager::open_remote(request)` → 返回 `sessionId` + `view`。
-  - `send_input`：入参 `{ sessionId, input }` → `write(sessionId, base64)`。
+  - `open_connection`：按 project/task/run、connectionId 和绑定快照校验，复用 Connected、Connecting、AwaitingAuth 的原会话。未命中才解析凭据，原子复查并登记新会话。手动终端、其他 Run、已结束会话不复用。
+  - `send_input`：入参 `{ sessionId, input }`。校验会话归属、绑定和当前目标配置后才写入；目标配置与绑定快照不符时，打开和发送均返回 `connection.config-changed`。读取输出只校验归属及绑定，不在轮询时重复加载连接配置。
   - `read_output`：入参 `{ sessionId, fromOffset? }` → 返回自 `fromOffset` 起的有界输出块（复用 `TerminalHistoryStore` 视角，不无界）；未实现缓冲时返回最近 `Output` 分块。
-  - `close_connection`：入参 `{ sessionId }` → `close(sessionId)`。
+- **断开权**：不注册或分派 `close_connection`。Agent 暂时不用或完成一轮排查时保留连接，不发送退出命令。用户在终端主动断开、远端断开或应用退出后才能重新建连；不延长服务端口令有效期，不保存或重放 OTP。Run 工具授权无固定 TTL，原有撤权边界不变。
 - **握手/生命周期**：工具打开的会话进入全局 `SshSessionManager`/`TerminalSessionManager`，与用户 UI 共享同一会话上限（4–8）与事件 sink；应用侧「会话参考」卡实时反映。关标签/会话结束释放。
 - **OTP/动态口令**：`open_connection` 驱动需口令时应用向主窗口弹 `AuthPrompt` 事件；`open_connection` 挂起 + 超时（`AUTH_PROMPT_TIMEOUT`，常量 120s）；超时未响应 → 结构化 `terminal.auth-required`。用户输入经 `provide_auth(session_id, answer)` 一次性回传，不落盘。**已落地（2026-09-09）**：`ssh_sessions.rs::keyboard_interactive` 的 `rx.await` 包上 `tokio::time::timeout(manager.auth_prompt_timeout, rx)`，超时返回新增的 `SshSessionCommandError::AuthRequired`（code `terminal.auth-required`），经既有 `fail_session` 路径清理会话（释放 slot + 移除 entry + 发 `Failed`/`Exited`）。超时值默认 `AUTH_PROMPT_TIMEOUT`（120s），`SshSessionManager::with_auth_prompt_timeout` 供测试注入短超时。回归 `ssh_sessions::tests::keyboard_interactive_prompt_times_out_as_auth_required`（内置 russh 服务器只提供 keyboard-interactive 且从不接受 → 客户端发出 `AuthPrompt` → 短超时触发 → 断言 `terminal.auth-required` 且会话已清理）。**失败码透出给 agent（已落地，2026-09-09）**：会话失败后 entry 被移除、history 被清空，agent 只见 `eof` 无法分辨失败原因。修复：`SshSessionManager` 新增有界 `recent_failures`（`VecDeque`，容量 64）保留已终止会话的失败码，`fail_session` 记录；`TerminalSessionManager::recent_failure_code`（含 `pub(crate) record_terminal_failure` 供测试注入）透出；`ConnectionOutputChunk` 新增可选 `errorCode` 字段（`skip_serializing_if=None`），`read_output` 在会话已终止时带上该码。回归 `connection_mcp::tests`（失败会话带 `terminal.auth-required` / 活跃会话无 `errorCode`）。**工具语义保持非阻塞**：`open_connection` 仍立即返回会话视图（`Connecting`/`AwaitingAuth`），由 agent 轮询 `read_output` 取终态与失败码——不引入长时阻塞的 tool call。
 - **错误码**：复用 `connection.*`/`terminal.*` 语义（`terminal.session-limit`、`terminal.otp-required`、`terminal.ssh-auth-failed`、`terminal.host-key-mismatch`、`terminal.jump-not-supported`），MCP `tools/call` 返回 JSON-RPC error 且 `code` 映射到确定性错误码，不在后端拼对客文案。

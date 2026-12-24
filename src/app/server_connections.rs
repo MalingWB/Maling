@@ -487,14 +487,21 @@ impl App {
     /// nested gateway request (阶段 D standard SSH gateway path); the store's
     /// reference-integrity rules already reject missing / cyclic jump chains.
     pub fn resolve_ssh_request(&self, id: &str) -> Result<SshOpenRequest> {
-        self.resolve_ssh_request_inner(id, &mut Vec::new())
+        self.resolve_ssh_target(self.get_server_connection(id)?)
+    }
+
+    // Consume the validated target instead of fetching a potentially different
+    // host a second time between binding validation and SSH request creation.
+    pub(super) fn resolve_ssh_target(&self, target: ServerConnection) -> Result<SshOpenRequest> {
+        self.resolve_ssh_request_inner(target, &mut Vec::new())
     }
 
     fn resolve_ssh_request_inner(
         &self,
-        id: &str,
+        connection: ServerConnection,
         chain: &mut Vec<String>,
     ) -> Result<SshOpenRequest> {
+        let id = connection.id.as_str();
         if chain.iter().any(|visited| visited == id) {
             return Err(ServerConnectionCommandError::JumpCycle {
                 reason: format!("connection `{id}` appears twice in the jump chain"),
@@ -512,7 +519,6 @@ impl App {
             .into());
         }
         chain.push(id.to_string());
-        let connection = self.get_server_connection(id)?;
         let auth = match connection.auth_method {
             // No stored secret is a valid state: a dynamic/OTP password (e.g. a
             // rotating bastion policy) cannot be fixed at save time. Proceed with
@@ -540,7 +546,9 @@ impl App {
         // identity. The reference-integrity rules on write keep the chain valid;
         // the visited-set here is a defensive cycle guard for concurrent edits.
         let jump = match normalized_optional(connection.jump_ref.clone()) {
-            Some(jump_id) => Some(Box::new(self.resolve_ssh_request_inner(&jump_id, chain)?)),
+            Some(jump_id) => Some(Box::new(
+                self.resolve_ssh_request_inner(self.get_server_connection(&jump_id)?, chain)?,
+            )),
             None => None,
         };
         Ok(SshOpenRequest {
