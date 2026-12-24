@@ -85,7 +85,7 @@ struct RunGrant {
 
 #[derive(Default)]
 struct TaskGrants {
-    generation: Arc<()>,
+    generation: Arc<std::sync::atomic::AtomicBool>,
     runs: HashMap<String, RunGrant>,
 }
 
@@ -187,7 +187,12 @@ impl ConnectionMcpAuthorizer {
         matches.then(|| access(grant))
     }
 
-    fn revoke_task(&self, project_id: &str, task_id: &str, generation: Option<&Arc<()>>) {
+    fn revoke_task(
+        &self,
+        project_id: &str,
+        task_id: &str,
+        generation: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    ) {
         let mut grants = self
             .grants
             .lock()
@@ -202,7 +207,10 @@ impl ConnectionMcpAuthorizer {
         {
             return;
         }
-        project.remove(task_id);
+        if let Some(task) = project.remove(task_id) {
+            task.generation
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         if project.is_empty() {
             grants.remove(project_id);
         }
@@ -356,7 +364,12 @@ impl From<anyhow::Error> for ConnectionToolError {
     fn from(error: anyhow::Error) -> Self {
         match error.downcast::<Self>() {
             Ok(typed) => typed,
-            Err(other) => Self::new("tool.internal", format!("{other:#}")),
+            Err(other) => {
+                let code = other
+                    .downcast_ref::<super::ServerConnectionCommandError>()
+                    .map_or("tool.internal", super::ServerConnectionCommandError::code);
+                Self::new(code, format!("{other:#}"))
+            }
         }
     }
 }
@@ -555,10 +568,45 @@ fn json_result(text: String) -> Value {
     json!({ "content": [{ "type": "text", "text": text }], "isError": false })
 }
 
+#[derive(Clone, Default)]
+struct RunOwner {
+    task_uuid: Option<String>,
+    run_uuid: Option<String>,
+    revoked: Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct OpenedSession {
+    owner: RunOwner,
+    spec: ConnectionSpec,
+}
+
+impl RunOwner {
+    fn check(&self) -> Result<()> {
+        if self.revoked.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(anyhow!("terminal.session-not-owned"));
+        }
+        Ok(())
+    }
+    fn owns(&self, entry: &OpenedSession) -> bool {
+        Arc::ptr_eq(&self.revoked, &entry.owner.revoked)
+            && self.task_uuid == entry.owner.task_uuid
+            && self.run_uuid == entry.owner.run_uuid
+            && self.check().is_ok()
+    }
+    fn opened(&self, spec: ConnectionSpec) -> OpenedSession {
+        OpenedSession {
+            owner: self.clone(),
+            spec,
+        }
+    }
+}
+
 /// 桌面层 `ConnectionMcpRuntime`：把连接工具接到 `App`（连接解析与凭据）+
 /// 共享 `TerminalSessionManager`（会话 open/write/close）+ 后端输出历史。
 /// 供进程内 MCP server 工具直接调用；会话与用户 UI 共享同一 manager（可审阅/接管）。
 pub struct AppConnectionMcpRuntime {
+    owner: RunOwner,
+    snapshot: Arc<super::server_connections::ConnectionSnapshot>,
     app: App,
     /// 绑定到该对话的连接（`RunState.connection_specs`）；只有它们可被打开。
     bound_specs: Vec<ConnectionSpec>,
@@ -570,7 +618,7 @@ pub struct AppConnectionMcpRuntime {
     /// 【01】本 run 已打开的会话 → 打开时的非敏感连接快照。与 factory 共享
     /// （`Arc<Mutex<…>>`），跨请求存活：会话生命周期长于单个 HTTP 请求的 runtime，
     /// 解绑断权检查要能查到「这个会话是谁开的」。
-    opened_sessions: Arc<Mutex<HashMap<String, ConnectionSpec>>>,
+    opened_sessions: Arc<Mutex<HashMap<String, OpenedSession>>>,
     /// 发起本次调用的对话 run。打开会话时写入会话条目，口令提示据此把输入界面
     /// 路由回该对话（会话内输入框），而不是终端面板弹窗。
     origin: ConnectionRunLocator,
@@ -578,12 +626,18 @@ pub struct AppConnectionMcpRuntime {
 
 impl AppConnectionMcpRuntime {
     // Recheck at both side-effect boundaries, never on output polling.
-    fn checked_target(&self, bound: &ConnectionSpec) -> Result<super::ServerConnection> {
-        let target = self
-            .app
-            .get_server_connection(&bound.id)
+    fn checked_target(
+        &self,
+        bound: &ConnectionSpec,
+    ) -> Result<super::server_connections::ConnectionRoute> {
+        self.owner.check()?;
+        let route = self
+            .snapshot
+            .load(&self.app)?
+            .route(&bound.id)
             .context("connection lookup failed")?;
-        if &target.spec() != bound {
+        let target = &route.target;
+        if &route.spec() != bound {
             return Err(ConnectionToolError::new(
                 "connection.config-changed",
                 format!(
@@ -593,7 +647,7 @@ impl AppConnectionMcpRuntime {
             )
             .into());
         }
-        Ok(target)
+        Ok(route)
     }
 
     pub fn new(
@@ -610,21 +664,27 @@ impl AppConnectionMcpRuntime {
             history,
             Arc::new(Mutex::new(HashMap::new())),
             origin,
+            RunOwner::default(),
+            Default::default(),
         )
     }
 
     /// 【01】`opened_sessions` 由调用方（factory / 测试 harness）提供并与其它
     /// runtime 实例共享：runtime 是每请求现建的，会话注册表必须跨请求存活。
     #[allow(clippy::too_many_arguments)]
-    pub fn with_opened_sessions(
+    fn with_opened_sessions(
         app: App,
         bound_specs: Vec<ConnectionSpec>,
         manager: Arc<TerminalSessionManager>,
         history: Arc<Mutex<HashMap<String, BoundedTerminalHistory>>>,
-        opened_sessions: Arc<Mutex<HashMap<String, ConnectionSpec>>>,
+        opened_sessions: Arc<Mutex<HashMap<String, OpenedSession>>>,
         origin: ConnectionRunLocator,
+        owner: RunOwner,
+        snapshot: Arc<super::server_connections::ConnectionSnapshot>,
     ) -> Self {
         Self {
+            owner,
+            snapshot,
             app,
             bound_specs,
             manager,
@@ -661,7 +721,7 @@ impl AppConnectionMcpRuntime {
         self.sweep_registry(&mut registry);
     }
 
-    fn sweep_registry(&self, registry: &mut HashMap<String, ConnectionSpec>) {
+    fn sweep_registry(&self, registry: &mut HashMap<String, OpenedSession>) {
         if registry.len() < OPENED_SESSIONS_CAPACITY {
             return;
         }
@@ -692,7 +752,7 @@ impl AppConnectionMcpRuntime {
     /// specific dead entry removed?" unassertable in a single pass.
     /// R3-1: no manager lock — the manager is interior-mutable, so the
     /// caller's registry guard is the only lock in play.
-    fn ended_opened_session_ids(&self, registry: &HashMap<String, ConnectionSpec>) -> Vec<String> {
+    fn ended_opened_session_ids(&self, registry: &HashMap<String, OpenedSession>) -> Vec<String> {
         // Materialize the views first: `live` borrows `&str` slices out of
         // them, so the Vec must outlive the set (E0716).
         let views = self.manager.list();
@@ -743,7 +803,8 @@ impl AppConnectionMcpRuntime {
                 .map_err(|_| anyhow!("opened-sessions lock poisoned"))?;
             registry
                 .get(session_id)
-                .and_then(|opened| self.bound_specs.iter().find(|spec| *spec == opened))
+                .filter(|entry| self.owner.owns(entry))
+                .and_then(|opened| self.bound_specs.iter().find(|spec| *spec == &opened.spec))
         };
         let Some(bound) = bound else {
             // Same error as an unknown session: unbinding must be
@@ -787,13 +848,14 @@ impl AppConnectionMcpRuntime {
 /// 绑定」的设计一致：天然支持多对话并发、互不干扰，无需为每个 run 维护独立 runtime
 /// 生命周期。
 pub struct ConnectionMcpRuntimeFactory {
+    snapshot: Arc<super::server_connections::ConnectionSnapshot>,
     app: App,
     /// R3-1: bare `Arc` — interior-mutable manager, no outer lock.
     manager: Arc<TerminalSessionManager>,
     history: Arc<Mutex<HashMap<String, BoundedTerminalHistory>>>,
     /// 【01】所有 run 共享的「已打开会话 → 打开时所用连接」注册表。runtime 每
     /// 请求现建，但会话跨请求存活，解绑断权检查必须能跨请求查到归属。
-    opened_sessions: Arc<Mutex<HashMap<String, ConnectionSpec>>>,
+    opened_sessions: Arc<Mutex<HashMap<String, OpenedSession>>>,
     endpoint: ConnectionMcpEndpoint,
     /// Resolves a URL `projectId` to the workspace-scoped paths that own the
     /// run's data. Runs live under per-workspace data dirs
@@ -821,6 +883,7 @@ impl ConnectionMcpRuntimeFactory {
             manager,
             history,
             opened_sessions: Arc::new(Mutex::new(HashMap::new())),
+            snapshot: Default::default(),
             workspace_paths_resolver,
         }
     }
@@ -838,6 +901,9 @@ impl ConnectionMcpRuntimeFactory {
         task_id: &str,
         run_id: &str,
     ) -> Result<AppConnectionMcpRuntime> {
+        let revoked = self
+            .authorizer()
+            .with_task_grants(project_id, task_id, |task| task.generation.clone());
         let paths = (self.workspace_paths_resolver)(project_id)
             .with_context(|| format!("failed to resolve workspace for project `{project_id}`"))?;
         let run: crate::runtime::RunState =
@@ -854,6 +920,12 @@ impl ConnectionMcpRuntimeFactory {
                 task_id: task_id.to_string(),
                 run_id: run_id.to_string(),
             },
+            RunOwner {
+                task_uuid: run.task_uuid,
+                run_uuid: run.uuid,
+                revoked,
+            },
+            self.snapshot.clone(),
         ))
     }
 }
@@ -874,19 +946,18 @@ impl ConnectionMcpRuntime for AppConnectionMcpRuntime {
             .bound_specs
             .iter()
             .find(|spec| spec.id == connection_id)
-            .cloned()
         else {
-            return Err(anyhow!("connection.not-found: {connection_id}"));
+            return Err(super::ServerConnectionCommandError::NotFound.into());
         };
         // T04 snapshot consistency: the binding recorded what the conversation
         // was shown; the live store may have changed host/port/user/jump since.
         // Never silently dial the new target — reject with a structured error
         // so the agent tells the user to re-confirm or re-attach the
         // connection (display must match the dialed target).
-        let target = self.checked_target(&bound)?;
+        let target = self.checked_target(bound)?;
         // The factory shares this registry across per-request runtimes. Only
         // live terminals are candidates; ended entries serve final reads only.
-        let reusable = |registry: &HashMap<String, ConnectionSpec>| {
+        let reusable = |registry: &HashMap<String, OpenedSession>| {
             self.manager.list().into_iter().find(|view| {
                 view.origin.as_ref() == Some(&self.origin)
                     && matches!(
@@ -895,7 +966,9 @@ impl ConnectionMcpRuntime for AppConnectionMcpRuntime {
                             | TerminalSessionStatus::Connecting
                             | TerminalSessionStatus::AwaitingAuth
                     )
-                    && registry.get(&view.session_id) == Some(&bound)
+                    && registry
+                        .get(&view.session_id)
+                        .is_some_and(|entry| self.owner.owns(entry) && &entry.spec == bound)
             })
         };
         let lock = || {
@@ -916,6 +989,7 @@ impl ConnectionMcpRuntime for AppConnectionMcpRuntime {
             .with_origin(self.origin.clone());
         let view = {
             let mut registry = lock()?;
+            self.owner.check()?;
             if let Some(view) = reusable(&registry) {
                 return Ok(view);
             }
@@ -926,7 +1000,7 @@ impl ConnectionMcpRuntime for AppConnectionMcpRuntime {
                 .manager
                 .open_remote(request)
                 .with_context(|| format!("open_connection `{connection_id}` failed"))?;
-            registry.insert(view.session_id.clone(), bound.clone());
+            registry.insert(view.session_id.clone(), self.owner.opened(bound.clone()));
             view
         };
         // 有界等待首个有意义状态（连接成功 / 等待口令 / 失败），让工具结果对 agent
@@ -936,6 +1010,7 @@ impl ConnectionMcpRuntime for AppConnectionMcpRuntime {
             &view.session_id,
             CONNECTION_TOOL_SETTLE_TIMEOUT,
         );
+        self.owner.check()?;
         match settled {
             // Connected / AwaitingAuth：settle 已回读 manager，返回最新视图
             // （状态由调用方转成指引），不用 open 时的过期快照。
@@ -980,6 +1055,7 @@ impl ConnectionMcpRuntime for AppConnectionMcpRuntime {
         // T03: only the opening run may write to a session.
         let bound = self.ensure_session_owned(session_id)?;
         self.checked_target(bound)?;
+        self.owner.check()?;
         // R3-1: no outer manager lock — direct `&self` calls.
         let encoded =
             base64::engine::general_purpose::STANDARD.encode(with_exec_newline(input).as_bytes());
@@ -1245,6 +1321,7 @@ mod tests {
             auth_method: ConnectionAuthMethod::PublicKey,
             env: ConnectionEnvironment::Prod,
             jump_ref: None,
+            gateway: None,
         }
     }
 
@@ -1501,13 +1578,191 @@ mod tests {
     ) {
         runtime.opened_sessions.lock().unwrap().insert(
             session_id.to_string(),
-            runtime
-                .bound_specs
-                .iter()
-                .find(|spec| spec.id == connection_id)
-                .unwrap()
-                .clone(),
+            runtime.owner.opened(
+                runtime
+                    .bound_specs
+                    .iter()
+                    .find(|spec| spec.id == connection_id)
+                    .unwrap()
+                    .clone(),
+            ),
         );
+    }
+
+    fn review_run(rt: &AppConnectionMcpRuntime) -> crate::runtime::RunState {
+        serde_json::from_value(json!({
+            "version":crate::domain::VERSION,"id":"run-001","task_id":"task-001",
+            "task_uuid":"task-a","uuid":"run-a","status":"running",
+            "started_at":"2026-09-09T00:00:00Z","updated_at":"2026-09-09T00:00:00Z",
+            "workflow_snapshot":"workflow.snapshot.json","new_rounds_opened":0,
+            "connection_specs":rt.bound_specs
+        }))
+        .unwrap()
+    }
+
+    fn live(rt: &AppConnectionMcpRuntime, id: &str) {
+        rt.manager
+            .register_session_with_origin("old", "wb", Some(rt.origin.clone()))
+            .unwrap();
+        register_opened_session(rt, "old", id);
+    }
+
+    #[test]
+    fn review_recycled_run_is_isolated() {
+        let (rt, id, _temp) = runtime_harness();
+        let mut run = review_run(&rt);
+        let paths = rt.app.paths.clone();
+        let path = paths.run_file("task-001", "run-001");
+        crate::storage::write_json(&path, &run).unwrap();
+        let endpoint = ConnectionMcpEndpoint::new(0);
+        let factory = ConnectionMcpRuntimeFactory::new(
+            endpoint.clone(),
+            rt.app,
+            rt.manager,
+            rt.history,
+            Arc::new(move |_| Ok(paths.clone())),
+        );
+        let build = || {
+            factory
+                .build_for_run("project-x", "task-001", "run-001")
+                .unwrap()
+        };
+        let old = build();
+        live(&old, &id);
+        assert_eq!(
+            build().open_connection(&id, None, None).unwrap().session_id,
+            "old"
+        );
+        let late = endpoint.task_revocation("project-x", "task-001");
+        run.uuid = Some("run-b".into());
+        crate::storage::write_json(&path, &run).unwrap();
+        assert!(
+            build()
+                .read_output("old", None)
+                .unwrap_err()
+                .to_string()
+                .contains("session-not-owned")
+        );
+        run.uuid = Some("run-a".into());
+        run.task_uuid = Some("task-b".into());
+        crate::storage::write_json(&path, &run).unwrap();
+        assert!(
+            build()
+                .read_output("old", None)
+                .unwrap_err()
+                .to_string()
+                .contains("session-not-owned")
+        );
+        endpoint.revoke_task("project-x", "task-001");
+        run.uuid = Some("run-b".into());
+        crate::storage::write_json(&path, &run).unwrap();
+        let mut new = build();
+        late();
+        assert!(new.open_connection(&id, None, None).is_err());
+        assert!(
+            old.read_output("old", None)
+                .unwrap_err()
+                .to_string()
+                .contains("session-not-owned")
+                && new
+                    .read_output("old", None)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("session-not-owned")
+        );
+        assert!(
+            new.send_input("old", "pwd")
+                .unwrap_err()
+                .to_string()
+                .contains("session-not-owned")
+        );
+        new.manager
+            .register_session_with_origin("new", "wb", Some(new.origin.clone()))
+            .unwrap();
+        register_opened_session(&new, "new", &id);
+        assert_eq!(
+            build().open_connection(&id, None, None).unwrap().session_id,
+            "new"
+        );
+    }
+
+    fn assert_route_error(rt: &mut AppConnectionMcpRuntime, id: &str, code: &str) {
+        let open = handle_jsonrpc(
+            &call_req(1, "open_connection", json!({"connectionId":id})),
+            rt,
+        );
+        let send = handle_jsonrpc(
+            &call_req(2, "send_input", json!({"sessionId":"old","input":"pwd"})),
+            rt,
+        );
+        assert_eq!(
+            (
+                open["error"]["data"]["code"].as_str(),
+                send["error"]["data"]["code"].as_str()
+            ),
+            (Some(code), Some(code)),
+            "{open} {send}"
+        );
+    }
+
+    #[test]
+    fn review_deleted_connection_code() {
+        let (mut rt, id, _temp) = runtime_harness();
+        live(&rt, &id);
+        rt.open_connection(&id, None, None).unwrap();
+        rt.app.delete_server_connection(&id).unwrap();
+        assert_route_error(&mut rt, &id, "connection.not-found");
+    }
+
+    #[test]
+    fn review_changed_gateway() {
+        let (mut rt, gateway, _temp) = runtime_harness();
+        let input = |name: &str, host: &str, jump_ref| ServerConnectionInput {
+            name: name.into(),
+            host: host.into(),
+            port: 1,
+            username: "ops".into(),
+            auth_method: ConnectionAuthMethod::Password,
+            key_path: None,
+            jump_ref,
+            env: ConnectionEnvironment::Test,
+            secret: None,
+            clear_secret: false,
+        };
+        let id = rt
+            .app
+            .create_server_connection(input("app", "localhost", Some(gateway.clone())))
+            .unwrap()
+            .connection
+            .id;
+        crate::storage::write_json(
+            &rt.app.paths.run_file("task-001", "run-001"),
+            &review_run(&rt),
+        )
+        .unwrap();
+        rt.bound_specs = vec![
+            rt.app
+                .bind_run_connection("task-001", "run-001", &id)
+                .unwrap(),
+        ];
+        live(&rt, &id);
+        assert_eq!(
+            rt.open_connection(&id, None, None).unwrap().session_id,
+            "old"
+        );
+        let gateway_spec = rt.bound_specs[0].gateway.take().unwrap();
+        assert_eq!(gateway_spec.host, "127.0.0.1");
+        assert!(
+            rt.open_connection(&id, None, None)
+                .unwrap_err()
+                .to_string()
+                .contains("connection.config-changed")
+        );
+        rt.bound_specs[0].gateway = Some(gateway_spec);
+        rt.app
+            .update_server_connection(&gateway, input("wb", "127.0.0.2", None))
+            .unwrap();
+        assert_route_error(&mut rt, &id, "connection.config-changed");
     }
 
     #[test]
@@ -1562,6 +1817,7 @@ mod tests {
                 auth_method: ConnectionAuthMethod::PublicKey,
                 env: ConnectionEnvironment::Prod,
                 jump_ref: None,
+                gateway: None,
             }],
         };
         crate::storage::write_json(&app.paths.run_file("task-001", "run-001"), &run).unwrap();
@@ -1643,6 +1899,8 @@ mod tests {
                     runtime.history.clone(),
                     runtime.opened_sessions.clone(),
                     runtime.origin.clone(),
+                    runtime.owner.clone(),
+                    runtime.snapshot.clone(),
                 );
                 let (gate, tx, id) = (gate.clone(), tx.clone(), id.clone());
                 scope.spawn(move || {
@@ -2126,11 +2384,10 @@ mod tests {
                 .manager
                 .register_session_with_origin("sess-unbound", "wb", Some(runtime.origin.clone()))
                 .unwrap();
-            runtime
-                .opened_sessions
-                .lock()
-                .unwrap()
-                .insert("sess-unbound".to_string(), runtime.bound_specs[0].clone());
+            runtime.opened_sessions.lock().unwrap().insert(
+                "sess-unbound".to_string(),
+                runtime.owner.opened(runtime.bound_specs[0].clone()),
+            );
             TerminalSessionView {
                 session_id: "sess-unbound".to_string(),
                 kind: TerminalSessionKind::Remote,
@@ -2170,11 +2427,10 @@ mod tests {
             .manager
             .register_session_with_origin("sess-rebind", "wb", Some(runtime.origin.clone()))
             .unwrap();
-        runtime
-            .opened_sessions
-            .lock()
-            .unwrap()
-            .insert("sess-rebind".to_string(), runtime.bound_specs[0].clone());
+        runtime.opened_sessions.lock().unwrap().insert(
+            "sess-rebind".to_string(),
+            runtime.owner.opened(runtime.bound_specs[0].clone()),
+        );
         runtime.bound_specs.clear();
         assert!(runtime.send_input("sess-rebind", "ls").is_err());
 
@@ -2218,20 +2474,18 @@ mod tests {
             .manager
             .register_session_with_origin("sess-kept", "wb-other", Some(runtime.origin.clone()))
             .unwrap();
-        runtime
-            .opened_sessions
-            .lock()
-            .unwrap()
-            .insert("sess-kept".to_string(), runtime.bound_specs[1].clone());
+        runtime.opened_sessions.lock().unwrap().insert(
+            "sess-kept".to_string(),
+            runtime.owner.opened(runtime.bound_specs[1].clone()),
+        );
         runtime
             .manager
             .register_session_with_origin("sess-dropped", "wb", Some(runtime.origin.clone()))
             .unwrap();
-        runtime
-            .opened_sessions
-            .lock()
-            .unwrap()
-            .insert("sess-dropped".to_string(), runtime.bound_specs[0].clone());
+        runtime.opened_sessions.lock().unwrap().insert(
+            "sess-dropped".to_string(),
+            runtime.owner.opened(runtime.bound_specs[0].clone()),
+        );
 
         runtime.bound_specs.retain(|spec| spec.id != id);
 
@@ -2275,6 +2529,7 @@ mod tests {
             .unwrap()
             .get_mut("old")
             .unwrap()
+            .spec
             .host = "old.invalid".into();
         assert!(runtime.read_output("old", None).is_err());
         assert!(runtime.open_connection(&id, None, None).is_err());
@@ -2392,7 +2647,7 @@ mod tests {
         // Filler entries with no manager session at all: also ended.
         {
             let mut registry = runtime.opened_sessions.lock().unwrap();
-            registry.insert("sess-filler".to_string(), spec());
+            registry.insert("sess-filler".to_string(), runtime.owner.opened(spec()));
         }
 
         let registry = runtime.opened_sessions.lock().unwrap();
@@ -2427,7 +2682,7 @@ mod tests {
         {
             let poison_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut guard = runtime.opened_sessions.lock().unwrap();
-                guard.insert("sess-poison".to_string(), spec());
+                guard.insert("sess-poison".to_string(), runtime.owner.opened(spec()));
                 panic!("poison the registry lock");
             }));
             assert!(poison_result.is_err(), "the poisoning panic must propagate");

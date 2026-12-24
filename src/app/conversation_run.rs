@@ -522,9 +522,14 @@ impl App {
         // it so the first prompt and the worktree re-read see the same durable specs.
         if !command.connection_ids.is_empty() {
             let mut specs = Vec::new();
+            let index = self.connection_index();
             for connection_id in &command.connection_ids {
-                match self.get_server_connection(connection_id) {
-                    Ok(connection) => specs.push(connection.spec()),
+                match index
+                    .as_ref()
+                    .map_err(|e| anyhow::anyhow!("{e:#}"))
+                    .and_then(|i| i.route(connection_id))
+                {
+                    Ok(route) => specs.push(route.spec()),
                     Err(error) => tracing::warn!(
                         task_id = %task_id,
                         connection_id = %connection_id,

@@ -19892,6 +19892,7 @@ mod tests {
                 auth_method: ConnectionAuthMethod::PublicKey,
                 env: ConnectionEnvironment::Prod,
                 jump_ref: None,
+                gateway: None,
             }],
         };
         write_json(&app.paths.run_file("task-001", "run-001"), &run).unwrap();

@@ -2665,6 +2665,7 @@ dependencies = [
  "rusqlite",
  "russh",
  "rustix 1.1.4",
+ "same-file",
  "schemars 0.8.22",
  "semver",
  "serde",

@@ -89,6 +89,8 @@ pub struct ConnectionSpec {
     pub env: ConnectionEnvironment,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jump_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<Box<ConnectionSpec>>,
 }
 
 impl ServerConnection {
@@ -105,7 +107,128 @@ impl ServerConnection {
             auth_method: self.auth_method,
             env: self.env,
             jump_ref: self.jump_ref.clone(),
+            gateway: None,
         }
+    }
+}
+
+pub(super) struct ConnectionRoute {
+    pub target: ServerConnection,
+    gateway: Option<ServerConnection>,
+}
+
+impl ConnectionRoute {
+    pub fn spec(&self) -> ConnectionSpec {
+        let mut spec = self.target.spec();
+        spec.gateway = self.gateway.as_ref().map(|g| Box::new(g.spec()));
+        spec
+    }
+}
+
+pub(super) struct ConnectionIndex(std::collections::HashMap<String, ServerConnection>);
+
+impl ConnectionIndex {
+    fn new(store: ServerConnectionStore) -> Result<Self> {
+        let mut index = std::collections::HashMap::with_capacity(store.connections.len());
+        for connection in store.connections {
+            if index.insert(connection.id.clone(), connection).is_some() {
+                return Err(ServerConnectionCommandError::InvalidInput {
+                    reason: "duplicate connection id".into(),
+                }
+                .into());
+            }
+        }
+        Ok(Self(index))
+    }
+
+    pub fn route(&self, id: &str) -> Result<ConnectionRoute> {
+        let target = self
+            .0
+            .get(id)
+            .ok_or(ServerConnectionCommandError::NotFound)?;
+        let gateway = if let Some(jump) = normalized_optional(target.jump_ref.clone()) {
+            let gateway =
+                self.0
+                    .get(&jump)
+                    .ok_or_else(|| ServerConnectionCommandError::JumpMissing {
+                        jump_ref: jump.clone(),
+                    })?;
+            let next = normalized_optional(gateway.jump_ref.clone());
+            if jump == id || next.as_deref().is_some_and(|n| n == id || n == jump) {
+                return Err(ServerConnectionCommandError::JumpCycle {
+                    reason: "repeated gateway".into(),
+                }
+                .into());
+            }
+            if next.is_some() {
+                return Err(ServerConnectionCommandError::InvalidInput {
+                    reason: "multi-level jump chains are not supported (target + one bastion)"
+                        .into(),
+                }
+                .into());
+            }
+            Some(gateway.clone())
+        } else {
+            None
+        };
+        Ok(ConnectionRoute {
+            target: target.clone(),
+            gateway,
+        })
+    }
+}
+
+// The store is atomically replaced. Keep one open handle to pin its identity
+// across replacements, including same-size writes within one clock tick.
+struct IndexedFile {
+    handle: same_file::Handle,
+    modified: std::time::SystemTime,
+    len: u64,
+    index: std::sync::Arc<ConnectionIndex>,
+}
+
+#[derive(Default)]
+pub(super) struct ConnectionSnapshot(std::sync::Mutex<Option<IndexedFile>>);
+
+impl ConnectionSnapshot {
+    pub fn load(&self, app: &App) -> Result<std::sync::Arc<ConnectionIndex>> {
+        let path = app.paths.server_connections_file();
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ServerConnectionCommandError::NotFound.into());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let meta = file.metadata()?;
+        let modified = meta.modified()?;
+        let handle = same_file::Handle::from_file(file)?;
+        {
+            let cache = self
+                .0
+                .lock()
+                .map_err(|_| anyhow::anyhow!("connection snapshot lock poisoned"))?;
+            if let Some(old) = cache.as_ref()
+                && old.handle == handle
+                && old.modified == modified
+                && old.len == meta.len()
+            {
+                return Ok(old.index.clone());
+            }
+        }
+        let store = serde_json::from_reader(std::io::BufReader::new(handle.as_file()))?;
+        let index = std::sync::Arc::new(ConnectionIndex::new(store)?);
+        *self
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("connection snapshot lock poisoned"))? =
+            Some(IndexedFile {
+                handle,
+                modified,
+                len: meta.len(),
+                index: index.clone(),
+            });
+        Ok(index)
     }
 }
 
@@ -487,38 +610,23 @@ impl App {
     /// nested gateway request (阶段 D standard SSH gateway path); the store's
     /// reference-integrity rules already reject missing / cyclic jump chains.
     pub fn resolve_ssh_request(&self, id: &str) -> Result<SshOpenRequest> {
-        self.resolve_ssh_target(self.get_server_connection(id)?)
+        self.resolve_ssh_target(self.connection_index()?.route(id)?)
     }
 
-    // Consume the validated target instead of fetching a potentially different
-    // host a second time between binding validation and SSH request creation.
-    pub(super) fn resolve_ssh_target(&self, target: ServerConnection) -> Result<SshOpenRequest> {
-        self.resolve_ssh_request_inner(target, &mut Vec::new())
+    pub(super) fn connection_index(&self) -> Result<ConnectionIndex> {
+        ConnectionIndex::new(self.load_server_connection_store()?)
     }
 
-    fn resolve_ssh_request_inner(
-        &self,
-        connection: ServerConnection,
-        chain: &mut Vec<String>,
-    ) -> Result<SshOpenRequest> {
-        let id = connection.id.as_str();
-        if chain.iter().any(|visited| visited == id) {
-            return Err(ServerConnectionCommandError::JumpCycle {
-                reason: format!("connection `{id}` appears twice in the jump chain"),
-            }
-            .into());
-        }
-        // The gateway path implements a single hop (target + one bastion), per
-        // the connection→terminal design scope. A stored jump-of-jump would
-        // otherwise silently skip the outer hop, so reject it explicitly.
-        if chain.len() >= 2 {
-            return Err(ServerConnectionCommandError::InvalidInput {
-                reason: "multi-level jump chains are not supported (target + one bastion)"
-                    .to_string(),
-            }
-            .into());
-        }
-        chain.push(id.to_string());
+    pub(super) fn resolve_ssh_target(&self, route: ConnectionRoute) -> Result<SshOpenRequest> {
+        let mut request = self.ssh_hop(route.target)?;
+        request.jump = route
+            .gateway
+            .map(|gateway| self.ssh_hop(gateway).map(Box::new))
+            .transpose()?;
+        Ok(request)
+    }
+
+    fn ssh_hop(&self, connection: ServerConnection) -> Result<SshOpenRequest> {
         let auth = match connection.auth_method {
             // No stored secret is a valid state: a dynamic/OTP password (e.g. a
             // rotating bastion policy) cannot be fixed at save time. Proceed with
@@ -541,16 +649,7 @@ impl App {
                 }
             }
         };
-        // Resolve the stored jump reference into a fully-resolved nested gateway
-        // request (credentials included) so the SSH layer never needs connection
-        // identity. The reference-integrity rules on write keep the chain valid;
-        // the visited-set here is a defensive cycle guard for concurrent edits.
-        let jump = match normalized_optional(connection.jump_ref.clone()) {
-            Some(jump_id) => Some(Box::new(
-                self.resolve_ssh_request_inner(self.get_server_connection(&jump_id)?, chain)?,
-            )),
-            None => None,
-        };
+        let jump = None;
         Ok(SshOpenRequest {
             connection_id: connection.id.clone(),
             connection_name: connection.name.clone(),
@@ -576,7 +675,7 @@ impl App {
         run_id: &str,
         connection_id: &str,
     ) -> Result<ConnectionSpec> {
-        let spec = self.get_server_connection(connection_id)?.spec();
+        let spec = self.connection_index()?.route(connection_id)?.spec();
         let path = self.paths.run_file(task_id, run_id);
         let bound = spec.clone();
         crate::storage::with_file_lock(&path, || {
@@ -1094,6 +1193,65 @@ mod tests {
                 .code(),
             "connection.not-found"
         );
+    }
+
+    #[test]
+    fn connection_snapshot_reuses_index_until_atomic_replacement() {
+        let (app, _temp) = connection_app();
+        let connection = app
+            .create_server_connection(input("target", "127.0.0.1"))
+            .unwrap()
+            .connection;
+        let mut store = app.load_server_connection_store().unwrap();
+        for n in 1..256 {
+            let mut copy = connection.clone();
+            copy.id = format!("extra-{n}");
+            store.connections.push(copy);
+        }
+        app.save_server_connection_store(&store).unwrap();
+        let start = std::time::Instant::now();
+        for _ in 0..100 {
+            std::hint::black_box(app.get_server_connection(&connection.id).unwrap());
+        }
+        let baseline = start.elapsed();
+        let snapshot = ConnectionSnapshot::default();
+        let initial = snapshot.load(&app).unwrap();
+        let start = std::time::Instant::now();
+        for _ in 0..100 {
+            let index = snapshot.load(&app).unwrap();
+            assert!(Arc::ptr_eq(&initial, &index));
+            assert_eq!(
+                index.route(&connection.id).unwrap().spec(),
+                connection.spec()
+            );
+        }
+        eprintln!(
+            "256 connections, 100 lookups: full={baseline:?}, warm={:?}",
+            start.elapsed()
+        );
+        let path = app.paths.server_connections_file();
+        let before = std::fs::metadata(&path).unwrap();
+        store.connections[0].host = "127.0.0.2".into();
+        app.save_server_connection_store(&store).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), before.len());
+        assert_eq!(
+            snapshot
+                .load(&app)
+                .unwrap()
+                .route(&connection.id)
+                .unwrap()
+                .target
+                .host,
+            "127.0.0.2"
+        );
+        std::fs::write(path, "{").unwrap();
+        assert!(snapshot.load(&app).is_err());
     }
 
     #[test]

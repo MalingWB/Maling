@@ -744,6 +744,7 @@ mod tests {
             auth_method: ConnectionAuthMethod::PublicKey,
             env: ConnectionEnvironment::Prod,
             jump_ref: None,
+            gateway: None,
         }];
         let resp = respond(&mut rt, &request(
             "POST",
@@ -1187,6 +1188,7 @@ mod tests {
                 auth_method: AppConnectionAuthMethod::PublicKey,
                 env: AppConnectionEnvironment::Prod,
                 jump_ref: None,
+                gateway: None,
             }],
         };
         crate::storage::write_json(&app.paths.run_file("task-001", "run-001"), &run).unwrap();
