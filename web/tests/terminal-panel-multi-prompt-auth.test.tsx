@@ -159,11 +159,13 @@ const inputsInPromptRow = (): HTMLInputElement[] => {
 
 describe('TerminalPanel scoped multi-prompt auth (fix 02 + 11FE)', () => {
   it('preserves both SSH prompts across workspace changes', async () => {
-    h.setSessionList([{ sessionId: 'remote', kind: 'remote', status: 'AwaitingAuth', label: 'test' }]);
+    h.setSessionList([{ sessionId: 'remote', kind: 'remote', status: 'AwaitingAuth', label: 'test', scopeKey: 'a' }]);
     await render('a');
     await act(async () => h.emit({ event: 'authPrompt', sessionId: 'remote', name: 'test', instructions: '', prompts: [{ text: 'First', echo: true }, { text: 'Second', echo: false }] }));
     expect(inputsInPromptRow()).toHaveLength(2);
     await render('b');
+    expect(host.querySelector('[data-terminal-auth-prompt]')).toBeNull();
+    await render('a');
     expect(inputsInPromptRow()).toHaveLength(2);
   });
   it('measures the tab row when the async session list first arrives', async () => {

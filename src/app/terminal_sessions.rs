@@ -143,6 +143,8 @@ pub enum TerminalEvent {
     /// replies once per round; the answers never persist.
     AuthPrompt {
         session_id: String,
+        #[serde(default, rename = "scopeKey")]
+        scope_key: Option<String>,
         message: String,
         /// 该轮服务端要求的全部提示，按服务端顺序。零提示轮（纯说明的
         /// InfoRequest）同样产生本事件（`prompts: []`）——由前端立即回空数组放行
@@ -158,6 +160,8 @@ pub enum TerminalEvent {
     /// A remote session failed before reaching a shell (connect / auth / channel).
     /// `code` + `params` are structured and never carry user-facing copy.
     Failed {
+        #[serde(default, rename = "scopeKey")]
+        scope_key: Option<String>,
         session_id: String,
         code: String,
         params: serde_json::Value,

@@ -586,6 +586,7 @@ fn json_result(text: String) -> Value {
 
 #[derive(Clone, Default)]
 struct RunOwner {
+    scope_key: Option<String>,
     task_uuid: Option<String>,
     run_uuid: Option<String>,
     revoked: Arc<std::sync::atomic::AtomicBool>,
@@ -594,6 +595,42 @@ struct RunOwner {
 struct OpenedSession {
     owner: RunOwner,
     spec: ConnectionSpec,
+}
+
+// Match workspaceRootKey in web/src/lib/workspace-root.ts without resolving symlinks.
+fn terminal_root_key(project: &str, tree: Option<&str>) -> String {
+    let Some(tree) = tree.filter(|p| !p.trim().is_empty()) else {
+        return format!("{project}\0__main__");
+    };
+    let path = tree.replace('\\', "/");
+    let path = if path
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("//?/unc/"))
+    {
+        format!("//{}", &path[8..])
+    } else {
+        path.strip_prefix("//?/").unwrap_or(&path).to_owned()
+    };
+    let path = path.trim_end_matches('/');
+    if path.starts_with("//") || path.as_bytes().get(1..3) == Some(b":/") {
+        format!("{project}\0{}", path.to_lowercase())
+    } else {
+        format!("{project}\0{path}")
+    }
+}
+
+#[test]
+fn terminal_scope_matches_workspace_root() {
+    assert_eq!(terminal_root_key("A", None), "A\0__main__");
+    assert_eq!(
+        terminal_root_key("A", Some(r"D:\Repo\Tree\")),
+        "A\0d:/repo/tree"
+    );
+    assert_eq!(terminal_root_key("B", Some("/Repo/Tree/")), "B\0/Repo/Tree");
+    assert_eq!(
+        terminal_root_key("B", Some(r"\\?\UNC\Host\Share\Tree")),
+        "B\0//host/share/tree"
+    );
 }
 
 impl RunOwner {
@@ -605,6 +642,7 @@ impl RunOwner {
     }
     fn owns(&self, entry: &OpenedSession) -> bool {
         Arc::ptr_eq(&self.revoked, &entry.owner.revoked)
+            && self.scope_key == entry.owner.scope_key
             && self.task_uuid == entry.owner.task_uuid
             && self.run_uuid == entry.owner.run_uuid
             && self.check().is_ok()
@@ -941,6 +979,10 @@ impl ConnectionMcpRuntimeFactory {
                 run_id: run_id.to_string(),
             },
             RunOwner {
+                scope_key: Some(terminal_root_key(
+                    project_id,
+                    run.worktree.as_ref().map(|w| w.path.as_str()),
+                )),
                 task_uuid: run.task_uuid,
                 run_uuid: run.uuid,
                 revoked,
@@ -1003,10 +1045,11 @@ impl ConnectionMcpRuntime for AppConnectionMcpRuntime {
             }
         }
         // Never consult the keychain under the registry lock or on a hit.
-        let request = self
+        let mut request = self
             .app
             .resolve_ssh_target(target)?
             .with_origin(self.origin.clone());
+        request.scope_key = self.owner.scope_key.clone();
         let view = {
             let mut registry = lock()?;
             self.owner.check()?;

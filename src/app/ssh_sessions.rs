@@ -98,6 +98,7 @@ pub struct SshOpenRequest {
     /// 用户在终端面板手动打开时为 `None`。决定口令输入由谁承接（会话内输入框 /
     /// 壳层弹窗），随会话条目存续到会话结束。
     pub origin: Option<ConnectionRunLocator>,
+    pub scope_key: Option<String>,
 }
 
 impl SshOpenRequest {
@@ -232,6 +233,7 @@ struct SshSessionEntry {
     /// 发起该会话的对话 run（见 [`SshOpenRequest::origin`]）。存续到会话结束，
     /// 每次口令提示都据此路由输入界面。
     origin: Option<ConnectionRunLocator>,
+    scope_key: Option<String>,
     writer: Arc<tokio::sync::Mutex<Option<ChannelWriteHalf<Msg>>>>,
     auth_tx: Option<oneshot::Sender<Vec<String>>>,
     pending_auth: Option<super::terminal_sessions::PendingAuth>,
@@ -392,7 +394,7 @@ impl SshSessionManager {
                 session_id: entry.session_id.clone(),
                 kind: TerminalSessionKind::Remote,
                 pending_auth: entry.pending_auth.clone(),
-                scope_key: None,
+                scope_key: entry.scope_key.clone(),
                 cwd: None,
                 label: Some(remote_label(
                     &entry.connection_name,
@@ -423,6 +425,7 @@ impl SshSessionManager {
             port: request.port,
             status: TerminalSessionStatus::Connecting,
             origin: request.origin.clone(),
+            scope_key: request.scope_key.clone(),
             writer: Arc::new(tokio::sync::Mutex::new(None)),
             auth_tx: None,
             pending_auth: None,
@@ -439,6 +442,7 @@ impl SshSessionManager {
         // Compute the label + origin before `request` is moved into the connect flow.
         let label = remote_label(&request.connection_name, &request.host, request.port);
         let request_origin = request.origin.clone();
+        let scope_key = request.scope_key.clone();
         let manager = Arc::clone(self);
         let sid = session_id.clone();
         self.runtime.spawn(async move {
@@ -450,7 +454,7 @@ impl SshSessionManager {
             session_id,
             kind: TerminalSessionKind::Remote,
             pending_auth: None,
-            scope_key: None,
+            scope_key,
             cwd: None,
             label: Some(label),
             status: TerminalSessionStatus::Connecting,
@@ -478,6 +482,7 @@ impl SshSessionManager {
             port: 0,
             status: TerminalSessionStatus::Connected,
             origin,
+            scope_key: None,
             writer: Arc::new(tokio::sync::Mutex::new(None)),
             auth_tx: None,
             pending_auth: None,
@@ -659,8 +664,10 @@ impl SshSessionManager {
         }
         let code = error.code().to_string();
         let params = error.params();
+        let scope_key = entry.scope_key.take();
         drop(entry);
         (self.sink)(TerminalEvent::Failed {
+            scope_key,
             session_id: session_id.to_string(),
             code,
             params,
@@ -975,7 +982,7 @@ async fn keyboard_interactive(
                     .collect();
                 let prompt_count = prompt_list.len();
                 let (tx, rx) = oneshot::channel();
-                let origin = {
+                let (origin, scope_key) = {
                     let mut inner = manager.inner.lock().map_err(poisoned)?;
                     let entry = inner
                         .get_mut(session_id)
@@ -986,7 +993,7 @@ async fn keyboard_interactive(
                     });
                     entry.auth_tx = Some(tx);
                     entry.status = TerminalSessionStatus::AwaitingAuth;
-                    entry.origin.clone()
+                    (entry.origin.clone(), entry.scope_key.clone())
                 };
                 // 事故可审计：口令等待是 120s 的持续状态，但界面只由本事件触发；
                 // 没有这条日志时「没弹输入框」无法区分「事件没发」和「前端没收」。
@@ -1003,6 +1010,7 @@ async fn keyboard_interactive(
                     session_id: session_id.to_string(),
                     message,
                     prompts: prompt_list,
+                    scope_key,
                     origin,
                 });
                 // Bounded wait: a prompt nobody answers (e.g. an agent-driven
@@ -1160,6 +1168,7 @@ mod tests {
                 },
                 jump: None,
                 origin: None,
+                scope_key: None,
             })
         });
         SshOpenRequest {
@@ -1173,6 +1182,7 @@ mod tests {
             },
             jump,
             origin: None,
+            scope_key: None,
         }
     }
 
@@ -1650,9 +1660,11 @@ mod tests {
 
         // 会话驱动路径（连接 MCP 工具）：origin 必须随会话建立、视图与口令事件
         // 全程带出——前端据此把口令输入路由回发起它的对话。
-        let view = manager
-            .open_remote(request_for_run("127.0.0.1", port, "run-otp"))
-            .unwrap();
+        let mut req = request_for_run("127.0.0.1", port, "run-otp");
+        req.scope_key = Some("project-a\0/tree".into());
+        let view = manager.open_remote(req).unwrap();
+        assert_eq!(view.scope_key.as_deref(), Some("project-a\0/tree"));
+        assert_eq!(manager.list()[0].scope_key, view.scope_key);
         assert_eq!(
             view.origin.as_ref().map(|origin| origin.run_id.as_str()),
             Some("run-otp"),
@@ -1665,7 +1677,10 @@ mod tests {
         let deadline = std::time::Duration::from_secs(10);
         while let Ok(event) = rx.recv_timeout(deadline) {
             match event {
-                TerminalEvent::AuthPrompt { origin, .. } => {
+                TerminalEvent::AuthPrompt {
+                    origin, scope_key, ..
+                } => {
+                    assert_eq!(scope_key, view.scope_key);
                     saw_prompt = true;
                     prompt_origin_run = origin.map(|origin| origin.run_id);
                 }

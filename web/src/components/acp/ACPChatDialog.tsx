@@ -357,7 +357,7 @@ import i18n, { displayAppError, displayStatus } from "@/i18n";
 import { acpRuntimeErrorBannerCopy } from '@/lib/acp-runtime-error';
 import { currentAcpExecutionError } from '@/lib/acp-execution-error';
 import { ConversationTurnRail } from './ConversationTurnRail';
-import { UNRESOLVED_WORK_LOCATION, workspaceRootRef, worktreeBranchOfLocation, worktreePathOfLocation } from '@/lib/workspace-root';
+import { UNRESOLVED_WORK_LOCATION, terminalWorkspace, workspaceRootRef, worktreeBranchOfLocation, worktreePathOfLocation } from '@/lib/workspace-root';
 import type {
   AcpElicitationRequestVm,
   AcpPermissionRequestVm,
@@ -3113,7 +3113,9 @@ export function ACPChatDialog(
   const conversationOtpRequest = useTerminalOtpRequests().find((request) => request.origin
     && request.origin.projectId === projectId
     && request.origin.taskId === taskId
-    && request.origin.runId === runId) ?? null;
+    && request.origin.runId === runId
+    && (request.scopeKey == null || (effective?.workLocation
+      && request.scopeKey === terminalWorkspace([], projectId, effective.workLocation).scopeKey))) ?? null;
   // 连接工具失联恢复（连接→对话）：agent 按工具契约以失联标记结束本轮后，应用
   // 已自动重注册工具（detach → 下一轮 resume/new 携带完整 mcpServers）。恢复态
   // 从时间线派生：最新一条消息是含标记的 agent 消息（其后无新用户轮次）时给出
@@ -7695,10 +7697,11 @@ export function ACPChatDialog(
             ) : null}
             {readOnly ? null : conversationOtpRequest ? (
               <ConversationOtpCard
+                key={conversationOtpRequest.sessionId}
                 request={conversationOtpRequest}
                 onSubmit={async (sessionId, answers) => {
                   await provideTerminalAuth(sessionId, answers);
-                  resolveTerminalOtpRequest(sessionId);
+                  resolveTerminalOtpRequest(sessionId, conversationOtpRequest);
                 }}
                 onDismiss={dismissTerminalOtpRequest}
               />

@@ -661,6 +661,7 @@ impl App {
             // 手动打开（终端面板 / 连接页）没有对话来源；连接 MCP 工具路径在
             // 打开前用 `with_origin` 打上 run 定位。
             origin: None,
+            scope_key: None,
         })
     }
 
