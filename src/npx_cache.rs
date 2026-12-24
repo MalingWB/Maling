@@ -455,6 +455,9 @@ pub fn remove_targets(cache: &Path, approved: &[PathBuf], _guard: &RepairGuard) 
 mod tests {
     use super::*;
 
+    // Separate cache directories still share the process-wide REPAIR_ACTIVE flag.
+    static REPAIR_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     const SPEC: &str = "@scope/fixture-acp@1.2.3";
 
     fn args(values: &[&str]) -> Vec<String> {
@@ -709,6 +712,7 @@ mod tests {
         let (_, mut child) =
             crate::acp::adapter::spawn_adapter(&config, temp.path(), false, false).unwrap();
         assert!(child.try_wait().unwrap().is_none());
+        let _serial = REPAIR_TEST_LOCK.lock().unwrap();
         let guard =
             RepairGuard::acquire().expect("running adapters must not block confirmed repair");
         assert!(
@@ -742,6 +746,7 @@ mod tests {
         let paths = missing_manifests(&reason);
         assert_eq!(paths.len(), 2);
         let targets = validate_targets(&cache, &paths).unwrap();
+        let _serial = REPAIR_TEST_LOCK.lock().unwrap();
         let guard = RepairGuard::acquire().unwrap();
         assert!(RepairGuard::acquire().is_err());
         let result = remove_targets(&cache, &targets, &guard);
