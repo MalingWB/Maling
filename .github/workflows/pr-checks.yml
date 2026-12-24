@@ -96,6 +96,9 @@ jobs:
       - name: Setup Rust for the Agent Catalog build gate
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Use crates.io for the Agent Catalog build gate
+        run: sed -i '/^replace-with = "rsproxy-sparse"/d' .cargo/config.toml
+
       - name: Test scripts and theme SDK
         run: npm run test:scripts
 
