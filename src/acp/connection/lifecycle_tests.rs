@@ -812,6 +812,48 @@ fn closing_attempt_does_not_detach_new_route() {
 }
 
 #[test]
+fn restore_activity_outlives_frame_expiry_and_ends_with_its_owner() {
+    let (_dir, cwd) = root();
+    let manager = AdapterConnectionManager::default();
+    let conn = spawn(&manager, &cwd, "normal");
+    let active = conn.begin_session_restore("s").unwrap();
+    assert!(conn.begin_session_restore("s").is_err());
+    let other = conn.begin_session_restore("other").unwrap();
+    assert!(active.can_retry() && other.can_retry());
+    let now = Instant::now();
+    let frame = json!({"method":"session/update","params":{"sessionId":"s"}});
+    route_inbound_frame(&conn, frame.clone(), 128, now);
+    {
+        let mut early = conn.early_session_frames.lock().unwrap();
+        early.purge_expired(now + EARLY_SESSION_FRAME_TTL);
+        assert!(early.by_session.is_empty());
+    }
+    assert!(!active.can_retry());
+    assert!(other.can_retry());
+    route_inbound_frame(&conn, frame, 128, Instant::now());
+    drop(active);
+    let fresh = conn.begin_session_restore("s").unwrap();
+    assert!(fresh.can_retry());
+    let route = conn.register_session_route("s");
+    assert!(!fresh.can_retry());
+    drop(fresh);
+    let alias = conn.begin_session_restore("s").unwrap();
+    assert!(!alias.can_retry());
+    drop(alias);
+    assert_eq!(route.try_recv(), Err(SessionRouteTryRecvError::Empty));
+    assert!(other.can_retry());
+    drop(other);
+    assert!(
+        conn.early_session_frames
+            .lock()
+            .unwrap()
+            .restore_activity
+            .is_empty()
+    );
+    manager.close_all_connections_bounded(CLOSE_BUDGET).unwrap();
+}
+
+#[test]
 fn deleting_provider_session_does_not_unregister_newer_route() {
     let (_dir, cwd) = root();
     let manager = AdapterConnectionManager::default();

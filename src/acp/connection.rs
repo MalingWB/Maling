@@ -35,8 +35,8 @@ const SESSION_ROUTE_INGRESS_HARD_MAX_BYTES: usize = 64 * 1024 * 1024;
 const SESSION_ROUTE_INGRESS_HARD_MAX_FRAMES: usize = 16_384;
 const UNROUTED_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 const EARLY_SESSION_FRAME_TTL: Duration = Duration::from_secs(5);
-const EARLY_SESSION_FRAME_MAX_BYTES: usize = 1024 * 1024;
-const EARLY_SESSION_FRAME_MAX_FRAMES: usize = 64;
+pub(super) const EARLY_SESSION_FRAME_MAX_BYTES: usize = 1024 * 1024;
+pub(super) const EARLY_SESSION_FRAME_MAX_FRAMES: usize = 64;
 const SUBAGENT_ROUTE_MAX_CHILDREN: usize = 1_024;
 const STDERR_READ_BUFFER_SIZE: usize = 4096;
 const STDERR_LINE_MAX_BYTES: usize = 16 * 1024;
@@ -113,12 +113,22 @@ struct EarlySessionFrame {
 #[derive(Debug, Default)]
 struct EarlySessionFrames {
     by_session: HashMap<String, VecDeque<EarlySessionFrame>>,
+    // One entry per in-flight restore on this connection. Activity is sticky
+    // even when the corresponding payload is rejected, expires or is evicted.
+    restore_activity: HashMap<String, bool>,
     total_bytes: usize,
     total_frames: usize,
 }
 
 impl EarlySessionFrames {
+    fn mark_restore_activity(&mut self, session_id: &str) {
+        if let Some(observed) = self.restore_activity.get_mut(session_id) {
+            *observed = true;
+        }
+    }
+
     fn push(&mut self, session_id: &str, value: Value, bytes: usize, now: Instant) -> bool {
+        self.mark_restore_activity(session_id);
         self.purge_expired(now);
         if bytes > EARLY_SESSION_FRAME_MAX_BYTES {
             return false;
@@ -144,6 +154,9 @@ impl EarlySessionFrames {
     }
 
     fn take(&mut self, session_id: &str, now: Instant) -> Vec<EarlySessionFrame> {
+        // A route (including a child alias) may take ownership and disappear
+        // again before the failed RPC is observed by its caller.
+        self.mark_restore_activity(session_id);
         self.purge_expired(now);
         let Some(frames) = self.by_session.remove(session_id) else {
             return Vec::new();
@@ -1155,6 +1168,44 @@ impl Drop for ActivePromptGuard {
     }
 }
 
+/// Covers both RPC attempts through route binding. No lock spans an RPC.
+pub(super) struct SessionRestoreGuard<'a> {
+    early: &'a Mutex<EarlySessionFrames>,
+    pub(super) session_id: &'a str,
+}
+
+impl SessionRestoreGuard<'_> {
+    pub(super) fn can_retry(&self) -> bool {
+        self.early
+            .lock()
+            .is_ok_and(|early| early.restore_activity.get(self.session_id) == Some(&false))
+    }
+}
+
+impl Drop for SessionRestoreGuard<'_> {
+    fn drop(&mut self) {
+        // Successful binding has already taken the buffered frames. On any
+        // other exit discard only this unbound session, never a live route.
+        if let Ok(mut early) = self.early.lock()
+            && early.restore_activity.remove(self.session_id).is_some()
+            && early.by_session.contains_key(self.session_id)
+        {
+            early.remove(self.session_id);
+        }
+    }
+}
+
+fn prompt_session_busy() -> anyhow::Error {
+    use crate::runtime_error::{RuntimeErrorDomain, manual_runtime_error_info, runtime_error};
+    const BUSY: &str = "acp.prompt-session-busy";
+    runtime_error(manual_runtime_error_info(
+        RuntimeErrorDomain::RuntimeIo,
+        BUSY,
+        BUSY,
+        json!({}),
+    ))
+}
+
 #[derive(Debug, Default)]
 struct SessionConfigTransaction {
     lock: Mutex<()>,
@@ -1825,17 +1876,31 @@ impl AdapterConnection {
             .map_err(|error| anyhow!("ACP session control write unconfirmed: {error}"))?
     }
 
-    pub(super) fn discard_failed_load_and_check_quiet(&self, session_id: &str) -> bool {
-        let Ok(routes) = self.session_routes.lock() else {
-            return false;
+    pub(super) fn begin_session_restore<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> Result<SessionRestoreGuard<'a>> {
+        // Same lock order as routing. An existing route or buffered frame
+        // makes a subsequent automatic retry ambiguous from the start.
+        let routes = self
+            .session_routes
+            .lock()
+            .map_err(|_| anyhow!("ACP routes lock poisoned"))?;
+        let mut early = self
+            .early_session_frames
+            .lock()
+            .map_err(|_| anyhow!("ACP early frames lock poisoned"))?;
+        let active = routes.contains_key(session_id) || early.by_session.contains_key(session_id);
+        let std::collections::hash_map::Entry::Vacant(entry) =
+            early.restore_activity.entry(session_id.to_owned())
+        else {
+            return Err(prompt_session_busy());
         };
-        if routes.contains_key(session_id) {
-            return false;
-        }
-        let Ok(mut early) = self.early_session_frames.lock() else {
-            return false;
-        };
-        early.take(session_id, Instant::now()).is_empty()
+        entry.insert(active);
+        Ok(SessionRestoreGuard {
+            early: &self.early_session_frames,
+            session_id,
+        })
     }
 
     pub fn register_session_route(&self, session_id: &str) -> SessionRouteReceiver {
@@ -3280,16 +3345,7 @@ impl AdapterConnectionManager {
                 && (current.user_count() != 0 || current.active_prompt_count() != 0)
                 && !current.is_transport_closed()
             {
-                use crate::runtime_error::{
-                    RuntimeErrorDomain, manual_runtime_error_info, runtime_error,
-                };
-                const BUSY: &str = "acp.prompt-session-busy";
-                return Err(runtime_error(manual_runtime_error_info(
-                    RuntimeErrorDomain::RuntimeIo,
-                    BUSY,
-                    BUSY,
-                    serde_json::json!({}),
-                )));
+                return Err(prompt_session_busy());
             }
             connections.remove(&key)
         };

@@ -480,8 +480,8 @@ use crate::acp::connection::{
     AcpConnectionUnavailable, AdapterConnection, AdapterConnectionKey, AdapterConnectionManager,
     AdapterConnectionUse, AdapterInitializationData, AdapterShutdownReason,
     AttemptSessionUnregisterOutcome, LiveAcpSession, STDERR_FAILURE_DRAIN_TIMEOUT,
-    SessionEventPump, SessionObservedFrame, SessionRouteTryRecvError, SessionRouteWatermark,
-    unsupported_client_inbound_reply,
+    SessionEventPump, SessionObservedFrame, SessionRestoreGuard, SessionRouteTryRecvError,
+    SessionRouteWatermark, unsupported_client_inbound_reply,
 };
 use crate::acp::elicitation::{
     ELICITATION_DEFAULT_TIMEOUT, ElicitationAction, bind_pending_elicitation_timeline_identity,
@@ -5521,8 +5521,10 @@ impl<'a> AcpRuntime<'a> {
             }
             self.record_skipped_mcp_servers(provider_id, skipped_mcp_servers);
             skipped_mcp_diagnostic_recorded = true;
+            let connection = Arc::clone(&self.connection);
+            let observation = connection.begin_session_restore(session_id)?;
             let restore = self.request_session_attachment(
-                Some((restore_method, session_id)),
+                Some((restore_method, &observation)),
                 &cwd,
                 adapter_system_prompt,
                 mcp_servers,
@@ -5540,6 +5542,7 @@ impl<'a> AcpRuntime<'a> {
             match restore {
                 Ok(result) => {
                     self.set_session_id(session_id.to_string(), &cwd);
+                    drop(observation);
                     let catalog_updated = self.capture_session_config(&result);
                     AcpSessionRuntimeRegistry::shared().detach_aliases_for_attachment(
                         &self.paths.attempt_dir,
@@ -5548,9 +5551,6 @@ impl<'a> AcpRuntime<'a> {
                     )?;
                     if catalog_updated {
                         self.persist_session_catalog_observation(None)?;
-                    }
-                    if restore_method == SessionRestoreMethod::Resume {
-                        self.session_update_phase = SessionUpdatePhase::AwaitingTurnStart;
                     }
                     self.apply_session_mode_options(permission_mode, model, config_options, false)?;
                     if restore_method.replays_history() {
@@ -5562,10 +5562,7 @@ impl<'a> AcpRuntime<'a> {
                     return Ok(true);
                 }
                 Err(err) => {
-                    if restore_method.replays_history() {
-                        self.connection
-                            .discard_failed_load_and_check_quiet(session_id);
-                    }
+                    drop(observation);
                     self.session_update_phase = SessionUpdatePhase::Live;
                     append_diagnostic_best_effort(
                         &self.paths.diagnostics,
@@ -5637,7 +5634,7 @@ impl<'a> AcpRuntime<'a> {
     /// admission remain owned by the caller after a successful response.
     fn request_session_attachment(
         &mut self,
-        restore: Option<(SessionRestoreMethod, &str)>,
+        restore: Option<(SessionRestoreMethod, &SessionRestoreGuard<'_>)>,
         cwd: &Utf8Path,
         system_prompt: &str,
         servers: &[crate::mcp::AcpMcpServer],
@@ -5658,11 +5655,11 @@ impl<'a> AcpRuntime<'a> {
             request_id = None;
             let mut payload = match restore {
                 None => session_new_params(cwd, system_prompt, servers),
-                Some((SessionRestoreMethod::Resume, session_id)) => {
-                    session_resume_params(cwd, session_id, system_prompt, servers)
+                Some((SessionRestoreMethod::Resume, observation)) => {
+                    session_resume_params(cwd, observation.session_id, system_prompt, servers)
                 }
-                Some((SessionRestoreMethod::Load, session_id)) => {
-                    session_load_params(cwd, session_id, system_prompt, servers)
+                Some((SessionRestoreMethod::Load, observation)) => {
+                    session_load_params(cwd, observation.session_id, system_prompt, servers)
                 }
             };
             if let Some((index, _)) = &exclusion {
@@ -5692,12 +5689,11 @@ impl<'a> AcpRuntime<'a> {
             else {
                 break result;
             };
-            if restore.is_some_and(|(method, session_id)| {
-                method.replays_history()
-                    && (self.runtime_policy.external_session_sync_enabled
-                        || !self
-                            .connection
-                            .discard_failed_load_and_check_quiet(session_id))
+            // Notifications only identify the session. Once activity was
+            // observed neither restore RPC can safely replay the attachment.
+            if restore.is_some_and(|(method, observation)| {
+                (method.replays_history() && self.runtime_policy.external_session_sync_enabled)
+                    || !observation.can_retry()
             }) {
                 append_structured_diagnostic_best_effort(
                     &self.paths.diagnostics,
@@ -7195,13 +7191,40 @@ impl<'a> AcpRuntime<'a> {
                         self.observe_prompt_cancel_request()?;
                         return Err(anyhow!(AcpCancelled));
                     }
+                    let result = value.get("result");
+                    let error = value.get("error");
+                    // An explicit empty restore result is valid. An absent or
+                    // ambiguous outcome must never authorize a prompt or retry.
                     if matches!(method, "session/new" | "session/resume" | "session/load")
-                        && value.get("result").is_some()
-                        && value.get("error").is_some()
+                        && result.is_some() == error.is_some()
                     {
-                        bail!("conflicting ACP {method} response");
+                        let reason = if result.is_some() {
+                            "conflicting-outcome"
+                        } else {
+                            "missing-outcome"
+                        };
+                        let info = manual_runtime_error_info(
+                            RuntimeErrorDomain::Provider,
+                            "acp.session-request-failed",
+                            format!("ACP {method}: {reason}"),
+                            json!({"method": method, "requestId": request.id, "reason": reason}),
+                        );
+                        self.append_timing_diagnostic(
+                            "acp_rpc_end",
+                            json!({
+                                "event": "acp_rpc_end",
+                                "method": method,
+                                "requestId": request.id,
+                                "elapsedMs": diagnostic_started_at.elapsed().as_millis(),
+                                "status": "error",
+                                "code": info.code_str(),
+                                "reason": reason,
+                                "sessionId": self.session_id,
+                            }),
+                        );
+                        return Err(runtime_error(info));
                     }
-                    if let Some(error) = value.get("error") {
+                    if let Some(error) = error {
                         self.append_timing_diagnostic(
                             "acp_rpc_end",
                             json!({
@@ -7234,7 +7257,7 @@ impl<'a> AcpRuntime<'a> {
                             "sessionId": self.session_id,
                         }),
                     );
-                    return Ok(value.get("result").cloned().unwrap_or_else(|| json!({})));
+                    return Ok(result.cloned().unwrap_or_else(|| json!({})));
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     self.refresh_session_title_if_due(&title_refresh, &mut last_title_refresh_at);
@@ -7283,6 +7306,21 @@ impl<'a> AcpRuntime<'a> {
         if self.session_update_phase == SessionUpdatePhase::ReplayingHistory {
             self.drain_session_replay_until_quiet(session_id)?;
             self.finish_provider_history_replay(Some(session_id.to_string()))?;
+            self.session_update_phase = SessionUpdatePhase::AwaitingTurnStart;
+        } else if self.session_update_phase == SessionUpdatePhase::RestoringWithoutReplay {
+            // Early frames are forwarded by an asynchronous pump on binding.
+            // Consume through the pre-prompt watermark while resume content
+            // is still suppressed, without waiting for a quiet period.
+            let watermark = self
+                .connection
+                .session_route_watermark(session_id)
+                .filter(|mark| !mark.is_closed())
+                .ok_or_else(|| anyhow!(AcpTransportInterrupted))?;
+            self.drain_inbound_through_route_watermark(watermark, SESSION_REPLAY_DRAIN_TIMEOUT)?;
+            if self.is_prompt_cancel_requested() {
+                self.observe_prompt_cancel_request()?;
+                return Err(anyhow!(AcpCancelled));
+            }
             self.session_update_phase = SessionUpdatePhase::AwaitingTurnStart;
         }
         self.control.mark_running();
@@ -7616,6 +7654,11 @@ impl<'a> AcpRuntime<'a> {
                 self.available_commands = Some(commands);
             }
             if is_current_turn_content_update(&update) {
+                if let Some(identity) =
+                    attached_session_stream_identity(session_id.as_deref(), &update)
+                {
+                    self.quarantined_provider_item_ids.insert(identity);
+                }
                 let _ = append_structured_diagnostic(
                     &self.paths.diagnostics,
                     "warning",
@@ -8030,7 +8073,13 @@ impl<'a> AcpRuntime<'a> {
         update: &Value,
     ) -> bool {
         if self.direct.is_some() && self.session_update_phase == SessionUpdatePhase::Live {
-            return false;
+            // Direct admits live background traffic without consulting durable
+            // history, but a stream seen during resume still belongs to recovery.
+            return is_quarantined_stream(
+                &self.quarantined_provider_item_ids,
+                session_id.as_deref(),
+                update,
+            );
         }
         let timeline_store = &self.timeline_store;
         let branch_timeline_stores = &self.branch_timeline_stores;
@@ -8636,10 +8685,15 @@ impl<'a> AcpRuntime<'a> {
             }
         }
         if drained_frames > 0 {
+            let event = if self.session_update_phase == SessionUpdatePhase::RestoringWithoutReplay {
+                "acp_resume_route_drained"
+            } else {
+                "acp_prompt_terminal_route_drained"
+            };
             self.append_timing_diagnostic(
-                "acp_prompt_terminal_route_drained",
+                event,
                 json!({
-                    "event": "acp_prompt_terminal_route_drained",
+                    "event": event,
                     "routeGeneration": watermark.route_generation(),
                     "targetRouteSeq": watermark.sequence(),
                     "drainedFrames": drained_frames,
@@ -10669,9 +10723,7 @@ fn should_suppress_attached_session_update(
         }
         return true;
     }
-    if attached_session_stream_identity(session_id, update)
-        .is_some_and(|identity| quarantined_provider_item_ids.contains(&identity))
-    {
+    if is_quarantined_stream(quarantined_provider_item_ids, session_id, update) {
         return true;
     }
     should_suppress_session_update(
@@ -10681,6 +10733,16 @@ fn should_suppress_attached_session_update(
         session_id,
         update,
     )
+}
+
+fn is_quarantined_stream(
+    quarantined: &HashSet<String>,
+    session_id: Option<&str>,
+    update: &Value,
+) -> bool {
+    !quarantined.is_empty()
+        && attached_session_stream_identity(session_id, update)
+            .is_some_and(|identity| quarantined.contains(&identity))
 }
 
 /// Only per-stream provider items can safely fence a delayed notification
@@ -20986,6 +21048,65 @@ do {
         ]);
     }
 
+    #[test]
+    fn optional_mcp_rejects_missing_attachment_outcome() {
+        check_optional_mcp_attachments(&[
+            ("session/resume", "missing-outcome", 1, false),
+            ("session/load", "missing-outcome", 1, false),
+            ("session/new", "missing-outcome", 1, false),
+        ]);
+    }
+
+    #[test]
+    fn optional_mcp_rejects_missing_attachment_outcome_after_retry() {
+        check_optional_mcp_attachments(&[
+            ("session/load", "retry-missing-outcome", 2, false),
+            ("session/resume", "retry-missing-outcome", 2, false),
+            ("session/new", "retry-missing-outcome", 2, false),
+        ]);
+    }
+
+    #[test]
+    fn optional_mcp_accepts_explicit_empty_restore_result() {
+        check_optional_mcp_attachments(&[
+            ("session/resume", "empty-result", 1, true),
+            ("session/load", "empty-result", 1, true),
+        ]);
+    }
+
+    #[test]
+    fn optional_mcp_resume_rejects_partial_replay() {
+        check_optional_mcp_attachments(&[("session/resume", "resume-partial", 1, false)]);
+    }
+
+    #[test]
+    fn optional_mcp_load_remembers_oversized_replay() {
+        check_optional_mcp_attachments(&[("session/load", "oversized-partial", 1, false)]);
+    }
+
+    #[test]
+    fn optional_mcp_load_remembers_evicted_replay() {
+        check_optional_mcp_attachments(&[("session/load", "evicted-partial", 1, false)]);
+    }
+
+    #[test]
+    fn optional_mcp_retry_only_observes_its_own_session() {
+        check_optional_mcp_attachments(&[
+            ("session/resume", "other-session", 2, true),
+            ("session/load", "other-session", 2, true),
+        ]);
+    }
+
+    #[test]
+    fn optional_mcp_resume_does_not_admit_content_buffered_during_retry() {
+        check_optional_mcp_attachments(&[("session/resume", "late-partial", 2, true)]);
+    }
+
+    #[test]
+    fn optional_mcp_direct_resume_suppresses_old_stream_after_live_content() {
+        check_optional_mcp_attachments(&[("session/resume", "direct-late-partial", 2, true)]);
+    }
+
     fn check_optional_mcp_attachments(cases: &[(&str, &str, usize, bool)]) {
         use crate::acp::events::{
             AcpPromptSubmission, AcpTurnExecutionClaim, admit_session_turn_for_execution,
@@ -20996,7 +21117,8 @@ do {
             let attempt = cwd.join("attempt");
             let snapshot = attempt.join("acp.snapshot.json");
             crate::acp::branches::initialize_standalone_agent_timeline_storage(&attempt).unwrap();
-            std::fs::write(cwd.join("mcp-scenario"), mode).unwrap();
+            let direct = mode.starts_with("direct-");
+            std::fs::write(cwd.join("mcp-scenario"), mode.trim_start_matches("direct-")).unwrap();
             std::fs::write(cwd.join("fixture-method"), method).unwrap();
             let turn_id = "startup".to_string();
             let submission = AcpPromptSubmission {
@@ -21034,6 +21156,18 @@ do {
                 "other"
             });
             let restore = method != "session/new";
+            if direct {
+                super::register_direct_session(
+                    &attempt,
+                    crate::acp::retention::DirectSessionRegistration {
+                        project_id: cwd.to_string(),
+                        task_id: mode.into(),
+                        resident: false,
+                        background_stop_grace: Duration::from_secs(10),
+                        live_update: None,
+                    },
+                );
+            }
             let result = super::run_prompt(
                 "auth-fixture",
                 &auth_fixture_config(true),
@@ -21076,10 +21210,33 @@ do {
                     turn_id: None,
                 }),
             );
+            if direct {
+                super::close_direct_conversation(cwd.as_str(), mode).unwrap();
+            }
             super::AdapterConnectionManager::shared()
                 .close_workspace_connections_bounded(&cwd, Duration::from_secs(2))
                 .unwrap();
             let trace = auth_fixture_trace(&cwd);
+            if mode.ends_with("partial") {
+                let timeline = load_timeline_items(&attempt.join("acp.timeline.jsonl")).unwrap();
+                assert!(
+                    !timeline.iter().any(|event| {
+                        event.tool_call_id.as_deref() == Some("partial")
+                            || event
+                                .content
+                                .as_deref()
+                                .is_some_and(|text| text.contains("partial"))
+                    }),
+                    "{mode}: replay entered timeline, {trace:?}"
+                );
+                if success {
+                    assert!(
+                        timeline
+                            .iter()
+                            .any(|event| event.content.as_deref() == Some("current"))
+                    );
+                }
+            }
             assert_eq!(
                 trace.iter().filter(|m| *m == method).count(),
                 count,
@@ -21089,7 +21246,7 @@ do {
             assert_eq!(
                 result.is_ok(),
                 success || mode == "cancel",
-                "{mode} {:?}",
+                "{mode} {trace:?} {:?}",
                 result.as_ref().err()
             );
             assert_eq!(
@@ -21110,6 +21267,47 @@ do {
                     result.as_ref().unwrap().stop_reason.as_deref(),
                     Some("cancelled")
                 );
+            }
+            if matches!(
+                mode,
+                "missing-outcome" | "retry-missing-outcome" | "conflict"
+            ) {
+                let error = super::runtime_error_info(result.as_ref().unwrap_err())
+                    .expect("invalid attachment response must return a structured error");
+                let request_id = &frames[count - 1]["id"];
+                let reason = if mode == "conflict" {
+                    "conflicting-outcome"
+                } else {
+                    "missing-outcome"
+                };
+                assert_eq!(error.code_str(), "acp.session-request-failed");
+                assert_eq!(error.params["reason"], reason);
+                assert_eq!(error.params["method"], method);
+                assert_eq!(&error.params["requestId"], request_id);
+                assert!(error.raw.is_none());
+                let log = std::fs::read_to_string(attempt.join("acp.diagnostics.jsonl")).unwrap();
+                let mut completions = log
+                    .lines()
+                    .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                    .filter(|event| {
+                        let data = &event["data"];
+                        data["event"] == "acp_rpc_end"
+                            && data["method"] == method
+                            && &data["requestId"] == request_id
+                    });
+                let completion = completions.next().unwrap();
+                assert_eq!(completion["data"]["status"], "error");
+                assert_eq!(completion["data"]["code"], error.code_str());
+                assert_eq!(completion["data"]["reason"], reason);
+                assert!(completions.next().is_none());
+            }
+            if mode.ends_with("partial") && !success {
+                let error = super::runtime_error_info(result.as_ref().unwrap_err()).unwrap();
+                assert_eq!(error.code_str(), "acp.session-request-failed");
+                assert_eq!(error.raw.as_ref().unwrap()["code"], -32603);
+                let log = std::fs::read_to_string(attempt.join("acp.diagnostics.jsonl")).unwrap();
+                assert!(log.contains("acp.mcp-startup-retry-skipped"));
+                assert!(log.contains("history-replay-unsafe"));
             }
             if count == 2 {
                 let log = std::fs::read_to_string(attempt.join("acp.diagnostics.jsonl")).unwrap();
@@ -21470,6 +21668,9 @@ do {
     #[test]
     #[ignore]
     fn auth_retry_adapter_fixture() {
+        use crate::acp::connection::{
+            EARLY_SESSION_FRAME_MAX_BYTES, EARLY_SESSION_FRAME_MAX_FRAMES,
+        };
         use std::io::{BufRead, Write};
         if std::env::var("GOLD_BAND_AUTH_FIXTURE").is_err() {
             return;
@@ -21509,6 +21710,22 @@ do {
                         }
                     ]
                 }}),
+                "session/prompt" => {
+                    if std::fs::read_to_string("mcp-scenario").as_deref().ok()
+                        == Some("late-partial")
+                    {
+                        for (id, text) in [("new", "current"), ("old", "partial")] {
+                            println!(
+                                "{}",
+                                json!({"jsonrpc":"2.0","method":"session/update","params":{
+                                    "sessionId":"fixture-session","update":{"sessionUpdate":"agent_message_chunk",
+                                    "messageId":id,"content":{"type":"text","text":text}}
+                                }})
+                            );
+                        }
+                    }
+                    json!({"result":{"stopReason":"end_turn"}})
+                }
                 "session/new" | "session/resume" | "session/load" => {
                     record("requests", &frame.to_string());
                     session_new_calls += 1;
@@ -21530,8 +21747,39 @@ do {
                                     .unwrap();
                                 rejection
                             }
-                            ("retry", 2) => json!({"result":{"sessionId":"fixture-session"}}),
-                            ("partial" | "no-import-partial", 1) => {
+                            (
+                                "retry" | "other-session" | "resume-partial" | "oversized-partial"
+                                | "evicted-partial",
+                                2,
+                            ) => {
+                                json!({"result":{"sessionId":"fixture-session"}})
+                            }
+                            ("oversized-partial" | "evicted-partial" | "other-session", 1) => {
+                                let emit = |id: &str, text: &str| {
+                                    println!(
+                                        "{}",
+                                        json!({"jsonrpc":"2.0","method":"session/update","params":{
+                                            "sessionId":id,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}
+                                        }})
+                                    );
+                                };
+                                match mode.as_str() {
+                                    "oversized-partial" => emit(
+                                        "fixture-session",
+                                        &"x".repeat(EARLY_SESSION_FRAME_MAX_BYTES),
+                                    ),
+                                    "evicted-partial" => {
+                                        emit("fixture-session", "partial");
+                                        for _ in 0..EARLY_SESSION_FRAME_MAX_FRAMES {
+                                            emit("other-session", "other");
+                                        }
+                                    }
+                                    _ => emit("other-session", "other"),
+                                }
+                                rejection
+                            }
+                            ("partial" | "no-import-partial" | "resume-partial", 1)
+                            | ("late-partial", 2) => {
                                 for update in [
                                     json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"external"}}),
                                     json!({"sessionUpdate":"agent_message_chunk","messageId":"old","content":{"type":"text","text":"partial"}}),
@@ -21542,7 +21790,11 @@ do {
                                         json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":update}})
                                     );
                                 }
-                                rejection
+                                if mode == "late-partial" {
+                                    json!({"result":{}})
+                                } else {
+                                    rejection
+                                }
                             }
                             ("auth-first", 1) | ("mcp-first", 2) => {
                                 json!({"error":{"code":-32000,"message":"Authentication required"}})
@@ -21552,6 +21804,8 @@ do {
                                 assert_eq!(servers.as_array().unwrap().len(), 1);
                                 json!({"result":{"sessionId":"fixture-session"}})
                             }
+                            ("missing-outcome", _) | ("retry-missing-outcome", 2) => json!({}),
+                            ("empty-result", _) => json!({"result":{}}),
                             ("conflict", _) => {
                                 rejection["result"] = json!({"sessionId":"ambiguous"});
                                 rejection
