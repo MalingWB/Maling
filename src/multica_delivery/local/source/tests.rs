@@ -1,6 +1,4 @@
-use super::super::{
-    DeliveryStore, DeliveryTask, DeliveryTurn, DeliveryVersion, StoreError, tests::setup,
-};
+use super::super::{DeliveryStore, DeliveryTask, DeliveryTurn, StoreError};
 use super::*;
 use crate::{
     acp::{
@@ -30,6 +28,37 @@ fn owner() -> RemoteRetryOwner {
         task_uuid: "task-uuid".into(),
         run_uuid: "run-uuid".into(),
     }
+}
+
+/// A private store root under a temporary user directory, and a valid task in it.
+pub(super) fn setup() -> (tempfile::TempDir, GoldBandPaths, DeliveryTask) {
+    let temp = tempfile::tempdir().unwrap();
+    let mut paths = GoldBandPaths::new(temp.path().to_str().unwrap());
+    paths.user_gold_band_root = temp.path().join("home").try_into().unwrap();
+    paths.runtime_root = paths
+        .user_gold_band_root
+        .join("projects")
+        .join(&paths.project_id);
+    let task = DeliveryTask {
+        owner: RemoteRetryOwner {
+            origin: RemoteTranscriptOrigin {
+                server: "https://cloud.test".into(),
+                account: "me@test".into(),
+            },
+            workspace_id: "workspace-1".into(),
+            runtime_id: "runtime-1".into(),
+            agent_id: "agent-1".into(),
+            issue_id: Some("issue-1".into()),
+            project_id: paths.project_id.clone(),
+            task_uuid: "59c66833-4ebf-46b0-8baf-2566a0649b15".into(),
+            run_uuid: "f23cedf2-45a1-4d48-bc8f-4fd48aef461c".into(),
+        },
+        remote_task_id: "remote-1".into(),
+        flow_run_id: "flow-1".into(),
+        flow_node_id: "dev".into(),
+        flow_round: 1,
+    };
+    (temp, paths, task)
 }
 
 pub(crate) struct DirectFixture {
@@ -142,7 +171,6 @@ impl DirectFixture {
         let mode = match &completion {
             DeliveryCompletion::Direct { .. } => ConversationRunMode::Direct,
             DeliveryCompletion::Workflow { .. } => ConversationRunMode::Workflow,
-            DeliveryCompletion::Auto(_) => ConversationRunMode::Auto,
         };
         DeliveryFinish {
             current: self.invocation(mode),
@@ -402,9 +430,7 @@ fn only_an_explicit_direct_business_follow_up_can_finish_without_another_run_eve
 }
 
 fn begin_pass(store: &DeliveryStore, task: &DeliveryTask, source: &DeliverySource) -> DeliveryTurn {
-    let turn = store
-        .begin(task, None, source.clone(), DeliveryVersion::unedited(0))
-        .unwrap();
+    let turn = store.begin(task, None, source.clone(), 0).unwrap();
     std::fs::write(turn.path().join("result.json"), br#"{"conclusion":"pass"}"#).unwrap();
     turn
 }
@@ -515,444 +541,4 @@ fn workflow_requires_a_real_successful_final_worker_at_the_current_cursor() {
         assert!(!source.accepts(&finish));
         assert!(source.accepts_frozen(&finish, Some(&repair)));
     }
-}
-
-fn graph(f: &DirectFixture) -> DynamicGraphState {
-    serde_json::from_value(json!({
-        "version":VERSION,
-        "run": {"version":VERSION,"id":"dynamic", "parentRunId":f.run.id, "parentRoundId": f.locator.round_id,
-            "parentNodeId": f.run.current_node, "parentAttemptId":f.run.current_attempt, "status":"running",
-            "startedAt":"1", "updatedAt":"1", "control":{}, "allowedWorkflowSnapshots":[], "currentNodeIds":["leaf"]},
-        "nodes":[{"version":VERSION, "id":"leaf", "dynamicRunId":"dynamic", "kind":"worker", "title":"work", "task":"work",
-            "status":"running", "chainId":"chain", "depth":0, "dependsOn":[], "workspaceId":"main", "sessionMode":"new"}],
-        "groups":[], "workspaces":[], "proposals":[]
-    })).unwrap()
-}
-
-fn auto_worker(owner: &RemoteRetryOwner) -> DirectFixture {
-    let mut f = DirectFixture::new(owner, "auto", 1);
-    f.locator.outer_node_id = f.run.current_node.clone();
-    f.locator.outer_attempt_id = f.run.current_attempt.clone();
-    f.locator.node_id = "leaf".into();
-    f
-}
-
-fn allocate_auto(f: &DirectFixture, g: &DynamicGraphState) -> Option<DeliverySource> {
-    DeliverySource::auto(
-        &DeliveryInvocation {
-            run: &f.running(),
-            ..f.invocation(ConversationRunMode::Auto)
-        },
-        g,
-    )
-}
-
-fn complete_auto_end(g: &mut DynamicGraphState) {
-    g.run.status = DynamicRunStatus::Completed;
-    g.run.current_node_ids.clear();
-    g.run.outcome = Some(RunOutcome::Success);
-    g.nodes[0].status = DynamicNodeStatus::Completed;
-    g.nodes[0].outcome = Some(NodeOutcome::Success);
-    g.proposals.push(serde_json::from_value(json!({
-        "version":VERSION,"id":"proposal", "dynamicRunId":"dynamic", "sourceNodeId":"leaf", "artifactPath":"artifact", "rawOutputPath":"raw",
-        "parsed":{"version":VERSION, "kind":"dynamic-node-completion", "status":"success", "summary":"done", "next":{"type":"end"}},
-        "validationStatus":"accepted", "validationErrors":[], "materializedEventIds":[], "createdAt":"2"
-    })).unwrap());
-}
-
-fn branch_graph(f: &DirectFixture) -> DynamicGraphState {
-    let mut g = graph(f);
-    g.nodes[0].group_id = Some("group".into());
-    g.nodes[0].begin_runtime_execution("job", "1");
-    g.groups.push(
-        serde_json::from_value(json!({
-            "version":VERSION,"id":"group","dynamicRunId":"dynamic","status":"open","depth":1,
-            "rootNodeIds":["leaf", "peer"],"terminalNodeIds":[],"targetWorkspaceId":"main",
-            "childWorkspaceIds":["left", "right"],"createdByNodeId":"root",
-            "merge":{"title":"merge","task":"merge"},"acceptance":{"title":"check","task":"check"},
-            "createdAt":"1","updatedAt":"1"
-        }))
-        .unwrap(),
-    );
-    g
-}
-
-impl DirectFixture {
-    pub(crate) fn auto_branch_setup() -> (
-        tempfile::TempDir,
-        GoldBandPaths,
-        DeliveryTask,
-        Self,
-        DynamicGraphState,
-    ) {
-        let (temp, paths, task) = setup();
-        let mut f = auto_worker(&task.owner);
-        f.run = f.running();
-        let mut g = branch_graph(&f);
-        g.version = crate::dynamic_store::CURRENT_DYNAMIC_GRAPH_VERSION.into();
-        g.nodes[0].workspace_id = "left".into();
-        g.nodes[0].task.push_str(MATERIALS_MARKER);
-        let mut peer = g.nodes[0].clone();
-        peer.id = "peer".into();
-        peer.workspace_id = "right".into();
-        peer.begin_runtime_execution("peer-job", "1");
-        g.run.current_node_ids.push(peer.id.clone());
-        g.nodes.push(peer);
-        for id in ["main", "left", "right"] {
-            let main = id == "main";
-            g.workspaces.push(serde_json::from_value(json!({
-                "version":VERSION,"id":id,"dynamicRunId":"dynamic","repoRoot":paths.repo_root,
-                "path":paths.repo_root.join(id),"forkCommit":"base","status":"active",
-                "kind":if main {"main"} else {"worktree"},"ownership":if main {"user"} else {"runtime"},
-                "branch":(!main).then_some(id),"parentWorkspaceId":(!main).then_some("main"),
-                "createdByGroupId":(!main).then_some("group"),"createdAt":"1","updatedAt":"1"
-            })).unwrap());
-        }
-        crate::dynamic_store::validate_dynamic_graph(&g).unwrap();
-        let branch = AutoBranch::declared(&f.locator, &g, &g.nodes[0], None).unwrap();
-        f.source =
-            DeliverySource::auto_materials(&f.invocation(ConversationRunMode::Auto), &g, &branch)
-                .unwrap();
-        (temp, paths, task, f, g)
-    }
-
-    pub(crate) fn auto_invocation(&self) -> DeliveryInvocation<'_> {
-        self.invocation(ConversationRunMode::Auto)
-    }
-}
-
-impl super::super::MaterialTurn {
-    pub(crate) fn fill_test_budget(&self) {
-        let path = self.output.path();
-        let names: Vec<_> = (0..crate::multica_delivery::MAX_LOCAL_ATTACHMENTS)
-            .map(|i| format!("{i}.txt"))
-            .collect();
-        for name in &names {
-            std::fs::write(path.join("files").join(name), b"report").unwrap();
-        }
-        std::fs::write(
-            path.join("materials.json"),
-            json!({"files":names}).to_string(),
-        )
-        .unwrap();
-    }
-}
-
-#[test]
-fn auto_branch_marker_is_not_authority_to_write_or_resume_a_stale_execution() {
-    let mut f = auto_worker(&owner());
-    let mut g = branch_graph(&f);
-    let declared = |g: &DynamicGraphState| AutoBranch::declared(&f.locator, g, &g.nodes[0], None);
-    assert!(declared(&g).is_none());
-    assert!(AutoBranch::declared(&f.locator, &g, &g.nodes[0], Some(MATERIALS_MARKER)).is_some());
-    g.nodes[0].task.push_str(MATERIALS_MARKER);
-    let branch = declared(&g).unwrap();
-    assert!(allocate_auto(&f, &g).is_none());
-    let allocate = |f: &DirectFixture, g: &DynamicGraphState| {
-        DeliverySource::auto_materials(
-            &DeliveryInvocation {
-                run: &f.running(),
-                ..f.invocation(ConversationRunMode::Auto)
-            },
-            g,
-            &branch,
-        )
-    };
-    let source = allocate(&f, &g).unwrap();
-    assert!(!source.validate(&owner()), "cannot begin a draft");
-    assert!(source.matches_material_turn(&f.prompt, &f.lifecycle));
-    f.prompt.retry_attempt += 1;
-    assert!(!source.matches_material_turn(&f.prompt, &f.lifecycle));
-    f.hidden_control("repair");
-    assert!(allocate(&f, &g).is_none());
-    f.prompt.hidden_from_chat = false;
-    for change in [
-        (|g: &mut DynamicGraphState| g.nodes[0].kind = DynamicNodeKind::Merge)
-            as fn(&mut DynamicGraphState),
-        |g| g.nodes[0].kind = DynamicNodeKind::WorkflowInvocation,
-        |g| g.nodes[0].child_run_id = Some("child".into()),
-        |g| g.groups[0].parent_group_id = Some("parent".into()),
-        |g| g.groups[0].status = DynamicGroupStatus::Closed,
-        |g| g.run.parent_attempt_id = "old".into(),
-        |g| g.nodes[0].begin_runtime_execution("new-job", "2"),
-        |g| g.nodes[0].group_id = Some("other".into()),
-    ] {
-        let mut other = g.clone();
-        change(&mut other);
-        assert!(allocate(&f, &other).is_none());
-    }
-}
-
-#[test]
-fn auto_branch_materials_survive_a_sibling_workspace_checkpoint() {
-    let f = auto_worker(&owner());
-    let mut g = branch_graph(&f);
-    let branch = AutoBranch::declared(&f.locator, &g, &g.nodes[0], Some(MATERIALS_MARKER)).unwrap();
-    let mut run = f.running();
-    let source = DeliverySource::auto_materials(
-        &DeliveryInvocation {
-            run: &run,
-            ..f.invocation(ConversationRunMode::Auto)
-        },
-        &g,
-        &branch,
-    )
-    .unwrap();
-    // A sibling's End checkpoints its own worktree while this leaf is still running.
-    g.run.phase = crate::dynamic::DynamicRunPhase::PreparingWorkspace;
-    run.execution.phase = RuntimeExecutionPhase::PreparingWorkspace;
-    let call = DeliveryInvocation {
-        run: &run,
-        ..f.invocation(ConversationRunMode::Auto)
-    };
-    assert!(source.can_freeze(&call, &f.lifecycle, None));
-    assert!(DeliverySource::auto_materials(&call, &g, &branch).is_some());
-    g.nodes[0].runtime_execution_phase = Some(RuntimeExecutionPhase::PreparingWorkspace);
-    assert!(DeliverySource::auto_materials(&call, &g, &branch).is_none());
-}
-
-#[test]
-fn auto_materials_require_an_unambiguous_end_and_the_actual_merge_acceptance_path() {
-    let f = auto_worker(&owner());
-    let mut g = branch_graph(&f);
-    let branch = AutoBranch::declared(&f.locator, &g, &g.nodes[0], Some(MATERIALS_MARKER)).unwrap();
-    let source = DeliverySource::auto_materials(
-        &DeliveryInvocation {
-            run: &f.running(),
-            ..f.invocation(ConversationRunMode::Auto)
-        },
-        &g,
-        &branch,
-    )
-    .unwrap();
-    let mut acceptance = g.nodes[0].clone();
-    acceptance.id = "accept".into();
-    acceptance.kind = DynamicNodeKind::Acceptance;
-    acceptance.depends_on = vec!["merge".into()];
-    acceptance.begin_runtime_execution("accept-job", "2");
-    complete_auto_end(&mut g);
-    g.nodes[0].complete_runtime_execution("2");
-    g.run.status = DynamicRunStatus::Running;
-    g.run.outcome = None;
-    g.run.current_node_ids = vec![acceptance.id.clone()];
-    let mut merge = g.nodes[0].clone();
-    merge.id = "merge".into();
-    merge.kind = DynamicNodeKind::Merge;
-    merge.depends_on = vec!["leaf".into()];
-    g.groups[0].status = DynamicGroupStatus::Accepting;
-    g.groups[0].merge_node_id = Some(merge.id.clone());
-    g.groups[0].acceptance_node_id = Some(acceptance.id.clone());
-    g.groups[0].terminal_node_ids = merge.depends_on.clone();
-    let target = PromptFileAttemptLocator {
-        node_id: acceptance.id.clone(),
-        ..f.locator.clone()
-    };
-    g.nodes.extend([merge, acceptance]);
-    let feeds = |g: &DynamicGraphState| branch.feeds(&source, "proposal", &target, g);
-    assert!(feeds(&g));
-    assert!(!branch.feeds(
-        &source,
-        "proposal",
-        &PromptFileAttemptLocator {
-            outer_attempt_id: Some("older".into()),
-            ..target.clone()
-        },
-        &g
-    ));
-    for change in [
-        (|g: &mut DynamicGraphState| g.nodes[0].outcome = Some(NodeOutcome::Failure))
-            as fn(&mut DynamicGraphState),
-        |g| g.groups[0].terminal_node_ids.clear(),
-        |g| g.nodes[0].group_id = Some("other".into()),
-        |g| g.nodes[1].outcome = Some(NodeOutcome::Failure),
-        |g| g.nodes[1].depends_on.clear(),
-        |g| g.nodes[2].depends_on.clear(),
-        |g| g.groups[0].acceptance_node_id = Some("replacement".into()),
-        |g| g.groups[0].parent_group_id = Some("nested".into()),
-        |g| g.proposals[0].validation_status = DynamicProposalValidationStatus::Rejected,
-        |g| g.proposals.push(g.proposals[0].clone()),
-        |g| g.proposals[0].id = "replaced".into(),
-        |g| g.proposals[0].dynamic_run_id = "other".into(),
-        |g| g.proposals[0].parsed["next"] = json!({"type":"single", "node":{"id":"next", "kind":"worker", "title":"redo", "task":"redo"}}),
-    ] {
-        let mut other = g.clone();
-        change(&mut other);
-        assert!(!feeds(&other));
-    }
-}
-
-#[test]
-fn auto_publishes_the_visible_business_result_after_hidden_runtime_finalize() {
-    let (_tmp, paths, task) = setup();
-    let store = DeliveryStore::open(&paths).unwrap();
-    let mut f = auto_worker(&task.owner);
-    let mut g = graph(&f);
-    let completed_run = f.run.clone();
-    f.run = f.running();
-    let source = allocate_auto(&f, &g).unwrap();
-    let turn = begin_pass(&store, &task, &source);
-    let original = turn.path().to_path_buf();
-    let frozen = store
-        .freeze(
-            turn,
-            &f.invocation(ConversationRunMode::Auto),
-            &f.lifecycle,
-            None,
-        )
-        .unwrap();
-    assert!(
-        store
-            .load(&task.owner, &task.remote_task_id)
-            .unwrap()
-            .unwrap()
-            .draft
-            .is_none()
-    );
-    std::fs::create_dir_all(&original).unwrap();
-    std::fs::write(
-        original.join("result.json"),
-        br#"{"conclusion":"pass","note":"changed"}"#,
-    )
-    .unwrap();
-
-    // PostTurnProjection replaces the latest ACP event, not the business author.
-    let finalize_id = format!("artifact-finalize-{}-generation", f.locator.attempt_id);
-    let control = DeliveryControl {
-        business: &source,
-        mode: UserPromptRenderMode::RuntimeFinalize,
-        prompt_id: &finalize_id,
-    };
-    f.hidden_control(&finalize_id);
-    assert!(allocate_auto(&f, &g).is_none());
-    complete_auto_end(&mut g);
-    f.run = completed_run;
-    store
-        .publish(
-            frozen,
-            &f.finish_with(DeliveryCompletion::Auto(&g)),
-            Some(&control),
-        )
-        .expect("publish the completed visible turn, not the hidden finalize turn");
-    let saved = store
-        .load(&task.owner, &task.remote_task_id)
-        .unwrap()
-        .unwrap();
-    assert_eq!(saved.source, source);
-    assert!(matches!(
-        saved.draft,
-        Some(Delivery::Pass { note: None, .. })
-    ));
-}
-
-#[test]
-fn auto_hidden_control_requires_authorization_and_its_own_successful_event() {
-    let (_tmp, paths, task) = setup();
-    let store = DeliveryStore::open(&paths).unwrap();
-    let mut f = auto_worker(&task.owner);
-    let mut g = graph(&f);
-    let source = allocate_auto(&f, &g).unwrap();
-    let turn = begin_pass(&store, &task, &source);
-    let control = DeliveryControl {
-        business: &source,
-        mode: UserPromptRenderMode::RuntimeFinalize,
-        prompt_id: "control",
-    };
-    f.hidden_control(control.prompt_id);
-    complete_auto_end(&mut g);
-    let finish = f.finish_with(DeliveryCompletion::Auto(&g));
-    assert!(matches!(
-        store.promote(turn, &finish),
-        Err(StoreError::InvalidSource)
-    ));
-    assert!(!source.accepts_frozen(&finish, None));
-    assert!(source.accepts_frozen(&finish, Some(&control)));
-    let mut other = source.clone();
-    other.prompt_event_id = "another-business-event".into();
-    for unauthorized in [
-        DeliveryControl {
-            business: &other,
-            ..control
-        },
-        DeliveryControl {
-            mode: UserPromptRenderMode::RuntimeResume,
-            ..control
-        },
-        DeliveryControl {
-            prompt_id: "wrong-control",
-            ..control
-        },
-    ] {
-        assert!(!source.accepts_frozen(&finish, Some(&unauthorized)));
-    }
-    let accepts = |f: &DirectFixture, g: &DynamicGraphState| {
-        source.accepts_frozen(&f.finish_with(DeliveryCompletion::Auto(g)), Some(&control))
-    };
-    f.lifecycle.latest_turn_status = AcpLatestTurnStatus::Failed;
-    assert!(!accepts(&f, &g));
-    f.lifecycle.latest_turn_status = AcpLatestTurnStatus::Completed;
-    f.run.outcome = Some(RunOutcome::Failure);
-    assert!(!accepts(&f, &g));
-    f.run.outcome = Some(RunOutcome::Success);
-    g.proposals[0].validation_status = DynamicProposalValidationStatus::Rejected;
-    assert!(!accepts(&f, &g));
-    g.proposals[0].validation_status = DynamicProposalValidationStatus::Accepted;
-    f.lifecycle.prompt_event_id = Some("unrelated".into());
-    assert!(!accepts(&f, &g));
-    for event in [None, Some(" ".into()), Some(source.prompt_event_id.clone())] {
-        f.prompt.prompt_event_id = event.clone();
-        f.lifecycle.prompt_event_id = event;
-        assert!(!accepts(&f, &g));
-    }
-}
-
-#[test]
-fn auto_accepts_only_the_unique_accepted_outer_end_in_the_same_graph() {
-    let (_tmp, paths, task) = setup();
-    let f = auto_worker(&task.owner);
-    let mut g = graph(&f);
-    g.nodes[0].kind = DynamicNodeKind::WorkflowInvocation;
-    assert!(allocate_auto(&f, &g).is_none());
-    g.nodes[0].kind = DynamicNodeKind::Worker;
-    let source = allocate_auto(&f, &g).unwrap();
-    let accepts =
-        |g: &DynamicGraphState| source.accepts(&f.finish_with(DeliveryCompletion::Auto(g)));
-    assert!(!accepts(&g));
-    complete_auto_end(&mut g);
-    assert!(accepts(&g));
-    assert_recovered_pass(
-        &paths,
-        &task,
-        &source,
-        &f.finish_with(DeliveryCompletion::Auto(&g)),
-    );
-    g.proposals[0].validation_status = DynamicProposalValidationStatus::Rejected;
-    assert!(!accepts(&g));
-    g.proposals[0].validation_status = DynamicProposalValidationStatus::Accepted;
-    g.proposals.push(g.proposals[0].clone());
-    assert!(!accepts(&g));
-    let mut other = g.nodes[0].clone();
-    other.id = "other".into();
-    g.nodes.push(other);
-    g.proposals[1].source_node_id = "other".into();
-    assert!(!accepts(&g));
-    g.proposals[0].parsed["next"] = json!({"type":"single", "node":{"id":"other", "kind":"worker", "title":"next", "task":"next"}});
-    assert!(!accepts(&g));
-    g.proposals.remove(0);
-    g.nodes.remove(0);
-    g.proposals[0].source_node_id = "leaf".into();
-    g.nodes[0].id = "leaf".into();
-    g.nodes[0].group_id = Some("group".into());
-    g.groups.push(serde_json::from_value(json!({
-        "version":VERSION,"id":"group","dynamicRunId":"dynamic","status":"closed","depth":0,"rootNodeIds":[],"terminalNodeIds":[],
-        "targetWorkspaceId":"main","childWorkspaceIds":[],"createdByNodeId":"root", "acceptanceNodeId":"leaf",
-        "merge":{"title":"merge","task":"merge"},"acceptance":{"title":"check","task":"check"},"createdAt":"1","updatedAt":"2"
-    })).unwrap());
-    assert!(!accepts(&g));
-    g.nodes[0].kind = DynamicNodeKind::Acceptance;
-    assert!(accepts(&g));
-    g.groups[0].parent_group_id = Some("outer".into());
-    assert!(!accepts(&g));
-    g.groups[0].parent_group_id = None;
-    g.run.parent_attempt_id = "other-attempt".into();
-    assert!(!accepts(&g));
 }

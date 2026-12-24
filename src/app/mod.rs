@@ -43,10 +43,6 @@ pub use self::notification::{
     make_dedup_key_with_suffix, make_turn_dedup_key, reason_key,
 };
 pub use self::orchestrator::{AcceptedRun, PreparedRun, RetryCurrentNodeAccepted};
-pub(crate) use self::orchestrator::{
-    accepted_dynamic_completions, authoritative_dynamic_completion, dynamic_attempt_id,
-    dynamic_end_summary_is_outer_handoff,
-};
 pub use self::runtime_recovery::{
     RuntimeCandidateRegistration, RuntimeRecoveryCoordinator, RuntimeRecoveryError,
 };

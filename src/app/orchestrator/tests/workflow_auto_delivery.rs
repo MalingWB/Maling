@@ -9,7 +9,7 @@ use crate::app::{CONVERSATION_SOURCE_DESKTOP, CreateConversationTaskCommand};
 use crate::config::ConversationRunMode;
 use crate::multica_delivery::{
     Delivery,
-    local::{DeliveryRecord, DeliveryStore, DeliveryTask, DeliveryVersion, StoreError},
+    local::{DeliveryRecord, DeliveryStore, DeliveryTask, StoreError, SubmissionState},
 };
 use crate::storage::GoldBandPaths;
 use crate::workflow_model_binding::TaskAuthoringWorkflow;
@@ -90,13 +90,9 @@ fn auto_command() -> CreateConversationTaskCommand {
 }
 
 fn bind(app: App, run: &RunState, claim: DeliveryTask) -> App {
-    app.with_delivery(
-        run,
-        claim.clone(),
-        None,
-        DeliveryVersion::unedited(0),
-        move |live| (live.uuid.as_ref() == Some(&claim.owner.run_uuid)).then(|| claim.clone()),
-    )
+    app.with_delivery(run, claim.clone(), None, 0, move |live| {
+        (live.uuid.as_ref() == Some(&claim.owner.run_uuid)).then(|| claim.clone())
+    })
     .unwrap()
 }
 
@@ -229,9 +225,11 @@ fn assert_missing_result(
     let record = assert_author(finished, node, outer, revision);
     assert!(record.has_missing_result());
     assert!(record.draft.is_none());
-    assert_eq!(record.submission, None);
-    assert!(!record.manual_only);
-    assert_eq!(record.edit_generation, 0);
+    assert_eq!(record.submission.state, SubmissionState::None);
+    assert_eq!(record.submission.step, None);
+    assert_eq!(record.confirmed_revision, None);
+    assert!(record.created.0.is_empty());
+    assert!(record.attachments.is_empty());
     record
 }
 
@@ -391,13 +389,9 @@ fn workflow_claim_revoked_before_acp_session_lock_prevents_publication() {
         *current.lock().unwrap() = Some(claim.clone());
         let live = current.clone();
         let app = app
-            .with_delivery(
-                parent,
-                claim,
-                None,
-                DeliveryVersion::unedited(0),
-                move |_| live.lock().unwrap().clone(),
-            )
+            .with_delivery(parent, claim, None, 0, move |_| {
+                live.lock().unwrap().clone()
+            })
             .unwrap();
         let revoke = current.clone();
         let parent_id = parent.id.clone();
@@ -656,16 +650,10 @@ fn staged_fixture_with_claim(
     run_fixture_with(temp, script, &command, |app, run, claim| {
         let schema = br#"[{"key":"report","name":"Report","type":"file","required":true}]"#;
         let app = app
-            .with_delivery(
-                run,
-                claim.clone(),
-                Some(schema.to_vec()),
-                DeliveryVersion::unedited(0),
-                move |live| {
-                    (live.uuid.as_ref() == Some(&claim.owner.run_uuid) && current())
-                        .then(|| claim.clone())
-                },
-            )
+            .with_delivery(run, claim.clone(), Some(schema.to_vec()), 0, move |live| {
+                (live.uuid.as_ref() == Some(&claim.owner.run_uuid) && current())
+                    .then(|| claim.clone())
+            })
             .unwrap();
         if script == "delivery-workflow-materials-direrror" {
             app.delivery.as_ref().unwrap().fail_next_materials_dir();
@@ -1016,13 +1004,9 @@ fn auto_run_is_refused_a_delivery_binding() {
     let initial = prepared.run().clone();
     let claim = delivery_claim(&paths, &initial);
     let error = app
-        .with_delivery(
-            &initial,
-            claim.clone(),
-            None,
-            DeliveryVersion::unedited(0),
-            move |live| (live.uuid.as_ref() == Some(&claim.owner.run_uuid)).then(|| claim.clone()),
-        )
+        .with_delivery(&initial, claim.clone(), None, 0, move |live| {
+            (live.uuid.as_ref() == Some(&claim.owner.run_uuid)).then(|| claim.clone())
+        })
         .err()
         .expect("an AUTO run must not be bound to a remote delivery");
     assert!(matches!(

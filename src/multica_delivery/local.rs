@@ -9,48 +9,32 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use rusqlite::{Connection, OptionalExtension, params, types::ValueRef};
 use serde::{Deserialize, Serialize};
 
-use super::{Delivery, OutputSchema, parse_delivery_v1, valid_key};
+use super::{
+    Delivery, MAX_DELIVERY_BYTES, MAX_LOCAL_ATTACHMENTS, OutputSchema, parse_delivery_v1, valid_key,
+};
 use crate::acp::{events::AcpLifecycleHeader, interaction::AcpPromptInteractionIdentity};
 use crate::config::RemoteRetryOwner;
 use crate::storage::GoldBandPaths;
 
+mod cleanup;
 mod files;
 pub use files::FileError;
 mod prompt;
 pub use prompt::DeliveryPromptError;
-mod resources;
 mod source;
 pub use source::*;
-// Both an unfinished turn and a confirmed absence must be free of draft state.
-// Keep these predicates in CASE/WHERE conditions: IS NULL only needs the column
-// type, not the manifest bytes. Operations are checked by the keyed lookup.
-macro_rules! clean_turn_sql {
-    () => {
-        "result IS NULL AND snapshot_id IS NULL AND attachment_bytes=0
-         AND confirmation_generation=0 AND defects_confirmed=0
-         AND manual_only=0 AND revision_proof IS NULL AND edit_generation=0
-         AND attachments IS NULL"
-    };
-}
-
-macro_rules! checked_missing_sql {
-    () => {
-        concat!(
-            "CASE WHEN missing_result=0 THEN 0 WHEN missing_result=1 AND ",
-            clean_turn_sql!(),
-            " THEN 1 END AS checked_missing"
-        )
-    };
-}
-
 mod store;
 mod submission;
 pub use submission::*;
+
 #[cfg(test)]
 mod tests;
 
 const MAX_SCHEMA_BYTES: usize = 64 * 1024;
 const MAX_COMMITTED_BYTES: u64 = 10 * files::MAX_ATTACHMENT_BYTES;
+// Field keys, file names, JSON keys, length and digest must fit in the manifest.
+const MAX_MANIFEST_BYTES: usize =
+    MAX_DELIVERY_BYTES + MAX_LOCAL_ATTACHMENTS * (files::MAX_MATERIALS_BYTES + 256);
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -60,12 +44,8 @@ pub enum StoreError {
     InvalidSchema,
     #[error("delivery.invalid_source")]
     InvalidSource,
-    #[error("delivery.unsupported_submission")]
-    UnsupportedSubmission,
     #[error("delivery.confirmation_required")]
     ConfirmationRequired,
-    #[error("delivery.manual_submission_required")]
-    ManualSubmissionRequired,
     #[error("delivery.invalid_revision")]
     InvalidRevision,
     #[error(transparent)]
@@ -90,8 +70,7 @@ pub enum StoreError {
     Sqlite(#[from] rusqlite::Error),
 }
 
-/// Immutable identity from the claim. `flow_node_id` means flow.node.id, not the
-/// server's node-run row or the local execution node in `DeliverySource`.
+/// Immutable claim identity; `flow_node_id` is flow.node.id, not a node-run row.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeliveryTask {
     pub owner: RemoteRetryOwner,
@@ -112,14 +91,10 @@ fn validate_scope(
         || server.password().is_some()
         || server.query().is_some()
         || server.fragment().is_some()
-        || ![
-            origin.server.as_str(),
-            &origin.account,
-            workspace_id,
-            runtime_id,
-        ]
-        .into_iter()
-        .all(valid_key)
+        || !valid_key(&origin.server)
+        || !valid_key(&origin.account)
+        || !valid_key(workspace_id)
+        || !valid_key(runtime_id)
     {
         return Err(StoreError::InvalidClaim);
     }
@@ -145,17 +120,13 @@ impl DeliveryTask {
         validate_scope(&owner.origin, &owner.workspace_id, &owner.runtime_id)?;
         if self.flow_round == 0
             || !owner.issue_id.as_deref().is_some_and(valid_key)
-            || ![
-                &owner.agent_id,
-                &owner.project_id,
-                &owner.task_uuid,
-                &owner.run_uuid,
-                &self.remote_task_id,
-                &self.flow_run_id,
-                &self.flow_node_id,
-            ]
-            .into_iter()
-            .all(|s| valid_key(s))
+            || !valid_key(&owner.agent_id)
+            || !valid_key(&owner.project_id)
+            || !valid_key(&owner.task_uuid)
+            || !valid_key(&owner.run_uuid)
+            || !valid_key(&self.remote_task_id)
+            || !valid_key(&self.flow_run_id)
+            || !valid_key(&self.flow_node_id)
         {
             return Err(StoreError::InvalidClaim);
         }
@@ -163,8 +134,7 @@ impl DeliveryTask {
     }
 }
 
-/// The caller binds this single-use directory to the designated producer invocation.
-/// Producing materials never reserves a delivery revision or replaces a draft.
+/// Single-use directory bound to the designated producer; producing reserves no revision.
 pub(crate) struct MaterialTurn {
     root: PathBuf,
     task: DeliveryTask,
@@ -172,15 +142,13 @@ pub(crate) struct MaterialTurn {
 }
 
 /// Temporary, private to the producer's lifetime and the turns explicitly given it.
-/// Its random IDs are local to this set, not lookup keys into a persistent registry.
 pub(crate) struct FrozenMaterials {
     root: PathBuf,
     task: DeliveryTask,
     files: files::Frozen,
 }
 
-/// Non-serializable, single-use authority to freeze this particular invocation.
-/// Dropping it abandons the output; it never restores the previous draft.
+/// Single-use authority to freeze this invocation; dropping abandons the output.
 pub struct DeliveryTurn {
     root: PathBuf,
     task: DeliveryTask,
@@ -247,13 +215,10 @@ impl DeliveryTurn {
     }
 }
 
-/// A single-use observation of the visible author's output, not yet a terminal fact.
-/// Dropping it discards any private snapshot; no lock or live output is retained.
+/// Single-use observation of the visible author's output; dropping discards its snapshot.
 pub struct FrozenDelivery {
     root: PathBuf,
     key: Vec<u8>,
-    binding: Vec<u8>,
-    output_schema: Option<Vec<u8>>,
     revision: u64,
     source: DeliverySource,
     /// None only for a verified absent result, never an empty draft.
@@ -261,46 +226,33 @@ pub struct FrozenDelivery {
 }
 
 impl FrozenDelivery {
-    /// The visible business invocation this snapshot was frozen from. A control
-    /// proof must name exactly this source; it never supplies the candidate.
+    /// The visible invocation this snapshot came from; a control proof must name it.
     pub(crate) fn source(&self) -> &DeliverySource {
         &self.source
     }
 }
 
-/// Capture both counters when forming a request: discarding an edit keeps the revision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DeliveryVersion {
-    pub revision: u64,
-    pub edit_generation: u64,
-}
-
-impl DeliveryVersion {
-    /// For first use (revision zero) or a newly authored, unedited turn.
-    pub const fn unedited(revision: u64) -> Self {
-        Self {
-            revision,
-            edit_generation: 0,
-        }
-    }
-}
-
 /// Point-in-time detail for one task, not a projection of the local Run's lifecycle.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliveryRecord {
     pub task: DeliveryTask,
     pub output_schema: Option<Vec<u8>>,
+    /// Names one state of the row. Every begin, publication and save advances it.
     pub revision: u64,
     pub source: DeliverySource,
-    /// Takeover persists even after discarding the edit; only explicit submission remains.
-    pub manual_only: bool,
-    /// Changes on every edit transition, including those that keep the same revision.
-    pub edit_generation: u64,
-    /// A confirmed missing result has no draft, just like an unfinished turn.
+    /// None until published, or after a successful execution produced no result file.
     pub draft: Option<Delivery>,
     missing_result: bool,
-    /// None until a submission intent exists for this draft. Never authorizes a send.
-    pub submission: Option<Submission>,
+    /// Metadata of the frozen attachments the published draft references.
+    pub attachments: Vec<ReviewAttachment>,
+    /// The revision whose proposed defects the user confirmed as one batch.
+    pub confirmed_revision: Option<u64>,
+    /// What earlier submissions of this task already created remotely.
+    pub created: CreatedFacts,
+    pub submission: Submission,
+    snapshot_id: Option<String>,
+    /// The same attachments with the digests an upload is checked against.
+    manifest: Vec<files::Attachment>,
 }
 
 impl DeliveryRecord {
@@ -308,95 +260,109 @@ impl DeliveryRecord {
     pub fn has_missing_result(&self) -> bool {
         self.missing_result
     }
+}
 
-    pub fn version(&self) -> DeliveryVersion {
-        DeliveryVersion {
-            revision: self.revision,
-            edit_generation: self.edit_generation,
-        }
-    }
+/// Raw columns of one task, copied under the connection guard and decoded outside it.
+struct RawRecord {
+    task: Vec<u8>,
+    output_schema: Option<Vec<u8>>,
+    revision: u64,
+    source: Vec<u8>,
+    result: Option<Vec<u8>>,
+    snapshot_id: Option<String>,
+    attachments: Option<Vec<u8>>,
+    confirmed_revision: Option<u64>,
+    created: Vec<u8>,
+    missing_result: bool,
+}
 
-    pub fn is_editing(&self) -> bool {
-        self.edit_generation % 2 == 1
-    }
-
-    /// A URL is just a value. A local file or a remote attachment UUID
-    /// requires a separate upload or ownership-verification capability.
-    pub(crate) fn is_simple_pass(&self, schema: &OutputSchema) -> bool {
-        let Some(draft @ Delivery::Pass { .. }) = self.draft.as_ref() else {
-            return false;
+impl RawRecord {
+    // Column names must stay in step with RECORD_SQL.
+    fn read(row: &rusqlite::Row<'_>) -> Result<Self, StoreError> {
+        let corrupt = |_| StoreError::Corrupt;
+        let blob = |column: &str, limit: usize| -> Result<Option<Vec<u8>>, StoreError> {
+            match row.get_ref(column).map_err(corrupt)? {
+                ValueRef::Null => Ok(None),
+                ValueRef::Blob(bytes) if bytes.len() <= limit => Ok(Some(bytes.to_vec())),
+                _ => Err(StoreError::Corrupt),
+            }
         };
-        let mut has_attachment = false;
-        schema
-            .validate_with_attachments(draft, |_| has_attachment = true)
-            .is_ok()
-            && !has_attachment
+        Ok(Self {
+            task: row.get("task").map_err(corrupt)?,
+            output_schema: blob("output_schema", MAX_SCHEMA_BYTES)?,
+            revision: row.get("revision").map_err(corrupt)?,
+            source: row.get("source").map_err(corrupt)?,
+            result: blob("result", MAX_DELIVERY_BYTES)?,
+            snapshot_id: row.get("snapshot_id").map_err(corrupt)?,
+            attachments: blob("attachments", MAX_MANIFEST_BYTES)?,
+            confirmed_revision: row.get("confirmed_revision").map_err(corrupt)?,
+            created: row.get("created").map_err(corrupt)?,
+            missing_result: row.get("missing_result").map_err(corrupt)?,
+        })
     }
-}
 
-// Anchor both lookups to the requested key. An orphan, a wrong projection or a
-// mismatched revision must remain visible as corruption, not look like absence.
-macro_rules! delivery_detail_sql {
-    ($result:literal $(, $extra:literal)*) => {
-        concat!(
-            "SELECT deliveries.task_key IS NOT NULL AS has_delivery,
-                    task, output_schema, deliveries.revision AS delivery_revision, source, ", $result, ",
-                    manual_only, revision_proof, edit_generation,
-                    delivery_operations.task_key IS NOT NULL AS has_operation,
-                    scope, remote_task_id, operation_id, delivery_operations.revision AS revision, mode, state, step_field, step_ordinal",
-            ", ", checked_missing_sql!() $(, ", ", $extra)*,
-            " FROM (VALUES(?1)) AS requested
-              LEFT JOIN deliveries ON deliveries.task_key=requested.column1
-              LEFT JOIN delivery_operations ON delivery_operations.task_key=requested.column1"
-        )
-    };
-}
-
-const DELIVERY_DETAIL_SQL: &str = delivery_detail_sql!("result", "defects_confirmed");
-const DELIVERY_IDENTITY_SQL: &str = delivery_detail_sql!("result IS NOT NULL AS has_draft");
-const SUBMISSION_DETAIL_SQL: &str = delivery_detail_sql!(
-    "result",
-    "confirmation_generation, defects_confirmed, snapshot_id"
-);
-const PENDING_REVIEW_SQL: &str = delivery_detail_sql!("result", "attachments");
-const MANUAL_CHECK_DETAIL_SQL: &str = delivery_detail_sql!(
-    "result",
-    "delivery_operations.category AS pending_category, defects_confirmed"
-);
-
-fn checked_missing(row: &rusqlite::Row<'_>) -> Result<bool, StoreError> {
-    // The SQL projection returns NULL for an invalid flag or contradictory state.
-    row.get("checked_missing").map_err(|_| StoreError::Corrupt)
-}
-
-fn revision_proof(row: &rusqlite::Row<'_>) -> Result<Option<[u8; blake3::OUT_LEN]>, StoreError> {
-    match (row.get_ref("manual_only")?, row.get_ref("revision_proof")?) {
-        (ValueRef::Integer(0), ValueRef::Null) => Ok(None),
-        (ValueRef::Integer(1), ValueRef::Blob(proof)) => {
-            Ok(Some(proof.try_into().map_err(|_| StoreError::Corrupt)?))
+    fn decode(self, submission: Submission) -> Result<DeliveryRecord, StoreError> {
+        let task: DeliveryTask = store::decode(&self.task)?;
+        let source = store::decode_turn_source(
+            &self.source,
+            &task.owner,
+            self.revision,
+            self.missing_result,
+        )?;
+        // A confirmed absence carries no draft or attachments.
+        if self.missing_result && (self.result.is_some() || self.snapshot_id.is_some()) {
+            return Err(StoreError::Corrupt);
         }
-        _ => Err(StoreError::Corrupt),
+        // The manifest and the snapshot directory exist together or not at all.
+        let manifest: Vec<files::Attachment> = match (&self.snapshot_id, self.attachments) {
+            (None, None) => Vec::new(),
+            (Some(_), Some(raw)) => store::decode(&raw)?,
+            _ => return Err(StoreError::Corrupt),
+        };
+        let attachments = manifest
+            .iter()
+            .map(|entry| ReviewAttachment {
+                field: entry.field.clone(),
+                name: entry.name.clone(),
+                bytes: entry.bytes,
+            })
+            .collect();
+        Ok(DeliveryRecord {
+            task,
+            output_schema: self.output_schema,
+            revision: self.revision,
+            source,
+            draft: self
+                .result
+                .as_deref()
+                .map(parse_delivery_v1)
+                .transpose()
+                .map_err(|_| StoreError::Corrupt)?,
+            missing_result: self.missing_result,
+            attachments,
+            confirmed_revision: self.confirmed_revision,
+            created: store::decode(&self.created)?,
+            submission,
+            snapshot_id: self.snapshot_id,
+            manifest,
+        })
     }
 }
-const DEFECT_REVIEW_SQL: &str = delivery_detail_sql!(
-    "result",
-    "confirmation_generation, defects_confirmed, snapshot_id, attachments, attachment_bytes"
-);
-const SUPPLEMENT_REVIEW_SQL: &str = delivery_detail_sql!(
-    "result",
-    "defects_confirmed, EXISTS(SELECT 1 FROM delivery_defects WHERE task_key=?1) AS has_created"
-);
-
+// Every column of one task. A row without its submission row reads as corrupt.
+const RECORD_SQL: &str = "SELECT task, output_schema, revision, source, result, missing_result,
+        snapshot_id, attachments, confirmed_revision, created,
+        state, step, detail, updated_at, manually_checked_at, note
+    FROM deliveries LEFT JOIN submissions ON submissions.task_key=deliveries.task_key
+    WHERE deliveries.task_key=?1";
 pub struct DeliveryStore {
     root: PathBuf,
-    registry: Arc<resources::Registry>,
+    db: Mutex<Connection>,
     material_budget: Arc<files::MaterialBudget>,
     #[cfg(test)]
     fail_materials_dir: std::sync::atomic::AtomicBool,
 }
 
-// Claim admission precedes the first durable delivery row. Share that gap
-// across all worker Apps, projects, Store opens and registration generations.
+// Claim admission precedes the first durable row; share the gap across all workers and stores.
 static IN_FLIGHT: Mutex<BTreeSet<Vec<u8>>> = Mutex::new(BTreeSet::new());
 
 pub(crate) struct QueuedAdmission(Vec<u8>);
@@ -419,12 +385,7 @@ impl DeliveryStore {
         if !valid_key(remote_task_id) {
             return Err(StoreError::InvalidClaim);
         }
-        let key = store::scoped_task_key(
-            &scope.origin,
-            &scope.workspace_id,
-            &scope.runtime_id,
-            remote_task_id,
-        )?;
+        let key = scope.key(remote_task_id)?;
         if !IN_FLIGHT
             .lock()
             .map_err(|_| StoreError::Unavailable)?
@@ -433,11 +394,9 @@ impl DeliveryStore {
             return Err(StoreError::Conflict);
         }
         let guard = QueuedAdmission(key);
-        // Do not use load(owner): UUIDs do not exist yet, and an unmatched
-        // owner must not turn an earlier execution into a fresh queued task.
+        // Do not use load(owner): UUIDs do not exist yet, and a foreign owner must not look fresh.
         let exists: bool = self.connection()?.query_row(
-            "SELECT EXISTS(SELECT 1 FROM deliveries WHERE task_key=?1)
-                 OR EXISTS(SELECT 1 FROM delivery_operations WHERE task_key=?1)",
+            "SELECT EXISTS(SELECT 1 FROM deliveries WHERE task_key=?1)",
             [&guard.0],
             |row| row.get(0),
         )?;
@@ -449,10 +408,11 @@ impl DeliveryStore {
 
     pub fn open(paths: &GoldBandPaths) -> Result<Self, StoreError> {
         let root = store::private_root(paths.user_gold_band_dir().as_std_path())?;
-        let registry = resources::Registry::open(&root)?;
+        let mut db = store::open(&root)?;
+        cleanup::prepare(&root, &mut db);
         Ok(Self {
             root,
-            registry,
+            db: Mutex::new(db),
             material_budget: Default::default(),
             #[cfg(test)]
             fail_materials_dir: Default::default(),
@@ -466,12 +426,53 @@ impl DeliveryStore {
     }
 
     fn connection(&self) -> Result<MutexGuard<'_, Connection>, StoreError> {
-        self.registry.connection()
+        self.db.lock().map_err(|_| StoreError::Unavailable)
+    }
+
+    /// The row of one task by its primary key. Only bounded copies happen under the guard.
+    fn read(&self, key: &[u8]) -> Result<Option<(RawRecord, Submission)>, StoreError> {
+        let row: Result<(RawRecord, Submission), StoreError> = self
+            .connection()?
+            .query_row_and_then(RECORD_SQL, [key], |row| {
+                Ok((RawRecord::read(row)?, Submission::read(row)?))
+            });
+        match row {
+            Ok(found) => Ok(Some(found)),
+            Err(StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn current(
+        &self,
+        task: &DeliveryTask,
+        expected_revision: u64,
+    ) -> Result<DeliveryRecord, StoreError> {
+        task.validate()?;
+        let key = store::key(&task.owner, &task.remote_task_id)?;
+        let (raw, submission) = self.read(&key)?.ok_or(StoreError::NotFound)?;
+        let record = raw.decode(submission)?;
+        // A different claim binding for the same remote task is not this task.
+        if record.task != *task {
+            return Err(StoreError::InvalidClaim);
+        }
+        if record.revision != expected_revision {
+            return Err(StoreError::Conflict);
+        }
+        Ok(record)
+    }
+
+    /// Best effort once unreferenced; startup maintenance removes what a failure leaves.
+    fn discard_snapshot(&self, id: Option<&str>) {
+        if let Some(id) = id
+            && let Err(error) = files::remove_registered(&self.root, id, false)
+        {
+            tracing::warn!(code = "delivery.snapshot_cleanup_failed", reason = %error);
+        }
     }
 
     pub(crate) fn begin_materials(&self, task: &DeliveryTask) -> Result<MaterialTurn, StoreError> {
         task.validate()?;
-        store::check_root(&self.root)?;
         #[cfg(test)]
         if self
             .fail_materials_dir
@@ -482,7 +483,7 @@ impl DeliveryStore {
         Ok(MaterialTurn {
             root: self.root.clone(),
             task: task.clone(),
-            output: files::OutputDir::create(&self.registry, None)?,
+            output: files::OutputDir::create(&self.root)?,
         })
     }
 
@@ -503,59 +504,51 @@ impl DeliveryStore {
         })
     }
 
-    /// First use expects `DeliveryVersion::unedited(0)`. Every successful begin or
-    /// promotion advances the revision. For the current prompt and execution locator,
-    /// only a strictly newer retry may replace the turn. A failed CAS preserves the draft.
+    /// First use expects revision 0; every begin or publication advances it. A failed CAS keeps the draft.
     pub fn begin(
         &self,
         task: &DeliveryTask,
         output_schema: Option<&[u8]>,
         source: DeliverySource,
-        expected: DeliveryVersion,
+        expected_revision: u64,
     ) -> Result<DeliveryTurn, StoreError> {
-        self.begin_checked(task, output_schema, source, expected, |pending| {
+        self.begin_checked(task, output_schema, source, expected_revision, |pending| {
             pending.commit()
         })
     }
 
-    /// Reserve the writer before entering the caller's admission boundary. Only
-    /// the live check and commit run there; directory I/O stays outside both locks.
+    /// Reserve the writer before the caller's admission boundary; only the live check
+    /// and commit run there, and directory I/O stays outside both locks.
     pub(crate) fn begin_checked<E: From<StoreError>>(
         &self,
         task: &DeliveryTask,
         output_schema: Option<&[u8]>,
         source: DeliverySource,
-        expected: DeliveryVersion,
-        admit: impl FnOnce(store::PendingTurn<'_>) -> Result<store::ReplacedTurn, E>,
+        expected_revision: u64,
+        admit: impl FnOnce(store::PendingTurn<'_>) -> Result<Option<String>, E>,
     ) -> Result<DeliveryTurn, E> {
         task.validate()?;
         if !source.validate(&task.owner) {
             return Err(StoreError::InvalidSource.into());
         }
         let schema = checked_schema(output_schema)?;
-        let revision = store::next_revision(expected.revision)?;
+        let revision = store::next_revision(expected_revision)?;
         store::check_root(&self.root)?;
-        let key = store::key(&task.owner, &task.remote_task_id)?;
-        let replacement =
-            submission::Replacement::prepare(self, task, &key, output_schema, expected)?;
-        let output = files::OutputDir::create(&self.registry, Some(key))?;
-        let store::ReplacedTurn { revision, retired } = {
+        let output = files::OutputDir::create(&self.root)?;
+        let retired = {
             let mut conn = self.connection()?;
             let pending = store::PendingTurn::stage(
                 &mut conn,
                 task,
                 output_schema,
                 &source,
-                expected,
+                expected_revision,
                 revision,
-                replacement.as_ref(),
             )?;
             admit(pending)?
         };
-        if let Some(retired) = retired {
-            // The new revision is already durable. Never tell the caller to replay it.
-            self.registry.reclaim_retired(&retired);
-        }
+        // The new revision is already durable. Never tell the caller to replay it.
+        self.discard_snapshot(retired.as_deref());
         Ok(DeliveryTurn {
             root: self.root.clone(),
             task: task.clone(),
@@ -568,8 +561,7 @@ impl DeliveryStore {
         })
     }
 
-    /// Freeze the visible business invocation before any hidden control turn or
-    /// branch cleanup. Do this outside the admission lock; no draft is published yet.
+    /// Freeze the visible invocation outside the admission lock; publishes nothing yet.
     pub fn freeze(
         &self,
         turn: DeliveryTurn,
@@ -583,28 +575,23 @@ impl DeliveryStore {
         self.freeze_candidate(turn)
     }
 
-    /// Recheck the overall finish under the caller's admission boundary. Control may
-    /// attest to finalization but never supplies the candidate or replaces its author.
-    /// The returned revision can represent either a draft or confirmed absence.
+    /// Recheck the finish under the caller's boundary; control attests finalization only,
+    /// never the candidate. The returned revision names a draft or confirmed absence.
     pub fn publish(
         &self,
         frozen: FrozenDelivery,
         finish: &DeliveryFinish<'_>,
         control: Option<&DeliveryControl<'_>>,
     ) -> Result<u64, StoreError> {
-        // Workflow/AUTO validation can inspect an entire graph. This synchronous
-        // API already has an admission boundary; keep that work outside SQLite.
+        // Workflow validation can walk the graph; keep that work outside SQLite.
         if frozen.root != self.root || !frozen.source.accepts_frozen(finish, control) {
             return Err(StoreError::InvalidSource);
         }
         self.with_publication(frozen, |pending| pending.commit_candidate())
     }
 
-    /// Synchronous shortcut when the visible invocation is also the final one. Check
-    /// the finish once. With concurrent admission use `freeze` then `publish` instead
-    /// of holding the admission lock across filesystem I/O. All failures consume the
-    /// handle; retry via a fresh begin, never by re-reading mutable output.
-    /// As with `publish`, success does not imply a draft exists.
+    /// Synchronous shortcut when the visible invocation is also final. With concurrent
+    /// admission use `freeze` then `publish`; failures consume the handle, retry via begin.
     pub fn promote(
         &self,
         turn: DeliveryTurn,
@@ -622,125 +609,17 @@ impl DeliveryStore {
         owner: &RemoteRetryOwner,
         remote_task_id: &str,
     ) -> Result<Option<DeliveryRecord>, StoreError> {
-        Ok(self
-            .load_detail(owner, remote_task_id, None, DELIVERY_DETAIL_SQL, |_, _| {
-                Ok(())
-            })?
-            .map(|(record, ())| record))
-    }
-
-    // A review extends the same point-in-time row, never the ordinary detail projection.
-    fn load_detail<T>(
-        &self,
-        owner: &RemoteRetryOwner,
-        remote_task_id: &str,
-        expected_task: Option<&DeliveryTask>,
-        sql: &str,
-        read_extra: impl FnOnce(&rusqlite::Row<'_>, bool) -> Result<T, StoreError>,
-    ) -> Result<Option<(DeliveryRecord, T)>, StoreError> {
         let key = store::key(owner, remote_task_id)?;
-        let row = self.connection()?.query_row_and_then(sql, [&key], |row| {
-            let has_operation = row.get::<_, bool>("has_operation")?;
-            if !row.get::<_, bool>("has_delivery")? {
-                return if has_operation {
-                    Err(StoreError::Corrupt)
-                } else {
-                    Ok(None)
-                };
-            }
-            let revision = row.get::<_, u64>("delivery_revision")?;
-            let result = row.get_ref("result")?;
-            let published = result != ValueRef::Null;
-            let extra = read_extra(row, published)?;
-            // Bound copies under the guard, but keep field and operation errors
-            // private until the complete owner has been checked outside it.
-            let read_blob = |value: ValueRef<'_>, limit: usize| {
-                let bytes = value.as_blob_or_null().map_err(|_| StoreError::Corrupt)?;
-                if bytes.is_some_and(|v| v.len() > limit) {
-                    return Err(StoreError::Corrupt);
-                }
-                Ok(bytes.map(<[u8]>::to_vec))
-            };
-            let operation = has_operation.then(|| {
-                submission::read_bound_submission(
-                    row,
-                    &submission::operation_scope(owner)?,
-                    remote_task_id,
-                    published.then_some(revision),
-                )
-            });
-            Ok(Some((
-                row.get::<_, Vec<u8>>("task")?,
-                read_blob(row.get_ref("output_schema")?, MAX_SCHEMA_BYTES),
-                revision,
-                row.get::<_, Vec<u8>>("source")?,
-                read_blob(result, super::MAX_DELIVERY_BYTES),
-                checked_missing(row),
-                revision_proof(row),
-                row.get::<_, u64>("edit_generation")
-                    .map_err(|_| StoreError::Corrupt),
-                row.get_ref("defects_confirmed")? == ValueRef::Integer(0),
-                operation,
-                extra,
-            )))
-        })?;
-        let Some((
-            task,
-            output_schema,
-            revision,
-            source,
-            result,
-            missing_result,
-            proof,
-            edit_generation,
-            unconfirmed,
-            operation,
-            extra,
-        )) = row
-        else {
+        let Some((raw, submission)) = self.read(&key)? else {
             return Ok(None);
         };
-        let task: DeliveryTask = store::decode(&task)?;
-        if task.owner != *owner || task.remote_task_id != remote_task_id {
-            return Ok(None);
-        }
-        if expected_task.is_some_and(|expected| expected != &task) {
-            return Err(StoreError::InvalidClaim);
-        }
-        let missing_result = missing_result?;
-        let submission = operation.transpose()?;
-        let manual_only = proof?.is_some();
-        let output_schema = output_schema?;
-        let draft = result?
-            .as_deref()
-            .map(parse_delivery_v1)
-            .transpose()
-            .map_err(|_| StoreError::Corrupt)?;
-        let record = DeliveryRecord {
-            task,
-            output_schema,
-            revision,
-            manual_only,
-            edit_generation: edit_generation?,
-            source: store::decode_turn_source(&source, owner, revision, missing_result)?,
-            draft,
-            missing_result,
-            submission,
-        };
-        // Untouched v8 manual rows were exclusively refusal corrections of Fail.
-        if (record.edit_generation == 0
-            && manual_only
-            && !matches!(record.draft, Some(Delivery::Fail { .. })))
-            || (record.edit_generation != 0 && (!manual_only || record.draft.is_none()))
-            || (record.is_editing() && (!unconfirmed || record.submission.is_some()))
-        {
-            return Err(StoreError::Corrupt);
-        }
-        Ok(Some((record, extra)))
+        let record = raw.decode(submission)?;
+        // An unmatched owner must not turn an earlier execution into a fresh queued task.
+        let matches = record.task.owner == *owner && record.task.remote_task_id == remote_task_id;
+        Ok(matches.then_some(record))
     }
 
-    /// No client-provided path or snapshot ID. Resolve just the current manifest, not
-    /// the result body. Recheck the revision after the potentially slow verified open.
+    /// Resolves just the manifest of that revision; no caller path, snapshot ID or result body.
     pub fn open_attachment(
         &self,
         owner: &RemoteRetryOwner,
@@ -749,21 +628,13 @@ impl DeliveryStore {
         field: &str,
     ) -> Result<File, StoreError> {
         let key = store::key(owner, remote_task_id)?;
-        let (task, snapshot) = self
+        let (task, id, manifest, valid): (Vec<u8>, String, Vec<u8>, bool) = self
             .connection()?
             .query_row(
-                "SELECT task, CASE WHEN missing_result=0 AND result IS NOT NULL THEN 1 ELSE 0 END,
-                        snapshot_id, attachments
+                "SELECT task, snapshot_id, attachments, missing_result=0 AND result IS NOT NULL
                  FROM deliveries WHERE task_key=?1 AND revision=?2 AND snapshot_id IS NOT NULL",
                 params![key, revision],
-                |row| {
-                    let snapshot = if row.get::<_, bool>(1)? {
-                        Some((row.get::<_, String>(2)?, row.get::<_, Vec<u8>>(3)?))
-                    } else {
-                        None
-                    };
-                    Ok((row.get::<_, Vec<u8>>(0)?, snapshot))
-                },
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?
             .ok_or(StoreError::NotFound)?;
@@ -771,22 +642,15 @@ impl DeliveryStore {
         if task.owner != *owner || task.remote_task_id != remote_task_id {
             return Err(StoreError::NotFound);
         }
-        let (id, manifest) = snapshot.ok_or(StoreError::Corrupt)?;
+        if !valid {
+            return Err(StoreError::Corrupt);
+        }
         let attachments: Vec<files::Attachment> = store::decode(&manifest)?;
         let attachment = attachments
             .iter()
             .find(|a| a.field == field)
             .ok_or(StoreError::NotFound)?;
         store::check_root(&self.root)?;
-        let file = files::open_verified(&self.root, &id, attachment)?;
-        let current: bool = self.connection()?.query_row(
-            "SELECT EXISTS(SELECT 1 FROM deliveries WHERE task_key=?1 AND revision=?2 AND snapshot_id=?3
-             AND result IS NOT NULL AND missing_result=0)",
-            params![key, revision, id], |row| row.get(0),
-        )?;
-        if !current {
-            return Err(StoreError::Conflict);
-        }
-        Ok(file)
+        files::open_verified(&self.root, &id, attachment).map_err(StoreError::File)
     }
 }

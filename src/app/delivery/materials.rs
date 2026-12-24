@@ -135,8 +135,8 @@ impl Binding {
         drop((previous, previous_call));
         let turn = match self.store.begin_materials(&self.task) {
             Ok(turn) => turn,
-            // Only output-directory I/O and capacity are optional, not registration errors.
-            Err(error @ StoreError::File(FileError::Io(_) | FileError::DirectoryCapacity)) => {
+            // Only output-directory I/O is optional; an untrusted root is not.
+            Err(error @ StoreError::File(FileError::Io(_))) => {
                 report_delivery_error("prepare_materials", &error.into());
                 return Ok(None);
             }
@@ -408,7 +408,7 @@ mod tests {
             current_claim: Box::new(move |_| Some(task.clone())),
             staged: Default::default(),
             candidate: Mutex::new(Candidate {
-                version: DeliveryVersion::unedited(0),
+                revision: 0,
                 frozen: None,
                 control: None,
             }),
@@ -438,18 +438,12 @@ mod tests {
         (temp, handle, prompt)
     }
 
-    fn delivery_db(handle: &DeliveryHandle) -> (Utf8PathBuf, rusqlite::Connection) {
-        let root = handle
+    fn delivery_root(handle: &DeliveryHandle) -> Utf8PathBuf {
+        handle
             .binding
             .paths
             .user_gold_band_dir()
-            .join("multica-delivery");
-        let conn = rusqlite::Connection::open_with_flags(
-            root.join("delivery.db").as_std_path(),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-        )
-        .unwrap();
-        (root, conn)
+            .join("multica-delivery")
     }
 
     /// A send rejected at admission releases its materials turn only after the
@@ -459,19 +453,17 @@ mod tests {
         use crate::acp::events::{BEFORE_PROMPT_SNAPSHOT, BEFORE_PROMPT_SNAPSHOT_UNLOCK};
 
         let (_temp, handle, prompt) = staged_handle();
-        let (root, conn) = delivery_db(&handle);
+        let root = delivery_root(&handle);
         let next_retry = prompt.retry_attempt + 1;
         let observed = std::rc::Rc::new(std::cell::Cell::new(None));
         let at_unlock = observed.clone();
         BEFORE_PROMPT_SNAPSHOT.set(Some(Box::new(move |path| {
-            let id: String = conn
-                .query_row(
-                    "SELECT id FROM delivery_resources WHERE kind = 'turn'",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            let turn = root.join(format!("turn-{id}"));
+            // This call's materials turn is the only directory under the private root.
+            let turn: Utf8PathBuf = std::fs::read_dir(&root)
+                .unwrap()
+                .map(|entry| Utf8PathBuf::from_path_buf(entry.unwrap().path()).unwrap())
+                .find(|path| path.file_name().unwrap().starts_with("turn-"))
+                .expect("materials turn directory");
             assert!(turn.is_dir());
             // Supersede only the retry identity: admission must reject this send.
             let mut snapshot: serde_json::Value = read_json(path).unwrap();
@@ -502,32 +494,5 @@ mod tests {
             !turn.try_exists().unwrap(),
             "rejected turn was not released"
         );
-    }
-
-    /// Failing to register the materials turn is not an optional-directory case:
-    /// the send is rejected and nothing is left staged.
-    #[test]
-    fn registration_failure_rejects_the_send() {
-        let (_temp, handle, prompt) = staged_handle();
-        let (_, conn) = delivery_db(&handle);
-        conn.execute_batch(
-            "CREATE TRIGGER reject_turn BEFORE INSERT ON delivery_resources
-             WHEN NEW.kind = 'turn'
-             BEGIN SELECT RAISE(ABORT, 'registration failed'); END;",
-        )
-        .unwrap();
-
-        let dir = handle.binding.attempt_dir(&handle.locator);
-        let error = handle
-            .prepare(&dir, &prompt, DesktopLanguage::En)
-            .unwrap_err();
-        assert!(matches!(
-            error.downcast_ref::<StoreError>(),
-            Some(StoreError::Sqlite(e)) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
-        ));
-        let DeliveryAccess::Materials { slot } = &handle.access else {
-            unreachable!()
-        };
-        assert!(slot.lock().unwrap().is_none());
     }
 }

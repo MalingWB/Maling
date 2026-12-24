@@ -2,18 +2,50 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::{
     AcpLifecycleHeader, AcpPromptInteractionIdentity, DeliveryCompletion, DeliveryControl,
     DeliveryFinish, DeliveryInvocation, DeliverySource, DeliveryStore, DeliveryTask, DeliveryTurn,
-    DeliveryVersion, FrozenDelivery, MAX_COMMITTED_BYTES, RemoteRetryOwner, StoreError,
-    VerifiedRunEnd, files, resources, submission,
+    FrozenDelivery, MAX_COMMITTED_BYTES, RemoteRetryOwner, StoreError, VerifiedRunEnd, files,
+    submission,
 };
 
 const DB_NAME: &str = "delivery.db";
+/// The only schema version. A database at any other version is replaced, not migrated.
+/// The dev schema may still change until the first release: bump this when it does.
+const USER_VERSION: i64 = 100;
 pub(super) const DB_TIMEOUT: Duration = Duration::from_secs(3);
+
+const SCHEMA: &str = "CREATE TABLE deliveries (
+        task_key BLOB PRIMARY KEY NOT NULL,
+        task BLOB NOT NULL, output_schema BLOB,
+        revision INTEGER NOT NULL CHECK(revision > 0),
+        source BLOB NOT NULL,
+        result BLOB,
+        snapshot_id TEXT, attachments BLOB,
+        attachment_bytes INTEGER NOT NULL DEFAULT 0,
+        missing_result INTEGER NOT NULL DEFAULT 0 CHECK(missing_result IN (0,1)),
+        confirmed_revision INTEGER CHECK(confirmed_revision > 0),
+        created BLOB NOT NULL
+    ) STRICT;
+    CREATE INDEX deliveries_snapshot_id ON deliveries(snapshot_id) WHERE snapshot_id IS NOT NULL;
+    CREATE TABLE submissions (
+        task_key BLOB PRIMARY KEY NOT NULL, scope BLOB NOT NULL, remote_task_id TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('none','sending','accepted','failed','unknown')),
+        step TEXT CHECK(step IS NULL OR step IN ('verify','conclusion')
+                        OR step LIKE 'upload:%' OR step LIKE 'create_defect:%'),
+        detail BLOB,
+        updated_at INTEGER NOT NULL CHECK(updated_at >= 0),
+        manually_checked_at INTEGER,
+        note TEXT CHECK(note IS NULL OR length(CAST(note AS BLOB)) BETWEEN 1 AND 4096)
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX submissions_pending ON submissions(scope, state, updated_at DESC, task_key DESC)
+        WHERE manually_checked_at IS NULL;
+    CREATE TABLE quota (used INTEGER NOT NULL CHECK(used >= 0));
+    INSERT INTO quota VALUES (0);
+    PRAGMA user_version = 100;";
 
 pub(super) fn private_root(user_dir: &Path) -> Result<PathBuf, StoreError> {
     if !user_dir.is_absolute() {
@@ -56,7 +88,39 @@ pub(super) fn check_root(root: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Open the single-version schema; a database at any other version is deleted whole.
 pub(super) fn open(root: &Path) -> Result<Connection, StoreError> {
+    let existed = check_database_files(root)?;
+    let mut conn = connect(root)?;
+    let version = conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
+    if version != USER_VERSION {
+        drop(conn);
+        remove_database(root)?;
+        conn = connect(root)?;
+        conn.execute_batch(SCHEMA)?;
+        if existed {
+            tracing::warn!(code = "delivery.store_reset");
+        }
+    }
+    Ok(conn)
+}
+
+fn connect(root: &Path) -> Result<Connection, StoreError> {
+    let conn = Connection::open_with_flags(
+        root.join(DB_NAME),
+        OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    conn.busy_timeout(DB_TIMEOUT)?;
+    // Metadata is bounded separately from file payloads: 128 MiB, no eviction.
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA max_page_count=32768;",
+    )?;
+    Ok(conn)
+}
+
+/// Existing database files must be regular files at the canonical, private path.
+fn check_database_files(root: &Path) -> Result<bool, StoreError> {
+    let mut exists = false;
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let path = root.join(format!("{DB_NAME}{suffix}"));
         match path.symlink_metadata() {
@@ -65,109 +129,25 @@ pub(super) fn open(root: &Path) -> Result<Connection, StoreError> {
                     && !files::is_link(&meta)
                     && dunce::canonicalize(&path)? == path =>
             {
-                ()
+                exists |= suffix.is_empty();
             }
             Ok(_) => return Err(StoreError::UntrustedRoot),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
             Err(err) => return Err(err.into()),
         }
     }
-    let mut conn = Connection::open_with_flags(
-        root.join(DB_NAME),
-        OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    conn.busy_timeout(DB_TIMEOUT)?;
-    // This dedicated database bounds metadata separately from file payloads. SQLite's
-    // default 4 KiB pages give 128 MiB. No eviction of outstanding deliveries.
-    conn.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA max_page_count=32768;",
-    )?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
-    if !(0..=11).contains(&version) {
-        return Err(StoreError::Unavailable);
-    }
-    if version == 0 {
-        tx.execute_batch(
-            "CREATE TABLE deliveries (
-                task_key BLOB PRIMARY KEY NOT NULL,
-                task BLOB NOT NULL, output_schema BLOB,
-                revision INTEGER NOT NULL, source BLOB NOT NULL,
-                result BLOB, snapshot_id TEXT, attachments BLOB,
-                attachment_bytes INTEGER NOT NULL DEFAULT 0
-             );
-             CREATE TABLE quota (used INTEGER NOT NULL CHECK(used >= 0));
-             INSERT INTO quota VALUES (0);",
-        )?;
-    }
-    if version < 2 {
-        resources::create_table(&tx)?;
-    } else if version < 7 {
-        resources::upgrade_execution(&tx)?;
-    }
-    if version < 7 {
-        // Rebuild the step constraints, never the v4 upload ledger. Preserve v5+
-        // proofs verbatim; older Ready rows have no baseline and stay unproven.
-        if version >= 3 {
-            tx.execute_batch(
-                "DROP INDEX delivery_operations_pending;
-                 ALTER TABLE delivery_operations RENAME TO delivery_operations_old;",
-            )?;
-        }
-        submission::create_table(&tx, version)?;
-        if version >= 3 {
-            let field = if version == 3 { "NULL" } else { "step_field" };
-            let proof = if version < 5 { "NULL" } else { "ready_proof" };
-            tx.execute_batch(&format!(
-                "INSERT INTO delivery_operations
-                    (task_key,scope,remote_task_id,operation_id,revision,mode,state,updated_at,step_field,ready_proof)
-                 SELECT task_key,scope,remote_task_id,operation_id,revision,mode,state,updated_at,{field},{proof}
-                 FROM delivery_operations_old;
-                 DROP TABLE delivery_operations_old;",
-            ))?;
+    Ok(exists)
+}
+
+fn remove_database(root: &Path) -> Result<(), StoreError> {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        match fs::remove_file(root.join(format!("{DB_NAME}{suffix}"))) {
+            Ok(()) => (),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+            Err(err) => return Err(err.into()),
         }
     }
-    if version < 6 {
-        // A prior submission or upload is not evidence that proposals were reviewed.
-        tx.execute_batch(
-            "ALTER TABLE deliveries ADD COLUMN confirmation_generation INTEGER NOT NULL DEFAULT 0;
-             ALTER TABLE deliveries ADD COLUMN defects_confirmed INTEGER NOT NULL DEFAULT 0;",
-        )?;
-    }
-    if version < 8 {
-        tx.execute_batch(
-            "ALTER TABLE deliveries ADD COLUMN manual_only INTEGER NOT NULL DEFAULT 0;
-             ALTER TABLE deliveries ADD COLUMN revision_proof BLOB;",
-        )?;
-    }
-    if version < 9 {
-        tx.execute_batch(
-            "ALTER TABLE deliveries ADD COLUMN edit_generation INTEGER NOT NULL DEFAULT 0;",
-        )?;
-    }
-    if version < 10 {
-        // An old NULL result proves neither a successful finish nor a missing file.
-        tx.execute_batch(
-            "ALTER TABLE deliveries ADD COLUMN missing_result INTEGER NOT NULL DEFAULT 0;",
-        )?;
-    }
-    if version < 11 {
-        // Local acknowledgement that a human handled one pending verify operation.
-        // The operation row stays untouched so pending listing can filter it out.
-        tx.execute_batch(
-            "CREATE TABLE delivery_manual_checks (
-                task_key BLOB NOT NULL,
-                operation_id TEXT NOT NULL,
-                revision INTEGER NOT NULL CHECK(revision > 0),
-                note TEXT NOT NULL CHECK(length(CAST(note AS BLOB)) > 0 AND length(CAST(note AS BLOB)) <= 4096),
-                recorded_at INTEGER NOT NULL CHECK(recorded_at >= 0),
-                PRIMARY KEY(task_key, operation_id)
-             ) STRICT, WITHOUT ROWID;",
-        )?;
-        tx.pragma_update(None, "user_version", 11)?;
-    }
-    tx.commit()?;
-    Ok(conn)
+    Ok(())
 }
 
 pub(super) fn encode(value: &impl Serialize) -> Result<Vec<u8>, StoreError> {
@@ -192,8 +172,7 @@ pub(super) fn decode_turn_source(
     Ok(source)
 }
 
-// An ordered tuple, not delimiter concatenation. The remaining claim attributes
-// must match the stored binding but can never create a second row for the same T.
+// An ordered tuple, never delimiter concatenation; other claim attributes never form a second row.
 pub(super) fn key(owner: &RemoteRetryOwner, task: &str) -> Result<Vec<u8>, StoreError> {
     scoped_task_key(&owner.origin, &owner.workspace_id, &owner.runtime_id, task)
 }
@@ -220,16 +199,11 @@ pub(super) fn next_revision(current: u64) -> Result<u64, StoreError> {
         .ok_or(StoreError::Conflict)
 }
 
-/// The CAS is staged, not visible. Only a commit under the live admission
-/// boundary can return the revision and authorize snapshot retirement.
+/// A staged replacement of one task's turn. Commit names the snapshot the replaced
+/// revision referenced; the caller removes it outside every lock.
 pub(crate) struct PendingTurn<'a> {
     tx: rusqlite::Transaction<'a>,
-    replaced: ReplacedTurn,
-}
-
-pub(crate) struct ReplacedTurn {
-    pub(super) revision: u64,
-    pub(super) retired: Option<resources::Resource>,
+    retired: Option<String>,
 }
 
 impl<'a> PendingTurn<'a> {
@@ -238,85 +212,52 @@ impl<'a> PendingTurn<'a> {
         task: &DeliveryTask,
         schema: Option<&[u8]>,
         next: &DeliverySource,
-        expected: DeliveryVersion,
+        expected: u64,
         revision: u64,
-        replacement: Option<&submission::Replacement>,
     ) -> Result<Self, StoreError> {
         let key = key(&task.owner, &task.remote_task_id)?;
         let binding = encode(task)?;
         let scope = submission::operation_scope(&task.owner)?;
         let source = encode(next)?;
+        let now = chrono::Utc::now().timestamp_millis();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current = {
-            let mut stmt = tx.prepare(concat!(
-                "SELECT revision, task=?2 AND output_schema IS ?3 AS matches_claim, source, snapshot_id,
-                        attachment_bytes, CASE WHEN result IS NOT NULL THEN 1 ELSE 0 END AS published,
-                        manual_only, revision_proof, edit_generation, ",
-                checked_missing_sql!(),
-                " FROM deliveries WHERE task_key=?1"
-            ))?;
-            let mut rows = stmt.query(params![key, binding, schema])?;
-            if let Some(row) = rows.next()? {
-                // Check the full binding before exposing corruption or releasing an operation.
-                let actual = row.get::<_, u64>("revision")?;
-                if actual == 0
-                    || actual != expected.revision
-                    || !row.get::<_, bool>("matches_claim")?
-                {
-                    return Err(StoreError::Conflict);
-                }
-                let generation = row
-                    .get::<_, u64>("edit_generation")
-                    .map_err(|_| StoreError::Corrupt)?;
-                if generation % 2 == 1 || generation != expected.edit_generation {
-                    return Err(StoreError::Conflict);
-                }
-                // Even the unoccupied fast path must not erase contradictory facts.
-                let missing_result = super::checked_missing(row)?;
-                Some((
-                    row.get::<_, bool>("published")?.then_some(actual),
-                    row.get::<_, Vec<u8>>("source")?,
-                    missing_result,
-                    row.get::<_, Option<String>>("snapshot_id")?,
-                    row.get::<_, u64>("attachment_bytes")?,
-                    super::revision_proof(row)?,
-                ))
-            } else if expected == DeliveryVersion::unedited(0) {
-                None
-            } else {
-                return Err(StoreError::Conflict);
-            }
-        };
-        let published_revision = current.as_ref().and_then(|row| row.0);
-        let released = submission::release_for_replacement(
-            &tx,
-            &key,
-            &scope,
-            &task.remote_task_id,
-            published_revision,
-        )?;
-        // Never commit the release of a different operation, even if it too
-        // became replaceable while we were registering the new turn.
-        if released.as_ref() != replacement.and_then(|r| r.operation.as_ref()) {
-            return Err(StoreError::Conflict);
-        }
+        let current: Option<(u64, bool, Vec<u8>, Option<String>, u64)> = tx
+            .query_row(
+                "SELECT revision, task=?2 AND output_schema IS ?3 AS matches_claim, source,
+                        snapshot_id, attachment_bytes
+                 FROM deliveries WHERE task_key=?1",
+                params![key, binding, schema],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()?;
         let retired = match current {
-            None => {
-                tx.execute("INSERT INTO deliveries (task_key, task, output_schema, revision, source) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![key, binding, schema, revision, source])?;
+            None if expected == 0 => {
+                tx.execute(
+                    "INSERT INTO deliveries (task_key,task,output_schema,revision,source,created)
+                     VALUES (?1,?2,?3,?4,?5,X'5B5D')",
+                    params![key, binding, schema, revision, source],
+                )?;
+                tx.execute(
+                    "INSERT INTO submissions (task_key,scope,remote_task_id,state,updated_at)
+                     VALUES (?1,?2,?3,'none',?4)",
+                    params![key, scope, task.remote_task_id, now],
+                )?;
                 None
             }
-            Some((_, prior, missing_result, id, bytes, proof)) => {
-                let prior =
-                    decode_turn_source(&prior, &task.owner, expected.revision, missing_result)?;
-                if let Some(checked) = replacement {
-                    if checked.source != prior {
-                        return Err(StoreError::Conflict);
-                    }
-                    checked.basis.recheck(&tx, &key, expected.revision)?;
-                } else if proof.is_some() {
-                    return Err(StoreError::Corrupt);
+            None => return Err(StoreError::Conflict),
+            Some((current, matches_claim, prior, snapshot, bytes)) => {
+                if current != expected || !matches_claim {
+                    return Err(StoreError::Conflict);
                 }
+                let prior: DeliverySource = decode(&prior)?;
                 // A fresh revision does not make a replayed ACP invocation newer.
                 if prior.locator == next.locator
                     && prior.run_uuid == next.run_uuid
@@ -325,51 +266,38 @@ impl<'a> PendingTurn<'a> {
                 {
                     return Err(StoreError::Conflict);
                 }
+                tx.execute(
+                    // A fresh turn starts with no remote facts of its own.
+                    "UPDATE deliveries SET revision=?2,source=?3,missing_result=0,result=NULL,
+                            snapshot_id=NULL,attachments=NULL,attachment_bytes=0,confirmed_revision=NULL,
+                            created=X'5B5D'
+                     WHERE task_key=?1 AND revision=?4",
+                    params![key, revision, source, expected],
+                )?;
+                // Until the old files are gone their bytes still belong to quota.
+                if bytes != 0 && tx.execute("UPDATE quota SET used=used-?1", [bytes])? != 1 {
+                    return Err(StoreError::Corrupt);
+                }
+                // A submission still sending, or already accepted, keeps this task.
                 if tx.execute(
-                    "UPDATE deliveries SET revision=?2, source=?3, missing_result=0, result=NULL, snapshot_id=NULL,
-                            attachments=NULL, attachment_bytes=0,
-                            confirmation_generation=0, defects_confirmed=0,
-                            manual_only=0, revision_proof=NULL, edit_generation=0
-                     WHERE task_key=?1 AND revision=?4 AND edit_generation=?5",
-                    params![
-                        key,
-                        revision,
-                        source,
-                        expected.revision,
-                        expected.edit_generation
-                    ],
+                    "UPDATE submissions SET state='none',step=NULL,detail=NULL,
+                            manually_checked_at=NULL,note=NULL,updated_at=?2
+                     WHERE task_key=?1 AND state NOT IN ('sending','accepted')",
+                    params![key, now],
                 )? != 1
                 {
                     return Err(StoreError::Conflict);
                 }
-                // Until the old files are gone their bytes still belong to quota.
-                // If there is no retirement slot, roll the entire replacement back.
-                id.map(|id| resources::Resource::retire(&tx, id, bytes, key))
-                    .transpose()?
+                snapshot
             }
         };
-        Ok(Self {
-            tx,
-            replaced: ReplacedTurn { revision, retired },
-        })
+        Ok(Self { tx, retired })
     }
 
-    pub(crate) fn commit(self) -> Result<ReplacedTurn, StoreError> {
+    pub(crate) fn commit(self) -> Result<Option<String>, StoreError> {
         self.tx.commit()?;
-        Ok(self.replaced)
+        Ok(self.retired)
     }
-}
-
-// Preflight and the only publication CAS bind exactly the same unoccupied turn.
-macro_rules! pending_turn_sql {
-    () => {
-        concat!(
-            " WHERE task_key=?1 AND revision=?2 AND task=?3 AND source=?4 AND output_schema IS ?5
-              AND missing_result=0 AND ",
-            clean_turn_sql!(),
-            " AND NOT EXISTS (SELECT 1 FROM delivery_operations WHERE task_key=?1)"
-        )
-    };
 }
 
 impl DeliveryStore {
@@ -378,17 +306,10 @@ impl DeliveryStore {
         turn: DeliveryTurn,
     ) -> Result<FrozenDelivery, StoreError> {
         let key = key(&turn.task.owner, &turn.task.remote_task_id)?;
-        let binding = encode(&turn.task)?;
-        let source = encode(&turn.source)?;
-        // Reject superseded callbacks before touching their output. Release the read
-        // guard here; only the final CAS below fences replacements during the copy.
+        // Reject superseded callbacks before touching output; the final CAS fences replacements.
         let pending: bool = self.connection()?.query_row(
-            concat!(
-                "SELECT EXISTS(SELECT 1 FROM deliveries",
-                pending_turn_sql!(),
-                ")"
-            ),
-            params![key, turn.revision, binding, source, turn.output_schema],
+            "SELECT EXISTS(SELECT 1 FROM deliveries WHERE task_key=?1 AND revision=?2)",
+            params![key, turn.revision],
             |row| row.get(0),
         )?;
         if !pending {
@@ -399,57 +320,45 @@ impl DeliveryStore {
             .output
             .freeze(&self.root, &turn.schema, turn.material_entries())?;
         Ok(FrozenDelivery {
-            root: turn.root,
+            root: self.root.clone(),
             key,
-            binding,
-            output_schema: turn.output_schema,
             revision: turn.revision,
             source: turn.source,
             files,
         })
     }
 
-    /// Reserve the SQLite writer before entering any turn-admission critical section.
-    /// Keep ownership of uncommitted files here so that all failure paths release the
-    /// admission locks, transaction and connection before unlinking the snapshot.
+    /// Reserve the SQLite writer before any admission critical section, and keep the
+    /// uncommitted files so failure paths release locks before unlinking the snapshot.
     pub(crate) fn with_publication<T, E: From<StoreError>>(
         &self,
-        candidate: FrozenDelivery,
+        mut candidate: FrozenDelivery,
         operation: impl FnOnce(PendingPublication<'_>) -> Result<T, E>,
     ) -> Result<T, E> {
         if candidate.root != self.root {
             return Err(StoreError::InvalidSource.into());
         }
         check_root(&self.root)?;
-        let source = encode(&candidate.source)?;
-        let manifest = candidate
-            .files
-            .as_ref()
-            .map(|files| encode(&files.attachments))
-            .transpose()?;
-        let mut candidate = candidate;
+        let manifest = match candidate.files.as_ref() {
+            Some(files) if files.id().is_some() => Some(encode(&files.attachments)?),
+            _ => None,
+        };
         let mut published = PublishedSnapshot(None);
         let mut conn = self.connection()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(StoreError::from)?;
+            .map_err(StoreError::Sqlite)?;
         operation(PendingPublication {
             tx,
             candidate: &mut candidate,
-            source: &source,
             manifest: manifest.as_deref(),
             published: &mut published,
         })
     }
 }
 
-/// Keep the old snapshot charged until retirement has actually removed its files.
-pub(super) fn transfer_snapshot(
-    tx: &rusqlite::Transaction<'_>,
-    key: &[u8],
-    frozen: &files::Frozen,
-    bytes: u64,
-) -> Result<(), StoreError> {
+/// Charge the shared disk budget for a referenced snapshot; the caller commits or rolls back.
+pub(super) fn charge_quota(tx: &rusqlite::Transaction<'_>, bytes: u64) -> Result<(), StoreError> {
     if bytes != 0
         && tx.execute(
             "UPDATE quota SET used=used+?1 WHERE used+?1<=?2",
@@ -458,7 +367,7 @@ pub(super) fn transfer_snapshot(
     {
         return Err(StoreError::Capacity);
     }
-    frozen.transfer(tx, key, bytes)
+    Ok(())
 }
 
 // Detach after releasing both locks, even if the caller unwinds after commit.
@@ -472,12 +381,10 @@ impl Drop for PublishedSnapshot {
     }
 }
 
-/// A borrowed, one-shot publication capability. No file handles or transaction
-/// can escape the scope that acquired the writer.
+/// One-shot publication capability; no file handle or transaction escapes its scope.
 pub(crate) struct PendingPublication<'a> {
     tx: rusqlite::Transaction<'a>,
     candidate: &'a mut FrozenDelivery,
-    source: &'a [u8],
     manifest: Option<&'a [u8]>,
     published: &'a mut PublishedSnapshot,
 }
@@ -512,11 +419,13 @@ impl PendingPublication<'_> {
         let Self {
             tx,
             candidate,
-            source,
             manifest,
             published,
         } = self;
-        let revision = next_revision(candidate.revision)?;
+        let key = &candidate.key;
+        let prev = candidate.revision;
+        let next = next_revision(prev)?;
+        let missing = candidate.files.is_none();
         let (result, snapshot, bytes) = match &candidate.files {
             Some(files) => (
                 Some(files.result.as_slice()),
@@ -525,34 +434,21 @@ impl PendingPublication<'_> {
             ),
             None => (None, None, 0),
         };
+        // A revision names exactly one state of its row, so it is the only CAS term.
         if tx.execute(
-            concat!(
-                "UPDATE deliveries SET revision=?6, result=?7, snapshot_id=?8,
-                 attachments=?9, attachment_bytes=?10, missing_result=?11",
-                pending_turn_sql!()
-            ),
-            params![
-                candidate.key,
-                candidate.revision,
-                candidate.binding,
-                source,
-                candidate.output_schema,
-                revision,
-                result,
-                snapshot,
-                manifest,
-                bytes,
-                candidate.files.is_none()
-            ],
+            "UPDATE deliveries SET revision=?3,result=?4,snapshot_id=?5,attachments=?6,
+                    attachment_bytes=?7,missing_result=?8
+             WHERE task_key=?1 AND revision=?2",
+            params![key, prev, next, result, snapshot, manifest, bytes, missing],
         )? != 1
         {
             return Err(StoreError::Conflict);
         }
-        if let Some(files) = &candidate.files {
-            transfer_snapshot(&tx, &candidate.key, files, bytes)?;
+        if !missing {
+            charge_quota(&tx, bytes)?;
         }
         tx.commit()?;
         published.0 = candidate.files.take();
-        Ok(revision)
+        Ok(next)
     }
 }

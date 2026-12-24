@@ -14,8 +14,8 @@ use crate::config::RemoteTranscriptOrigin;
 use crate::multica_delivery::{
     BlockCategory, DefectSeverity, Delivery, FoundStage, NewDefect,
     local::{
-        DeliveryRecord, DeliveryStore, DeliveryTask, PendingScope, ResourceBinding, StoreError,
-        Submission, SubmissionMode, SubmissionReply, SubmissionRequest, SubmissionState,
+        DeliveryRecord, DeliveryStore, DeliveryTask, PendingScope, ResourceBinding, Stop,
+        StoreError, Submission, SubmissionReply, SubmissionRequest, SubmissionState,
         SubmissionStep, VerificationError, VerificationEvidence, VerificationRequest,
     },
 };
@@ -218,13 +218,11 @@ impl Gateway for Remote {
         assert_eq!(persisted.task, *request.task);
         assert_eq!(persisted.revision, request.revision);
         assert_eq!(persisted.draft.as_ref(), Some(request.delivery));
-        let intent = persisted.submission.unwrap();
-        assert_eq!(intent.operation_id, request.operation_id);
-        assert_eq!(intent.revision, request.revision);
-        assert_eq!(intent.mode, SubmissionMode::Automatic);
-        assert_eq!(intent.step, SubmissionStep::Conclusion);
-        assert_eq!(intent.state, SubmissionState::Intent);
-        self.intent.set(intent).expect("duplicate submission");
+        // The conclusion is sent only while the row says so and names this step.
+        let sending = persisted.submission.clone();
+        assert_eq!(sending.state, SubmissionState::Sending);
+        assert_eq!(sending.step, Some(SubmissionStep::Conclusion));
+        self.intent.set(sending).expect("duplicate submission");
         self.calls.lock().unwrap().push("send");
         self.reply
     }
@@ -311,25 +309,30 @@ fn submitted(fixture: &str, command: CreateConversationTaskCommand, reply: Submi
             note: workflow.then(|| "dev".to_string()),
         })
     );
-    let mut expected = remote.intent.get().unwrap().clone();
-    expected.state = match reply {
-        SubmissionReply::Accepted => SubmissionState::Accepted,
-        SubmissionReply::Unknown => SubmissionState::Unknown,
+    let (state, detail) = match reply {
+        SubmissionReply::Accepted => (SubmissionState::Accepted, None),
+        SubmissionReply::Unknown => (SubmissionState::Unknown, Some(Stop::SendUnknown)),
         SubmissionReply::Rejected => unreachable!(),
     };
-    assert_eq!(record.submission.as_ref(), Some(&expected));
+    let submission = &record.submission;
+    assert_eq!(submission.state, state);
+    // Settlement keeps the stopped step only when the submission did not complete.
+    assert_eq!(
+        submission.step,
+        (reply == SubmissionReply::Unknown).then_some(SubmissionStep::Conclusion)
+    );
+    assert_eq!(submission.detail, detail);
+    assert_eq!(submission.manually_checked_at, None);
+    assert_eq!(submission.note, None);
     if reply == SubmissionReply::Unknown {
-        assert_eq!(
-            remote.reopen().unwrap().submission.as_ref(),
-            Some(&expected)
-        );
+        assert_eq!(remote.reopen().unwrap().submission, *submission);
         assert!(remote.execute(&app, command).is_err());
     }
     let reopened = remote.reopen().unwrap();
     assert_eq!(reopened.task, record.task);
     assert_eq!(reopened.source, record.source);
     assert_eq!(reopened.draft, record.draft);
-    assert_eq!(reopened.submission, Some(expected));
+    assert_eq!(reopened.submission, record.submission);
     assert_eq!(
         *remote.calls.lock().unwrap(),
         ["ready", "claim", "register", "start", "live", "send"]
@@ -478,11 +481,11 @@ fn successful_direct_without_a_draft_never_sends() {
     assert_eq!(outcome.run.status, RunStatus::Completed);
     assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
     let record = outcome.record.unwrap();
-    assert!(record.has_missing_result() && record.draft.is_none() && record.submission.is_none());
+    assert!(record.has_missing_result() && record.draft.is_none());
+    assert_eq!(record.submission.state, SubmissionState::None);
     let reopened = remote.reopen().unwrap();
-    assert!(
-        reopened.has_missing_result() && reopened.draft.is_none() && reopened.submission.is_none()
-    );
+    assert!(reopened.has_missing_result() && reopened.draft.is_none());
+    assert_eq!(reopened.submission.state, SubmissionState::None);
     assert_eq!(
         *remote.calls.lock().unwrap(),
         ["ready", "claim", "register", "start", "live"]
@@ -653,12 +656,10 @@ fn fail_without_proposed_defects_submits_after_verifying_references() {
     };
     assert!(defects.is_empty());
     assert_eq!(bug_ids.len(), 1);
-    let submission = record.submission.as_ref().unwrap();
-    assert_eq!(submission.state, SubmissionState::Accepted);
-    assert_eq!(submission.mode, SubmissionMode::Automatic);
-    assert_eq!(submission.step, SubmissionStep::Conclusion);
+    assert_eq!(record.submission.state, SubmissionState::Accepted);
+    assert_eq!(record.submission.step, None);
     let reopened = remote.reopen().unwrap();
-    assert_eq!(reopened.submission.as_ref(), Some(submission));
+    assert_eq!(reopened.submission, record.submission);
     assert_eq!(
         *remote.calls.lock().unwrap(),
         [
@@ -678,10 +679,11 @@ fn fail_with_proposed_defects_waits_for_manual_confirmation() {
         panic!("expected Fail draft, got {:?}", record.draft);
     };
     assert_eq!(defects.len(), 1);
-    assert!(record.submission.is_none());
+    assert_eq!(record.submission.state, SubmissionState::None);
+    assert_eq!(record.confirmed_revision, None);
     let reopened = remote.reopen().unwrap();
     assert_eq!(reopened.draft, record.draft);
-    assert!(reopened.submission.is_none());
+    assert_eq!(reopened.submission.state, SubmissionState::None);
     assert_eq!(
         *remote.calls.lock().unwrap(),
         ["ready", "claim", "register", "start", "live"]
@@ -702,21 +704,21 @@ fn blocked_delivery_submits_and_persists_acceptance() {
             ..
         })
     ));
-    let submission = record.submission.as_ref().unwrap();
-    assert_eq!(submission.state, SubmissionState::Accepted);
-    assert_eq!(submission.mode, SubmissionMode::Automatic);
-    assert_eq!(submission.step, SubmissionStep::Conclusion);
+    assert_eq!(record.submission.state, SubmissionState::Accepted);
+    assert_eq!(record.submission.step, None);
     let reopened = remote.reopen().unwrap();
     assert_eq!(reopened.draft, record.draft);
-    assert_eq!(reopened.submission.as_ref(), Some(submission));
+    assert_eq!(reopened.submission, record.submission);
     assert_eq!(
         *remote.calls.lock().unwrap(),
         ["ready", "claim", "register", "start", "live", "send"]
     );
 }
 
+/// A stop before any transport is a failed submission the user can find in the
+/// pending list, not a lost draft: the execution itself stays successful.
 #[test]
-fn automatic_submission_failure_keeps_execution_success_without_submission() {
+fn automatic_submission_failure_keeps_execution_success_and_records_the_stop() {
     let (_temp, remote, outcome) = execute("direct-delivery-fail", |remote| {
         remote.verify_unavailable = true;
     });
@@ -728,10 +730,13 @@ fn automatic_submission_failure_keeps_execution_success_without_submission() {
         record.draft.as_ref(),
         Some(Delivery::Fail { defects, .. }) if defects.is_empty()
     ));
-    assert!(record.submission.is_none());
+    let submission = &record.submission;
+    assert_eq!(submission.state, SubmissionState::Failed);
+    assert_eq!(submission.step, Some(SubmissionStep::Verify));
+    assert_eq!(submission.detail, Some(Stop::VerificationUnavailable));
     let reopened = remote.reopen().unwrap();
     assert_eq!(reopened.draft, record.draft);
-    assert!(reopened.submission.is_none());
+    assert_eq!(reopened.submission, record.submission);
     assert_eq!(
         *remote.calls.lock().unwrap(),
         ["ready", "claim", "register", "start", "live", "verify"]

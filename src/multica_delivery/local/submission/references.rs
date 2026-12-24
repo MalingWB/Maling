@@ -32,7 +32,7 @@ pub struct ResourceBinding {
     pub issue_id: String,
 }
 
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum VerificationError {
     #[error("delivery.verification.unavailable")]
     Unavailable,
@@ -63,15 +63,7 @@ impl VerificationEvidence {
     }
 }
 
-#[derive(PartialEq, Eq)]
-pub(super) enum DraftUse {
-    Observe,
-    Submit,
-    ReviewDefects,
-}
-
-// A claim may carry an opaque Issue ID. When it is a UUID, compare identities
-// rather than spellings, both during authoring and before requesting evidence.
+// An opaque Issue ID is compared by UUID identity when parseable, never by spelling.
 pub(super) fn blocks_self(task: &DeliveryTask, id: Uuid) -> bool {
     task.owner
         .issue_id
@@ -79,12 +71,11 @@ pub(super) fn blocks_self(task: &DeliveryTask, id: Uuid) -> bool {
         .is_some_and(|issue| Uuid::try_parse(issue).is_ok_and(|issue| issue == id))
 }
 
+/// Validate against the schema; returns whether it has local attachments and the references to verify.
 pub(super) fn checked_draft(
     record: &DeliveryRecord,
-    purpose: DraftUse,
 ) -> Result<(bool, BTreeSet<ResourceRef>), StoreError> {
     let draft = record.draft.as_ref().ok_or(StoreError::NotFound)?;
-    let observe_only = purpose == DraftUse::Observe;
     let schema = checked_schema(record.output_schema.as_deref())?;
     let mut required = BTreeSet::new();
     let mut local = false;
@@ -92,20 +83,10 @@ pub(super) fn checked_draft(
         .validate_with_attachments(draft, |attachment| match attachment {
             AttachmentRef::Local => local = true,
             AttachmentRef::Existing(id) => {
-                if !observe_only {
-                    required.insert(ResourceRef::Attachment(id));
-                }
+                required.insert(ResourceRef::Attachment(id));
             }
         })
         .map_err(FileError::Schema)?;
-    // Submission separately requires a confirmed ticket before preparing any resources.
-    if purpose == DraftUse::ReviewDefects && super::defects::proposals(record).is_empty() {
-        return Err(StoreError::UnsupportedSubmission);
-    }
-    if observe_only {
-        // A read-only preview still needs to check whether a manifest is required.
-        return Ok((local, required));
-    }
     match draft {
         Delivery::Fail { bug_ids, .. } => {
             required.extend(bug_ids.iter().copied().map(ResourceRef::Defect));
@@ -115,7 +96,7 @@ pub(super) fn checked_draft(
             ..
         } => {
             if blocks_self(&record.task, *id) {
-                return Err(VerificationError::Unverified.into());
+                return Err(StoreError::Verification(VerificationError::Unverified));
             }
             required.insert(ResourceRef::BlockingIssue(*id));
         }
@@ -124,24 +105,21 @@ pub(super) fn checked_draft(
     Ok((local, required))
 }
 
+/// Every reference is verified before any remote write, including reused attachments.
 pub(super) fn verify_batch(
     record: &DeliveryRecord,
     mut required: BTreeSet<ResourceRef>,
     reused: impl Iterator<Item = Uuid>,
-    authorize: impl FnOnce() -> Result<(), StoreError>,
     verify: impl FnOnce(VerificationRequest<'_>) -> Result<VerificationEvidence, VerificationError>,
-) -> Result<(), StoreError> {
-    // Content identity proves reuse is possible, not that the Issue still owns it.
+) -> Result<(), VerificationError> {
     required.extend(reused.map(ResourceRef::Attachment));
     if required.is_empty() {
         return Ok(());
     }
-    authorize()?;
     let evidence = verify(VerificationRequest {
         task: &record.task,
         revision: record.revision,
         references: &required,
     })?;
-    evidence.check(&record.task, record.revision, required)?;
-    Ok(())
+    evidence.check(&record.task, record.revision, required)
 }

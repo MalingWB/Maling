@@ -20,8 +20,8 @@ use crate::config::{ConversationDirectConfig, ConversationRunMode};
 use crate::multica_delivery::{
     Delivery,
     local::{
-        DeliveryStore, DeliveryTask, DeliveryVersion, EditCommand, StoreError, SubmissionAuthority,
-        SubmissionCommand, SubmissionMode, SubmissionReply, SubmissionState, SubmissionStep,
+        DeliveryStore, DeliveryTask, DraftInput, PendingCategory, PendingScope, Stop, StoreError,
+        Submission, SubmissionAuthority, SubmissionReply, SubmissionState, SubmissionStep,
     },
 };
 
@@ -41,7 +41,6 @@ enum Case {
     AutoRetry,
     FollowUp,
     FollowUpClaimLostBeforeBegin,
-    FollowUpDiscardAfterBinding,
 }
 
 fn fixture_app(temp: &tempfile::TempDir, case: Case) -> App {
@@ -49,7 +48,7 @@ fn fixture_app(temp: &tempfile::TempDir, case: Case) -> App {
         Case::Local => start_fixture(temp, "role-command", false),
         Case::UnboundRemote | Case::MissingResult => start_fixture(temp, "role-command", true),
         Case::AutoRetry => start_fixture(temp, "direct-delivery-retry", true),
-        Case::FollowUp | Case::FollowUpClaimLostBeforeBegin | Case::FollowUpDiscardAfterBinding => {
+        Case::FollowUp | Case::FollowUpClaimLostBeforeBegin => {
             start_fixture(temp, "direct-delivery-follow-up", true)
         }
         _ => start_fixture(temp, "direct-delivery", true),
@@ -121,17 +120,12 @@ fn direct_first_turn_rejects_substituted_remote_owner_on_the_same_run() {
     let bind = |candidate| {
         // The authoritative claim is independent of the task submitted for binding.
         let current = claim.clone();
-        app.clone_for_background().with_delivery(
-            run,
-            candidate,
-            None,
-            DeliveryVersion::unedited(0),
-            move |live| {
+        app.clone_for_background()
+            .with_delivery(run, candidate, None, 0, move |live| {
                 (live.task_uuid.as_ref() == Some(&current.owner.task_uuid)
                     && live.uuid.as_ref() == Some(&current.owner.run_uuid))
                 .then(|| current.clone())
-            },
-        )
+            })
     };
     drop(bind(claim.clone()).expect("the actual owner can bind this prepared run"));
     let mut accepted = Vec::new();
@@ -190,11 +184,10 @@ fn direct_follow_up_losing_claim_before_writer_admission_preserves_the_draft() {
     run_direct_first_turn(Case::FollowUpClaimLostBeforeBegin);
 }
 
-#[test]
-fn direct_follow_up_bound_before_same_revision_discard_requires_a_fresh_binding() {
-    run_direct_first_turn(Case::FollowUpDiscardAfterBinding);
-}
-
+/// Every explicit follow-up of a bound Direct conversation: an unbound chat turn
+/// leaves the draft alone, a bound business turn replaces it, a stale binding or
+/// a revoked claim cannot publish, a missing result is confirmed, and a retry gets
+/// its own turn. A refused conclusion is then revised with `save` and resubmitted.
 fn run_direct_follow_ups(
     app: &App,
     run: &RunState,
@@ -216,6 +209,7 @@ fn run_direct_follow_ups(
     assert_eq!(first.source.prompt_id, INITIAL_DIRECT_TURN_ID);
     assert!(first.draft.is_some());
     assert!(!first.has_missing_result());
+    assert_eq!(first.submission.state, SubmissionState::None);
     let l = &first.source.locator;
     let (task, id, round, node, attempt) = (
         &l.task_id,
@@ -245,11 +239,8 @@ fn run_direct_follow_ups(
     // Same request, session, Attempt and successful Run. The manual path has no
     // automatic scheduler: explicitly exercise its real retry-claim boundary.
     let mut failed = None;
-    let mut edit_generation = first.edit_generation;
     let operations: &[(&str, u64)] = if case == Case::FollowUpClaimLostBeforeBegin {
         &[("lost-before-begin", 2)]
-    } else if case == Case::FollowUpDiscardAfterBinding {
-        &[("discard-after-bind", 2), ("work", 2)]
     } else {
         &[
             ("chat", 2),
@@ -295,16 +286,12 @@ fn run_direct_follow_ups(
         };
         let live = Arc::new(Mutex::new(Some(claim.clone())));
         let writer = Arc::new(Mutex::new(None::<rusqlite::Connection>));
-        let expected = DeliveryVersion {
-            revision,
-            edit_generation,
-        };
         let bind = |owner, task| {
             let live = live.clone();
             let writer = writer.clone();
             app.clone_for_background()
                 .as_turn()
-                .with_direct_follow_up_delivery(run, owner, task, None, expected, move |_| {
+                .with_direct_follow_up_delivery(run, owner, task, None, revision, move |_| {
                     let mut live = live.lock().unwrap();
                     let observed = live.clone();
                     let mut writer = writer.lock().unwrap();
@@ -374,27 +361,6 @@ fn run_direct_follow_ups(
             conn.busy_timeout(std::time::Duration::ZERO)?;
             conn.execute_batch("BEGIN IMMEDIATE")?;
             *writer.lock().unwrap() = Some(conn);
-        } else if operation == "discard-after-bind" {
-            std::fs::remove_file(&wire_file)?;
-            assert_eq!(expected, first.version());
-            let authority = || {
-                Some(SubmissionAuthority {
-                    task: claim.clone(),
-                    source: first.source.clone(),
-                    output_schema: first.output_schema.clone(),
-                    start_confirmed: true,
-                })
-            };
-            let view = store.take_over_edit(
-                EditCommand {
-                    task: claim,
-                    expected_revision: expected.revision,
-                    expected_edit_generation: expected.edit_generation,
-                },
-                authority,
-            )?;
-            edit_generation = store.discard_edit(&view.ticket, authority)?;
-            assert_eq!(edit_generation, 2);
         } else if operation == "missing" {
             std::fs::write(paths.repo_root.join("wire-skip-result"), "")?;
         } else if operation == "transient" {
@@ -476,7 +442,8 @@ fn run_direct_follow_ups(
             finish(turn, AcpTurnOutcome::Failed);
             continue;
         }
-        if matches!(turn, "stale" | "discard-after-bind") {
+        if turn == "stale" {
+            // The binding named a revision a newer business turn has replaced.
             let error = sent.unwrap_err();
             assert!(
                 matches!(
@@ -487,18 +454,8 @@ fn run_direct_follow_ups(
             );
             finish(turn, AcpTurnOutcome::Failed);
             let record = load();
-            if turn == "discard-after-bind" {
-                assert!(!wire_file.try_exists()?);
-                assert_eq!(record.revision, first.revision);
-                assert_eq!(record.edit_generation, edit_generation);
-                assert!(record.manual_only && !record.is_editing());
-                assert_eq!(record.source, first.source);
-                assert_eq!(record.draft, first.draft);
-                assert_eq!(record.submission, None);
-            } else {
-                assert_eq!(record.revision, 4);
-                assert_eq!(record.source.prompt_id, "work");
-            }
+            assert_eq!(record.revision, 4);
+            assert_eq!(record.source.prompt_id, "work");
             assert!(record.draft.is_some());
             continue;
         }
@@ -551,8 +508,6 @@ fn run_direct_follow_ups(
         finish(INITIAL_DIRECT_TURN_ID, AcpTurnOutcome::Completed);
         let pending = load();
         assert_eq!(pending.revision, revision + 1);
-        assert_eq!(pending.edit_generation, 0);
-        assert!(!pending.manual_only);
         assert_eq!(pending.source.locator, *l);
         assert_eq!(pending.source.run_uuid, first.source.run_uuid);
         assert_eq!(pending.source.prompt_id, turn);
@@ -592,7 +547,7 @@ fn run_direct_follow_ups(
             "missing" => {
                 assert_eq!(record.revision, pending.revision + 1);
                 assert!(record.draft.is_none());
-                assert_eq!(record.submission, None);
+                assert_eq!(record.submission.state, SubmissionState::None);
             }
             "revoked" => {
                 assert_eq!(record.revision, pending.revision);
@@ -601,6 +556,176 @@ fn run_direct_follow_ups(
             _ => panic!("unexpected finish: {operation}"),
         }
     }
+    if case == Case::FollowUpClaimLostBeforeBegin {
+        return Ok(());
+    }
+    revise_after_refusal(&store, paths, claim)
+}
+
+/// The published retry draft is refused. The failed submission is listed for
+/// revision, `save` publishes the corrected draft and clears it, and the new
+/// revision is submitted once and becomes terminal.
+fn revise_after_refusal(
+    store: &DeliveryStore,
+    paths: &crate::storage::GoldBandPaths,
+    claim: &DeliveryTask,
+) -> Result<()> {
+    let load = || {
+        store
+            .load(&claim.owner, &claim.remote_task_id)
+            .unwrap()
+            .unwrap()
+    };
+    let published = load();
+    assert_eq!(published.revision, 10);
+    let live = || {
+        Some(SubmissionAuthority {
+            task: claim.clone(),
+            source: published.source.clone(),
+            output_schema: None,
+            start_confirmed: true,
+        })
+    };
+    let failed = store.submit(
+        claim,
+        10,
+        live,
+        |_| unreachable!("this pass draft has no reference to verify, upload or create"),
+        |_| unreachable!("this pass draft has no reference to verify, upload or create"),
+        |_| unreachable!("this pass draft has no reference to verify, upload or create"),
+        |request| {
+            assert_eq!((request.task, request.revision), (claim, 10));
+            assert_eq!(request.delivery, published.draft.as_ref().unwrap());
+            SubmissionReply::Rejected
+        },
+    )?;
+    assert_eq!(failed.state, SubmissionState::Failed);
+    assert_eq!(failed.step, Some(SubmissionStep::Conclusion));
+    assert_eq!(failed.detail, Some(Stop::SendRejected));
+    // A refusal enters the revision list and leaves the draft as it was.
+    let after = load();
+    assert_eq!(after.draft, published.draft);
+    assert_eq!(after.submission, failed);
+    let scope = || {
+        Some(PendingScope {
+            origin: claim.owner.origin.clone(),
+            workspace_id: claim.owner.workspace_id.clone(),
+            runtime_id: claim.owner.runtime_id.clone(),
+        })
+    };
+    let pending = |store: &DeliveryStore| {
+        store
+            .pending_submissions(scope, PendingCategory::Revise, None)
+            .unwrap()
+            .items
+    };
+    assert!(pending(store).iter().any(|item| {
+        item.remote_task_id == claim.remote_task_id
+            && item.submission.as_ref().ok() == Some(&failed)
+    }));
+
+    // The one save entry publishes the corrected draft and clears the submission.
+    let revised = store.save(
+        claim,
+        10,
+        DraftInput {
+            note: Some("revised".into()),
+            ..Default::default()
+        },
+        live,
+    )?;
+    assert_eq!(revised, 11);
+    let revised = load();
+    assert_eq!(
+        revised.draft,
+        Some(Delivery::Pass {
+            fields: Default::default(),
+            note: Some("revised".into())
+        })
+    );
+    assert_eq!(
+        revised.submission,
+        Submission {
+            state: SubmissionState::None,
+            step: None,
+            detail: None,
+            updated_at: revised.submission.updated_at,
+            manually_checked_at: None,
+            note: None,
+        }
+    );
+    assert!(
+        pending(store)
+            .iter()
+            .all(|item| item.remote_task_id != claim.remote_task_id)
+    );
+    // The revision the user looked at is gone: a stale save or submit changes nothing.
+    assert!(matches!(
+        store.save(claim, 10, DraftInput::default(), live),
+        Err(StoreError::Conflict)
+    ));
+    assert!(matches!(
+        store.submit(
+            claim,
+            10,
+            live,
+            |_| unreachable!("this pass draft has no reference to verify, upload or create"),
+            |_| unreachable!("this pass draft has no reference to verify, upload or create"),
+            |_| unreachable!("this pass draft has no reference to verify, upload or create"),
+            |_| unreachable!("this pass draft has no reference to verify, upload or create")
+        ),
+        Err(StoreError::Conflict)
+    ));
+    assert_eq!(load().submission, revised.submission);
+
+    let accepted = store.submit(
+        claim,
+        11,
+        live,
+        |_| unreachable!("this pass draft has no reference to verify, upload or create"),
+        |_| unreachable!("this pass draft has no reference to verify, upload or create"),
+        |_| unreachable!("this pass draft has no reference to verify, upload or create"),
+        |request| {
+            assert_eq!(request.revision, 11);
+            assert_eq!(request.delivery, revised.draft.as_ref().unwrap());
+            SubmissionReply::Accepted
+        },
+    )?;
+    assert_eq!(accepted.state, SubmissionState::Accepted);
+    assert_eq!(accepted.step, None);
+    assert_eq!(accepted.detail, None);
+    assert_eq!(load().submission, accepted);
+    // Accepted is terminal: no later edit and no second submission.
+    assert!(matches!(
+        store.save(
+            claim,
+            11,
+            DraftInput {
+                note: Some("late".into()),
+                ..Default::default()
+            },
+            live
+        ),
+        Err(StoreError::Conflict)
+    ));
+    assert!(matches!(
+        store.submit(
+            claim,
+            11,
+            live,
+            |_| unreachable!("this pass draft has no reference to verify, upload or create"),
+            |_| unreachable!("this pass draft has no reference to verify, upload or create"),
+            |_| unreachable!("this pass draft has no reference to verify, upload or create"),
+            |_| unreachable!("this pass draft has no reference to verify, upload or create")
+        ),
+        Err(StoreError::Conflict)
+    ));
+    // The accepted row stays readable from a reopened store, without any claim.
+    let view = DeliveryStore::open(paths)?
+        .load_scoped(scope, &claim.remote_task_id)?
+        .unwrap();
+    assert_eq!(view.draft, revised.draft);
+    assert_eq!(view.submission, accepted);
     Ok(())
 }
 
@@ -619,13 +744,9 @@ fn run_direct_first_turn(case: Case) {
     if bound {
         let live = current_claim.clone();
         app = app
-            .with_delivery(
-                prepared.run(),
-                claim.clone(),
-                None,
-                DeliveryVersion::unedited(0),
-                move |_| live.lock().unwrap().clone(),
-            )
+            .with_delivery(prepared.run(), claim.clone(), None, 0, move |_| {
+                live.lock().unwrap().clone()
+            })
             .unwrap();
     }
     let finished = Arc::new(Mutex::new(Vec::new()));
@@ -741,10 +862,7 @@ fn run_direct_first_turn(case: Case) {
             }
         }
     }
-    if matches!(
-        case,
-        Case::FollowUp | Case::FollowUpClaimLostBeforeBegin | Case::FollowUpDiscardAfterBinding
-    ) {
+    if matches!(case, Case::FollowUp | Case::FollowUpClaimLostBeforeBegin) {
         let run = result.unwrap();
         let follow_ups = run_direct_follow_ups(&app, &run, &claim, case);
         let cleanup = close_fixture(&paths, &task_id);
@@ -856,7 +974,7 @@ fn run_direct_first_turn(case: Case) {
         // Only the fixture supplies start confirmation. The Run and ACP checks above
         // independently bound this source to the successful retry, not the first attempt.
         assert_eq!(record.output_schema, None);
-        assert_eq!(record.submission, None);
+        assert_eq!(record.submission.state, SubmissionState::None);
         let live = || {
             Some(SubmissionAuthority {
                 task: claim.clone(),
@@ -865,20 +983,15 @@ fn run_direct_first_turn(case: Case) {
                 start_confirmed: true,
             })
         };
-        let command = |mode| SubmissionCommand {
-            task: &claim,
-            expected: record.version(),
-            mode,
-            confirmation: None,
-        };
         let mut sent = None;
         let accepted = store
             .submit(
-                command(SubmissionMode::Automatic),
+                &claim,
+                record.revision,
                 live,
-                |_| panic!("the retry draft has no references to verify"),
-                |_| panic!("the retry draft has no attachments to upload"),
-                |_| panic!("the retry draft has no defects to create"),
+                |_| unreachable!("this pass draft has no reference to verify, upload or create"),
+                |_| unreachable!("this pass draft has no reference to verify, upload or create"),
+                |_| unreachable!("this pass draft has no reference to verify, upload or create"),
                 |request| {
                     assert_eq!(request.task, &claim);
                     assert_eq!(request.revision, record.revision);
@@ -887,16 +1000,16 @@ fn run_direct_first_turn(case: Case) {
                     };
                     assert_eq!(note.as_deref(), Some("current"));
                     assert!(fields.is_empty());
+                    // The operation ID relates this call's requests only.
                     sent = Some(request.operation_id);
                     SubmissionReply::Accepted
                 },
             )
             .unwrap();
-        assert_eq!(sent, Some(accepted.operation_id));
-        assert_eq!(accepted.revision, record.revision);
-        assert_eq!(accepted.mode, SubmissionMode::Automatic);
-        assert_eq!(accepted.step, SubmissionStep::Conclusion);
+        assert_ne!(sent, Some(uuid::Uuid::nil()));
         assert_eq!(accepted.state, SubmissionState::Accepted);
+        assert_eq!(accepted.step, None);
+        assert_eq!(accepted.detail, None);
         drop(store);
         let reopened = DeliveryStore::open(&paths).unwrap();
         // The receipt and its exact draft are readable without a new authorization or submit.
@@ -908,18 +1021,28 @@ fn run_direct_first_turn(case: Case) {
         assert_eq!(detail.revision, record.revision);
         assert_eq!(detail.source, record.source);
         assert_eq!(detail.draft, record.draft);
-        assert_eq!(detail.submission.as_ref(), Some(&accepted));
-        let observed = reopened
-            .submit(
-                command(SubmissionMode::Explicit),
+        assert_eq!(detail.submission, accepted);
+        // Accepted is terminal: a second submission is refused before any transport.
+        assert!(matches!(
+            reopened.submit(
+                &claim,
+                record.revision,
                 live,
-                |_| panic!("the accepted retry was verified again"),
-                |_| panic!("the accepted retry triggered an upload"),
-                |_| panic!("the accepted retry triggered defect creation"),
-                |_| panic!("the accepted retry was sent twice"),
-            )
-            .unwrap();
-        assert_eq!(observed, accepted);
+                |_| unreachable!("this pass draft has no reference to verify, upload or create"),
+                |_| unreachable!("this pass draft has no reference to verify, upload or create"),
+                |_| unreachable!("this pass draft has no reference to verify, upload or create"),
+                |_| unreachable!("this pass draft has no reference to verify, upload or create")
+            ),
+            Err(StoreError::Conflict)
+        ));
+        assert_eq!(
+            reopened
+                .load(&claim.owner, &claim.remote_task_id)
+                .unwrap()
+                .unwrap()
+                .submission,
+            accepted
+        );
         return;
     }
     assert_eq!(record.source.retry_attempt, 0);
@@ -936,7 +1059,7 @@ fn run_direct_first_turn(case: Case) {
     } else if case == Case::MissingResult {
         assert_eq!(record.revision, 2);
         assert!(record.draft.is_none());
-        assert_eq!(record.submission, None);
+        assert_eq!(record.submission.state, SubmissionState::None);
         assert_wire_only_delivery(wire, &attempt, &record.source.prompt_event_id);
     } else {
         assert_eq!(record.revision, 1, "{case:?}");

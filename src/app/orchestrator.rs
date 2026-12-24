@@ -16,7 +16,6 @@ use jsonschema::error::{ValidationError, ValidationErrorKind};
 use parking_lot::ReentrantMutex;
 use walkdir::WalkDir;
 
-use super::delivery::DeliveryNode;
 use crate::acp::elicitation::cancel_pending_elicitation_requests;
 use crate::acp::events::annotate_runtime_control_output;
 use crate::acp::permission::cancel_pending_permission_requests;
@@ -10707,12 +10706,7 @@ fn execute_dynamic_worker(
                 node.id
             )
         })?;
-        invocation.delivery = ctx.app.delivery_handle(
-            &invocation.runtime_context,
-            DeliveryNode::Dynamic,
-            resume_prompt_visibility,
-            user_prompt_render_mode,
-        )?;
+        // A dynamic-graph leaf never carries a remote delivery: no handle is issued.
         invocation.runtime_control_intent = runtime_control_intent;
         invocation.acp_execution = Some(Arc::clone(acp_execution.get_or_insert_default()));
         let attempt_dir = invocation.attempt_dir.clone();

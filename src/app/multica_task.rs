@@ -19,9 +19,9 @@ use crate::{
         Delivery,
         local::{
             CreateDefectReply, CreateDefectRequest, DeliveryRecord, DeliveryStore, DeliveryTask,
-            DeliveryVersion, PendingScope, StoreError, SubmissionAuthority, SubmissionCommand,
-            SubmissionMode, SubmissionReply, SubmissionRequest, UploadReply, UploadRequest,
-            VerificationError, VerificationEvidence, VerificationRequest, checked_schema,
+            PendingScope, StoreError, SubmissionAuthority, SubmissionReply, SubmissionRequest,
+            SubmissionState, UploadReply, UploadRequest, VerificationError, VerificationEvidence,
+            VerificationRequest, checked_schema,
         },
     },
     runtime::RunState,
@@ -226,7 +226,8 @@ pub fn run(
             initial,
             task.clone(),
             claim.output_schema.clone(),
-            DeliveryVersion::unedited(0),
+            // No turn of this run has begun yet.
+            0,
             live,
         )
         .and_then(|worker| {
@@ -257,25 +258,19 @@ pub fn run(
         } else {
             None
         };
-    let ready = published.filter(|(source, expected)| {
+    let ready = published.filter(|(source, revision)| {
         record.as_ref().is_some_and(|row| {
             row.source == *source
-                && row.version() == *expected
-                && !row.manual_only
-                && row.submission.is_none()
+                && row.revision == *revision
+                && row.submission.state == SubmissionState::None
                 && auto_submittable(row)
         })
     });
-    if let Some((source, expected)) = ready
-        && gateway.live(&target, &task, claim.output_schema.as_deref())
-    {
+    // The claim is checked by `submit` itself, under the writer, right before transport.
+    if let Some((source, revision)) = ready {
         let submitted = store.submit(
-            SubmissionCommand {
-                task: &task,
-                expected,
-                mode: SubmissionMode::Automatic,
-                confirmation: None,
-            },
+            &task,
+            revision,
             || {
                 gateway
                     .live(&target, &task, claim.output_schema.as_deref())
@@ -294,7 +289,7 @@ pub fn run(
         match submitted {
             Ok(submission) => {
                 if let Some(row) = &mut record {
-                    row.submission = Some(submission);
+                    row.submission = submission;
                 }
             }
             // Automatic submission is a follow-up to an already successful

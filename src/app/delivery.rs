@@ -34,8 +34,8 @@ use crate::{
     multica_delivery::{
         local::{
             DeliveryCompletion, DeliveryControl, DeliveryFinish, DeliveryInvocation,
-            DeliverySource, DeliveryStore, DeliveryTask, DeliveryTurn, DeliveryVersion,
-            DirectDeliveryTurn, FrozenDelivery, StoreError, direct_event_matches,
+            DeliverySource, DeliveryStore, DeliveryTask, DeliveryTurn, DirectDeliveryTurn,
+            FrozenDelivery, StoreError, direct_event_matches,
         },
         safe_file_name,
     },
@@ -66,16 +66,16 @@ pub(super) struct Binding {
 }
 
 struct Candidate {
-    version: DeliveryVersion,
+    revision: u64,
     frozen: Option<AuthorOutput>,
     control: Option<ControlTurn>,
 }
 
-// Keep the exact return of this binding's publication, not a later version
+// Keep the exact return of this binding's publication, not a later revision
 // observed by reading the task after the foreground driver returns.
 enum AuthorOutput {
     Frozen(FrozenDelivery),
-    Published(DeliverySource, DeliveryVersion),
+    Published(DeliverySource, u64),
 }
 
 impl Candidate {
@@ -83,7 +83,7 @@ impl Candidate {
         let AuthorOutput::Frozen(frozen) = self.frozen.as_ref()? else {
             return None;
         };
-        (&frozen.source().locator == locator).then_some(self.version.revision)
+        (&frozen.source().locator == locator).then_some(self.revision)
     }
 
     fn take_author(
@@ -152,19 +152,16 @@ fn attempt_locator(context: &PromptRuntimeContext, task_uuid: &str) -> PromptFil
     }
 }
 
-/// What the caller assembling a provider call knows about the node it runs for.
-pub(crate) enum DeliveryNode<'a> {
-    /// A static node of the Run's own workflow. `direct_first_turn` is the caller's
-    /// decision that this is the first business turn of a Direct conversation.
-    Static {
-        workflow: &'a ValidatedWorkflow,
-        round: &'a crate::runtime::RoundState,
-        profile_content: Option<&'a str>,
-        direct_first_turn: bool,
-    },
-    /// A leaf of the Run's top-level dynamic graph. AUTO remote delivery is
-    /// postponed, so it never carries a delivery.
-    Dynamic,
+/// What the caller assembling a provider call knows about the node it runs for:
+/// a static node of the Run's own workflow. A dynamic-graph leaf never carries a
+/// delivery (AUTO remote delivery is postponed) and needs no handle.
+/// `direct_first_turn` is the caller's decision that this is the first business
+/// turn of a Direct conversation.
+pub(crate) struct DeliveryNode<'a> {
+    pub workflow: &'a ValidatedWorkflow,
+    pub round: &'a crate::runtime::RoundState,
+    pub profile_content: Option<&'a str>,
+    pub direct_first_turn: bool,
 }
 
 fn snapshot(attempt_dir: &Utf8Path) -> Utf8PathBuf {
@@ -210,10 +207,17 @@ impl App {
         run: &RunState,
         task: DeliveryTask,
         output_schema: Option<Vec<u8>>,
-        expected: DeliveryVersion,
+        expected_revision: u64,
         current_claim: impl Fn(&RunState) -> Option<DeliveryTask> + Send + Sync + 'static,
     ) -> Result<Self> {
-        self.bind_delivery(run, task, output_schema, expected, current_claim, None)
+        self.bind_delivery(
+            run,
+            task,
+            output_schema,
+            expected_revision,
+            current_claim,
+            None,
+        )
     }
 
     /// Backend-only intent. Bind *after* ACP execution admission, on an ordinary
@@ -224,14 +228,14 @@ impl App {
         owner: AcpLifecycleOwner,
         task: DeliveryTask,
         output_schema: Option<Vec<u8>>,
-        expected: DeliveryVersion,
+        expected_revision: u64,
         current_claim: impl Fn(&RunState) -> Option<DeliveryTask> + Send + Sync + 'static,
     ) -> Result<Self> {
         self.bind_delivery(
             run,
             task,
             output_schema,
-            expected,
+            expected_revision,
             current_claim,
             Some(owner),
         )
@@ -242,7 +246,7 @@ impl App {
         run: &RunState,
         task: DeliveryTask,
         output_schema: Option<Vec<u8>>,
-        expected: DeliveryVersion,
+        expected_revision: u64,
         current_claim: impl Fn(&RunState) -> Option<DeliveryTask> + Send + Sync + 'static,
         follow_up: Option<AcpLifecycleOwner>,
     ) -> Result<Self> {
@@ -366,7 +370,7 @@ impl App {
             store: DeliveryStore::open(&self.paths)?,
             staged: Mutex::new(None),
             candidate: Mutex::new(Candidate {
-                version: expected,
+                revision: expected_revision,
                 frozen: None,
                 control: None,
             }),
@@ -384,10 +388,7 @@ impl App {
 
     /// A foreground caller can only submit the return of this exact binding.
     /// A later manual save or retry in the Store cannot supply this receipt.
-    pub(super) fn published_delivery(
-        &self,
-        run: &RunState,
-    ) -> Option<(DeliverySource, DeliveryVersion)> {
+    pub(super) fn published_delivery(&self, run: &RunState) -> Option<(DeliverySource, u64)> {
         let binding = self.delivery.as_ref()?;
         let candidate = binding.candidate.lock().ok()?;
         let AuthorOutput::Published(source, version) = candidate.frozen.as_ref()? else {
@@ -485,7 +486,7 @@ impl App {
     pub(crate) fn delivery_handle(
         &self,
         context: &PromptRuntimeContext,
-        node: DeliveryNode<'_>,
+        node: &DeliveryNode<'_>,
         visibility: PromptVisibility,
         mode: UserPromptRenderMode,
     ) -> Result<Option<DeliveryHandle>> {
@@ -525,31 +526,19 @@ impl App {
         {
             return Ok(None);
         }
-        let owns_deliverable = match (node, binding.mode) {
-            (
-                DeliveryNode::Static {
-                    direct_first_turn, ..
-                },
-                ConversationRunMode::Direct,
-            ) => direct_first_turn,
-            (
-                DeliveryNode::Static {
-                    workflow,
-                    round,
-                    profile_content,
-                    ..
-                },
-                ConversationRunMode::Workflow,
-            ) => {
+        let owns_deliverable = match binding.mode {
+            ConversationRunMode::Direct => node.direct_first_turn,
+            ConversationRunMode::Workflow => {
                 return binding.workflow_handle(
                     &locator,
                     context,
-                    workflow,
-                    round,
-                    profile_content,
+                    node.workflow,
+                    node.round,
+                    node.profile_content,
                 );
             }
-            _ => false,
+            // No binding exists for AUTO: bind_delivery refuses it.
+            ConversationRunMode::Auto => false,
         };
         if !owns_deliverable {
             return Ok(None);
@@ -793,14 +782,11 @@ impl Binding {
         // The writer is released before taking the candidate lock. A newer
         // invocation may have won in between; never replace its candidate.
         if let Ok(mut candidate) = self.candidate.lock()
-            && candidate.version.revision.checked_add(1) == Some(revision)
+            && candidate.revision.checked_add(1) == Some(revision)
         {
             // Do not advance the begin watermark: the old binding cannot retry
             // against a publication that needs a newly admitted business turn.
-            candidate.frozen = Some(AuthorOutput::Published(
-                source,
-                DeliveryVersion::unedited(revision),
-            ));
+            candidate.frozen = Some(AuthorOutput::Published(source, revision));
         }
     }
 
@@ -969,7 +955,9 @@ impl DeliveryHandle {
             DeliveryAccess::Author { slot, .. } => slot,
         };
         // Serialize begin with the candidate it replaces, so each turn observes
-        // the latest revision.
+        // the latest revision. The snapshot the store replaced is removed by
+        // begin_checked after the writer; this binding's own earlier candidate is
+        // dropped after the candidate lock.
         let (turn, retired) = {
             let mut candidate = binding
                 .candidate
@@ -979,13 +967,13 @@ impl DeliveryHandle {
                 &binding.task,
                 binding.output_schema.as_deref(),
                 source,
-                candidate.version,
+                candidate.revision,
                 |pending| {
                     // Writer → session.
                     self.with_admitted_send(attempt_dir, prompt, &run, || Ok(pending.commit()?))
                 },
             )?;
-            candidate.version = DeliveryVersion::unedited(turn.revision());
+            candidate.revision = turn.revision();
             candidate.control = None;
             (turn, candidate.frozen.take())
         };
@@ -1054,10 +1042,7 @@ impl DeliveryHandle {
             .candidate
             .lock()
             .map_err(|_| StoreError::Unavailable)?;
-        ensure!(
-            candidate.version == DeliveryVersion::unedited(revision),
-            StoreError::Conflict
-        );
+        ensure!(candidate.revision == revision, StoreError::Conflict);
         candidate.frozen = Some(AuthorOutput::Frozen(frozen));
         Ok(revision)
     }

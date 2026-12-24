@@ -1,17 +1,11 @@
 use std::fmt;
 
-use rusqlite::{Row, Rows, Statement, params};
+use rusqlite::{Row, params};
 use serde::{Deserialize, Serialize};
 
-use super::super::{DeliveryStore, StoreError, store, valid_key, validate_scope};
-use super::{Submission, read_submission};
+use super::super::{DeliveryRecord, DeliveryStore, StoreError, store, valid_key, validate_scope};
+use super::Submission;
 use crate::config::RemoteTranscriptOrigin;
-
-mod review;
-pub use review::*;
-
-#[cfg(test)]
-mod tests;
 
 const PAGE_SIZE: usize = 50;
 const MAX_CURSOR_TASK_KEY_BYTES: usize = 8192;
@@ -34,30 +28,27 @@ pub(super) fn scope_key(
     store::encode(&(&origin.server, &origin.account, workspace_id, runtime_id))
 }
 
+impl PendingScope {
+    pub(crate) fn key(&self, task: &str) -> Result<Vec<u8>, StoreError> {
+        store::scoped_task_key(&self.origin, &self.workspace_id, &self.runtime_id, task)
+    }
+}
+
+/// The two lists a user still has to act on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PendingCategory {
+    /// `unknown`: a step may have taken effect remotely.
     Verify,
+    /// `failed`: the submission did not complete.
     Revise,
-    /// Last upload or creation confirmed; listing does not authorize the next step.
-    Continue,
 }
 
 impl PendingCategory {
-    pub fn as_str(self) -> &'static str {
+    fn state(self) -> &'static str {
         match self {
-            Self::Verify => "verify",
-            Self::Revise => "revise",
-            Self::Continue => "continue",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "verify" => Some(Self::Verify),
-            "revise" => Some(Self::Revise),
-            "continue" => Some(Self::Continue),
-            _ => None,
+            Self::Verify => "unknown",
+            Self::Revise => "failed",
         }
     }
 }
@@ -79,17 +70,11 @@ impl PendingCursor {
 
     pub fn decode(bytes: &[u8]) -> Result<Self, StoreError> {
         let cursor: Self = store::decode(bytes).map_err(|_| StoreError::Conflict)?;
+        let scope = &cursor.scope;
         if cursor.updated_at < 0
             || cursor.task_key.is_empty()
             || cursor.task_key.len() > MAX_CURSOR_TASK_KEY_BYTES
-            || [
-                cursor.scope.origin.server.as_str(),
-                cursor.scope.origin.account.as_str(),
-                cursor.scope.workspace_id.as_str(),
-                cursor.scope.runtime_id.as_str(),
-            ]
-            .into_iter()
-            .any(str::is_empty)
+            || validate_scope(&scope.origin, &scope.workspace_id, &scope.runtime_id).is_err()
         {
             return Err(StoreError::Conflict);
         }
@@ -110,6 +95,8 @@ pub struct PendingSummary {
     /// Corruption is local to this task; its position remains usable for paging.
     pub submission: Result<Submission, StoreError>,
     pub updated_at: i64,
+    /// The revision of the draft this row belongs to; a manual check expects it.
+    pub revision: u64,
 }
 
 #[derive(Debug)]
@@ -119,10 +106,9 @@ pub struct PendingPage {
 }
 
 impl DeliveryStore {
-    /// Run on a blocking worker. `current_scope` is a short, read-only backend
-    /// lookup. Recheck after any wait for the connection and the page read,
-    /// without holding the database mutex across either callback. A page may be
-    /// short or empty when rows are hidden; only `next_cursor` signals more rows.
+    /// Run on a blocking worker. `current_scope` is a short read-only lookup, rechecked
+    /// after any wait and the page read without holding the mutex across it. Hidden rows
+    /// may shorten a page; only `next_cursor` signals more.
     pub fn pending_submissions(
         &self,
         mut current_scope: impl FnMut() -> Option<PendingScope>,
@@ -139,22 +125,25 @@ impl DeliveryStore {
         let mut boundary = None;
         {
             let conn = self.connection()?;
-            let mut stmt = conn.prepare(&page_sql(category, after))?;
-            let mut rows = page_rows(&mut stmt, &key, category, after)?;
+            let mut stmt = conn.prepare(&page_sql(category, after.is_some()))?;
+            let mut rows = match after {
+                Some(cursor) => stmt.query(params![&key, cursor.updated_at, cursor.task_key])?,
+                None => stmt.query(params![&key])?,
+            };
             // Count raw rows, not visible items. Even a fully hidden page must advance.
             for consumed in 1..=PAGE_SIZE {
                 let Some(row) = rows.next()? else { break };
                 let task_key = row
                     .get_ref("task_key")?
                     .as_blob()
-                    .map_err(rusqlite::Error::from)?;
+                    .map_err(rusqlite::Error::from)?
+                    .to_vec();
                 let updated_at = row.get("updated_at")?;
-                if let Some(item) = read_summary(row, &scope, task_key, updated_at)? {
+                if let Some(item) = read_summary(row, &scope, &task_key, updated_at)? {
                     items.push(item);
                 }
                 if consumed == PAGE_SIZE {
-                    let position = (updated_at, task_key.to_vec());
-                    boundary = rows.next()?.is_some().then_some(position);
+                    boundary = rows.next()?.is_some().then_some((updated_at, task_key));
                 }
             }
         }
@@ -169,6 +158,33 @@ impl DeliveryStore {
         });
         Ok(PendingPage { items, next_cursor })
     }
+
+    /// Read one task through the current scope, no claim required, so it stays visible after restart.
+    pub fn load_scoped(
+        &self,
+        mut current_scope: impl FnMut() -> Option<PendingScope>,
+        remote_task_id: &str,
+    ) -> Result<Option<DeliveryRecord>, StoreError> {
+        let scope = current_scope().ok_or(StoreError::InvalidClaim)?;
+        let key = scope.key(remote_task_id)?;
+        let record = self.read(&key)?;
+        if current_scope().as_ref() != Some(&scope) {
+            return Err(StoreError::InvalidClaim);
+        }
+        let Some((raw, submission)) = record else {
+            return Ok(None);
+        };
+        let record = raw.decode(submission)?;
+        let owner = &record.task.owner;
+        if owner.origin != scope.origin
+            || owner.workspace_id != scope.workspace_id
+            || owner.runtime_id != scope.runtime_id
+            || record.task.remote_task_id != remote_task_id
+        {
+            return Err(StoreError::NotFound);
+        }
+        Ok(Some(record))
+    }
 }
 
 fn read_summary(
@@ -178,21 +194,16 @@ fn read_summary(
     updated_at: i64,
 ) -> Result<Option<PendingSummary>, StoreError> {
     let matches_key = |id: &str| -> Result<bool, StoreError> {
-        Ok(valid_key(id)
-            && store::scoped_task_key(&scope.origin, &scope.workspace_id, &scope.runtime_id, id)?
-                .as_slice()
-                == task_key)
+        Ok(valid_key(id) && scope.key(id)?.as_slice() == task_key)
     };
+    // A submission without its draft row cannot be read or acknowledged.
+    let revision: Option<u64> = row.get("revision")?;
     let (remote_task_id, submission) = if let Ok(id) = row.get_ref("remote_task_id")?.as_str()
         && matches_key(id)?
     {
-        (
-            id.to_owned(),
-            read_submission(row).map_err(|_| StoreError::Corrupt),
-        )
+        (id.to_owned(), Submission::read(row))
     } else {
-        // Only a damaged projection needs decoding. Re-encode with the authorized
-        // scope to reject foreign or noncanonical keys before exposing even the ID.
+        // Re-encode a damaged projection with the authorized scope before exposing even the ID.
         let Ok([_, _, _, _, id]) = store::decode::<[String; 5]>(task_key) else {
             return Ok(None);
         };
@@ -201,53 +212,32 @@ fn read_summary(
         }
         (id, Err(StoreError::Corrupt))
     };
-    Ok(Some(PendingSummary {
+    Ok(revision.map(|revision| PendingSummary {
         remote_task_id,
         submission,
         updated_at,
+        revision,
     }))
 }
 
-// A nullable-cursor OR would prevent a range seek on deep pages. Use the unique
-// primary key for ties, not the fallible remote_task_id projection.
-fn page_sql(category: PendingCategory, after: Option<&PendingCursor>) -> String {
-    let seek = if after.is_some() {
-        "AND (updated_at, task_key) < (?3, ?4)"
-    } else {
-        ""
-    };
-    // A manual check only ends tracking while the operation is still pending
-    // verification. If that same operation later moves to continue/revise it
-    // must become actionable again, so other categories never consult the table.
-    let manual_filter = if category == PendingCategory::Verify {
-        " AND NOT EXISTS (
-             SELECT 1 FROM delivery_manual_checks c
-             WHERE c.task_key = delivery_operations.task_key
-               AND c.operation_id = delivery_operations.operation_id
-               AND c.revision = delivery_operations.revision
-           )"
-    } else {
-        ""
-    };
-    // The fetch bound is fixed. A bound LIMIT makes SQLite STAT4 reprepare on step.
-    let limit = PAGE_SIZE + 1;
-    format!(
-        "SELECT task_key, remote_task_id, operation_id, revision, mode, state,
-                step_field, step_ordinal, updated_at
-         FROM delivery_operations WHERE scope = ?1 AND category = ?2 {seek}{manual_filter}
-         ORDER BY updated_at DESC, task_key DESC LIMIT {limit}"
-    )
-}
-
-fn page_rows<'stmt>(
-    stmt: &'stmt mut Statement<'_>,
-    scope: &[u8],
+// The state is written literally so the query can serve from the partial index.
+pub(in crate::multica_delivery::local) fn page_sql(
     category: PendingCategory,
-    after: Option<&PendingCursor>,
-) -> rusqlite::Result<Rows<'stmt>> {
-    let category = category.as_str();
-    match after {
-        Some(cursor) => stmt.query(params![scope, category, cursor.updated_at, cursor.task_key]),
-        None => stmt.query(params![scope, category]),
-    }
+    after: bool,
+) -> String {
+    let seek = if after {
+        "AND (s.updated_at, s.task_key) < (?2, ?3)"
+    } else {
+        ""
+    };
+    // A fixed LIMIT avoids SQLite STAT4 reprepare on step.
+    format!(
+        "SELECT s.task_key, s.remote_task_id, s.state, s.step, s.detail, s.updated_at,
+                s.manually_checked_at, s.note, d.revision
+         FROM submissions s LEFT JOIN deliveries d ON d.task_key=s.task_key
+         WHERE s.scope = ?1 AND s.state = '{}' AND s.manually_checked_at IS NULL {seek}
+         ORDER BY s.updated_at DESC, s.task_key DESC LIMIT {}",
+        category.state(),
+        PAGE_SIZE + 1
+    )
 }

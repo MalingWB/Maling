@@ -12,7 +12,7 @@ fn schema() -> OutputSchema {
 }
 
 fn output_dir(root: &Path) -> OutputDir {
-    OutputDir::create(&Registry::open(root).unwrap(), None).unwrap()
+    OutputDir::create(root).unwrap()
 }
 
 fn private_dir() -> TempDir {
@@ -47,11 +47,9 @@ fn result_removed_after_stat_is_an_open_error_not_a_missing_result() {
 fn turns_are_isolated_and_only_committed_snapshots_survive() {
     let root = private_dir();
     let root = root.path();
-    let registry = Registry::open(root).unwrap();
-    let key = b"task";
-    let output = OutputDir::create(&registry, Some(key.to_vec())).unwrap();
+    let output = OutputDir::create(root).unwrap();
     fs::write(output.path().join(RESULT), REPORT).unwrap();
-    let retry = OutputDir::create(&registry, None).unwrap();
+    let retry = OutputDir::create(root).unwrap();
     assert_ne!(output.path(), retry.path());
     assert!(retry.freeze(root, &schema(), None).unwrap().is_none());
     assert!(matches!(
@@ -65,7 +63,7 @@ fn turns_are_isolated_and_only_committed_snapshots_survive() {
         .freeze(root, &schema(), None)
         .unwrap()
         .expect("result");
-    let path = rollback.dir.as_ref().unwrap().path().to_owned();
+    let path = rollback.dir.as_ref().unwrap().path.clone();
     assert!(path.exists());
     drop(rollback);
     assert!(!path.exists());
@@ -78,13 +76,8 @@ fn turns_are_isolated_and_only_committed_snapshots_survive() {
     assert_eq!(frozen.attachments.len(), 1);
     let attachment = frozen.attachments[0].clone();
     let id = frozen.id().unwrap().to_owned();
-    let snapshot = frozen.dir.as_ref().unwrap().path().to_owned();
-    {
-        let mut db = registry.connection().unwrap();
-        let tx = db.transaction().unwrap();
-        frozen.transfer(&tx, key, attachment.bytes).unwrap();
-        tx.commit().unwrap();
-    }
+    let snapshot = frozen.dir.as_ref().unwrap().path.clone();
+    // Only a committed reference keeps a snapshot directory.
     frozen.persist();
     fs::write(source, b"two").unwrap();
     let turn_path = output.path().to_owned();
@@ -113,13 +106,13 @@ fn turns_are_isolated_and_only_committed_snapshots_survive() {
         "C0000000-0000-4000-8000-000000000000",
     ] {
         assert_eq!(
-            remove_registered(root, invalid, false, false),
+            remove_registered(root, invalid, false),
             Err(FileError::InvalidSnapshot)
         );
     }
     assert!(snapshot.exists());
-    remove_registered(root, &id, false, false).unwrap();
-    remove_registered(root, &id, false, false).unwrap();
+    remove_registered(root, &id, false).unwrap();
+    remove_registered(root, &id, false).unwrap();
     assert!(!snapshot.exists());
     assert!(retry.path().exists());
 }
@@ -304,7 +297,7 @@ fn final_freeze_preflights_mixed_inputs_before_reading_selected_materials() {
         .unwrap();
     let id = &set.attachments[0].field;
     // Same length but wrong bytes. An early material read would fail before the combined limit.
-    let blob = set.dir.as_ref().unwrap().path().join(blob_name(id));
+    let blob = set.dir.as_ref().unwrap().path.join(blob_name(id));
     fs::write(&blob, b"two").unwrap();
     let output = output_dir(root.path());
     let other = output.path().join("files/b");

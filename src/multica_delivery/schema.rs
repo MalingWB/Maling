@@ -53,8 +53,7 @@ struct WireDefinition {
     options: Vec<String>,
 }
 
-// Derived structs also accept positional arrays. Only pass named entries to
-// Serde's field checks, before duplicate properties can be lost in a JSON map.
+// Derived structs also accept positional arrays; pass only named entries to Serde's checks.
 impl<'de> Deserialize<'de> for Definition {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct DefinitionVisitor;
@@ -81,8 +80,7 @@ impl<'de> Deserialize<'de> for Definition {
     }
 }
 
-/// Use `#[serde(default)]` on the containing flow's `output_schema` field:
-/// omission means no fields; an explicit null or malformed definition is an error.
+/// Containers use `#[serde(default)]`: omission means no fields; null or malformed is an error.
 #[derive(Debug, Default, Deserialize)]
 #[serde(try_from = "Vec<Definition>")]
 pub struct OutputSchema(BTreeMap<String, FieldRule>);
@@ -125,20 +123,12 @@ pub(super) enum AttachmentRef {
 }
 
 impl OutputSchema {
-    // Even a removal must address a declared field; the final draft alone
-    // cannot distinguish removal of an unknown key from an omitted field.
-    pub(super) fn defines(&self, key: &str) -> bool {
-        self.0.contains_key(key)
-    }
-
-    /// Checks shape only. The Runtime must still resolve material locators and
-    /// verify ownership of existing attachments, defects and blocking issues.
+    /// Checks shape only; the Runtime still resolves materials and verifies ownership.
     pub fn validate(&self, delivery: &Delivery) -> Result<(), SchemaError> {
         self.validate_with_attachments(delivery, |_| {})
     }
 
-    /// Collect references during validation without re-parsing links or UUIDs.
-    /// The caller may act on the collected values only after the entire draft validates.
+    /// Collect references during validation; act on them only after the whole draft validates.
     pub(super) fn validate_with_attachments(
         &self,
         delivery: &Delivery,

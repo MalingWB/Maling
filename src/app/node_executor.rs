@@ -824,7 +824,7 @@ pub(crate) fn build_worker_invocation(
         runtime_prompt_context(app, task_id, run_id, round_id, node_id, attempt_id);
     let delivery = app.delivery_handle(
         &runtime_context,
-        super::delivery::DeliveryNode::Static {
+        &super::delivery::DeliveryNode {
             workflow,
             round,
             profile_content: profile_content.as_deref(),
