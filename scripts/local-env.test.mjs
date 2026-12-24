@@ -20,11 +20,12 @@ function withTempRepo(envText, callback) {
 
 test('loadLocalEnv reads WB origins from the repository .env', () => {
   withTempRepo(
-    'GOLD_BAND_WB_BASE_URL=https://example.invalid\nGOLD_BAND_WB_MULTICA_URL=https://multica.example.invalid\n',
+    'GOLD_BAND_WB_BASE_URL=https://example.invalid\nGOLD_BAND_WB_MULTICA_URL=https://multica.example.invalid\nGOLD_BAND_WB_ONBOARDING_GUIDE_URL="https://docs.example.invalid/setup?lang=zh#packages"\n',
     (root) => {
       const env = loadLocalEnv({}, root);
 
       assert.equal(env.GOLD_BAND_WB_BASE_URL, 'https://example.invalid');
+      assert.equal(env.GOLD_BAND_WB_ONBOARDING_GUIDE_URL, 'https://docs.example.invalid/setup?lang=zh#packages');
       assert.equal(env.GOLD_BAND_WB_MULTICA_URL, 'https://multica.example.invalid');
     },
   );

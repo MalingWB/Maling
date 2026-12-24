@@ -3729,6 +3729,7 @@
     "checking": "正在檢查環境…",
     "runtimeVersion": "建議 Node.js {{version}}；已驗證範圍 {{ranges}}",
     "recheck": "重新偵測",
+    "documentGuide": "文件指引",
     "installGuide": "官方安裝指引",
     "discovering": "正在偵測本機 Agent…",
     "discovered": "偵測到 {{count}} 個可用 Agent",

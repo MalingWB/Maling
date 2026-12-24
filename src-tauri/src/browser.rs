@@ -201,6 +201,15 @@ pub struct BrowserBoundsVm {
     pub height: f64,
 }
 
+impl BrowserBoundsVm {
+    fn physical_rect(self) -> tauri::Rect {
+        tauri::Rect {
+            position: PhysicalPosition::new(self.x.max(0.0), self.y.max(0.0)).into(),
+            size: PhysicalSize::new(self.width.max(1.0), self.height.max(1.0)).into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserAddressSuggestionItemVm {
@@ -1165,12 +1174,9 @@ fn create_address_suggestion_webview(
             eval_address_suggestion_state(&webview, &state_json);
         }
     });
+    let rect = bounds.physical_rect();
     window
-        .add_child(
-            builder,
-            PhysicalPosition::new(bounds.x.max(0.0), bounds.y.max(0.0)),
-            PhysicalSize::new(bounds.width.max(1.0), bounds.height.max(1.0)),
-        )
+        .add_child(builder, rect.position, rect.size)
         .map_err(|error| webview_error("browser.webview.create_failed", error))?;
     crate::window_chrome::raise_undecorated_edge_resize_for_app(app);
     let webview = app
@@ -1644,11 +1650,8 @@ fn create_or_reuse_page(
         );
     }
 
-    if let Err(error) = window.add_child(
-        builder,
-        PhysicalPosition::new(bounds.x.max(0.0), bounds.y.max(0.0)),
-        PhysicalSize::new(bounds.width.max(1.0), bounds.height.max(1.0)),
-    ) {
+    let rect = bounds.physical_rect();
+    if let Err(error) = window.add_child(builder, rect.position, rect.size) {
         let _ = lock_host(host)?.remove_if_label(page_id, &label);
         return Err(webview_error("browser.webview.create_failed", error));
     }
@@ -2290,18 +2293,12 @@ fn apply_bounds(app: &AppHandle, label: &str, bounds: BrowserBoundsVm) -> Comman
     let webview = app
         .get_webview(label)
         .ok_or_else(|| webview_unavailable("set-bounds", None, Some(label)))?;
-    webview
-        .set_position(PhysicalPosition::new(bounds.x.max(0.0), bounds.y.max(0.0)))
-        .and_then(|_| {
-            webview.set_size(PhysicalSize::new(
-                bounds.width.max(1.0),
-                bounds.height.max(1.0),
-            ))
-        })
-        .map_err(|error| {
-            log_webview_failure("set-bounds", None, label, &error);
-            webview_operation_error("set-bounds", error)
-        })
+    // After reparenting, a separate set_size can read the position relative to
+    // the old Windows parent. Always submit the destination's complete rect.
+    webview.set_bounds(bounds.physical_rect()).map_err(|error| {
+        log_webview_failure("set-bounds", None, label, &error);
+        webview_operation_error("set-bounds", error)
+    })
 }
 
 fn navigate_label(app: &AppHandle, label: &str, url: &Url) -> CommandResult<()> {
@@ -2692,6 +2689,9 @@ impl BrowserHostInner {
             .cloned()
     }
 }
+
+#[cfg(all(test, windows))]
+mod window_bounds_tests;
 
 #[cfg(test)]
 mod tests {

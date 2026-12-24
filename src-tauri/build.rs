@@ -18,6 +18,8 @@ struct ChannelConfig {
     updater_public_key: String,
     allow_http_updater: bool,
     release_notes_url: String,
+    #[serde(default)]
+    onboarding_guide_url: String,
     metrics_enabled: bool,
     #[serde(default)]
     feedback_enabled: bool,
@@ -77,6 +79,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=GOLD_BAND_RELEASE_CHANNEL");
     println!("cargo:rerun-if-env-changed=GOLD_BAND_WB_BASE_URL");
     println!("cargo:rerun-if-env-changed=GOLD_BAND_WB_MULTICA_URL");
+    println!("cargo:rerun-if-env-changed=GOLD_BAND_WB_ONBOARDING_GUIDE_URL");
     println!("cargo:rerun-if-env-changed=GOLD_BAND_METRICS_API_KEY");
     println!("cargo:rerun-if-env-changed=GOLD_BAND_METRICS_BASE_URL");
     println!("cargo:rerun-if-env-changed=GOLD_BAND_MULTICA_ENABLED");
@@ -162,6 +165,10 @@ fn main() {
     println!(
         "cargo:rustc-env=GOLD_BAND_RELEASE_NOTES_URL={}",
         config.release_notes_url
+    );
+    println!(
+        "cargo:rustc-env=GOLD_BAND_ONBOARDING_GUIDE_URL={}",
+        config.onboarding_guide_url
     );
     println!(
         "cargo:rustc-env=GOLD_BAND_METRICS_ENABLED={}",
