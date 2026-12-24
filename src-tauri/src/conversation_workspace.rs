@@ -43,7 +43,7 @@ pub(crate) fn app_for_workspace(
     workspace_path: &str,
 ) -> anyhow::Result<App> {
     Ok(
-        App::with_config(Utf8PathBuf::from(workspace_path), context.config.clone())
+        App::for_desktop(Utf8PathBuf::from(workspace_path), context.config.clone())
             .with_connection_mcp_endpoint(context.connection_mcp_endpoint.clone()),
     )
 }

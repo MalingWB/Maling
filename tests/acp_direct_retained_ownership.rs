@@ -394,6 +394,7 @@ fn run_direct_turn(
     );
     let config = adapter_config(pressure);
     let prompt = PromptBundle {
+        commit_origin_prompt: None,
         system_prompt: String::new(),
         user_prompt: submission.input.display_text,
         display_text: None,

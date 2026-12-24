@@ -39,6 +39,14 @@ function round(state: ForgeRepairState, recompiled: ForgeRepairEvent): ForgeRepa
 }
 
 describe('forge repair loop', () => {
+  it('hands dependency authorization and exclusions back to the user rather than the model', () => {
+    for (const code of ['workflow-dependency.unauthorized', 'workflow-dependency.excluded', 'forge/dependency-review-required']) {
+      const conflicts = [...errors, { code, context: { stage: 's1' } }];
+      expect(run(initialForgeRepairState, { type: 'repair-needed', promptId: 'repair', prompt: 'p', errors: conflicts }))
+        .toMatchObject({ status: 'stopped', reason: 'handed-back', attempt: 0, errors: conflicts });
+    }
+  });
+
   it('stays idle until a compile needs repair', () => {
     // 用户自己的对话轮收口时回路并不在等待：忽略。
     expect(forgeRepairReducer(initialForgeRepairState, repairedTurn)).toEqual({ status: 'idle' });

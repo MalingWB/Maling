@@ -603,6 +603,7 @@
     },
     "rightWorkspace": "오른쪽 워크스페이스",
     "openWorkspace": "오른쪽 워크스페이스 펼치기",
+    "switchPreview": "마우스 오른쪽 버튼을 클릭하여 열린 파일 전환",
     "closeWorkspace": "오른쪽 워크스페이스 접기",
     "openNewTab": "새 탭 열기",
     "panelFailed": "이 탭을 표시할 수 없습니다",
@@ -863,6 +864,8 @@
       "push-branch-not-current": "현재 브랜치가 변경되었습니다. 푸시 확인 창을 다시 열어 주세요.",
       "push-remote-required": "게시할 원격 저장소를 선택해 주세요.",
       "push-confirmation-required": "먼저 소스 브랜치와 푸시 대상을 확인해 주세요.",
+      "invalid-commit-subject": "커밋 제목을 한 줄로 입력하세요.",
+      "commit-message-changed": "커밋 출처 설정 또는 메시지가 변경되어 커밋하지 않았습니다. 메시지를 다시 확인하세요.",
       "push-target-changed": "소스 브랜치 또는 푸시 대상이 변경되었습니다. 다시 확인해 주세요.",
       "repository-locked": "저장소에서 다른 쓰기 작업이 실행 중입니다.",
       "workspace-locked": "현재 워크스페이스에서 다른 쓰기 작업이 실행 중입니다.",
@@ -991,6 +994,8 @@
       "composer-history-stale": "입력 기록이 변경되었습니다. 입력을 지운 뒤 다시 시도해 주세요.",
       "composer-history-not-found": "이 기록 항목을 더 이상 사용할 수 없습니다.",
       "composer-history-query-failed": "입력 기록을 불러올 수 없습니다. 다시 시도해 주세요.",
+      "commit-origin-slash-unmarked": "메시지를 원문 그대로 보냈습니다. 이번에는 커밋 출처 표기 규칙을 첨부하지 않았습니다.",
+      "commit-origin-command-unavailable": "이 Agent는 명령을 변경하지 않고는 커밋 출처 표기 규칙을 받을 수 없어 명령을 보내지 않았습니다. 일반 문장으로 작업을 요청하거나 별도 컨텍스트를 받을 수 있는 Agent를 선택하세요.",
       "turn-execution-failed": "이 메시지를 처리할 수 없습니다. 다시 시도해 주세요.",
       "session-request-failed": "세션을 준비할 수 없습니다. 다시 시도해 주세요.",
       "session-restore-reference-missing": "현재 ACP 세션에 Provider 세션 참조가 없어 기존 세션을 재개할 수 없습니다. 새 세션을 만든 후 메시지를 다시 보내세요.",
@@ -1152,6 +1157,20 @@
       },
       "session-restore-reference-missing": "이 세션에는 복원에 필요한 Provider 세션 참조가 없습니다."
     },
+    "workflow-dependency": {
+      "invalid": "실행 의존성 정의가 올바르지 않습니다. 의존성과 이를 사용하는 노드를 확인하세요.",
+      "unavailable": "의존성을 사용할 수 없습니다. 리소스 또는 대상 환경을 확인하세요.",
+      "unsupported": "이 사용 방식은 아직 지원되지 않습니다. 의존성을 선택 사항으로 변경하거나 교체하세요.",
+      "unauthorized": "이 기기의 실행 권한이 필요합니다. 워크플로의 해당 노드에서 권한을 부여하세요.",
+      "changed": "의존성 또는 워크플로가 변경되었습니다. 다시 확인한 후 재시도하세요.",
+      "excluded": "이 리소스는 제외되었습니다. 출처를 다시 선택하거나 처리 방식을 변경하세요.",
+      "limit": "의존성 한도를 초과했습니다. 의존성 수나 파일 크기를 줄이세요.",
+      "unverified": "의존성 사용 결과를 검증할 수 없습니다. 직접 확인하세요.",
+      "execution-failed": "의존성 호출에 실패했습니다. 도구와 인수를 확인하세요.",
+      "unknown-result": "의존성 호출 결과를 알 수 없습니다. 상황을 확인한 후 재시도할지 결정하세요.",
+      "review-required": "먼저 실행 의존성을 검토하고 확인하세요.",
+      "share-unsupported": "현재 공유 프로토콜에서는 실행 의존성을 유지할 수 없어 이 워크플로를 공유하거나 설치하지 않았습니다."
+    },
     "workflow": {
       "retry": {
         "run-active": "Workflow가 실행 중이므로 현재 노드를 다시 시도할 수 없습니다.",
@@ -1263,11 +1282,14 @@
       "missing-goal": "\"{{stage}}\" 단계에 아직 목표가 없습니다",
       "missing-goal-element": "\"{{stage}}\" 단계의 목표에 {{element}}이(가) 없습니다",
       "missing-success-condition": "\"{{stage}}\" 단계의 JSON 산출물에 성공 조건이 없습니다",
+      "invalid-success-expression": "{{stage}}의 성공 조건이 유효한 비교식이 아닙니다",
+      "unknown-success-path": "{{stage}}의 성공 조건이 출력 스키마에 없는 경로를 참조합니다",
       "empty-stages": "워크플로 \"{{workflow}}\"에 단계가 없습니다",
       "too-many-stages": "워크플로 \"{{workflow}}\"의 단계가 {{count}}개로 상한 {{limit}}개를 넘었습니다",
       "missing-name": "워크플로에 이름이 없습니다",
       "compile-failed": "워크플로 구조가 검사를 통과하지 못했습니다: {{detail}}",
       "unresolved-questions": "대화에서 확인이 필요한 질문이 있습니다",
+      "draft-missing": "이 대화의 초안을 찾을 수 없습니다. 저장된 초안을 복원하거나 원본 자료로 다시 시작하세요.",
       "invalid-spec": "생성 초안 형식이 올바르지 않습니다: {{detail}}",
       "unknown-failure-target": "‘{{stage}}’의 실패 대상 ‘{{target}}’이 없습니다",
       "role-id-conflict": "{{stages}}에서 ‘{{role}}’이 서로 다른 역할을 참조합니다",
@@ -1287,7 +1309,8 @@
     "plugin": {
       "asset-unavailable": "소재가 변경되었거나 읽을 수 없습니다. 새로 고친 후 다시 시도하세요.",
       "bundle-unreadable": "Skill 전체를 가져올 수 없습니다. 파일 인코딩, 수 및 크기를 확인하세요.",
-      "role-exists": "‘{{name}}’ 역할이 이미 있어 덮어쓰지 않았습니다."
+      "role-exists": "‘{{name}}’ 역할이 이미 있어 덮어쓰지 않았습니다.",
+      "package-limit": "플러그인의 기능 수, 목록 길이 또는 전체 크기가 제한을 초과했습니다. 선택 범위를 줄이세요."
     }
   },
   "status": {
@@ -1649,12 +1672,12 @@
       "forgeSelect": "{{name}} 선택",
       "forgeAnchorTitle": "연결 프로젝트 선택",
       "forgeAnchorInfo": "생성 세션과 시험 실행은 선택한 프로젝트에 연결됩니다. 생성된 워크플로 템플릿은 모든 프로젝트에서 사용할 수 있습니다.",
-      "forgeAnchorConfirm": "생성 시작",
+      "forgeAnchorConfirm": "다음",
       "plugins": {
-        "tab": "Plugin",
+        "tab": "플러그인",
         "loading": "플러그인 출처를 불러오는 중…",
         "empty": "이 범위에 플러그인이나 수동 출처가 없습니다.",
-        "noAssets": "소재로 쓸 수 있는 skill, command, agent가 없습니다"
+        "noAssets": "자료로 사용할 수 있는 Skill, 명령어 또는 Agent가 없습니다"
       }
     },
     "importProfile": "역할 가져오기",
@@ -1759,6 +1782,80 @@
       "failed": "실패",
       "invalid": "구성 문제"
     }
+  },
+  "workflowDependency": {
+    "title": "실행 의존성",
+    "kind": {
+      "skill": "Skill",
+      "command": "명령어",
+      "agent": "Agent",
+      "document": "문서",
+      "template": "템플릿",
+      "script": "스크립트",
+      "cli": "CLI",
+      "mcp": "MCP",
+      "hook": "훅"
+    },
+    "status": {
+      "available": "리소스 찾음",
+      "external": "외부 제공 필요",
+      "excluded": "제외됨",
+      "unavailable": "사용 불가",
+      "ambiguous": "참조 대상 불명확",
+      "unsupported": "아직 지원되지 않음"
+    },
+    "action": {
+      "internalize": "노드 로직에 통합",
+      "retain": "리소스 유지",
+      "external": "외부에서 제공",
+      "omit": "사용하지 않음"
+    },
+    "usage": {
+      "optional": "선택 사항",
+      "required": "필수"
+    },
+    "reviewHint": "항목별로 처리 방식을 확인하세요. 워크플로를 생성해도 실행 권한은 부여되지 않습니다.",
+    "internalizeHint": "워크플로를 생성할 때 이 리소스의 내용이 모델에 전송됩니다.",
+    "deliveryOnly": "참고 자료로만 제공되며, 모델이 내용을 이해하거나 실행한다는 보장은 없습니다.",
+    "problems": "처리가 필요한 출처",
+    "unplanned": "아직 제안 없음",
+    "pending": "확인 대기 {{count}}건",
+    "approve": "이 항목 확인",
+    "approved": "확인됨",
+    "edit": "편집",
+    "apply": "의존성 변경 사항 적용",
+    "noSource": "리소스를 유지하려면 출처를 명확히 지정해 다시 선택하세요. 사용하지 않기로 선택할 수도 있습니다.",
+    "type": "의존성 유형",
+    "method": "처리 방식",
+    "purpose": "용도 또는 이유",
+    "stage": "사용할 노드",
+    "stageHint": "노드 식별자에는 영문자, 숫자, 밑줄, 하이픈만 사용할 수 있으며 최대 64자까지 입력할 수 있습니다.",
+    "limits": "이 의존성을 사용하는 노드 수와 중복 여부를 확인하세요.",
+    "addStage": "사용할 노드 추가",
+    "name": "의존성 이름",
+    "add": "의존성 추가",
+    "replace": "교체",
+    "pick": "파일 선택",
+    "invalid": "‘{{node}}’ 노드의 실행 의존성이 올바르지 않습니다. 유형, 이름, 용도 및 중복 여부를 확인하세요.",
+    "saveFirst": "워크플로를 저장하면 여기에서 의존성을 확인하고 이 기기의 실행 권한을 관리할 수 있습니다.",
+    "check": "사용 가능 여부 확인",
+    "verified": "검사 통과",
+    "grant": "이번 세션의 실행 권한",
+    "grantScope": "권한은 이번 앱 세션에서만 유효합니다. 작업 디렉터리에는 이 프로젝트에서 관리하는 worktree가 포함될 수 있습니다.",
+    "invalidGrant": "인수의 형식과 크기를 확인하세요. 도구 이름에는 영문자, 숫자, 마침표, 하이픈, 밑줄만 사용할 수 있습니다.",
+    "granted": "권한 부여됨",
+    "nativeTitle": "실행 권한 부여 확인",
+    "nativeWarning": "아래 노드, 프로그램 및 인수를 확인하세요. 이 노드는 실행될 때마다 이 프로젝트와 프로젝트에서 관리하는 worktree 내에서 이 작업을 수행할 수 있습니다. 신뢰할 수 있는 내용에만 권한을 부여하세요. 앱을 종료하면 권한이 만료됩니다.",
+    "authorize": "권한 부여",
+    "revoke": "권한 취소",
+    "revoked": "권한이 취소되었습니다",
+    "executable": "실행할 프로그램을 선택하세요. 고정 인수는 한 줄에 하나씩 입력하고 인증 정보는 포함하지 마세요.",
+    "interpreter": "스크립트 인터프리터를 선택하세요. 고정 인수는 한 줄에 하나씩 입력하고 인증 정보는 포함하지 마세요.",
+    "args": "고정 인수",
+    "server": "MCP 서비스",
+    "tool": "도구 이름",
+    "arguments": "도구 인수(JSON 객체, 인증 정보 제외)",
+    "noServers": "이 워크스페이스에는 사용할 수 있는 MCP 서비스가 없습니다."
   },
   "workflow": {
     "moduleTitle": "작업 오케스트레이션 / 워크플로",
@@ -1884,6 +1981,9 @@
     "syncOverwriteCount": "덮어쓰기",
     "syncSkipCount": "건너뜀",
     "syncConfirm": "동기화 적용",
+    "inspectRoute": "분기 경로 확인",
+    "routeExecutionResult": "노드 실행 결과로 판단",
+    "routeGroupResult": "각 분기를 종합한 결과로 판단",
     "edgeConfig": "엣지 구성",
     "nodeId": "노드 ID",
     "agent": "Agent",
@@ -2221,6 +2321,7 @@
     "stageAll": "모두 스테이징",
     "unstageAll": "모두 스테이징 취소",
     "clean": "작업 공간에 변경이 없습니다",
+    "commitMessagePreview": "커밋 메시지 확인",
     "commitSubject": "커밋 제목",
     "commitBody": "커밋 본문(선택)",
     "stagedCount": "스테이징된 파일 {{count}}개",
@@ -3216,6 +3317,10 @@
         "goToSettings": "설정으로 이동"
       }
     },
+    "commitSourceMarker": {
+      "label": "Maling을 통해 만든 Git 커밋 표시",
+      "description": "새 데스크톱 작업과 소스 관리 패널에서 만드는 커밋 메시지 끝에 Submitted-via: Maling을 추가합니다. 기존 작업에는 영향을 주지 않습니다."
+    },
     "remoteImages": {
       "title": "신뢰하는 이미지 도메인",
       "description": "이 도메인의 Markdown 웹 이미지는 자동으로 불러옵니다. 다른 웹 이미지는 '불러오기'를 클릭해야 불러옵니다.",
@@ -3668,6 +3773,7 @@
     "checking": "환경 확인 중…",
     "runtimeVersion": "권장 Node.js {{version}}; 검증된 범위 {{ranges}}",
     "recheck": "다시 확인",
+    "documentGuide": "문서 안내",
     "installGuide": "공식 설치 안내",
     "discovering": "로컬 Agent 확인 중…",
     "discovered": "사용 가능한 Agent {{count}}개 감지됨",
@@ -3870,7 +3976,8 @@
     }
   },
   "terminal": {
-    "panelTitle": "터미널 세션",
+    "panelTitle": "터미널 및 원격 연결",
+    "focusController": "이 터미널을 사용 중인 창으로 전환",
     "panelDescription": "로컬 또는 원격 터미널 열기",
     "newLocal": "새 로컬 터미널",
     "close": "세션 닫기",
@@ -3926,14 +4033,16 @@
   "forge": {
     "entry": {
       "action": "워크플로 생성",
-      "fromHere": "여기서부터 워크플로 생성"
+      "fromHere": "이 답변으로 워크플로 생성"
     },
     "prefill": {
       "intro": "아래 소스 대화에서 워크플로를 생성합니다. 요구사항을 보강한 뒤 전송하세요:"
     },
     "preview": {
       "title": "워크플로 미리보기",
+      "syncUnavailable": "일시적으로 초안을 동기화할 수 없습니다",
       "open": "워크플로 미리보기 열기",
+      "openPending": "워크플로 미리보기 열기 (결정 대기: {{count}}건)",
       "loading": "생성 초안을 불러오는 중…",
       "empty": "대화에서 흐름이 정리되면 각 단계가 여기에 표시됩니다.",
       "openQuestions": "미해결 항목",
@@ -3996,8 +4105,13 @@
       "turnCancelled": "이번 생성이 취소되었습니다. 초안이 변경되지 않았습니다. 대화에서 계속할 수 있습니다.",
       "deltaInvalid": "직전 답변의 Spec 증분은 형식이 잘못되어 적용되지 않았습니다. 다시 출력해 달라고 요청하세요.",
       "untitled": "이름 없는 워크플로",
+      "customAnswer": "직접 답변",
+      "customAnswerFor": "직접 답변(대화에서 입력): {{question}}",
+      "customAnswerDraft": "질문: {{question}}\n내 답변: ",
+      "composerUnavailable": "현재 대화 입력란을 편집할 수 없습니다. 입력 가능한 대화로 돌아가 다시 시도하세요.",
+      "commandDraftPending": "입력란에 슬래시 명령이 있습니다. 명령 초안을 저장하거나 옮긴 후 답변하세요.",
       "adoptRecommendation": "추천안 사용",
-      "adoptAll": "모두 사용",
+      "adoptAll": "제안 {{count}}개 모두 채택",
       "adoptSent": "전송됨",
       "adoptUnavailable": "보낼 수 없습니다. 대화에서 답하세요.",
       "recommendationLabel": "추천안",
@@ -4017,11 +4131,40 @@
       "roleDefinition": "역할 책임",
       "failureTargetLabel": "돌아갈 단계",
       "restartTargetLabel": "다음 라운드 시작 단계",
-      "failureTargetPlaceholder": "단계 선택",
+      "historyInstruction": "이전 지시",
+      "returnToPreview": "워크플로 미리보기로 돌아가기",
+      "failureTargetPlaceholder": "대상 선택",
+      "retryOnly": "이 단계만 재시도: {{stage}}",
+      "groupTarget": "병렬 그룹 {{group}}({{steps}})",
+      "repeatGroup": "전체 그룹 다시 실행: {{target}}",
+      "endBranch": "이 분기를 종료하고 그룹에서 결과 취합",
       "continueSessionLabel": "이전 세션 계속",
       "conversationActiveHint": "응답이 끝난 후 수정할 수 있습니다.",
       "trialSampleLabel": "시험 실행 샘플 요구사항",
-      "trialSamplePlaceholder": "이번 실행에서 확인할 샘플 요구사항 입력"
+      "trialSamplePlaceholder": "이번 실행에서 확인할 샘플 요구사항 입력",
+      "consensus": "워크플로 계획",
+      "decisions": "결정할 사항",
+      "materials": "자료 및 도구",
+      "decisionsPending": "결정 대기: {{count}}건",
+      "materialsPending": "확인할 자료: {{count}}건",
+      "sourceDetails": "출처 및 버전",
+      "sourceLabel": "출처",
+      "referencedBy": "참조한 항목",
+      "contentDigest": "콘텐츠 해시",
+      "clarifying": "대화에서 요구 사항을 추가하고 계획을 검토한 후 생성하세요.",
+      "repairDraft": "초안 수정",
+      "draftRepairUnavailable": "수정 요청을 보내지 못했습니다. 다시 시도하세요.",
+      "draftUnchanged": "이번 차례에는 초안이 변경되지 않았습니다.",
+      "confirmGeneration": "확인 후 생성",
+      "confirmMessage": "이 계획을 확정합니다. 계획에 따라 워크플로를 생성해 주세요.",
+      "confirmFailed": "워크플로를 생성하지 못했습니다. 계획을 확인하고 다시 시도하세요.",
+      "publication": {
+        "published": "이 버전은 워크플로 템플릿으로 저장되었습니다",
+        "modified": "이 버전은 저장 후 수정되어 다시 저장되지 않았습니다",
+        "pending": "저장 결과 확인 필요",
+        "unverified": "이 버전의 저장 여부를 확인할 수 없습니다",
+        "unpublished": "이 버전은 아직 저장되지 않았습니다"
+      }
     },
     "modifyPrefill": {
       "intro": "워크플로 \"{{name}}\"({{count}}단계)를 불러왔습니다. 변경 내용을 적고 전송하면 안내형 조정이 시작됩니다:",
@@ -4041,6 +4184,7 @@
       "turnFailed": "자동 수정 라운드 실행에 실패했습니다. 다시 컴파일할 수 있습니다.",
       "noChange": "이번 수정 라운드에서 사용 가능한 변경이 나오지 않았습니다. 대화에서 무엇을 바꿀지 말해 주세요.",
       "compileFailed": "다시 컴파일하지 못했습니다. 다시 시도할 수 있습니다.",
+      "superseded": "수정 중에 초안이 변경되어 이번 수정을 중지했습니다. 최신 초안을 확인한 후 저장하세요.",
       "aborted": "자동 수정을 중지했습니다.",
       "invalidDelta": "모델이 이번 라운드에 출력한 Spec 증분의 형식이 잘못되어 적용되지 않았습니다. 다시 컴파일해 주세요."
     },
@@ -4060,13 +4204,14 @@
       "lastActivity": "최근 활동: {{time}}"
     },
     "itemsPrefill": {
-      "intro": "다음 자료로 워크플로를 생성하세요:",
+      "intro": "먼저 다음 자료의 사용 방식과 워크플로 흐름을 함께 확인해 주세요.",
       "title": "소재 {{count}}개에서 워크플로 생성",
       "kind": {
         "role": "역할",
-        "skill": "skill",
-        "command": "command",
-        "agent": "agent"
+        "skill": "Skill",
+        "command": "명령어",
+        "agent": "Agent",
+        "pluginPackage": "플러그인 전체"
       },
       "scope": {
         "built-in": "내장",
@@ -4121,9 +4266,24 @@
     "replaceDirectory": "폴더 변경",
     "directoryHint": "WorkBuddy 설치 폴더, SKILL.md가 있는 폴더 또는 압축을 푼 전문가 패키지를 선택하세요. 자료 목록에만 추가되며 플러그인은 설치되지 않습니다.",
     "assetCount": "기능 {{count}}개",
-    "showRemaining": "{{count}}개 더 보기",
-    "collapse": "접기",
     "workBuddyCompatible": "WorkBuddy 코드 개발 모드에서 읽을 수 있음",
-    "roleImported": "역할 라이브러리에 추가했습니다."
+    "roleImported": "역할 라이브러리에 추가했습니다.",
+    "selectPackage": "플러그인 전체 선택: {{name}}",
+    "packageSelection": "기능 {{total}}개 중 {{selected}}개 선택됨",
+    "packageUnavailable": "선택한 플러그인 또는 제외 항목이 유효하지 않아 플러그인 전체를 선택 해제했습니다. 자료를 다시 확인하세요.",
+    "showNext": "{{count}}개 더 보기",
+    "details": "상세 보기",
+    "openDetails": "플러그인 상세 보기: {{name}}",
+    "search": "기능 이름 또는 설명으로 검색",
+    "all": "전체",
+    "noMatches": "일치하는 기능이 없습니다",
+    "selectAll": "플러그인 전체 선택",
+    "done": "완료",
+    "summaryTotal": "총 {{count}}개 기능",
+    "type": {
+      "skill": "Skill",
+      "agent": "Agent",
+      "command": "명령어"
+    }
   }
 }

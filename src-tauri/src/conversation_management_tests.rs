@@ -26,6 +26,7 @@ fn window(ctx: DesktopContext) -> (tauri::App<MockRuntime>, tauri::WebviewWindow
             commands_forge::forge_create_session,
             commands_forge::forge_start_trial,
             commands_forge::forge_get_spec,
+            commands_forge::forge_get_spec_summary,
             commands_forge::forge_save_spec,
             commands_forge::forge_compile,
             update_task_metadata,
@@ -541,4 +542,41 @@ fn public_task_management_lifecycle() {
         .unwrap()
         .is_null()
     );
+    // 头部摘要命令与全量预览共享实例身份与存档语义：未初始化草稿为 null、
+    // 存档就绪后只投影 revision 与待决定数量、跨实例（旧 UUID）拒绝。
+    assert!(
+        ipc(
+            &reopened,
+            "forge_get_spec_summary",
+            json!({"projectId":pid,"taskId":forge,"taskUuid":next_forge["taskUuid"]})
+        )
+        .unwrap()
+        .is_null()
+    );
+    let stale_summary = ipc(
+        &reopened,
+        "forge_get_spec_summary",
+        json!({"projectId":pid,"taskId":forge,"taskUuid":forge_uuid}),
+    )
+    .unwrap_err();
+    assert_eq!(stale_summary["code"], "forge/invalid-task-locator");
+    let pending = {
+        let mut draft = draft.clone();
+        draft["openQuestions"] = json!([{ "question": "目标数据库未定" }, "缓存策略未定"]);
+        draft
+    };
+    let saved = ipc(
+        &reopened,
+        "forge_save_spec",
+        json!({"projectId":pid,"taskId":forge,"taskUuid":next_forge["taskUuid"],"spec":pending}),
+    )
+    .unwrap();
+    let summary = ipc(
+        &reopened,
+        "forge_get_spec_summary",
+        json!({"projectId":pid,"taskId":forge,"taskUuid":next_forge["taskUuid"]}),
+    )
+    .unwrap();
+    assert_eq!(summary["revision"], saved["revision"]);
+    assert_eq!(summary["openQuestionCount"], json!(2));
 }

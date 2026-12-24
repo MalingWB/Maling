@@ -127,7 +127,7 @@ async function detachConversationViewport(container: HTMLElement) {
   return scroller!;
 }
 
-async function renderDialog(acpSession: AcpSessionVm, readOnly: boolean, forge?: React.ComponentProps<typeof ACPChatDialog>['onForgeFromHere']) {
+async function renderDialog(acpSession: AcpSessionVm, readOnly: boolean, forge?: React.ComponentProps<typeof ACPChatDialog>['onForgeFromReply']) {
   const container = document.createElement('div');
   document.body.append(container);
   const root = createRoot(container);
@@ -144,7 +144,7 @@ async function renderDialog(acpSession: AcpSessionVm, readOnly: boolean, forge?:
           attemptId="attempt-1"
           branchId={acpSession.branchId}
           directSessionHeader={forge ? { title: 'Forge source', forgeWorkflow: { onOpen: (s) => s && forge(s) } } : undefined}
-          onForgeFromHere={forge}
+          onForgeFromReply={forge}
           readOnly={readOnly}
           showSystemPromptAction={false}
           showRawFramesAction={false}
@@ -183,7 +183,7 @@ describe('read-only Agent conversation boundary', () => {
     }
   });
 
-  it('identifies the rendered Forge source branch and the exact settled message for from-here', async () => {
+  it('identifies the rendered Forge source branch and only selects a reply on the message action', async () => {
     const selected = session('agent-fake');
     selected.events = [{ id: 'answer', seq: 4, endedSeq: 8, timestamp: 'same-time', kind: 'textDelta', content: 'Visible proposal', status: 'completed' }];
     const forge = vi.fn();
@@ -195,10 +195,22 @@ describe('read-only Agent conversation boundary', () => {
       expect(fromHere).not.toBeNull();
       await act(async () => { header!.click(); fromHere!.click(); });
       const scope = { runId: 'run-1', roundId: 'round-1', nodeId: 'node-1', attemptId: 'attempt-1', branchId: 'agent-fake' };
-      expect(forge).toHaveBeenNthCalledWith(1, expect.objectContaining(scope));
-      expect(forge).toHaveBeenNthCalledWith(2, expect.objectContaining({ ...scope, after: { eventId: 'answer', eventSeq: 8 } }));
+      expect(forge).toHaveBeenNthCalledWith(1, scope);
+      expect(forge).toHaveBeenNthCalledWith(2, { ...scope, selected: { eventId: 'answer', eventSeq: 8 } });
     } finally { await act(async () => root.unmount()); }
   });
+  it('does not offer Forge for unfinished or cancelled assistant messages', async () => {
+    const branch = session('agent-fake');
+    branch.events = ['running', 'cancelled', 'failed'].map((status, i) => ({
+      id: `reply-${i}`, seq: i + 1, timestamp: 'same-time', kind: 'textDelta', content: `Partial ${status}`, status,
+    }));
+    const { container, root } = await renderDialog(branch, true, vi.fn());
+    try {
+      expect(container.textContent).toContain('Partial cancelled');
+      expect(container.querySelector('[data-agent-message-forge]')).toBeNull();
+    } finally { await act(async () => root.unmount()); }
+  });
+
   it.each(['running', 'cancelled', 'completed'])('shows unknown Agent status without a summary while parent is %s', async (status) => {
     const rootSession = session('root');
     rootSession.status = status;

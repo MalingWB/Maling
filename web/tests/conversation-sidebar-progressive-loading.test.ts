@@ -170,6 +170,18 @@ describe('conversation sidebar progressive loading', () => {
     expect(request).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['success', 'failure'])('does not lose a refresh queued in the settlement microtask after %s', async outcome => {
+    const flights = new RefreshSingleFlight();
+    const key = 'workspace:project-a';
+    const first = flights.run(key, () => outcome === 'success' ? Promise.resolve('old') : Promise.reject(new Error('old')));
+    const request = vi.fn(async () => 'new');
+    let refreshed!: Promise<string>;
+    queueMicrotask(() => { refreshed = flights.run(key, request, true); });
+    await first.catch(() => undefined);
+    await expect(refreshed).resolves.toBe('new');
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
   it('fences a late page after its entity scope is invalidated', async () => {
     const flights = new RefreshSingleFlight();
     const generation = flights.generation('workspace:project-a');

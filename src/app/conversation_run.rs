@@ -144,8 +144,8 @@ pub struct CreateConversationTaskCommand {
     /// 工作流铸造（入口 A）：源会话 task id。置位时任务标记 origin=Forge、
     /// 角色固定为 workflow-forge、源会话材料作为隐藏区段注入（G5 预算）。
     pub forge_source_task_id: Option<String>,
-    /// 入口 A 的可见会话分支及可选消息截断点。
-    /// 与 composer 预填摘要共用同一个截断点，隐藏材料与用户看到的范围一致。
+    /// 入口 A 的可见会话分支及可选的助手回复定位。
+    /// 与 composer 预填摘要共用同一定位，隐藏材料与用户看到的范围一致。
     pub forge_source_session: Option<crate::app::forge_service::ForgeSourceSession>,
     /// 工作流铸造（入口 B/C）：素材清单（skill、plugin command、plugin agent）。
     /// 语义同上（素材正文作为隐藏区段注入）；与 forge_source_task_id 互斥。
@@ -232,8 +232,21 @@ impl PreparedConversationTask {
 
 impl Drop for PreparedConversationTask {
     fn drop(&mut self) {
-        if self.armed {
-            let _ = fs::remove_dir_all(self.task_dir.as_std_path());
+        if !self.armed {
+            return;
+        }
+        let rollback = || fs::remove_dir_all(&self.task_dir);
+        let result = rollback();
+        #[cfg(windows)]
+        let result = result.or_else(|err| {
+            if err.kind() != std::io::ErrorKind::PermissionDenied {
+                return Err(err);
+            }
+            super::forge_service::ForgeMaterial::prepare_rollback(&self.task_dir)?;
+            rollback()
+        });
+        if let Err(error) = result {
+            tracing::warn!(%error, task_id = %self.task_id, "conversation rollback failed");
         }
     }
 }
@@ -279,9 +292,10 @@ impl App {
         // 工作流铸造（入口 A/B/C）：固定 Direct 模式、固定 workflow-forge 角色、
         // 源材料注入首条 prompt 的隐藏区段（G5 预算内），任务标记 origin=Forge。
         // A（源会话）、B/C（素材清单）、对话式修改（模板反投影）三者互斥。
-        // 之后每条消息的基线 Spec 由 `forge_baseline_section` 在装配 invocation 时注入。
+        // 之后每条消息的基线 Spec 由 `forge_invocation_baseline` 在装配 invocation 时注入。
         let mut forge_baseline = None;
         let mut forge_material = None;
+        let mut forge_items = None;
         let forge_origin = if let Some(source_task_id) = command.forge_source_task_id.as_deref() {
             ensure!(
                 command.run_mode == ConversationRunMode::Direct,
@@ -305,7 +319,7 @@ impl App {
                 !items.is_empty() && command.forge_source_template_id.is_none(),
                 "forge source items cannot be empty"
             );
-            forge_material = Some(self.forge_items_material(items)?);
+            forge_items = Some(self.resolve_forge_material(items)?);
             Some(crate::runtime::TaskOrigin::Forge)
         } else if let Some(template_id) = command.forge_source_template_id.as_deref() {
             // 对话式修改（方案 §5.9）：既有模板反投影为 Spec 作为会话初始
@@ -324,12 +338,6 @@ impl App {
             // Only the backend owns the authoring role and its output protocol. An incoming
             // role (even one claiming the built-in ID) is never a Forge author identity.
             command.role = Some(self.workflow_forge_role()?);
-        }
-        if let Some(section) = forge_material {
-            command
-                .first_prompt_hidden_sections
-                .get_or_insert_with(Vec::new)
-                .push(section);
         }
         let title = conversation_auto_title(
             &command.content,
@@ -377,9 +385,26 @@ impl App {
             if let Some(projected) = self.task_show(&task_id)?.title {
                 prepared.title = projected;
             }
+        } else if forge_origin.is_some() {
+            // Stage only the already verified send-time snapshot, outside the archive lock
+            // and inside the unaccepted task's rollback boundary.
+            let candidates = match forge_items.as_mut() {
+                Some(material) => material.freeze_dependencies(&self.paths, &task_id)?,
+                None => Vec::new(),
+            };
+            self.seed_forge_interview(&task_id, candidates)?;
         }
         let authoring_dir = self.paths.task_dir(&task_id).join("authoring");
         fs::create_dir_all(authoring_dir.as_std_path())?;
+        if let Some(material) = forge_items {
+            forge_material = Some(material.render(Some(&authoring_dir))?);
+        }
+        if let Some(section) = forge_material {
+            command
+                .first_prompt_hidden_sections
+                .get_or_insert_with(Vec::new)
+                .push(section);
+        }
         let created_at = chrono::Utc::now().to_rfc3339();
         let metadata = ConversationMetadata {
             resident: false,
@@ -497,9 +522,14 @@ impl App {
         // it so the first prompt and the worktree re-read see the same durable specs.
         if !command.connection_ids.is_empty() {
             let mut specs = Vec::new();
+            let index = self.connection_index();
             for connection_id in &command.connection_ids {
-                match self.get_server_connection(connection_id) {
-                    Ok(connection) => specs.push(connection.spec()),
+                match index
+                    .as_ref()
+                    .map_err(|e| anyhow::anyhow!("{e:#}"))
+                    .and_then(|i| i.route(connection_id))
+                {
+                    Ok(route) => specs.push(route.spec()),
                     Err(error) => tracing::warn!(
                         task_id = %task_id,
                         connection_id = %connection_id,
@@ -626,6 +656,7 @@ mod tests {
     };
     use crate::app::App;
     use crate::app::credentials::test_in_memory_store;
+    use crate::app::forge_service::ForgeSourceItem;
     use crate::config::{ConversationAutoConfig, ConversationRunMode, RuntimeConfig};
     use crate::git::{GitCapabilityStatus, GitPreflightError};
     use crate::process::background_command;
@@ -792,6 +823,123 @@ mod tests {
         assert!(sections.len() == 1);
         assert!(sections[0].content.contains("实现登录功能并补齐测试"));
 
+        // A new source-based conversation cannot accept a model-generated workflow before consent.
+        let attempt = app
+            .paths
+            .attempt_dir(&task_id, "run-1", "round-1", "node-1", "attempt-1");
+        std::fs::create_dir_all(&attempt).unwrap();
+        let reply = "```json\n{\"intent\":\"premature\",\"stages\":[{\"role\":\"dev\",\"goal\":\"test\",\"outputKind\":\"none\",\"onFailure\":\"retry\",\"manualCheck\":false}]}\n```";
+        let user = json!({"item":{"id":"u1","seq":1,"kind":"userTextDelta","timestamp":"1","content":"Discuss","raw":{"source":"goldBandPrompt","promptId":"p1"}}});
+        let assistant =
+            json!({"item":{"id":"a2","seq":2,"kind":"textDelta","timestamp":"2","content":reply}});
+        std::fs::write(
+            attempt.join("acp.timeline.jsonl"),
+            format!("{user}\n{assistant}\n"),
+        )
+        .unwrap();
+        let settled = app
+            .forge_settle_turn(
+                &task_id,
+                "run-1",
+                "round-1",
+                "node-1",
+                "attempt-1",
+                Some("p1"),
+                crate::app::AcpTurnOutcome::Completed,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            !settled.spec_updated,
+            "premature workflow was accepted: {settled:?}"
+        );
+        assert_eq!(
+            settled.error,
+            Some(crate::forge::ForgeError::ConfirmationRequired)
+        );
+        assert!(
+            app.forge_spec(&task_id)
+                .unwrap()
+                .unwrap()
+                .workflows
+                .is_empty()
+        );
+        let baseline = |id| {
+            let section = crate::app::forge_service::forge_invocation_baseline(
+                &app,
+                &task_id,
+                id,
+                "run-1",
+                "round-1",
+                "node-1",
+                "attempt-3",
+            )
+            .unwrap()
+            .unwrap();
+            let json = section
+                .content
+                .split_once("```json")
+                .unwrap()
+                .1
+                .split_once("```")
+                .unwrap()
+                .0;
+            serde_json::from_str::<serde_json::Value>(json).unwrap()
+        };
+        assert_eq!(baseline(None)["generationConfirmed"], false);
+        let plan = json!({"name":"Review", "intent":"Check login", "consensus":"Review input, then run tests.", "openQuestions":[]});
+        let reply = format!("```json\n{plan}\n```");
+        let user = json!({"item":{"id":"u3","seq":3,"kind":"userTextDelta","timestamp":"3","content":"Plan","raw":{"source":"goldBandPrompt","promptId":"p2"}}});
+        let assistant =
+            json!({"item":{"id":"a4","seq":4,"kind":"textDelta","timestamp":"4","content":reply}});
+        let next_attempt =
+            app.paths
+                .attempt_dir(&task_id, "run-1", "round-1", "node-1", "attempt-2");
+        std::fs::create_dir_all(&next_attempt).unwrap();
+        std::fs::write(
+            next_attempt.join("acp.timeline.jsonl"),
+            format!("{user}\n{assistant}\n"),
+        )
+        .unwrap();
+        let settled = app
+            .forge_settle_turn(
+                &task_id,
+                "run-1",
+                "round-1",
+                "node-1",
+                "attempt-2",
+                Some("p2"),
+                crate::app::AcpTurnOutcome::Completed,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(settled.spec_updated, "{settled:?}");
+        let uuid = task.uuid.as_deref().unwrap();
+        let preview = app
+            .forge_spec_for_instance(&task_id, uuid)
+            .unwrap()
+            .unwrap();
+        let approved = app
+            .forge_confirm_generation(&task_id, uuid, preview.spec.revision, "p3")
+            .unwrap();
+        let visible = serde_json::to_value(approved).unwrap();
+        assert_eq!(visible["consensus"], plan["consensus"]);
+        assert!(visible.get("generationConfirmed").is_none());
+        assert_eq!(baseline(Some("p3"))["generationConfirmed"], true);
+        assert_eq!(baseline(Some("p4"))["generationConfirmed"], false);
+        let other = crate::app::forge_service::forge_invocation_baseline(
+            &app,
+            &task_id,
+            Some("p3"),
+            "run-2",
+            "round-1",
+            "node-1",
+            "attempt-3",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(other.content.contains(r#""generationConfirmed":false"#));
+
         // 摘要入口:可见摘要短于隐藏材料且含需求。
         let digest = app.forge_source_digest(source_task_id, None).unwrap();
         assert_eq!(digest.title, "源会话");
@@ -831,8 +979,7 @@ mod tests {
             config_options: Default::default(),
             model_bound_overrides: Default::default(),
         });
-        command.forge_source_items = Some(vec![crate::app::forge_service::ForgeSourceItem {
-            catalog: crate::app::forge_service::ForgeMaterialCatalog::Skill,
+        command.forge_source_items = Some(vec![ForgeSourceItem::Skill {
             source: crate::config::SkillSource::Project,
             asset_id: crate::skill::forge_skill_asset_id(&skill_dir),
         }]);
@@ -866,8 +1013,7 @@ mod tests {
 
         // 未知 skill 整单失败（不静默丢弃）。
         let mut missing = command.clone();
-        missing.forge_source_items = Some(vec![crate::app::forge_service::ForgeSourceItem {
-            catalog: crate::app::forge_service::ForgeMaterialCatalog::Skill,
+        missing.forge_source_items = Some(vec![ForgeSourceItem::Skill {
             source: crate::config::SkillSource::Project,
             asset_id: "fixture-unlisted".into(),
         }]);
@@ -944,16 +1090,23 @@ mod tests {
         );
         assert!(!role.content.contains("基线为空"), "{}", role.content);
         assert!(!role.content.contains("{{"), "unrendered template variable");
-        let baseline = crate::app::forge_service::forge_baseline_section(&app, &task_id)
-            .expect("valid archive")
-            .expect("baseline section for the first turn");
+        let baseline = crate::app::forge_service::forge_invocation_baseline(
+            &app,
+            &task_id,
+            None,
+            "run-1",
+            "round-1",
+            "node-1",
+            "attempt-1",
+        )
+        .expect("valid archive")
+        .expect("baseline section for the first turn");
         assert!(baseline.content.contains("<边界>不做部署"));
         assert!(baseline.content.contains("\"id\":\"s1\""));
 
         // 互斥:模板源 + skill 源被拒。
         let mut conflicting = command.clone();
-        conflicting.forge_source_items = Some(vec![crate::app::forge_service::ForgeSourceItem {
-            catalog: crate::app::forge_service::ForgeMaterialCatalog::Skill,
+        conflicting.forge_source_items = Some(vec![ForgeSourceItem::Skill {
             source: crate::config::SkillSource::Project,
             asset_id: "fixture-unlisted".into(),
         }]);

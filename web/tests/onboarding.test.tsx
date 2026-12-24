@@ -9,6 +9,7 @@ import packagedPolicy from '../../configs/onboarding-environment-policy.json';
 import { acpCompositeConfigSections } from '@/lib/acp-composite-config';
 import type { EnvironmentCheck, SetupAgent, SetupApi, SetupEvent, SetupStatus } from '@/onboarding/types';
 import i18n from '@/i18n';
+import { openExternalUrl } from '@/api';
 
 const mocks = vi.hoisted(() => ({ api: vi.fn(), business: vi.fn() }));
 vi.mock('@/api', () => ({ openExternalUrl: vi.fn() }));
@@ -67,6 +68,27 @@ async function selectNamed(label: string, value: string) {
 async function ready(id = 'local-agent') {
   await act(async () => receive({ type: 'ready', generation: 'generation-1', agent: { agentType: id, displayName: id, supportedModels: [], supportedModes: [] } }));
 }
+
+it.each([
+  { guide: 'https://docs.example.invalid/setup?platform=win#downloads', label: '文档指引' },
+  { guide: null, label: '官方安装指引' },
+])('opens the correct Git, help and runtime links for $label', async ({ guide, label }) => {
+  await i18n.changeLanguage('zh-CN');
+  status.language = 'zh-cn';
+  status.onboardingGuideUrl = guide;
+  vi.mocked(openExternalUrl).mockClear();
+  await render();
+  await click(label);
+  await click('帮助');
+  await click('下一步');
+  await click('重新检测');
+  await click(label);
+  expect(vi.mocked(openExternalUrl).mock.calls).toEqual([
+    [guide ?? status.environmentPolicy.gitHelpUrl],
+    [guide ?? status.environmentPolicy.gitHelpUrl],
+    [guide ?? status.environmentPolicy.node.helpUrl],
+  ]);
+});
 
 it('blocks business mounting until pending onboarding is completed, including deep links', async () => {
   window.location.hash = '#/tasks/private';

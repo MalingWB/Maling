@@ -30,9 +30,24 @@ pub(crate) enum TemplateBinding {
         /// Missing in older instance-only checkpoints: readable, but copy-only.
         #[serde(default)]
         authoring_etag: Option<String>,
+        /// Source bindings and committed publications have different evidence. `None`
+        /// is a legacy checkpoint with no publication proof; this field never grants write access.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        publication: Option<MemberPublication>,
     },
     /// A pre-checkpoint archive has no proof of the original installed instance.
     Unverified,
+}
+
+/// Source-only and published are different facts. An old binding with neither is unverified.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum MemberPublication {
+    Source,
+    Published {
+        digest: String,
+        trial: crate::app::forge_service::ForgeTrialInfo,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -58,6 +73,19 @@ impl TemplateBinding {
         self
     }
 
+    /// Stamp the member content digest of this successful publication checkpoint.
+    /// Only projection facts: read paths compare it against the current draft.
+    pub fn with_publication(
+        mut self,
+        digest: String,
+        trial: crate::app::forge_service::ForgeTrialInfo,
+    ) -> Self {
+        if let Self::Bound { publication, .. } = &mut self {
+            *publication = Some(MemberPublication::Published { digest, trial });
+        }
+        self
+    }
+
     pub fn editable_role(&self, id: &str) -> Option<&RoleBaseline> {
         match self {
             Self::Bound { editable_roles, .. } => editable_roles.get(id),
@@ -74,6 +102,10 @@ impl From<&crate::app::WorkflowTemplate> for TemplateBinding {
             instance_id: template.workflow.id.clone(),
             bound_stage_ids: Some(template_worker_ids(template)),
             authoring_etag: Some(authoring_etag(template)),
+            // A back-projection or the staged first-publication receipt binds the
+            // source without claiming a publication of this session's draft; the
+            // digest is stamped only by the committing checkpoint.
+            publication: Some(MemberPublication::Source),
         }
     }
 }
@@ -88,6 +120,15 @@ pub(crate) fn template_worker_ids(template: &crate::app::WorkflowTemplate) -> BT
             _ => None,
         })
         .collect()
+}
+
+/// Content digest of one member workflow as it stood when its last successful
+/// publication checkpoint committed. Compared against the current draft member
+/// on read paths only; it never grants write authority.
+pub(crate) fn member_publication_digest(workflow: &crate::forge::spec::ForgeWorkflow) -> String {
+    blake3::hash(&serde_json::to_vec(workflow).expect("member is serializable"))
+        .to_hex()
+        .to_string()
 }
 
 /// Template fields that `project::write_back` can replace. Bind to the actual source or
@@ -105,14 +146,21 @@ pub(crate) fn authoring_etag(template: &crate::app::WorkflowTemplate) -> String 
         .iter()
         .map(|node| {
             let owned = match node {
-                NodeDsl::Worker(w) => json!([
-                    "worker",
-                    w.profile,
-                    w.goal,
-                    w.output,
-                    w.success_condition,
-                    w.manual_check.unwrap_or(false)
-                ]),
+                NodeDsl::Worker(w) => {
+                    let mut fields = vec![
+                        json!("worker"),
+                        json!(w.profile),
+                        json!(w.goal),
+                        json!(w.output),
+                        json!(w.success_condition),
+                        json!(w.manual_check.unwrap_or(false)),
+                    ];
+                    // Keep the fingerprint of a worker with no dependencies unchanged.
+                    if !w.dependencies.is_empty() {
+                        fields.push(json!(w.dependencies));
+                    }
+                    serde_json::Value::Array(fields)
+                }
                 // Group membership, branch order and maxParallel are all authoring-owned.
                 other => json!(other),
             };
@@ -142,21 +190,57 @@ pub(crate) fn authoring_etag(template: &crate::app::WorkflowTemplate) -> String 
     blake3::hash(&bytes).to_hex().to_string()
 }
 
+/// An interview has no executable definition. Only the explicit approval command may
+/// bind one prompt to the reviewed plan; changing the plan clears that binding.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ForgeInterview {
+    pub consensus: String,
+    pub approval: Option<GenerationApproval>,
+}
+
+/// A confirmation reserves a fresh prompt. The first admitted invocation pins
+/// that reservation to one complete run/round/node/attempt before disclosure.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct GenerationApproval {
+    pub task_uuid: String,
+    pub prompt_id: String,
+    pub turn_key: Option<String>,
+}
+
+/// The candidate set is written once by discovery. A proposal is only authoritative
+/// after confirmation in this same revisioned checkpoint, never by appearing in a reply.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct ForgeDependencies {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dependency_candidates: Vec<crate::workflow_dependency::DependencyCandidate>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dependency_plan: Vec<crate::workflow_dependency::DependencyDecision>,
+}
+
 /// A checkpoint is one atomic replacement: spec, revision, role backfill and targets agree.
 /// Targets are private authoring authority, never accepted from an IPC spec.
 #[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct ForgeDraft {
     #[serde(flatten)]
     pub spec: ForgeSpec,
+    #[serde(flatten)]
+    pub dependencies: ForgeDependencies,
     pub targets: BTreeMap<String, TemplateBinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interview: Option<ForgeInterview>,
     /// Locators of turns whose delta was successfully applied (see
     /// [`crate::app::forge_service`]). A redelivered terminal hits this set and
     /// replays the recorded outcome instead of merging the same delta twice.
-    /// Only applied turns are recorded; no-fence and failed turns change no
-    /// state and store nothing. One fixed-size locator key per turn, scoped to
-    /// this task's archive; never reply bodies or callbacks.
+    /// Only successful merges have this receipt. One fixed-size locator key per
+    /// turn, scoped to this task's archive; never reply bodies or callbacks.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub settled_turns: BTreeSet<String>,
+    /// A prompt reserved for generation must never be accepted as a fresh edit,
+    /// even after cancellation, supersession or an invalid response. The ordinary
+    /// successful-turn receipt cannot express this cross-attempt invariant.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub generation_prompts: BTreeSet<String>,
 }
 
 impl ForgeDraft {
@@ -166,16 +250,26 @@ impl ForgeDraft {
         workflow_id: String,
         binding: TemplateBinding,
     ) -> Self {
-        let (mut targets, settled_turns) = base
-            .map(|d| (d.targets, d.settled_turns))
+        let (mut targets, settled_turns, dependencies, generation_prompts) = base
+            .map(|d| {
+                (
+                    d.targets,
+                    d.settled_turns,
+                    d.dependencies,
+                    d.generation_prompts,
+                )
+            })
             .unwrap_or_default();
         let members: BTreeSet<_> = spec.workflows.iter().map(|w| w.id.as_str()).collect();
         targets.retain(|id, _| members.contains(id.as_str()));
         targets.insert(workflow_id, binding);
         Self {
             spec,
+            dependencies,
             targets,
+            interview: None,
             settled_turns,
+            generation_prompts,
         }
     }
 }
@@ -276,18 +370,36 @@ pub(crate) fn load_draft(task_dir: &Utf8Path) -> Result<Option<ForgeDraft>, Forg
             struct StoredDraft {
                 #[serde(flatten)]
                 spec: ForgeSpec,
+                #[serde(flatten)]
+                dependencies: ForgeDependencies,
                 targets: Option<BTreeMap<String, TemplateBinding>>,
+                interview: Option<ForgeInterview>,
                 #[serde(default)]
                 settled_turns: BTreeSet<String>,
+                #[serde(default)]
+                generation_prompts: BTreeSet<String>,
             }
             let StoredDraft {
                 mut spec,
                 targets,
+                dependencies,
+                interview,
                 settled_turns,
+                generation_prompts,
             } = serde_json::from_slice(&data)?;
             let targets = match targets {
                 Some(targets) => targets,
                 None => {
+                    // A raw historical Spec is not a discovery or approval checkpoint.
+                    // Even a genuine digest cannot grant a recovered draft access to it.
+                    if interview.is_some()
+                        || !generation_prompts.is_empty()
+                        || !dependencies.dependency_candidates.is_empty()
+                        || !dependencies.dependency_plan.is_empty()
+                    {
+                        return Err(ForgeError::DependencyReviewRequired);
+                    }
+                    crate::forge::interview::check_dependency_authority(None, &spec)?;
                     // A legacy workflow has no canonical ID. Its full-record fingerprint is
                     // used only to select that exact recovery source, never a library object.
                     // Refuse ambiguous duplicate records rather than assigning by position.
@@ -312,7 +424,10 @@ pub(crate) fn load_draft(task_dir: &Utf8Path) -> Result<Option<ForgeDraft>, Forg
             Ok(Some(ForgeDraft {
                 spec,
                 targets,
+                dependencies,
+                interview,
                 settled_turns,
+                generation_prompts,
             }))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -322,6 +437,27 @@ pub(crate) fn load_draft(task_dir: &Utf8Path) -> Result<Option<ForgeDraft>, Forg
     }
 }
 
+/// Called only after checking that the task belongs to Forge. Publishing a
+/// conversation requires its interview or template to have been seeded first.
+/// Standalone authoring tasks, in contrast, may legitimately be uninitialized.
+pub(crate) fn load_authoring_checkpoint(
+    task_dir: &Utf8Path,
+) -> Result<Option<ForgeDraft>, ForgeError> {
+    let draft = load_draft(task_dir)?;
+    if draft.is_none() {
+        match std::fs::symlink_metadata(task_dir.join("authoring/conversation.json")) {
+            Ok(_) => return Err(ForgeError::DraftMissing),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => {
+                return Err(ForgeError::InvalidSpec {
+                    detail: e.to_string(),
+                });
+            }
+        }
+    }
+    Ok(draft)
+}
+
 pub(crate) fn checkpoint(task_dir: &Utf8Path, draft: &mut ForgeDraft) -> Result<(), ForgeError> {
     replace_checkpoint(task_dir, draft, |_| Ok(()))
 }
@@ -329,7 +465,7 @@ pub(crate) fn checkpoint(task_dir: &Utf8Path, draft: &mut ForgeDraft) -> Result<
 pub(crate) fn checkpoint_checked(
     task_dir: &Utf8Path,
     draft: &mut ForgeDraft,
-    validate: impl FnOnce(&ForgeSpec) -> Result<(), ForgeError>,
+    validate: impl FnOnce(&ForgeDraft) -> Result<(), ForgeError>,
 ) -> Result<(), ForgeError> {
     // Do not let an intervening save/turn invalidate the base of a publication
     // that still needs its binding checkpoint. Completed receipts are harmless.
@@ -349,7 +485,7 @@ pub(crate) fn checkpoint_checked(
 fn replace_checkpoint(
     task_dir: &Utf8Path,
     draft: &mut ForgeDraft,
-    validate: impl FnOnce(&ForgeSpec) -> Result<(), ForgeError>,
+    validate: impl FnOnce(&ForgeDraft) -> Result<(), ForgeError>,
 ) -> Result<(), ForgeError> {
     for workflow in &draft.spec.workflows {
         workflow.validate_groups()?;
@@ -362,7 +498,7 @@ fn replace_checkpoint(
             .ok_or_else(|| ForgeError::InvalidSpec {
                 detail: "draft revision exhausted".into(),
             })?;
-    validate(&draft.spec)?;
+    validate(draft)?;
     crate::storage::write_json(&spec_archive_path(task_dir), draft).map_err(|e| {
         ForgeError::InvalidSpec {
             detail: e.to_string(),
@@ -380,8 +516,11 @@ fn save_spec_archive(task_dir: &Utf8Path, spec: &ForgeSpec) -> Result<(), ForgeE
         task_dir,
         &mut ForgeDraft {
             spec: spec.clone(),
+            dependencies: Default::default(),
             targets: Default::default(),
+            interview: None,
             settled_turns: Default::default(),
+            generation_prompts: Default::default(),
         },
     )
 }
@@ -403,6 +542,7 @@ mod tests {
                 parallel_groups: vec![],
                 name: "样本".to_string(),
                 stages: vec![ForgeStage {
+                    dependencies: Vec::new(),
                     id: Some("s1".to_string()),
                     role: StageRole::Dev,
 

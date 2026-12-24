@@ -603,6 +603,7 @@
     },
     "rightWorkspace": "右侧工作区",
     "openWorkspace": "展开右侧工作区",
+    "switchPreview": "右键切换已打开的文件",
     "closeWorkspace": "收起右侧工作区",
     "openNewTab": "打开新标签页",
     "panelFailed": "此标签页无法显示",
@@ -863,6 +864,8 @@
       "push-branch-not-current": "当前分支已变化，请重新打开推送确认。",
       "push-remote-required": "请选择发布到哪个远程仓库。",
       "push-confirmation-required": "请先确认推送的源分支和目标。",
+      "invalid-commit-subject": "请输入单行提交主题。",
+      "commit-message-changed": "提交来源设置或消息已变化，未提交。请重新查看提交消息。",
       "push-target-changed": "推送的源分支或目标已变化，请重新确认。",
       "repository-locked": "仓库正在执行其他写操作。",
       "workspace-locked": "当前工作空间正在执行其他写操作。",
@@ -991,6 +994,8 @@
       "composer-history-stale": "输入历史已更新，请清空输入后重试。",
       "composer-history-not-found": "该条输入历史已不可用。",
       "composer-history-query-failed": "输入历史加载失败，请重试。",
+      "commit-origin-slash-unmarked": "消息已原样发送。本次未附加提交来源规则。",
+      "commit-origin-command-unavailable": "此 Agent 无法在保留命令原文的同时附加提交来源规则，命令未发送。请改用普通文字描述操作，或选择支持独立上下文的 Agent。",
       "turn-execution-failed": "本次消息处理失败，请重试。",
       "session-request-failed": "会话准备失败，请重试。",
       "session-restore-reference-missing": "当前 ACP 会话缺少 Provider 会话引用，无法恢复原会话。请新建会话后重新发送消息。",
@@ -1152,6 +1157,20 @@
       },
       "session-restore-reference-missing": "当前会话缺少可恢复的 Provider 会话引用。"
     },
+    "workflow-dependency": {
+      "invalid": "执行依赖定义无效，请检查依赖及使用节点。",
+      "unavailable": "依赖不可用，请检查资源或目标环境。",
+      "unsupported": "暂不支持这种使用方式，请改为可选或替换依赖。",
+      "unauthorized": "缺少本机授权，请在工作流的对应节点中授权。",
+      "changed": "依赖或工作流已变化，请重新核对后再试。",
+      "excluded": "此资源已排除，请重新选择来源或更改处理方式。",
+      "limit": "依赖超出限制，请减少数量或文件大小。",
+      "unverified": "无法核验依赖使用结果，请人工检查。",
+      "execution-failed": "依赖调用失败，请检查工具和参数。",
+      "unknown-result": "依赖调用结果未知，请核实后再决定是否重试。",
+      "review-required": "请先核对并确认执行依赖。",
+      "share-unsupported": "当前共享协议不能保留执行依赖，未共享或安装此工作流。"
+    },
     "workflow": {
       "retry": {
         "run-active": "工作流正在运行，不能重试当前节点。",
@@ -1263,11 +1282,14 @@
       "missing-goal": "阶段「{{stage}}」还没有目标",
       "missing-goal-element": "阶段「{{stage}}」的目标缺少「{{element}}」",
       "missing-success-condition": "阶段「{{stage}}」的 JSON 产物还没有成功条件",
+      "invalid-success-expression": "阶段「{{stage}}」的成功条件不是有效的比较表达式",
+      "unknown-success-path": "阶段「{{stage}}」的成功条件引用了产物结构中未声明的路径",
       "empty-stages": "工作流「{{workflow}}」还没有阶段",
       "too-many-stages": "工作流「{{workflow}}」有 {{count}} 个阶段，超过上限 {{limit}}",
       "missing-name": "工作流还没有名称",
       "compile-failed": "工作流结构未通过检查：{{detail}}",
       "unresolved-questions": "还有问题待对话确认",
+      "draft-missing": "此会话的生成草稿已丢失。请恢复存档，或从原素材重新发起生成。",
       "invalid-spec": "生成草稿格式有误：{{detail}}",
       "unknown-failure-target": "阶段「{{stage}}」的失败目标「{{target}}」不存在",
       "role-id-conflict": "阶段 {{stages}} 为「{{role}}」引用了不同角色",
@@ -1287,7 +1309,8 @@
     "plugin": {
       "asset-unavailable": "该素材已变更或无法读取，请刷新后重试。",
       "bundle-unreadable": "无法完整导入此 Skill，请检查文件编码、数量和大小。",
-      "role-exists": "角色「{{name}}」已存在，未覆盖。"
+      "role-exists": "角色「{{name}}」已存在，未覆盖。",
+      "package-limit": "插件功能数量、目录长度或素材总大小超出限制，请缩小选择范围。"
     }
   },
   "status": {
@@ -1649,12 +1672,12 @@
       "forgeSelect": "选择 {{name}}",
       "forgeAnchorTitle": "选择挂靠项目",
       "forgeAnchorInfo": "生成会话与试运行将挂靠所选项目；生成的工作流模板全项目通用。",
-      "forgeAnchorConfirm": "开始生成",
+      "forgeAnchorConfirm": "下一步",
       "plugins": {
-        "tab": "Plugin",
+        "tab": "插件",
         "loading": "正在读取插件来源…",
         "empty": "此范围没有插件或手动来源。",
-        "noAssets": "没有可作为素材的 skill、command 或 agent"
+        "noAssets": "没有可作为素材的 Skill、命令或 Agent"
       }
     },
     "importProfile": "导入角色",
@@ -1759,6 +1782,80 @@
       "failed": "失败",
       "invalid": "配置异常"
     }
+  },
+  "workflowDependency": {
+    "title": "执行依赖",
+    "kind": {
+      "skill": "Skill",
+      "command": "命令",
+      "agent": "Agent",
+      "document": "文档",
+      "template": "模板",
+      "script": "脚本",
+      "cli": "CLI",
+      "mcp": "MCP",
+      "hook": "钩子"
+    },
+    "status": {
+      "available": "已找到资源",
+      "external": "需外部提供",
+      "excluded": "已排除",
+      "unavailable": "不可用",
+      "ambiguous": "引用不明确",
+      "unsupported": "暂不支持"
+    },
+    "action": {
+      "internalize": "融入节点逻辑",
+      "retain": "保留资源",
+      "external": "由外部提供",
+      "omit": "不使用"
+    },
+    "usage": {
+      "optional": "可选",
+      "required": "必须使用"
+    },
+    "reviewHint": "请逐项确认处理方式。生成工作流不会授予执行权限。",
+    "internalizeHint": "生成时会将此资源的内容发送给模型。",
+    "deliveryOnly": "仅作为资料交付，不保证模型理解或执行。",
+    "problems": "来源待处理",
+    "unplanned": "尚无建议",
+    "pending": "待确认 {{count}} 项",
+    "approve": "确认此项",
+    "approved": "已确认",
+    "edit": "修改",
+    "apply": "应用依赖修改",
+    "noSource": "如需保留，请重新选择明确的来源。也可以选择不使用。",
+    "type": "依赖类型",
+    "method": "处理方式",
+    "purpose": "用途或原因",
+    "stage": "使用节点",
+    "stageHint": "节点标识只能使用字母、数字、下划线和短横线，最长 64 个字符。",
+    "limits": "请检查使用节点的数量及重复项。",
+    "addStage": "添加使用节点",
+    "name": "依赖名称",
+    "add": "添加依赖",
+    "replace": "替换",
+    "pick": "选择文件",
+    "invalid": "节点「{{node}}」的执行依赖无效，请检查类型、名称、用途和重复项。",
+    "saveFirst": "保存工作流后可在此检查依赖和管理本机授权。",
+    "check": "检查可用性",
+    "verified": "检查通过",
+    "grant": "本次会话授权",
+    "grantScope": "授权仅在本次应用会话内有效，工作目录可包含此项目的受管 worktree。",
+    "invalidGrant": "请检查参数格式和大小，工具名称仅支持字母、数字、点、短横线和下划线。",
+    "granted": "已授权",
+    "nativeTitle": "确认执行授权",
+    "nativeWarning": "请核对下列节点、程序及参数。该节点每次运行时都可能在本项目及其受管 worktree 内执行此操作。仅授权你信任的内容，授权将在应用退出时失效。",
+    "authorize": "确认授权",
+    "revoke": "撤销授权",
+    "revoked": "已撤销授权",
+    "executable": "选择要运行的程序。每行一个固定参数，请勿填写凭据。",
+    "interpreter": "选择脚本解释器。每行一个固定参数，请勿填写凭据。",
+    "args": "固定参数",
+    "server": "MCP 服务",
+    "tool": "工具名称",
+    "arguments": "工具参数（JSON 对象，请勿填写凭据）",
+    "noServers": "此工作空间没有可用的 MCP 服务。"
   },
   "workflow": {
     "moduleTitle": "任务编排 / 工作流",
@@ -1884,6 +1981,9 @@
     "syncOverwriteCount": "覆盖",
     "syncSkipCount": "跳过",
     "syncConfirm": "应用同步",
+    "inspectRoute": "查看分支去向",
+    "routeExecutionResult": "按节点执行结果判定",
+    "routeGroupResult": "按各分支汇合结果判定",
     "edgeConfig": "边配置",
     "nodeId": "节点 ID",
     "agent": "Agent",
@@ -2221,6 +2321,7 @@
     "stageAll": "全部暂存",
     "unstageAll": "全部取消暂存",
     "clean": "工作区没有变更",
+    "commitMessagePreview": "确认提交消息",
     "commitSubject": "提交主题",
     "commitBody": "提交正文（可选）",
     "stagedCount": "已暂存 {{count}} 个文件",
@@ -3216,6 +3317,10 @@
         "goToSettings": "前往设置更新"
       }
     },
+    "commitSourceMarker": {
+      "label": "标记来自码灵的 Git 提交",
+      "description": "在新建桌面任务和源码管理面板的提交消息末尾添加 Submitted-via: Maling。已有任务不受影响。"
+    },
     "remoteImages": {
       "title": "受信任的图片域名",
       "description": "Markdown 中来自这些域名的网络图片会直接加载。其他网络图片需要先点击“加载”。",
@@ -3668,6 +3773,7 @@
     "checking": "正在检查环境…",
     "runtimeVersion": "推荐 Node.js {{version}}；已验证范围 {{ranges}}",
     "recheck": "重新检测",
+    "documentGuide": "文档指引",
     "installGuide": "官方安装指引",
     "discovering": "正在检测本地 Agent…",
     "discovered": "检测到 {{count}} 个可用 Agent",
@@ -3870,7 +3976,8 @@
     }
   },
   "terminal": {
-    "panelTitle": "终端会话",
+    "panelTitle": "终端&远程连接",
+    "focusController": "切换到正在使用此终端的窗口",
     "panelDescription": "打开本地或远程终端",
     "newLocal": "新建本地终端",
     "close": "关闭会话",
@@ -3926,14 +4033,16 @@
   "forge": {
     "entry": {
       "action": "生成工作流",
-      "fromHere": "从此处生成工作流"
+      "fromHere": "基于此回复生成工作流"
     },
     "prefill": {
       "intro": "基于以下源会话生成工作流，可补充要求后发送："
     },
     "preview": {
       "title": "工作流预览",
+      "syncUnavailable": "草稿同步暂不可用",
       "open": "打开工作流预览",
+      "openPending": "打开工作流预览（待决定：{{count}} 项）",
       "loading": "正在读取生成草稿…",
       "empty": "对话开始梳理流程后，这里会同步显示各个阶段。",
       "openQuestions": "待澄清",
@@ -3996,8 +4105,13 @@
       "turnCancelled": "这一轮已取消，草稿未更新。可在对话中继续。",
       "deltaInvalid": "上一轮回复里的 Spec 增量格式有误，没有应用。可以让它重新输出。",
       "untitled": "未命名工作流",
+      "customAnswer": "自定义回答",
+      "customAnswerFor": "自定义回答，在会话中回答：{{question}}",
+      "customAnswerDraft": "关于「{{question}}」\n我的回答：",
+      "composerUnavailable": "当前会话输入框不可编辑，请返回当前可输入的会话后再试。",
+      "commandDraftPending": "输入框里已有斜杠命令。请先保存或移走命令草稿，再自定义回答。",
       "adoptRecommendation": "采用推荐",
-      "adoptAll": "全部采用",
+      "adoptAll": "采用这 {{count}} 条建议",
       "adoptSent": "已发送",
       "adoptUnavailable": "未能发送，请在对话中回复。",
       "recommendationLabel": "推荐",
@@ -4017,11 +4131,40 @@
       "roleDefinition": "角色职责",
       "failureTargetLabel": "返回阶段",
       "restartTargetLabel": "新一轮起点",
-      "failureTargetPlaceholder": "选择阶段",
+      "historyInstruction": "历史指令",
+      "returnToPreview": "返回工作流预览",
+      "failureTargetPlaceholder": "选择目标",
+      "retryOnly": "仅重试：{{stage}}",
+      "groupTarget": "并行组 {{group}}（{{steps}}）",
+      "repeatGroup": "重新执行整组：{{target}}",
+      "endBranch": "结束本分支，交给并行组汇总",
       "continueSessionLabel": "沿用上次会话",
       "conversationActiveHint": "本轮回复结束后可修改。",
       "trialSampleLabel": "试运行样例需求",
-      "trialSamplePlaceholder": "输入本次执行要核对的样例需求"
+      "trialSamplePlaceholder": "输入本次执行要核对的样例需求",
+      "consensus": "工作流方案",
+      "decisions": "待你决定",
+      "materials": "材料与工具",
+      "decisionsPending": "待决定：{{count}} 项",
+      "materialsPending": "待确认材料：{{count}} 项",
+      "sourceDetails": "来源与版本",
+      "sourceLabel": "来源",
+      "referencedBy": "引用方",
+      "contentDigest": "内容摘要",
+      "clarifying": "请在会话中补充需求，核对方案后再确认生成。",
+      "repairDraft": "修正草稿",
+      "draftRepairUnavailable": "未能发送修正请求，请重试。",
+      "draftUnchanged": "这一轮没有修改草稿。",
+      "confirmGeneration": "确认并生成",
+      "confirmMessage": "我确认这份方案，请按此生成工作流。",
+      "confirmFailed": "本次未生成工作流，请核对方案后重试。",
+      "publication": {
+        "published": "本版已保存为工作流模板",
+        "modified": "本版在保存后又有修改，尚未重新保存",
+        "pending": "保存结果待核实",
+        "unverified": "无法确认本版是否已保存",
+        "unpublished": "本版尚未保存"
+      }
     },
     "modifyPrefill": {
       "intro": "已加载工作流「{{name}}」（{{count}} 个阶段）。请描述要做的修改，发送后进入引导式调整：",
@@ -4041,6 +4184,7 @@
       "turnFailed": "自动修正这一轮执行失败，可重新编译。",
       "noChange": "这一轮修正没有产生可用的调整，请在对话里说明要改什么。",
       "compileFailed": "重新编译失败，可重试。",
+      "superseded": "草稿已被更新，本次修正已停止。请查看最新草稿后再保存。",
       "aborted": "已停止自动修正。",
       "invalidDelta": "模型这一轮输出的 Spec 增量格式有误，没有应用。请重新编译再试。"
     },
@@ -4060,13 +4204,14 @@
       "lastActivity": "最近活动：{{time}}"
     },
     "itemsPrefill": {
-      "intro": "请根据以下素材生成工作流：",
+      "intro": "请先和我确认以下素材的使用方式和工作流逻辑：",
       "title": "从 {{count}} 项素材生成工作流",
       "kind": {
         "role": "角色",
-        "skill": "skill",
-        "command": "command",
-        "agent": "agent"
+        "skill": "Skill",
+        "command": "命令",
+        "agent": "Agent",
+        "pluginPackage": "插件整包"
       },
       "scope": {
         "built-in": "内置",
@@ -4121,9 +4266,24 @@
     "replaceDirectory": "更换目录",
     "directoryHint": "可选 WorkBuddy 安装目录、含 SKILL.md 的目录或已解压的专家包。只加入素材列表，不安装插件。",
     "assetCount": "{{count}} 项功能",
-    "showRemaining": "展开其余 {{count}} 项",
-    "collapse": "收起",
     "workBuddyCompatible": "WorkBuddy 代码开发模式可读",
-    "roleImported": "已添加到用户角色库。"
+    "roleImported": "已添加到用户角色库。",
+    "selectPackage": "选择整个插件：{{name}}",
+    "packageSelection": "已选 {{selected}} / {{total}} 项功能",
+    "packageUnavailable": "所选插件或排除项已失效，已取消选择整个插件。请重新确认素材。",
+    "showNext": "再显示 {{count}} 项",
+    "details": "查看详情",
+    "openDetails": "查看插件详情：{{name}}",
+    "search": "搜索功能名称或描述",
+    "all": "全部",
+    "noMatches": "没有匹配的功能",
+    "selectAll": "选择整个插件",
+    "done": "完成",
+    "summaryTotal": "共 {{count}} 项功能",
+    "type": {
+      "skill": "Skill",
+      "agent": "Agent",
+      "command": "命令"
+    }
   }
 }

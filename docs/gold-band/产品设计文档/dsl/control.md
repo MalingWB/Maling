@@ -24,7 +24,7 @@ Control DSL 定义 workflow 的控制面：节点之间如何流转、节点 out
 
 两个字段均可省略，省略表示不限制。
 
-- `max_attempts`：当前 round 内的修复/重试预算，只统计由 `failure` 触发并指向真实节点的修复跳转。比如值为 1 时，允许 `test failure -> dev` 修复一次；修复后的 `dev success -> test` 属于正常前进，不消耗次数。`output.schema` 不合法触发的隐藏追问不新增 attempt，也不消耗该预算。
+- `max_attempts`：当前 round 内同一条 `from → to` 失败跳转的修复/重试预算，只统计由 `failure` 触发并指向真实节点的修复跳转。比如值为 1 时，允许 `test failure -> dev` 修复一次；修复后的 `dev success -> test` 属于正常前进，不消耗次数。`output.schema` 不合法触发的隐藏追问不新增 attempt，也不消耗该预算。
 - `max_rounds`：`$new-round` 可打开的新 round 最大次数，初始 round 不计入。
 
 超过任一限制时，runtime 不再创建新的 attempt / round，当前 workflow 以 failure 结束。
@@ -52,13 +52,14 @@ Control DSL 定义 workflow 的控制面：节点之间如何流转、节点 out
 | --- | --- | --- |
 | `success` | 按 edge 跳转；`$end` 完成成功；不能指向 `$new-round` | 等价于隐式 `success -> $end`，完成成功 |
 | `failure` | 按 edge 跳转；`$end` 完成失败；`$new-round` 打开新 round | 等价于隐式 `failure -> $end`，完成失败 |
-| `invalid` | 不匹配 edge；`output.schema` 不合法时先同 attempt 隐藏追问修复，修复耗尽后 workflow failure | workflow failure |
+| `invalid` | 不匹配 edge；声明了 `output.schema` 但产物不合法时，可在同一 attempt 隐藏追问修复。修复额度耗尽进入可继续的运行异常暂停；不能据此跳到业务失败目标 | 不走隐式 `failure -> $end` |
 | `killed` | 不看 edge | run 完成 killed |
 | `none` | 不看 edge | 暂停，等待外部继续或人工处理 |
 
 ## 6. 人工 check 与 AI 输出验证
 - `manual_check=true`：worker 会话自然结束后暂停到 `WaitingForUserInput`，用户提交成功/失败后再按对应 edge 继续。
-- `output + success_condition`：runtime 保存 AI 输出产物，并按成功条件归纳 outcome。
+- `output + success_condition`：runtime 校验 AI 提交的结构化产物，并按配置的字段条件归纳 outcome。字段匹配不代表宿主重新做过业务计算；若某一步必须执行工具，另以该步的执行回执核验。对于核对类任务，「发现差异」可以是有效产物，除非作者明确要求有差异即阻断，否则不要用业务结论代替交付条件。
+- 失败去向取决于**产出这个 outcome 的节点**，不取决于错误文案。同一节点只能有一个 `failure` 出口。可分别判定的问题放在各自的节点；事后无法归属的异常不会自动让某条已汇合分支返工。
 - 二者互斥；一个节点不能同时启用人工 check 和 AI 输出验证。
 
 ## 7. 新 round

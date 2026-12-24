@@ -23,7 +23,7 @@ use crate::acp::permission::cancel_pending_permission_requests;
 use crate::acp::timeline::maintenance::{MaintenanceError, verify_repaired_execution};
 use crate::artifacts::parse_json_artifact;
 use crate::config::DesktopLanguage;
-use crate::control::{ControlDecision, decide_next_step};
+use crate::control::{ControlDecision, decide_runtime_step};
 use crate::domain::{
     InvocationKind, NodeOutcome, PauseReason, RoundTrigger, RunOutcome, RunStatus, SessionMode,
     TurnControlMode, VERSION,
@@ -94,6 +94,7 @@ use crate::runtime_error::{
     manual_runtime_error_info, normalize_runtime_error, runtime_error,
 };
 use crate::storage::{append_jsonl, read_json, write_json};
+use crate::workflow_dependency::execution as dependency_execution;
 use crate::workflow_model_binding::{
     TaskAuthoringWorkflow, WorkflowModelBindings, validate_and_inject,
 };
@@ -303,6 +304,9 @@ enum RuntimeContinueLaunch {
 
 fn runtime_continue_launch_error(error: &anyhow::Error) -> RuntimeErrorInfo {
     let cause = normalize_runtime_error(error);
+    if error.is::<crate::workflow_dependency::DependencyError>() {
+        return cause;
+    }
     manual_runtime_error_info(
         RuntimeErrorDomain::Workflow,
         "runtime.continue-launch-failed",
@@ -314,12 +318,16 @@ fn runtime_continue_launch_error(error: &anyhow::Error) -> RuntimeErrorInfo {
     )
 }
 
-fn notify_runtime_continue_started(
-    launch: &mut Option<mpsc::Sender<RuntimeContinueLaunch>>,
+// A committed fixed-run command can settle, be paused or lose ownership
+// before launching a successor. Acknowledge its canonical state, not a start.
+type FixedRunAcknowledgement = Result<RunState, RuntimeErrorInfo>;
+
+fn acknowledge_fixed_run(
+    launch: &mut Option<mpsc::Sender<FixedRunAcknowledgement>>,
     run: &RunState,
 ) {
     if let Some(sender) = launch.take() {
-        let _ = sender.send(RuntimeContinueLaunch::Started(run.clone()));
+        let _ = sender.send(Ok(run.clone()));
     }
 }
 
@@ -375,12 +383,11 @@ fn notify_dynamic_resume_failed(
     }
 }
 
-fn wait_for_runtime_continue_launch(
-    receiver: mpsc::Receiver<RuntimeContinueLaunch>,
+fn wait_for_fixed_run_acknowledgement(
+    receiver: mpsc::Receiver<FixedRunAcknowledgement>,
 ) -> Result<RunState> {
     match receiver.recv() {
-        Ok(RuntimeContinueLaunch::Started(run)) => Ok(run),
-        Ok(RuntimeContinueLaunch::Failed(info)) => Err(runtime_error(info)),
+        Ok(result) => result.map_err(runtime_error),
         Err(error) => Err(runtime_error(manual_runtime_error_info(
             RuntimeErrorDomain::Internal,
             "runtime.continue-launch-channel-closed",
@@ -853,28 +860,17 @@ fn terminalize_background_drive_error_with_policy(
     error: &anyhow::Error,
 ) {
     let convergence = match policy {
-        BackgroundDriveFailurePolicy::ActiveExecution => {
-            if let Some(execution_id) = fallback_node.runtime_execution_id.as_deref() {
-                app.pause_attempt_runtime_state_if_active_execution(
-                    task_id,
-                    &fallback_run.id,
-                    &fallback_round.id,
-                    &fallback_node.node_id,
-                    &fallback_node.attempt_id,
-                    execution_id,
-                    PauseReason::RuntimeAbnormal,
-                )
-            } else {
-                app.pause_attempt_runtime_state_if_active_without_execution(
-                    task_id,
-                    &fallback_run.id,
-                    &fallback_round.id,
-                    &fallback_node.node_id,
-                    &fallback_node.attempt_id,
-                    PauseReason::RuntimeAbnormal,
-                )
-            }
-        }
+        BackgroundDriveFailurePolicy::ActiveExecution => app
+            .pause_attempt_runtime_state_if_active_driver(
+                task_id,
+                &fallback_run.id,
+                &fallback_round.id,
+                &fallback_node.node_id,
+                &fallback_node.attempt_id,
+                fallback_node.runtime_execution_id.as_deref(),
+                Some(fallback_run.execution.revision),
+                PauseReason::RuntimeAbnormal,
+            ),
         BackgroundDriveFailurePolicy::PausedManualCheck => app
             .pause_attempt_runtime_state_if_paused_manual_check(
                 task_id,
@@ -1334,10 +1330,10 @@ pub(crate) fn prepare_auto_run_in_worktree_at(
     )
 }
 
-#[derive(PartialEq, Eq)]
 enum RunSnapshotScope<'a> {
     Task(Option<&'a str>),
-    Branch(Option<RunWorktreeState>),
+    Branch(RunWorktreeState),
+    Dynamic(&'a WorkflowDsl),
 }
 
 fn prepare_run_snapshot(
@@ -1415,6 +1411,19 @@ fn prepare_run_snapshot(
         GitRepositoryService::default().require_worktree(&app.paths.repo_root)?;
     }
     app.validate_agents_with_diagnostics(&validated, &diagnostics)?;
+    let dynamic_source = match &scope {
+        RunSnapshotScope::Dynamic(source) => Some(*source),
+        _ => None,
+    };
+    if let Some(source) = dynamic_source {
+        dependency_execution::preflight_dynamic(app, &validated.raw, source)?;
+    } else {
+        let owner = match &scope {
+            RunSnapshotScope::Branch(worktree) => worktree.graph_owner.as_ref(),
+            _ => None,
+        };
+        dependency_execution::preflight_snapshot(app, task_id, None, owner, &validated.raw)?;
+    }
     let resolved_profiles =
         resolve_workflow_profiles(&app.paths, &validated.raw, app.config.desktop_language)?;
     // No deletion/replacement between the first write and publication of the running run.
@@ -1448,7 +1457,7 @@ fn prepare_run_snapshot(
     let creating_worktree = worktree_fork_commit.is_some();
     let publish_task = matches!(&scope, RunSnapshotScope::Task(_));
     let worktree = if let RunSnapshotScope::Branch(worktree) = scope {
-        worktree
+        Some(worktree)
     } else if let Some(fork_commit) = worktree_fork_commit {
         Some(conversation_run_worktree_state(
             app,
@@ -1511,6 +1520,11 @@ fn prepare_run_snapshot(
         &attempt_id,
     ))?);
     prepared.runtime_candidate = runtime_candidate;
+    if let Some(source) = dynamic_source
+        && dependency_execution::has_executables(&validated.raw)
+    {
+        crate::workflow_dependency::runner::bind_dynamic(app, &run, source, &validated.raw)?;
+    }
     // Current is readable before run.json. Fence the project default before
     // the first plan write, after candidate registration and workspace I/O.
     let project_guard = project_default.then(|| app.state_config_lock().lock().unwrap());
@@ -2306,7 +2320,7 @@ fn run_continue_with_launch_signal(
     attachment_paths: Vec<String>,
     model_override: Option<String>,
     permission_mode_override: Option<String>,
-    launch: Option<mpsc::Sender<RuntimeContinueLaunch>>,
+    launch: Option<mpsc::Sender<FixedRunAcknowledgement>>,
     committed: Option<&mut FixedRunCommit>,
 ) -> Result<RunState> {
     let mut run = app.run_for_continue(task_id, run_id)?;
@@ -2320,6 +2334,7 @@ fn run_continue_with_launch_signal(
         resolve_workflow_profiles(&app.paths, &validated.raw, app.config.desktop_language)?;
     let current = current_attempt_state(app, task_id, &run)?;
     let (mut round, mut node) = current;
+    check_resume_dependencies(app, &validated, &run, &round, &node)?;
     crate::acp::timeline::maintenance::check_write(
         &app.paths
             .attempt_dir(task_id, run_id, &round.id, &node.node_id, &node.attempt_id),
@@ -2334,15 +2349,9 @@ fn run_continue_with_launch_signal(
     {
         let source =
             has_invalid_output(&node).then_some(FixedContinueSource::CorrectedOutput(&run));
-        local_commit = commit_fixed_run_continue(
-            app,
-            task_id,
-            run_id,
-            &round,
-            &mut node,
-            &next_runtime_execution_id(),
-            source,
-        )?;
+        let id = resume_execution_id(&node);
+        local_commit =
+            commit_fixed_run_continue(app, task_id, run_id, &round, &mut node, &id, source)?;
         run = app.run_status(task_id, run_id)?;
         Some(&mut local_commit)
     } else {
@@ -2358,28 +2367,10 @@ fn run_continue_with_launch_signal(
         // A crash or stop between the durable ALL result and the outer cursor
         // advance must deliver the pending transition, not restart the group.
         round.status = RunStatus::Running;
-        let key = crate::execution_plan::lock_key(&app.paths, task_id, run_id);
-        let (next, workflow, profiles) = crate::execution_plan::with_dispatch_read(&key, || {
-            let workflow = validate_workflow_snapshot(load_run_workflow(app, task_id, run_id)?)?;
-            let profiles =
-                resolve_workflow_profiles(&app.paths, &workflow.raw, app.config.desktop_language)?;
-            let decision = decide_next_step(&workflow, &run, &round, &node);
-            let next = apply_control_decision(
-                app,
-                task_id,
-                &workflow,
-                &profiles,
-                &mut run,
-                &mut round,
-                &node,
-                decision,
-                node.runtime_execution_id.as_deref(),
-            )?;
-            Ok::<_, anyhow::Error>((next, workflow, profiles))
-        })
-        .map_err(|error| anyhow!(error))??;
+        let (next, workflow, profiles) =
+            dispatch_completed_node(app, task_id, &mut run, &mut round, &node)?;
         let mut launch = launch;
-        notify_runtime_continue_started(&mut launch, &run);
+        acknowledge_fixed_run(&mut launch, &run);
         if let Some(mut next) = next {
             if let Some(commit) = committed {
                 commit.writer = None;
@@ -3600,6 +3591,34 @@ pub(crate) enum FixedContinueSource<'a> {
     CorrectedOutput(&'a RunState),
 }
 
+fn check_resume_dependencies(
+    app: &App,
+    workflow: &ValidatedWorkflow,
+    run: &RunState,
+    round: &RoundState,
+    node: &NodeState,
+) -> Result<bool> {
+    let gated = dependency_execution::needs_receipts(workflow, &node.node_id);
+    if gated {
+        dependency_execution::ensure_resumable(app, workflow, run, round, node)?;
+        if node.outcome == Some(NodeOutcome::Success) || has_invalid_output(node) {
+            dependency_execution::verify(app, workflow, run, round, node)?;
+        }
+    }
+    Ok(gated)
+}
+
+// Recovering an already committed outcome only advances the cursor. It does
+// not run the worker again and must not replace its execution identity.
+fn resume_execution_id(node: &NodeState) -> String {
+    if (has_pending_control_transition(node) || has_invalid_output(node))
+        && let Some(id) = &node.runtime_execution_id
+    {
+        return id.clone();
+    }
+    next_runtime_execution_id()
+}
+
 pub(crate) fn commit_fixed_run_continue(
     app: &App,
     task_id: &str,
@@ -3643,8 +3662,13 @@ pub(crate) fn commit_fixed_run_continue(
         if let Some(FixedContinueSource::Runtime(expected)) = source {
             app.validate_runtime_resume_source(expected, &current_run, None)?;
         }
+        let node_path =
+            app.paths
+                .node_file(task_id, run_id, &round.id, &node.node_id, &node.attempt_id);
+        let mut admitted_node: NodeState = read_json(&node_path)?;
         ensure!(
-            is_run_continuable(&current_run)
+            (is_run_continuable(&current_run)
+                || super::is_completed_attempt_recoverable(&current_run, &admitted_node))
                 && !matches!(source, Some(FixedContinueSource::CorrectedOutput(run))
                     if run.execution.revision != current_run.execution.revision
                         || run.uuid != current_run.uuid
@@ -3665,42 +3689,40 @@ pub(crate) fn commit_fixed_run_continue(
                 }),
             ))
         );
-        let node_path =
-            app.paths
-                .node_file(task_id, run_id, &round.id, &node.node_id, &node.attempt_id);
-        let current: NodeState = read_json(&node_path)?;
         let original = if let Some(outcome) = corrected {
             ensure!(
-                has_invalid_output(&current)
-                    && current.run_id == run_id
-                    && current.round_id == round.id
-                    && current.node_id == node.node_id
-                    && current.attempt_id == node.attempt_id
-                    && node.uuid == current.uuid
-                    && node.runtime_execution_id == current.runtime_execution_id
-                    && node.resolved_config == current.resolved_config,
+                has_invalid_output(&admitted_node)
+                    && admitted_node.run_id == run_id
+                    && admitted_node.round_id == round.id
+                    && admitted_node.node_id == node.node_id
+                    && admitted_node.attempt_id == node.attempt_id
+                    && node.uuid == admitted_node.uuid
+                    && node.runtime_execution_id == admitted_node.runtime_execution_id
+                    && node.resolved_config == admitted_node.resolved_config,
                 "invalid attempt was superseded before admission"
             );
-            *node = current.clone();
-            node.outcome = Some(outcome);
-            node.finished_at = Some(now_rfc3339_like());
-            Some(current)
+            let original = admitted_node.clone();
+            admitted_node.outcome = Some(outcome);
+            admitted_node.finished_at = Some(now_rfc3339_like());
+            Some(original)
         } else {
-            *node = current;
             None
         };
+        let pending_transition = has_pending_control_transition(&admitted_node);
         ensure!(
-            (node.status == RunStatus::Paused && node.outcome.is_none()
-                || has_pending_control_transition(node))
-                && !node.manual_check_pending,
+            (admitted_node.status == RunStatus::Paused && admitted_node.outcome.is_none()
+                || pending_transition)
+                && !admitted_node.manual_check_pending,
             "current attempt is not resumable by continue"
         );
-        node.runtime_execution_id = Some(execution_id.to_string());
+        let previous_execution_id = admitted_node
+            .runtime_execution_id
+            .replace(execution_id.to_owned());
         let previous_pause_reason = current_run
             .pause_reason
             .ok_or_else(|| anyhow!("continuable run is missing its pause reason"))?;
         let resumed_at = now_rfc3339_like();
-        let resume_phase = if has_pending_control_transition(node) {
+        let resume_phase = if pending_transition {
             RuntimeExecutionPhase::Transitioning
         } else if crate::provider::post_turn_projection_checkpoint_is_finalizing(&attempt_dir)? {
             RuntimeExecutionPhase::FinalizingArtifact
@@ -3722,16 +3744,24 @@ pub(crate) fn commit_fixed_run_continue(
             previous_pause_reason,
             current_run.execution.revision,
         );
-        crate::runtime::validate_node_state(&node)?;
+        crate::runtime::validate_node_state(&admitted_node)?;
         validate_run_state(&current_run)?;
-        write_node_state(&node_path, &node)?;
+        // A completed attempt already owns its signed execution ID. Leave its
+        // node untouched, including when publication of the run fails.
+        let changed =
+            original.is_some() || previous_execution_id != admitted_node.runtime_execution_id;
+        if changed {
+            write_node_state(&node_path, &admitted_node)?;
+        }
         if let Err(error) = write_json(&app.paths.run_file(task_id, run_id), &current_run) {
-            node.runtime_execution_id = None;
-            write_node_state(&node_path, original.as_ref().unwrap_or(node)).with_context(|| {
-                format!("failed to restore attempt after Run write failed: {error:#}")
-            })?;
+            if changed {
+                admitted_node.runtime_execution_id = previous_execution_id;
+                write_node_state(&node_path, original.as_ref().unwrap_or(&admitted_node))
+                    .with_context(|| format!("failed to roll back continue after: {error:#}"))?;
+            }
             return Err(error);
         }
+        *node = admitted_node;
         if let Some(FixedContinueSource::Runtime(expected)) = source {
             expected.mark_committed(current_run.execution.revision);
         }
@@ -3804,17 +3834,28 @@ pub(crate) fn run_continue_background_checked(
 ) -> Result<RunState> {
     let continue_lease = FixedRunContinueLease::acquire(app, task_id, run_id)?;
     let initial_run = app.run_for_continue(task_id, run_id)?;
-    if expected.is_some() {
-        app.validate_runtime_resume_workflow(load_run_workflow(app, task_id, run_id)?)?;
-    }
-    if !is_run_continuable(&initial_run) {
+    let (round, mut node) = current_attempt_state(app, task_id, &initial_run)?;
+    if !is_run_continuable(&initial_run)
+        && !super::is_completed_attempt_recoverable(&initial_run, &node)
+    {
         bail!("current run is not resumable by continue");
     }
-    let (round, mut node) = current_attempt_state(app, task_id, &initial_run)?;
     if node.manual_check_pending {
         bail!("current attempt is waiting for manual check");
     }
-    let execution_id = next_runtime_execution_id();
+    // Reject before reserving a new generation or changing the pause reason.
+    // A launch failure after admission would make an explicit retry impossible.
+    if expected.is_some() || node.node_type == crate::domain::NodeType::Worker {
+        let workflow = load_run_workflow(app, task_id, run_id)?;
+        let validated = validate_workflow_snapshot(workflow)?;
+        if expected.is_some() {
+            app.validate_workflow_agents(&validated)?;
+            let _ =
+                resolve_workflow_profiles(&app.paths, &validated.raw, app.config.desktop_language)?;
+        }
+        check_resume_dependencies(app, &validated, &initial_run, &round, &node)?;
+    }
+    let execution_id = resume_execution_id(&node);
     let mut committed = commit_fixed_run_continue(
         app,
         task_id,
@@ -3824,6 +3865,8 @@ pub(crate) fn run_continue_background_checked(
         &execution_id,
         expected.map(FixedContinueSource::Runtime),
     )?;
+    let completed_revision =
+        has_pending_control_transition(&node).then_some(committed.metrics.transition_revision);
     let background_app = app.clone_for_background();
     let task_uuid = initial_run.task_uuid.clone();
     let task_id = task_id.to_string();
@@ -3880,14 +3923,15 @@ pub(crate) fn run_continue_background_checked(
                     error = %err,
                     "accepted conversation runtime continue failed in background"
                 );
-                let convergence = app.pause_attempt_runtime_state_if_active_execution(
+                let convergence = app.pause_attempt_runtime_state_if_active_driver(
                     &task_id,
                     &run_id,
                     &round_id,
                     &node_id,
                     &attempt_id,
-                    &background_execution_id,
-                    PauseReason::RuntimeAbnormal,
+                    Some(&background_execution_id),
+                    completed_revision,
+                    info.pause_reason_after_retry_boundary(),
                 );
                 if !matches!(&convergence, Ok(AttemptRuntimePauseResult::Superseded)) {
                     let _ = app.emit_acp_session_update(AcpLiveEventContext {
@@ -3901,7 +3945,7 @@ pub(crate) fn run_continue_background_checked(
                         outer_attempt_id: None,
                     });
                 }
-                let _ = launch_failure_sender.send(RuntimeContinueLaunch::Failed(info.clone()));
+                let _ = launch_failure_sender.send(Err(info.clone()));
                 let _ = std::fs::create_dir_all(app.paths.runs_dir(&task_id).as_std_path());
                 let convergence_details = convergence
                     .err()
@@ -3946,7 +3990,7 @@ pub(crate) fn run_continue_background_checked(
     drop(spawn_writer);
 
     drop(initial_run);
-    let launched_run = wait_for_runtime_continue_launch(launch_receiver);
+    let launched_run = wait_for_fixed_run_acknowledgement(launch_receiver);
     let resume_offer = app
         .run_status(&log_task_id, &log_run_id)
         .ok()
@@ -3998,8 +4042,7 @@ pub(crate) fn run_recover_completed_background_checked(
         GitRepositoryService::default().require_worktree(&app.paths.repo_root)?;
     }
     app.validate_workflow_agents(&validated)?;
-    let resolved_profiles =
-        resolve_workflow_profiles(&app.paths, &validated.raw, app.config.desktop_language)?;
+    resolve_workflow_profiles(&app.paths, &validated.raw, app.config.desktop_language)?;
 
     let check_boundary = |run: &RunState| -> Result<()> {
         ensure!(
@@ -4042,8 +4085,12 @@ pub(crate) fn run_recover_completed_background_checked(
             "current completed attempt is not recoverable"
         );
 
+        // As at review submission, only the success edge requires delivery proof.
+        if node.outcome == Some(NodeOutcome::Success) {
+            dependency_execution::verify(app, &validated, &run, &round, &node)?;
+        }
         runtime_candidate = app.begin_runtime_candidate(task_id, run_id)?;
-        node.runtime_execution_id = Some(next_runtime_execution_id());
+        node.runtime_execution_id = Some(resume_execution_id(&node));
         run.status = RunStatus::Running;
         run.outcome = None;
         run.pause_reason = None;
@@ -4069,20 +4116,11 @@ pub(crate) fn run_recover_completed_background_checked(
         runtime_candidate.commit();
     }
 
-    let decision = decide_next_step(&validated, &run, &round, &node);
-    let expected_execution_id = node.runtime_execution_id.clone();
-    let Some(next) = apply_control_decision(
-        app,
-        task_id,
-        &validated,
-        &resolved_profiles,
-        &mut run,
-        &mut round,
-        &node,
-        decision,
-        expected_execution_id.as_deref(),
-    )?
-    else {
+    // Preflight validates the completed attempt, not the successor: a new
+    // plan may have been published before recovery acquired the attempt.
+    let (next, validated, resolved_profiles) =
+        dispatch_completed_node(app, task_id, &mut run, &mut round, &node)?;
+    let Some(next) = next else {
         if run.status != RunStatus::Running {
             app.finish_runtime_candidate_best_effort(
                 task_id,
@@ -4180,7 +4218,7 @@ fn submit_manual_check_with_launch_signal(
     attempt_id: &str,
     outcome: NodeOutcome,
     writer: &mut Option<Arc<AttemptLease>>,
-    mut launch: Option<mpsc::Sender<RuntimeContinueLaunch>>,
+    mut launch: Option<mpsc::Sender<FixedRunAcknowledgement>>,
     launch_fallback: Option<Arc<Mutex<Option<BackgroundDriveFallback>>>>,
 ) -> Result<RunState> {
     ensure!(
@@ -4191,17 +4229,24 @@ fn submit_manual_check_with_launch_signal(
     let workflow = load_run_workflow(app, task_id, run_id)?;
     let validated = validate_workflow_snapshot(workflow)?;
     app.validate_workflow_agents(&validated)?;
-    let resolved_profiles =
-        resolve_workflow_profiles(&app.paths, &validated.raw, app.config.desktop_language)?;
+    resolve_workflow_profiles(&app.paths, &validated.raw, app.config.desktop_language)?;
     let admission = app.begin_run_write_admission(task_id, run_id)?;
     let mut run = app.run_for_continue(task_id, run_id)?;
     let (mut round, mut node) =
         manual_check_attempt(app, task_id, &run, round_id, node_id, attempt_id)?;
+    if outcome == NodeOutcome::Success {
+        dependency_execution::verify(app, &validated, &run, &round, &node)?;
+    }
     let runtime_candidate = app.begin_runtime_candidate(task_id, run_id)?;
 
     node.status = RunStatus::Completed;
     node.outcome = Some(outcome);
     node.manual_check_pending = false;
+    // Only the validated submission writes provenance, atomically with the result.
+    node.resolved_config.insert(
+        super::OUTCOME_SOURCE.into(),
+        super::MANUAL_CHECK_SOURCE.into(),
+    );
     node.finished_at = Some(now_rfc3339_like());
     run.status = RunStatus::Running;
     run.pause_reason = None;
@@ -4269,20 +4314,27 @@ fn submit_manual_check_with_launch_signal(
     if let Some(runtime_candidate) = runtime_candidate {
         runtime_candidate.commit();
     }
+    // A reload failure after NodeCompleted belongs to the committed result,
+    // not to the review that has already been consumed.
+    let record_fallback = |run: &RunState, round: &RoundState, node: &NodeState| -> Result<()> {
+        if let Some(fallback) = &launch_fallback {
+            *fallback
+                .lock()
+                .map_err(|_| anyhow!("manual check launch fallback lock poisoned"))? =
+                Some(BackgroundDriveFallback {
+                    run: run.clone(),
+                    round: round.clone(),
+                    node: node.clone(),
+                });
+        }
+        Ok(())
+    };
+    record_fallback(&run, &round, &node)?;
     emit_node_completed_lifecycle_event(app, task_id, &run, &round, &node);
-    let decision = decide_next_step(&validated, &run, &round, &node);
-    let next = apply_control_decision(
-        app,
-        task_id,
-        &validated,
-        &resolved_profiles,
-        &mut run,
-        &mut round,
-        &node,
-        decision,
-        None,
-    )?;
+    let (next, successor_workflow, resolved_profiles) =
+        dispatch_completed_node(app, task_id, &mut run, &mut round, &node)?;
     if next.is_none() {
+        *writer = None;
         if run.status != RunStatus::Running {
             app.finish_runtime_candidate_best_effort(
                 task_id,
@@ -4290,21 +4342,11 @@ fn submit_manual_check_with_launch_signal(
                 run.execution.recovery_candidate_token.as_deref(),
             );
         }
-        *writer = None;
     }
-    if let Some(next) = next.as_ref()
-        && let Some(launch_fallback) = launch_fallback.as_ref()
-    {
-        *launch_fallback
-            .lock()
-            .map_err(|_| anyhow!("manual check launch fallback lock poisoned"))? =
-            Some(BackgroundDriveFallback {
-                run: run.clone(),
-                round: round.clone(),
-                node: next.node.clone(),
-            });
+    if let Some(next) = next.as_ref() {
+        record_fallback(&run, &round, &next.node)?;
     }
-    notify_runtime_continue_started(&mut launch, &run);
+    acknowledge_fixed_run(&mut launch, &run);
     if let Some(mut next) = next {
         *writer = Some(next.writer);
         let prompt_state = AcpInvocationPromptState::workflow_transition(
@@ -4315,7 +4357,7 @@ fn submit_manual_check_with_launch_signal(
         drive_from_node_with_initial_session(
             app,
             task_id,
-            &validated,
+            &successor_workflow,
             &resolved_profiles,
             &mut run,
             &mut round,
@@ -4506,7 +4548,7 @@ pub(crate) fn submit_manual_check_background(
                     );
                 }
                 let info = runtime_continue_launch_error(&error);
-                let _ = launch_failure_sender.send(RuntimeContinueLaunch::Failed(info));
+                let _ = launch_failure_sender.send(Err(info));
                 let _ = std::fs::create_dir_all(app.paths.runs_dir(&task_id).as_std_path());
                 let _ = std::fs::write(
                     app.paths
@@ -4530,7 +4572,7 @@ pub(crate) fn submit_manual_check_background(
         return Err(runtime_error(runtime_continue_launch_error(&error)));
     }
 
-    wait_for_runtime_continue_launch(launch_receiver)
+    wait_for_fixed_run_acknowledgement(launch_receiver)
 }
 
 #[derive(Debug, Clone)]
@@ -4832,6 +4874,17 @@ pub(crate) fn retry_current_node(
         app.workflow_diagnostics([(&validated.raw, &WorkflowModelBindings::default())], true);
     app.validate_agents_with_diagnostics(&validated, &diagnostics)
         .map_err(|error| retry_state_error(task_id, run_id, &error))?;
+    let gated = dependency_execution::needs_receipts(&validated, expected_node_id);
+    if gated {
+        let run = app.run_status(task_id, run_id)?;
+        dependency_execution::preflight_snapshot(
+            app,
+            task_id,
+            Some(run_id),
+            run.worktree.as_ref().and_then(|ws| ws.graph_owner.as_ref()),
+            &validated.raw,
+        )?;
+    }
     let resolved_profiles =
         resolve_workflow_profiles(&app.paths, &validated.raw, app.config.desktop_language)
             .map_err(|error| retry_state_error(task_id, run_id, &error))?;
@@ -4867,7 +4920,11 @@ pub(crate) fn retry_current_node(
             return Err(retry_readiness_error(readiness, task_id, run_id));
         }
 
-        let current_plan = crate::execution_plan::load_current(&app.paths, task_id, run_id)?;
+        if gated {
+            dependency_execution::ensure_settled(app, &run, &round, &node)?;
+        }
+        let current_plan =
+            crate::execution_plan::read_manifest_snapshot(&app.paths, task_id, run_id)?;
         if current_plan.plan_revision != expected_plan_revision {
             return Err(crate::execution_plan::ExecutionPlanError::new(
                 crate::execution_plan::error::REVISION_CONFLICT,
@@ -6005,6 +6062,62 @@ fn reserve_owned_attempt(
     Ok((id, Arc::new(AttemptLease::try_write(&dir)?)))
 }
 
+// A NodeCompleted subscriber may change either the cursor or the next worker.
+// Decide and capture the executable successor under the same publication fence.
+fn dispatch_completed_node(
+    app: &App,
+    task_id: &str,
+    run: &mut RunState,
+    round: &mut RoundState,
+    node: &NodeState,
+) -> Result<(
+    Option<NextExecution>,
+    ValidatedWorkflow,
+    super::profile_resolver::ResolvedWorkflowMetadata,
+)> {
+    let key = crate::execution_plan::lock_key(&app.paths, task_id, &run.id);
+    let result = (|| {
+        let _dispatch = crate::execution_plan::acquire_dispatch_read(&key)?;
+        let workflow = validate_workflow_snapshot(crate::execution_plan::workflow_from_snapshot(
+            &crate::execution_plan::read_manifest_snapshot(&app.paths, task_id, &run.id)?,
+        ))?;
+        let profiles =
+            resolve_workflow_profiles(&app.paths, &workflow.raw, app.config.desktop_language)?;
+        let decision = decide_runtime_step(app, &workflow, run, round, node);
+        let next = apply_control_decision(
+            app,
+            task_id,
+            &workflow,
+            &profiles,
+            run,
+            round,
+            node,
+            decision,
+            node.runtime_execution_id.as_deref(),
+        )?;
+        Ok((next, workflow, profiles))
+    })();
+    // Transitioning may already be durable even though the successor was not
+    // reserved. Only this dispatch knows how far it advanced past admission.
+    // Pause the original locator after releasing both locks; a newer driver
+    // can own the same receipt, but not the same revision.
+    if result.is_err()
+        && let Err(error) = app.pause_attempt_runtime_state_if_active_driver(
+            task_id,
+            &run.id,
+            &node.round_id,
+            &node.node_id,
+            &node.attempt_id,
+            node.runtime_execution_id.as_deref(),
+            Some(run.execution.revision),
+            PauseReason::RuntimeAbnormal,
+        )
+    {
+        tracing::warn!(task_id, run_id = %run.id, %error, "failed to pause completed dispatch");
+    }
+    result
+}
+
 fn apply_control_decision(
     app: &App,
     task_id: &str,
@@ -6027,27 +6140,29 @@ fn apply_control_decision(
     let _state_guard = state_lock
         .lock()
         .map_err(|_| anyhow!("attempt runtime state lock poisoned"))?;
-    if app.run_status(task_id, &run.id)?.is_sealed() {
+    // A resumed completion keeps the execution ID that signed its receipt.
+    // Only the driver at the current run revision may advance that result.
+    let durable_run = app.run_status(task_id, &run.id)?;
+    if durable_run.is_sealed()
+        || durable_run.status != RunStatus::Running
+        || durable_run.execution.revision != run.execution.revision
+        || durable_run.current_round.as_deref() != Some(round.id.as_str())
+        || durable_run.current_node.as_deref() != Some(node.node_id.as_str())
+        || durable_run.current_attempt.as_deref() != Some(node.attempt_id.as_str())
+    {
+        *run = durable_run;
         return Ok(None);
     }
-    if let Some(expected_execution_id) = expected_execution_id {
-        let durable_run = app.run_status(task_id, &run.id)?;
-        let durable_node: NodeState = read_json(&app.paths.node_file(
-            task_id,
-            &run.id,
-            &round.id,
-            &node.node_id,
-            &node.attempt_id,
-        ))?;
-        if durable_run.is_sealed()
-            || durable_run.status != RunStatus::Running
-            || durable_run.current_round.as_deref() != Some(round.id.as_str())
-            || durable_run.current_node.as_deref() != Some(node.node_id.as_str())
-            || durable_run.current_attempt.as_deref() != Some(node.attempt_id.as_str())
-            || durable_node.runtime_execution_id.as_deref() != Some(expected_execution_id)
-        {
-            return Ok(None);
-        }
+    let durable_node: NodeState = read_json(&app.paths.node_file(
+        task_id,
+        &run.id,
+        &round.id,
+        &node.node_id,
+        &node.attempt_id,
+    ))?;
+    if durable_node.runtime_execution_id.as_deref() != expected_execution_id {
+        *run = durable_run;
+        return Ok(None);
     }
     if node.status == RunStatus::Completed {
         run.last_executed_node = Some(completed_node_snapshot(
@@ -11837,8 +11952,34 @@ fn execute_dynamic_workflow_invocation(
                 );
                 let (round, mut child_node) =
                     current_attempt_state(&child_app, ctx.task_id, &child_run)?;
-                let execution_id = next_runtime_execution_id();
+                // The parent's frozen template does not include hot edits to the
+                // child. Preflight its current plan before taking either lock.
+                let plan_revision = {
+                    let plan = crate::execution_plan::load_current(
+                        &child_app.paths,
+                        ctx.task_id,
+                        child_run_id,
+                    )?;
+                    let validated = validate_workflow_snapshot(
+                        crate::execution_plan::workflow_from_snapshot(&plan),
+                    )?;
+                    check_resume_dependencies(
+                        &child_app,
+                        &validated,
+                        &child_run,
+                        &round,
+                        &child_node,
+                    )?;
+                    plan.plan_revision
+                };
+                let execution_id = resume_execution_id(&child_node);
                 let mut committed = {
+                    let _dispatch = crate::execution_plan::acquire_dispatch_read_at_revision(
+                        &child_app.paths,
+                        ctx.task_id,
+                        child_run_id,
+                        plan_revision,
+                    )?;
                     let lock = dynamic_state_lock(ctx)?;
                     let _guard = lock.lock();
                     current_dynamic_child_launch_graph(ctx, &node)?;
@@ -11863,6 +12004,8 @@ fn execute_dynamic_workflow_invocation(
                             ctx.parent_continue_input.clone(),
                         )
                     };
+                let completed_revision = has_pending_control_transition(&child_node)
+                    .then_some(committed.metrics.transition_revision);
                 if let Err(error) = run_continue_with_launch_signal(
                     &child_app,
                     ctx.task_id,
@@ -11875,13 +12018,14 @@ fn execute_dynamic_workflow_invocation(
                     None,
                     Some(&mut committed),
                 ) {
-                    let _ = child_app.pause_attempt_runtime_state_if_active_execution(
+                    let _ = child_app.pause_attempt_runtime_state_if_active_driver(
                         ctx.task_id,
                         child_run_id,
                         &round.id,
                         &child_node.node_id,
                         &child_node.attempt_id,
-                        &execution_id,
+                        Some(&execution_id),
+                        completed_revision,
                         normalize_runtime_error(&error).pause_reason_after_retry_boundary(),
                     );
                     return Err(error);
@@ -11896,9 +12040,9 @@ fn execute_dynamic_workflow_invocation(
                 ctx.task_id,
                 RunWorkflowInput::Snapshot(child_workflow),
                 None,
-                RunSnapshotScope::Branch(if ctx.ai.is_none() {
+                if ctx.ai.is_none() {
                     let workspace = dynamic_workspace(graph, &node.workspace_id)?;
-                    Some(RunWorktreeState {
+                    RunSnapshotScope::Branch(RunWorktreeState {
                         path: workspace.path.clone(),
                         branch: workspace
                             .branch
@@ -11914,8 +12058,8 @@ fn execute_dynamic_workflow_invocation(
                         }),
                     })
                 } else {
-                    None
-                }),
+                    RunSnapshotScope::Dynamic(&snapshot.workflow)
+                },
             )?;
             let child_run_id = prepared.run().id.clone();
             let accepted = {
@@ -14623,7 +14767,7 @@ pub(crate) fn prepare_dynamic_acp_prompt(
         outer_runtime_execution_id: None,
         outer_new_round_trigger: None,
         ai: Some(dynamic),
-        task_uuid: None,
+        task_uuid: run.task_uuid.as_deref(),
         run_uuid: None,
         round_uuid: None,
         outer_node_uuid: None,
@@ -15032,6 +15176,9 @@ fn build_dynamic_worker_invocation(
         &ctx.app.config.agents,
     )?);
     let invocation = WorkerInvocation {
+        commit_origin_enabled: ctx
+            .app
+            .task_commit_origin_enabled(ctx.task_id, ctx.task_uuid)?,
         invocation_kind: InvocationKind::WorkerGeneric,
         turn_control_mode: TurnControlMode::RuntimeControlled,
         runtime_control_intent: RuntimeControlIntent::Unchanged,
@@ -17621,7 +17768,7 @@ fn drive_from_node_with_initial_session(
     writer: &mut Option<Arc<AttemptLease>>,
     initial_model_override: Option<String>,
     initial_permission_mode_override: Option<String>,
-    mut launch: Option<mpsc::Sender<RuntimeContinueLaunch>>,
+    mut launch: Option<mpsc::Sender<FixedRunAcknowledgement>>,
     mut runtime_candidate: Option<super::RuntimeCandidateRegistration>,
 ) -> Result<()> {
     let mut session_mode = initial_session_mode;
@@ -17649,6 +17796,7 @@ fn drive_from_node_with_initial_session(
     // including its in-attempt repair. A successor attempt executes the plan
     // snapshot read inside the same dispatch critical section that created it.
     let mut active_workflow = Cow::Borrowed(workflow);
+    let mut dispatch = crate::workflow_dependency::execution::Dispatch::default();
 
     loop {
         let current_resume_metrics_context = resume_metrics_context.take();
@@ -17736,7 +17884,7 @@ fn drive_from_node_with_initial_session(
         )? {
             return Ok(());
         }
-        notify_runtime_continue_started(&mut launch, run);
+        acknowledge_fixed_run(&mut launch, run);
         if let Some(previous_pause_reason) = previous_pause_reason {
             emit_run_metrics_fact(
                 app,
@@ -17854,7 +18002,8 @@ fn drive_from_node_with_initial_session(
                         execute_ai_node(
                             app,
                             task_id,
-                            &run.id,
+                            run,
+                            &mut dispatch,
                             round,
                             &current_attempt_id,
                             active_workflow.as_ref(),
@@ -18234,11 +18383,13 @@ fn drive_from_node_with_initial_session(
                         },
                         expected_execution_id.as_deref(),
                     )?;
-                    app.finish_runtime_candidate_best_effort(
-                        task_id,
-                        &run.id,
-                        run.execution.recovery_candidate_token.as_deref(),
-                    );
+                    if run.status != RunStatus::Running {
+                        app.finish_runtime_candidate_best_effort(
+                            task_id,
+                            &run.id,
+                            run.execution.recovery_candidate_token.as_deref(),
+                        );
+                    }
                     return Ok(());
                 }
 
@@ -18267,11 +18418,13 @@ fn drive_from_node_with_initial_session(
                         },
                         node.runtime_execution_id.as_deref(),
                     )?;
-                    app.finish_runtime_candidate_best_effort(
-                        task_id,
-                        &run.id,
-                        run.execution.recovery_candidate_token.as_deref(),
-                    );
+                    if run.status != RunStatus::Running {
+                        app.finish_runtime_candidate_best_effort(
+                            task_id,
+                            &run.id,
+                            run.execution.recovery_candidate_token.as_deref(),
+                        );
+                    }
                     return Ok(());
                 };
 
@@ -18415,34 +18568,12 @@ fn drive_from_node_with_initial_session(
         }
 
         emit_node_completed_lifecycle_event(app, task_id, run, round, &node);
-        let dispatch_key = crate::execution_plan::lock_key(&app.paths, task_id, &run.id);
-        let (next_execution, successor_workflow) =
-            crate::execution_plan::with_dispatch_read(&dispatch_key, || {
-                let fresh_workflow =
-                    validate_workflow_snapshot(load_run_workflow(app, task_id, &run.id)?)?;
-                let fresh_profiles = resolve_workflow_profiles(
-                    &app.paths,
-                    &fresh_workflow.raw,
-                    app.config.desktop_language,
-                )?;
-                let decision = decide_next_step(&fresh_workflow, run, round, &node);
-                let next = apply_control_decision(
-                    app,
-                    task_id,
-                    &fresh_workflow,
-                    &fresh_profiles,
-                    run,
-                    round,
-                    &node,
-                    decision,
-                    node.runtime_execution_id.as_deref(),
-                )?;
-                Ok::<_, anyhow::Error>((next, fresh_workflow))
-            })
-            .map_err(|error| anyhow!(error))??;
+        let (next_execution, successor_workflow, _) =
+            dispatch_completed_node(app, task_id, run, round, node)?;
 
         if let Some(next) = next_execution {
             *writer = Some(next.writer);
+            dispatch = dependency_execution::Dispatch::default();
             active_workflow = Cow::Owned(successor_workflow);
             *node = next.node;
             let prompt_state = AcpInvocationPromptState::workflow_transition(
@@ -18706,6 +18837,7 @@ mod tests {
             config_options.insert(key.to_string(), value.to_string());
         }
         NodeDsl::Worker(crate::dsl::WorkerNode {
+            dependencies: Vec::new(),
             id: id.to_string(),
             execution_slot_id: None,
             provider: Some("claude-acp".to_string()),
@@ -19930,7 +20062,7 @@ mod tests {
         let invocation = crate::app::node_executor::build_worker_invocation(
             &app,
             &task_id,
-            &run.id,
+            &run,
             &round,
             &node.attempt_id,
             &validated,
@@ -19959,6 +20091,7 @@ mod tests {
             auth_method: crate::app::ConnectionAuthMethod::PublicKey,
             env: crate::app::ConnectionEnvironment::Prod,
             jump_ref: None,
+            gateway: None,
         }];
         write_json(&app.paths.run_file(&task_id, &run.id), &run).unwrap();
 
@@ -22707,6 +22840,8 @@ mod tests {
         write_json(
             &app.paths.task_file("task-retry"),
             &crate::runtime::TaskState {
+                commit_source_marker_enabled: false,
+
                 forge_naming: None,
                 version: VERSION.to_string(),
                 id: "task-retry".to_string(),
@@ -25900,6 +26035,7 @@ mod tests {
             auth_method: crate::app::ConnectionAuthMethod::PublicKey,
             env: crate::app::ConnectionEnvironment::Prod,
             jump_ref: None,
+            gateway: None,
         }];
         write_json(&app.paths.run_file("task-006", "run-001"), &run).unwrap();
         let dynamic = test_dynamic();
@@ -25960,6 +26096,7 @@ mod tests {
             auth_method: crate::app::ConnectionAuthMethod::PublicKey,
             env: crate::app::ConnectionEnvironment::Prod,
             jump_ref: None,
+            gateway: None,
         }];
         write_json(&app.paths.run_file("task-006", "run-001"), &run).unwrap();
         let dynamic = test_dynamic();
@@ -26101,6 +26238,64 @@ mod tests {
         assert!(!prompt.user_prompt.contains("## Current task"));
         assert!(prompt.user_prompt.contains("remaining dynamic nodes"));
         assert!(prompt.user_prompt.contains("bootstrap"));
+    }
+
+    #[test]
+    fn dynamic_invocation_inherits_the_same_task_commit_origin_on_new_and_continue() {
+        let (_temp, repo) = init_repo();
+        let creator = App::for_desktop(repo.clone(), RuntimeConfig::default());
+        assert!(creator.paths.user_settings_file().starts_with(&repo));
+        creator.set_commit_source_marker_enabled(true).unwrap();
+        let mut command = crate::app::CreateConversationTaskCommand::new(
+            crate::app::CONVERSATION_SOURCE_DESKTOP,
+            "Work on a change".into(),
+            crate::config::ConversationRunMode::Auto,
+        );
+        command.auto_config =
+            Some(serde_json::from_value(serde_json::json!({"agentType": "claude-acp"})).unwrap());
+        let (task_id, task_uuid, _) = creator
+            .prepare_conversation_task(&command)
+            .unwrap()
+            .accept();
+        let executor = App::new(repo);
+        let dynamic = test_dynamic();
+        let mut ctx = test_context(&executor, &dynamic);
+        ctx.task_id = &task_id;
+        ctx.task_uuid = task_uuid.as_deref();
+        let node = test_worktree_node("bootstrap");
+        let graph = test_dynamic_graph_at(executor.paths.repo_root.clone(), vec![node.clone()]);
+        for mode in [SessionMode::New, SessionMode::Continue] {
+            let invocation = build_dynamic_worker_invocation(
+                &ctx,
+                &graph,
+                &node,
+                &dynamic_attempt_id(&node),
+                None,
+                mode,
+                None,
+                None,
+                "test-turn".into(),
+                None,
+                PromptVisibility::Visible,
+                UserPromptRenderMode::RequirementTask,
+                Vec::new(),
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(invocation.commit_origin_enabled);
+        }
+        let mut other = crate::runtime::TaskState::new(&task_id);
+        for enabled in [true, false] {
+            other.commit_source_marker_enabled = enabled;
+            write_json(&executor.paths.task_file(&task_id), &other).unwrap();
+            assert!(
+                executor
+                    .task_commit_origin_enabled(&task_id, ctx.task_uuid)
+                    .is_err()
+            );
+        }
+        assert!(!executor.task_commit_origin_enabled(&task_id, None).unwrap());
     }
 
     #[test]

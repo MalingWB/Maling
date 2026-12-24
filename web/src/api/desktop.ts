@@ -1,5 +1,5 @@
 import type { AcpSessionVm, AppBootstrapVm, AppExitRequestVm, AppearancePreference, AutoTemplate, ConnectionRefVm, ConversationAutoConfigVm, ConversationCreateResultVm, ConversationPinnedTaskPageVm, ConversationRecentTaskPageVm, ConversationRunModeVm, ConversationRunSummaryPageVm, ConversationRunVm, ConversationSearchResultVm, ConversationSidebarBootstrapVm, ConversationTaskPageVm, ConversationTaskRowVm, ConversationTerminalResultVm, ConversationValidationResultVm, ConversationWorkspaceVm, CreateTaskInput, DeleteImChannelResultVm, DesktopLanguage, ForgeCompileOutcomeVm, ForgeSessionCreatedVm, ForgeSourceDigestVm, ForgeSourceSummaryVm, ForgeSpecVm, GitOperationVm, GitStateChangedEventVm, ImChannelSnapshotVm, ImSettingsVm, ImportProfilesResult, InstalledPluginVm, ManagedAgentInput, MulticaSettingsVm, MulticaUpstreamPullEventVm, MulticaUpstreamPullPendingVm, PersonalAnalyticsSnapshotVm, PersonalizationPreference, PreferencesVm, ProfileInput, RemoteConversationStartVm, RemoteExecutionSummaryVm, RemoteImageTrustVm, RemoteIssueBoardVm, RemoteSkillDetailVm, RemoteSkillListItemVm, RemoteSkillPullEventVm, RemoteSkillPullReportVm, RemoteTaskVm, ResolveAppExitInput, RoundSelection, RunScheduledTaskResultVm, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, ScheduledNativeNotificationInputVm, ScheduledNotificationEventVm, ScheduledTaskDiagnosticsVm, WorkflowDsl, WorkflowModelBindings, WorkspaceFileChangedEventVm } from '../types';
-import type { AcpSessionUpdatedEventVm, ConversationRunStateUpdatedEventVm, ConversationTerminalResultUpdatedEventVm, ForgeTurnSettledEventVm, RuntimeApi, ScheduledOccurrenceUpdatedEventVm, ScheduledTaskUpdatedEventVm } from './client';
+import type { AcpSessionUpdatedEventVm, ConversationRunStateUpdatedEventVm, ConversationTerminalResultUpdatedEventVm, ForgeSpecSummaryVm, ForgeTurnSettledEventVm, RuntimeApi, ScheduledOccurrenceUpdatedEventVm, ScheduledTaskUpdatedEventVm } from './client';
 import type { RetryCurrentNodeRequest } from '../types';
 import { BROWSER_ADDRESS_SUGGESTION_ACTION_EVENT } from './client';
 import {
@@ -122,6 +122,15 @@ export const desktopApi: RuntimeApi = {
   },
   getGitCommitReachability(projectId, workspacePath, query) {
     return invokeCommand('get_git_commit_reachability', { projectId, workspacePath, query });
+  },
+  getCommitSourceMarkerSettings() {
+    return invokeCommand('get_commit_source_marker_settings');
+  },
+  saveCommitSourceMarkerSettings(commitSourceMarkerEnabled) {
+    return invokeCommand('save_commit_source_marker_settings', { commitSourceMarkerEnabled });
+  },
+  previewGitCommitMessage(projectId, workspacePath, subject, body) {
+    return invokeCommand('preview_git_commit_message', { projectId, workspacePath, subject, body });
   },
   executeGitMutation(projectId, workspacePath, input) {
     return invokeCommand('execute_git_mutation', { projectId, workspacePath, input });
@@ -514,8 +523,8 @@ export const desktopApi: RuntimeApi = {
   openLocalTerminal(cwd?: string | null, scopeKey?: string | null) {
     return invokeCommand('open_local_terminal', { cwd: cwd ?? null, scopeKey: scopeKey ?? null });
   },
-  openRemoteTerminal(connectionId: string) {
-    return invokeCommand('open_remote_terminal', { connectionId });
+  openRemoteTerminal(connectionId: string, scopeKey: string | null = null) {
+    return invokeCommand('open_remote_terminal', { connectionId, scopeKey });
   },
   provideTerminalAuth(sessionId: string, answers: string[]) {
     return invokeCommand('provide_terminal_auth', { sessionId, answers });
@@ -1086,6 +1095,30 @@ export const desktopApi: RuntimeApi = {
   forgeGetSpec(projectId, taskId, taskUuid) {
     return invokeCommand<ForgeSpecVm | null>('forge_get_spec', { projectId, taskId, taskUuid });
   },
+  forgeGetSpecSummary(projectId, taskId, taskUuid) {
+    return invokeCommand<ForgeSpecSummaryVm | null>('forge_get_spec_summary', { projectId, taskId, taskUuid });
+  },
+  forgeConfirmGeneration(projectId, taskId, taskUuid, revision, promptId, decisions) {
+    return invokeCommand<ForgeSpecVm>('forge_confirm_generation', { projectId, taskId, taskUuid, revision, promptId, ...(decisions ? { decisions } : {}) });
+  },
+  forgeReviewDependencies(projectId, taskId, taskUuid, revision, decisions) {
+    return invokeCommand<ForgeSpecVm>('forge_review_dependencies', { projectId, taskId, taskUuid, revision, decisions });
+  },
+  pickWorkflowDependency(projectId, kind) {
+    return invokeCommand<import('../types').WorkflowDependency | null>('pick_workflow_dependency', { projectId, kind });
+  },
+  listWorkflowDependencyServers(projectId) {
+    return invokeCommand<Array<{ id: string; name: string }>>('list_workflow_dependency_servers', { projectId });
+  },
+  checkWorkflowDependency(projectId, target) {
+    return invokeCommand<void>('check_workflow_dependency', { projectId, target });
+  },
+  grantWorkflowDependency(projectId, target, grant) {
+    return invokeCommand<boolean>('grant_workflow_dependency', { projectId, target, grant });
+  },
+  revokeWorkflowDependency(projectId, target) {
+    return invokeCommand<void>('revoke_workflow_dependency', { projectId, target });
+  },
   forgeSaveSpec(projectId, taskId, spec, taskUuid) {
     return invokeCommand<ForgeSpecVm>('forge_save_spec', { projectId, taskId, spec, taskUuid });
   },
@@ -1113,6 +1146,9 @@ export const desktopApi: RuntimeApi = {
   },
   forgeSetStageFailure(projectId, taskId, stageId, onFailure, taskUuid, expected) {
     return invokeCommand<ForgeSpecVm>('forge_set_stage_failure', { projectId, taskId, stageId, onFailure, taskUuid, expected });
+  },
+  forgeSetGroupFailure(projectId, taskId, taskUuid, groupId, onFailure, expected) {
+    return invokeCommand<ForgeSpecVm>('forge_set_group_failure', { projectId, taskId, taskUuid, groupId, onFailure, expected });
   },
   rerunConversationTask(projectId, taskId) {
     return invokeCommand<ConversationRunVm>('rerun_conversation_task', { projectId, taskId });

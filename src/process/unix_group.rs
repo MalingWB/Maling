@@ -23,6 +23,10 @@ impl ProcessTree {
         command.group().spawn().map(Self)
     }
 
+    pub fn into_child(self) -> Child {
+        self.0.into_inner()
+    }
+
     pub fn child(&mut self) -> &mut Child {
         self.0.inner()
     }

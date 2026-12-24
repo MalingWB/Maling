@@ -206,6 +206,7 @@ impl Fixture {
         admitted();
         let runtime_policy = app.acp_prompt_policy(self.id.as_str(), &launch)?;
         let prompt = PromptBundle {
+            commit_origin_prompt: None,
             system_prompt: String::new(),
             user_prompt: submission.input.display_text,
             display_text: None,

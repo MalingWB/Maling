@@ -1,7 +1,7 @@
-El guardado falló; reparando {{ attempt }}/{{ max_attempts }}
+{% if draft_only %}Corrige el borrador sin publicarlo.{% else %}El guardado falló; reparando {{ attempt }}/{{ max_attempts }}{% endif %}
 
 <hidden data-gold-band-hidden="true" title="Reparación del Forge Spec">
-El incremento del Forge Spec que generaste en la última ronda no pasó la validación previa al guardado, tras fusionarse. Corrígelo y genera el incremento de nuevo; no cambies conclusiones que el usuario ya confirmó.
+{% if draft_only %}Corrige los problemas que se indican a continuación en el borrador actual. Mantén el plan aprobado y devuelve un incremento del Spec.{% else %}El incremento del Forge Spec que generaste en la última ronda no pasó la validación previa al guardado, tras fusionarse. Corrígelo y genera el incremento de nuevo; no cambies conclusiones que el usuario ya confirmó.{% endif %}
 
 Errores estructurados (código → detalle, todos listados a la vez):
 

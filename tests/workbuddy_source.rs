@@ -2,10 +2,7 @@
 //! both selected ids route directly to one native reference / one synthetic CLI registry.
 use camino::{Utf8Path, Utf8PathBuf};
 use gold_band::{
-    app::{
-        App,
-        forge_service::{ForgeMaterialCatalog, ForgeSourceItem},
-    },
+    app::{App, forge_service::ForgeSourceItem},
     config::SkillSource::{Global, Project},
     skill::claude_plugin::{PluginProvenance, resolve_plugin_assets, select_workbuddy_directory},
 };
@@ -158,6 +155,56 @@ fn isolated_desktop_child(name: &str) -> Option<Utf8PathBuf> {
 // Create an inert version-resource fixture. It is never launched. Use the OS metadata
 // reader just as the native picker does, without inspecting any actual installation.
 #[cfg(windows)]
+fn create_desktop_version_fixture(install: &Utf8Path) {
+    let shell = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let status = gold_band::process::background_command(shell)
+        .env("DESKTOP_FIXTURE", dunce::simplified(install.as_std_path()))
+        .args(["-NoProfile", "-NonInteractive", "-Command",
+          "$ErrorActionPreference='Stop'; $n = [Reflection.AssemblyName]::new('Fixture'); $a = [AppDomain]::CurrentDomain.DefineDynamicAssembly($n, 'Save', $env:DESKTOP_FIXTURE); $null = $a.DefineDynamicModule('Fixture','WorkBuddy.exe'); $a.DefineVersionInfoResource('WorkBuddy','1.2.3.4','Tencent Technology (Shenzhen) Company Limited','',''); $a.Save('WorkBuddy.exe')"])
+        .status().unwrap();
+    assert!(status.success());
+}
+
+#[cfg(windows)]
+#[test]
+fn bundled_support_index_accepts_exactly_1024_entries_but_never_a_prefix() {
+    let Some(root) = isolated_desktop_child(
+        "bundled_support_index_accepts_exactly_1024_entries_but_never_a_prefix",
+    ) else {
+        return;
+    };
+    let install = root.join("installation");
+    let bundle = install.join("resources/app.asar.unpacked/resources/plugins/workbuddy-builtin");
+    for i in 0..4 {
+        let skill = bundle.join(format!("skills/probe-{i}"));
+        write(&skill, "SKILL.md", SKILL);
+        for j in 0..255 {
+            write(&skill, &format!("doc-{j}.md"), "");
+        }
+    }
+    create_desktop_version_fixture(&install);
+    let app = App::new(root.join("project"));
+    let plugin = select_workbuddy_directory(&app.paths, Project, &install).unwrap();
+    assert_eq!(plugin.assets.len(), 4, "the final inspection completed");
+    let items = [ForgeSourceItem::PluginPackage {
+        source: Project,
+        plugin_id: plugin.plugin_id,
+        excluded_asset_ids: vec![],
+    }];
+    assert_eq!(
+        app.forge_items_digest(&items).unwrap()[0].asset_count,
+        Some(4)
+    );
+    write(&bundle, "skills/probe-4/SKILL.md", SKILL);
+    assert_eq!(
+        app.forge_items_material(&items).unwrap_err().to_string(),
+        "plugin.package-limit"
+    );
+    assert!(select_workbuddy_directory(&app.paths, Project, &install).is_err());
+}
+
+#[cfg(windows)]
 #[test]
 fn recognized_desktop_installation_picker_rechecks_product_and_skill_identity() {
     let Some(root) = isolated_desktop_child(
@@ -170,14 +217,7 @@ fn recognized_desktop_installation_picker_rechecks_product_and_skill_identity() 
     write(&bundle, "skills/expert-manager/SKILL.md", SKILL);
     write(&bundle, "skills/expert-manager/tools/note.txt", "inert");
     write(&bundle, "commands/ignored.md", "Not a bundled Skill");
-    let shell = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
-    let status = gold_band::process::background_command(shell)
-        .env("DESKTOP_FIXTURE", dunce::simplified(install.as_std_path()))
-        .args(["-NoProfile", "-NonInteractive", "-Command",
-          "$ErrorActionPreference='Stop'; $n = [Reflection.AssemblyName]::new('Fixture'); $a = [AppDomain]::CurrentDomain.DefineDynamicAssembly($n, 'Save', $env:DESKTOP_FIXTURE); $null = $a.DefineDynamicModule('Fixture','WorkBuddy.exe'); $a.DefineVersionInfoResource('WorkBuddy','1.2.3.4','Tencent Technology (Shenzhen) Company Limited','',''); $a.Save('WorkBuddy.exe')"])
-        .status().unwrap();
-    assert!(status.success());
+    create_desktop_version_fixture(&install);
     let app = App::new(root.join("project"));
     let automatic = gold_band::skill::claude_plugin::scan_workbuddy_desktop(
         &app.paths,
@@ -269,10 +309,10 @@ fn desktop_registry_revalidates_registered_version_scope_and_declared_material()
     assert_eq!(row.source, Global);
     assert_eq!(row.assets.len(), 1);
     assert!(row.assets[0].content.is_none() && !row.can_forget);
-    let item = ForgeSourceItem {
-        catalog: ForgeMaterialCatalog::Plugin,
+    let asset_id = row.assets[0].asset_id.as_str();
+    let item = ForgeSourceItem::Plugin {
         source: Global,
-        asset_id: row.assets[0].asset_id.clone(),
+        asset_id: asset_id.to_owned(),
     };
     let items = std::slice::from_ref(&item);
     assert_eq!(app.forge_items_digest(items).unwrap()[0].name, "probe");
@@ -282,8 +322,8 @@ fn desktop_registry_revalidates_registered_version_scope_and_declared_material()
             .content
             .contains("Read the probe definition.")
     );
-    assert!(resolve_plugin_assets(&app.paths, Project, [item.asset_id.as_str()]).is_empty());
-    let current = resolve_plugin_assets(&app.paths, Global, [item.asset_id.as_str()]);
+    assert!(resolve_plugin_assets(&app.paths, Project, [asset_id]).is_empty());
+    let current = resolve_plugin_assets(&app.paths, Global, [asset_id]);
     assert_eq!(
         current[0]
             .declarative_skill_files(&current[0].assets[0])
@@ -330,7 +370,7 @@ fn desktop_registry_revalidates_registered_version_scope_and_declared_material()
     ] {
         register(2, records);
         assert!(list().is_empty());
-        assert!(resolve_plugin_assets(&app.paths, Global, [item.asset_id.as_str()]).is_empty());
+        assert!(resolve_plugin_assets(&app.paths, Global, [asset_id]).is_empty());
         assert!(app.forge_items_material(items).is_err());
     }
     register(1, json!([record]));
@@ -410,9 +450,8 @@ fn workbuddy_native_selection_resolves_only_current_owner_and_definition() {
             .is_none()
     );
     let id = listed.assets[0].asset_id.clone();
-    let item = ForgeSourceItem {
+    let item = ForgeSourceItem::Plugin {
         source: Project,
-        catalog: ForgeMaterialCatalog::Plugin,
         asset_id: id.clone(),
     };
     let items = std::slice::from_ref(&item);
@@ -424,6 +463,16 @@ fn workbuddy_native_selection_resolves_only_current_owner_and_definition() {
     assert!(
         material.contains("Read the probe definition.") && !material.contains("executable.ps1")
     );
+    let package = [serde_json::from_value(json!({
+        "catalog":"pluginPackage", "source":"project", "pluginId":listed.plugin_id,
+        "excludedAssetIds":[listed.assets[1].asset_id]
+    }))
+    .unwrap()];
+    let selected = a.forge_items_material(&package).unwrap().content;
+    assert!(
+        selected.contains("Read the probe definition.") && !selected.contains("executable.ps1")
+    );
+    assert!(b.forge_items_digest(&package).is_err());
     assert!(b.forge_items_digest(items).is_err());
     assert!(resolve_plugin_assets(&a.paths, Global, [id.as_str()]).is_empty());
     let global = select_workbuddy_directory(&a.paths, Global, &expert).unwrap();
@@ -535,9 +584,9 @@ fn workbuddy_native_selection_resolves_only_current_owner_and_definition() {
         cli_project.plugin_id,
         cli.iter().find(|v| v.source == Global).unwrap().plugin_id
     );
-    let cli_item = ForgeSourceItem {
+    let cli_item = ForgeSourceItem::Plugin {
         asset_id: cli_project.assets[0].asset_id.clone(),
-        ..item.clone()
+        source: Project,
     };
     let cli_items = std::slice::from_ref(&cli_item);
     assert!(
@@ -547,7 +596,10 @@ fn workbuddy_native_selection_resolves_only_current_owner_and_definition() {
             .contains("Read the probe definition.")
     );
     assert!(b.forge_items_digest(cli_items).is_err());
-    assert!(resolve_plugin_assets(&a.paths, Global, [cli_item.asset_id.as_str()]).is_empty());
+    assert!(
+        resolve_plugin_assets(&a.paths, Global, [cli_project.assets[0].asset_id.as_str()])
+            .is_empty()
+    );
     register(&b.paths.repo_root);
     assert!(b.forge_items_digest(cli_items).is_err());
     assert!(a.forge_items_digest(cli_items).is_err());

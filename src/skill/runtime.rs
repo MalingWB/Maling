@@ -46,7 +46,7 @@ pub struct RuntimeSkillFile {
     pub bytes: Vec<u8>,
 }
 
-fn validate_component(value: &str) -> Result<()> {
+pub(crate) fn validate_component(value: &str) -> Result<()> {
     let device = value
         .split('.')
         .next()
@@ -146,8 +146,25 @@ fn required_display(content: &str) -> Result<(String, String)> {
     Ok((field("name")?, field("description")?))
 }
 
+/// Resolve each portable component against a pinned parent. A relative path is
+/// not authority to follow intermediate links into unrelated content.
+pub(crate) fn open_relative(dir: &Dir, relative: &camino::Utf8Path) -> Result<fs::File> {
+    let mut parent = None;
+    let mut parts = relative.components().peekable();
+    while let Some(part) = parts.next() {
+        let name = part.as_str();
+        validate_component(name)?;
+        let dir = parent.as_ref().unwrap_or(dir);
+        if parts.peek().is_none() {
+            return open_regular(dir, Path::new(name));
+        }
+        parent = Some(plain_dir(dir, Path::new(name))?);
+    }
+    anyhow::bail!("invalid relative file path")
+}
+
 /// Open relative to the directory capability; do not follow the leaf or expose hard-linked files.
-fn open_regular(dir: &Dir, path: &Path) -> Result<fs::File> {
+pub(crate) fn open_regular(dir: &Dir, path: &Path) -> Result<fs::File> {
     ensure!(
         dir.symlink_metadata(path)?.is_file(),
         "not a regular skill entry"

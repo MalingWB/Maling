@@ -26,6 +26,7 @@ fn paths() -> (tempfile::TempDir, GoldBandPaths) {
 
 fn worker(id: &str, provider: &str) -> NodeDsl {
     NodeDsl::Worker(WorkerNode {
+        dependencies: Vec::new(),
         id: id.to_string(),
         execution_slot_id: None,
         provider: Some(provider.to_string()),
@@ -287,6 +288,38 @@ fn auto_plan_freezes_dispatch_limits_without_rewriting_authoring() {
     let authoring: ConversationAutoConfig = read_json(&paths.workflow_file(task_id)).unwrap();
     assert_eq!(authoring.control.unwrap().max_fanout, 2);
     assert_eq!(authoring.routing_prompt.as_deref(), Some("route"));
+}
+
+#[test]
+fn dispatch_revision_is_pinned_only_until_admission_finishes() {
+    let (_temp, paths) = paths();
+    let task = "task-resume";
+    let run = "run-001";
+    let plan =
+        store::publish_initial_auto(&paths, task, run, auto_config("claude-acp", 2)).unwrap();
+    let acquire =
+        || store::acquire_dispatch_read_at_revision(&paths, task, run, plan.plan_revision);
+    let publish = || {
+        publish_revision(
+            &paths,
+            task,
+            run,
+            plan.plan_revision,
+            plan.run_mode,
+            plan.source_authoring_revision,
+            ExecutionPlanPayload::Auto {
+                config: auto_config("claude-acp", 3),
+            },
+        )
+    };
+    let guard = acquire().unwrap();
+    assert_eq!(publish().unwrap_err().code(), error::REVISION_CONFLICT);
+    drop(guard);
+    let latest = publish().unwrap();
+    let stale = acquire().err().expect("a hot edit invalidates preflight");
+    assert_eq!(stale.code(), error::REVISION_CONFLICT);
+    assert_eq!(stale.context["planRevision"], latest.plan_revision);
+    assert!(!dispatch_read_held(&store::lock_key(&paths, task, run)));
 }
 
 #[test]

@@ -116,12 +116,11 @@ function resolveInitialSheetSize(options: {
   resizeEnabled: boolean
   storageKey: string | null
   defaultSize?: number
-  clampSize: (value: number) => number
 }) {
   if (!options.resizeEnabled) return null
   const storedSize = options.storageKey ? readStoredSheetSize(options.storageKey) : null
-  if (storedSize !== null) return options.clampSize(storedSize)
-  if (typeof options.defaultSize === "number") return options.clampSize(options.defaultSize)
+  if (storedSize !== null) return storedSize
+  if (typeof options.defaultSize === "number") return options.defaultSize
   return null
 }
 
@@ -179,10 +178,11 @@ function SheetContent({
   const dragCleanupRef = React.useRef<(() => void) | null>(null)
   const resizeEnabled = resizable && (side === "right" || side === "left")
 
-  const clampSize = React.useCallback(
-    (value: number) => clampSheetSize(value, minSize, resolveSheetViewportMaxSize(minSize, maxSize, viewportMargin)),
+  const availableWidth = React.useCallback(
+    () => resolveSheetViewportMaxSize(minSize, maxSize, viewportMargin),
     [maxSize, minSize, viewportMargin]
   )
+  const [sizeLimit, setSizeLimit] = React.useState(availableWidth)
 
   const storageKey = React.useMemo(() => {
     if (!resizeEnabled) return null
@@ -190,40 +190,35 @@ function SheetContent({
     return fallbackSheetResizeKey(side, className, style)
   }, [className, resizeEnabled, resizeStorageKey, side, style])
 
-  const [size, setSize] = React.useState<number | null>(() => resolveInitialSheetSize({
-    resizeEnabled,
-    storageKey,
-    defaultSize,
-    clampSize,
+  // A viewport constraint changes only the displayed width, never the user's preference.
+  const [preferredSize, setPreferredSize] = React.useState(() => resolveInitialSheetSize({
+    resizeEnabled, storageKey, defaultSize,
   }))
+  const size = preferredSize === null ? null : clampSheetSize(preferredSize, minSize, sizeLimit)
   const [isResizing, setIsResizing] = React.useState(false)
   const [hoverReady, setHoverReady] = React.useState(false)
 
-  React.useEffect(() => {
-    setSize(resolveInitialSheetSize({
-      resizeEnabled,
-      storageKey,
-      defaultSize,
-      clampSize,
-    }))
-  }, [clampSize, defaultSize, resizeEnabled, storageKey])
+  React.useLayoutEffect(() => {
+    setPreferredSize(resolveInitialSheetSize({ resizeEnabled, storageKey, defaultSize }))
+  }, [defaultSize, resizeEnabled, storageKey])
 
   React.useLayoutEffect(() => {
     if (!resizeEnabled || size !== null || !contentRef.current) return
     const measured = contentRef.current.getBoundingClientRect().width
-    if (measured > 0) setSize(clampSize(measured))
-  }, [clampSize, resizeEnabled, size])
+    if (measured > 0) setPreferredSize(measured)
+  }, [resizeEnabled, size, portalContainerEl])
 
-  React.useEffect(() => {
-    if (!resizeEnabled || size === null || !storageKey) return
-    writeStoredSheetSize(storageKey, size)
-  }, [resizeEnabled, size, storageKey])
-
-  React.useEffect(() => {
-    if (!resizeEnabled) return
-    const handleResize = () => {
-      setSize((current) => (current === null ? current : clampSize(current)))
+  React.useLayoutEffect(() => {
+    if (!resizeEnabled || !portalContainerEl) return
+    let frame: number | undefined
+    const measure = () => {
+      frame = undefined
+      setSizeLimit(availableWidth())
     }
+    const handleResize = () => {
+      frame ??= window.requestAnimationFrame(measure)
+    }
+    measure()
     window.addEventListener("resize", handleResize)
     const boundary = document.getElementById(overlayPortalHostId)?.parentElement ?? null
     const observer = boundary && boundary !== document.body && boundary !== document.documentElement
@@ -233,15 +228,10 @@ function SheetContent({
     return () => {
       window.removeEventListener("resize", handleResize)
       observer?.disconnect()
-    }
-  }, [clampSize, resizeEnabled])
-
-  React.useEffect(() => {
-    return () => {
+      if (frame !== undefined) window.cancelAnimationFrame(frame)
       dragCleanupRef.current?.()
-      dragCleanupRef.current = null
     }
-  }, [])
+  }, [availableWidth, portalContainerEl, resizeEnabled, storageKey])
 
   React.useEffect(() => {
     if (!resizeEnabled) {
@@ -255,89 +245,112 @@ function SheetContent({
 
   const setClampedSize = React.useCallback(
     (value: number) => {
-      setSize(clampSize(value))
+      const next = clampSheetSize(value, minSize, availableWidth())
+      if (next === size) return
+      setPreferredSize(next)
+      if (storageKey) writeStoredSheetSize(storageKey, next)
     },
-    [clampSize]
-  )
-
-  const resizeFromClientX = React.useCallback(
-    (clientX: number) => {
-      if (typeof window === "undefined" || (side !== "right" && side !== "left")) return
-      setClampedSize(sheetResizeWidth(side, clientX, currentSheetBox()))
-    },
-    [setClampedSize, side]
+    [availableWidth, minSize, size, storageKey]
   )
 
   const startResize = React.useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
-      if (!resizeEnabled) return
+      if (!resizeEnabled || event.button !== 0 || (side !== "right" && side !== "left")) return
       event.preventDefault()
       event.stopPropagation()
+      dragCleanupRef.current?.()
       const target = event.currentTarget
       const pointerId = event.pointerId
+      const startX = event.clientX
+      const content = contentRef.current
+      if (!content) return
+      const initial = size ?? content.getBoundingClientRect().width
+      const direction = side === "right" ? -1 : 1
+      let pointerX = startX
+      let frame: number | undefined
+      const draggedWidth = () => clampSheetSize(initial + direction * (pointerX - startX), minSize, availableWidth())
+      const paint = (width: number) => {
+        content.style.width = content.style.maxWidth = `${width}px`
+      }
       const previousCursor = document.body.style.cursor
       const previousUserSelect = document.body.style.userSelect
       document.body.style.cursor = "ew-resize"
       document.body.style.userSelect = "none"
       setIsResizing(true)
       target.setPointerCapture(pointerId)
-      resizeFromClientX(event.clientX)
 
-      const stop = () => {
+      const stop = (commit = false) => {
+        if (frame !== undefined) window.cancelAnimationFrame(frame)
+        const last = commit && pointerX !== startX ? draggedWidth() : initial
+        if (last !== initial) {
+          paint(last)
+          setPreferredSize(last)
+          if (storageKey) writeStoredSheetSize(storageKey, last)
+        } else {
+          paint(clampSheetSize(preferredSize ?? initial, minSize, availableWidth()))
+        }
         setIsResizing(false)
         document.body.style.cursor = previousCursor
         document.body.style.userSelect = previousUserSelect
         window.removeEventListener("pointermove", handlePointerMove)
         window.removeEventListener("pointerup", handlePointerUp)
-        window.removeEventListener("pointercancel", handlePointerUp)
+        window.removeEventListener("pointercancel", cancel)
+        target.removeEventListener("lostpointercapture", cancel)
         if (target.hasPointerCapture(pointerId)) target.releasePointerCapture(pointerId)
         if (dragCleanupRef.current === stop) dragCleanupRef.current = null
       }
 
       const handlePointerMove = (moveEvent: PointerEvent) => {
         if (moveEvent.pointerId !== pointerId) return
-        resizeFromClientX(moveEvent.clientX)
+        // Paint transient motion at most once per frame. Only release commits the preference.
+        pointerX = moveEvent.clientX
+        frame ??= window.requestAnimationFrame(() => {
+          frame = undefined
+          paint(draggedWidth())
+        })
       }
-
+      const cancel = (cancelEvent: PointerEvent) => {
+        if (cancelEvent.pointerId === pointerId) stop()
+      }
       const handlePointerUp = (upEvent: PointerEvent) => {
         if (upEvent.pointerId !== pointerId) return
-        stop()
+        pointerX = upEvent.clientX
+        stop(true)
       }
-
-      dragCleanupRef.current?.()
       dragCleanupRef.current = stop
       window.addEventListener("pointermove", handlePointerMove)
       window.addEventListener("pointerup", handlePointerUp)
-      window.addEventListener("pointercancel", handlePointerUp)
+      window.addEventListener("pointercancel", cancel)
+      target.addEventListener("lostpointercapture", cancel)
     },
-    [resizeEnabled, resizeFromClientX]
+    [availableWidth, minSize, preferredSize, resizeEnabled, side, size, storageKey]
   )
 
   const handleResizeKeyDown = React.useCallback(
     (event: React.KeyboardEvent<HTMLDivElement>) => {
       if (!resizeEnabled) return
-      const direction = side === "right" ? -1 : 1
+      const direction = side === "right" ? 1 : -1
       if (event.key === "ArrowLeft") {
         event.preventDefault()
-        setSize((current) => clampSize((current ?? defaultSize ?? minSize) + sheetResizeStep * direction))
+        setClampedSize((size ?? defaultSize ?? minSize) + sheetResizeStep * direction)
         return
       }
       if (event.key === "ArrowRight") {
         event.preventDefault()
-        setSize((current) => clampSize((current ?? defaultSize ?? minSize) - sheetResizeStep * direction))
+        setClampedSize((size ?? defaultSize ?? minSize) - sheetResizeStep * direction)
         return
       }
       if (event.key === "Home") {
         event.preventDefault()
-        setSize(minSize)
+        setClampedSize(minSize)
         return
       }
       if (event.key === "End") {
         event.preventDefault()
-        setSize(resolveSheetViewportMaxSize(minSize, maxSize, viewportMargin))
+        setClampedSize(maxSize)
       }
     },
-    [clampSize, defaultSize, maxSize, minSize, resizeEnabled, side, viewportMargin]
+    [defaultSize, maxSize, minSize, resizeEnabled, setClampedSize, side, size]
   )
 
   const resolvedStyle = React.useMemo<React.CSSProperties>(() => {

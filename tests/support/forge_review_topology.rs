@@ -59,7 +59,25 @@ fn trusted_json_typed_comparator_is_checked_against_the_revised_schema() {
     let predicate = json!({"path":"items[0].status","equals":"a >= b"});
     let id = json_source(&app, predicate.clone());
     let (task, mut draft) = source_task(&app, &id);
+    let uuid = app.task_show(&task).unwrap().uuid.unwrap();
+    let preview = || json!(app.forge_spec_for_instance(&task, &uuid).unwrap().unwrap());
+    assert_eq!(
+        preview()["diagnostics"],
+        json!([]),
+        "typed comparisons are not display expressions"
+    );
     draft.workflows[0].stages[0].schema_hint = Some(json!({"other":"string"}));
+    assert!(super::apply_fixture_delta(
+        &app,
+        &task,
+        "revise-schema",
+        json!({"stages":[draft.workflows[0].stages[0]]})
+    ));
+    draft = app.forge_spec(&task).unwrap().unwrap();
+    assert_eq!(
+        preview()["diagnostics"],
+        json!([{"code":"forge/unknown-success-path","context":{"stage":"check"}}])
+    );
     let gold_band::app::forge_service::ForgeCompileOutcome::Repairable { errors, .. } =
         app.forge_compile(&draft, Some(&task), 1).unwrap()
     else {
@@ -187,6 +205,12 @@ fn trusted_json_exception_requires_the_same_worker_and_unchanged_contract() {
         json!({"stages":[fresh]})
     ));
     let now = app.forge_spec(&task).unwrap().unwrap();
+    let uuid = app.task_show(&task).unwrap().uuid.unwrap();
+    let preview = json!(app.forge_spec_for_instance(&task, &uuid).unwrap().unwrap());
+    assert_eq!(
+        preview["diagnostics"],
+        json!([{"code":"forge/missing-success-condition", "context":{"stage":"new-check"}}])
+    );
     assert_missing_condition(app.forge_compile(&now, Some(&task), 1), "new-check");
     assert_eq!(template_of(&app, &id).workflow.nodes.len(), 1);
 }

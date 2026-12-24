@@ -1,3 +1,6 @@
+mod deadline_group;
+pub(crate) use deadline_group::DeadlineGroup;
+
 use parking_lot::Mutex;
 #[cfg(unix)]
 use std::process::Stdio;

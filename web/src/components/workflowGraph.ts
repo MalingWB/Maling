@@ -120,6 +120,8 @@ export interface WorkflowLayoutSpec {
   nodes: WorkflowLayoutNodeSpec[];
   edges: WorkflowLayoutEdgeSpec[];
   groups: WorkflowLayoutGroupSpec[];
+  /** Put independent branches in the earliest available layer, not just before the join. */
+  layerFromEntry?: boolean;
   /** Omitted specs default to the horizontal (`RIGHT`) flow. */
   direction?: WorkflowLayoutDirection;
 }
@@ -322,6 +324,7 @@ export function buildElkGraph(spec: WorkflowLayoutSpec): ElkNode {
     id: 'root',
     layoutOptions: {
       ...ELK_LAYOUT_OPTIONS,
+      ...(spec.layerFromEntry ? { 'elk.layered.layering.strategy': 'LONGEST_PATH_SOURCE' } : {}),
       'elk.direction': spec.direction ?? 'RIGHT',
       'elk.layered.crossingMinimization.semiInteractive': String(pinAnchors.size > 0),
     },
@@ -502,7 +505,12 @@ export function collectAuthoringNodes(workflow: WorkflowDsl): AuthoringNodeInfo[
 
 /** Node order derived from the authoring graph's success path instead of array append order. */
 export function workflowSuccessTopologyOrder(workflow: Pick<WorkflowDsl, 'entry' | 'nodes' | 'edges'>): Map<string, number> {
-  const nodeIds = workflow.nodes.map((node) => node.id).filter(Boolean);
+  return forwardTopologyOrder(workflow.nodes, workflow.entry, workflow.edges.filter(edge => edge.on === 'success'));
+}
+
+/** Model order for ELK cycle breaking: forward edges constrain ranks; returns are routed, not ranked. */
+function forwardTopologyOrder(nodes: readonly { id: string }[], entry: string | undefined, forward: readonly { from: string; to: string }[]): Map<string, number> {
+  const nodeIds = nodes.map(node => node.id).filter(Boolean);
   const nodeIdSet = new Set(nodeIds);
   const adjacency = new Map<string, string[]>();
   const indegree = new Map<string, number>();
@@ -512,8 +520,7 @@ export function workflowSuccessTopologyOrder(workflow: Pick<WorkflowDsl, 'entry'
     indegree.set(id, 0);
   });
 
-  workflow.edges.forEach((edge) => {
-    if (edge.on !== 'success') return;
+  forward.forEach((edge) => {
     if (!nodeIdSet.has(edge.from) || !nodeIdSet.has(edge.to)) return;
     adjacency.get(edge.from)?.push(edge.to);
     indegree.set(edge.to, (indegree.get(edge.to) ?? 0) + 1);
@@ -527,26 +534,22 @@ export function workflowSuccessTopologyOrder(workflow: Pick<WorkflowDsl, 'entry'
     queue.push(id);
   };
 
-  pushRoot(workflow.entry);
+  if (entry) pushRoot(entry);
   nodeIds.forEach((id) => {
     if ((indegree.get(id) ?? 0) === 0) pushRoot(id);
   });
 
-  const ordered: string[] = [];
-  while (queue.length > 0) {
-    const id = queue.shift()!;
-    ordered.push(id);
+  for (let i = 0; i < queue.length; i++) {
+    const id = queue[i];
     adjacency.get(id)?.forEach((nextId) => {
       indegree.set(nextId, (indegree.get(nextId) ?? 0) - 1);
       if ((indegree.get(nextId) ?? 0) === 0) pushRoot(nextId);
     });
   }
 
-  nodeIds.forEach((id) => {
-    if (!queued.has(id)) ordered.push(id);
-  });
-
-  return new Map(ordered.map((id, index) => [id, index]));
+  // Keep all nodes even when a draft contains a success cycle.
+  nodeIds.forEach(pushRoot);
+  return new Map(queue.map((id, index) => [id, index]));
 }
 
 /** Resolves the node a `$new-round` edge restarts from. */
@@ -591,7 +594,15 @@ export function runtimeGraphLayoutSpec(
   direction: WorkflowLayoutDirection = 'RIGHT',
   compact = false,
 ): WorkflowLayoutSpec {
-  const order = runtimeNodeOrder(graph.nodes);
+  // A fixed group projects the whole authored graph even before either child runs.
+  // Attempt sequence belongs to the trace and must not reorder this definition.
+  const fixedParallel = !compact && graph.nodes.some(n => n.nodeType === 'parallel-group');
+  const order = fixedParallel
+    ? forwardTopologyOrder(graph.nodes, graph.nodes.find(n => n.nodeType === 'start')?.id, graph.edges.filter(e => e.label === 'success'))
+    : runtimeNodeOrder(graph.nodes);
+  // Observed AI-DYNAMIC edges in a mixed graph have no definitionSource either;
+  // unlike fork/branch/join wiring their labels still describe real transitions.
+  const expanded = fixedParallel ? new Set(graph.nodes.filter(n => n.outerNodeId != null).map(n => n.id)) : null;
   const nodes = [...graph.nodes].sort((a, b) => order.get(a.id)! - order.get(b.id)!);
   const nodeIds = new Set(nodes.map((node) => node.id));
   const isTerminal = isRuntimeTerminalNode;
@@ -605,6 +616,7 @@ export function runtimeGraphLayoutSpec(
   const entryNodeId = nodes.find((node) => !targets.has(node.id) && (compact ? sources.has(node.id) : !isTerminal(node)))?.id ?? null;
   return {
     direction,
+    ...(fixedParallel ? { layerFromEntry: true } : {}),
     nodes: nodes.map((node) => {
       const terminal = isTerminal(node);
       return {
@@ -622,7 +634,9 @@ export function runtimeGraphLayoutSpec(
       if (!nodeIds.has(edge.from) || !nodeIds.has(edge.to)) return [];
       const label = edge.label?.toLowerCase() ?? '';
       const badge = compact && (label !== 'success' || failureSources.has(edge.from))
-        ? runtimeGraphEdgeDisplayLabel(edge, translate) : undefined;
+        ? runtimeGraphEdgeDisplayLabel(edge, translate)
+        : fixedParallel && (label !== 'success' || edge.definitionSource || expanded?.has(edge.from) || expanded?.has(edge.to))
+          ? translate(label) : undefined;
       return [{
         id: runtimeEdgeId(edge, index),
         from: edge.from,

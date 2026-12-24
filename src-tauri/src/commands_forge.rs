@@ -4,6 +4,7 @@
 //! `workspace_entry_for_project` 解析项目 app；用户级命令（编译保存、
 //! 反投影）走主 app——模板库是用户级全局（方案 §5.2 挂靠模型）。
 
+#[cfg(test)]
 use gold_band::app::forge_service::CreateForgeTaskInput;
 use gold_band::forge::spec::ForgeSpec;
 use serde::{Deserialize, Serialize};
@@ -13,7 +14,8 @@ use crate::commands::{CommandErrorVm, CommandResult, command_error, spawn_blocki
 use crate::conversation_workspace::{app_for_workspace, workspace_entry_for_project};
 use crate::state::DesktopState;
 
-/// `forge_create_session` 输入。
+/// Synthetic task constructor used by native management tests only.
+#[cfg(test)]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForgeCreateSessionInputVm {
@@ -26,7 +28,7 @@ pub struct ForgeCreateSessionInputVm {
     pub context_content: String,
 }
 
-/// `forge_create_session` 输出。
+/// Newly created trial session.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForgeSessionCreatedVm {
@@ -74,7 +76,7 @@ pub struct ForgeTurnSettledErrorVm {
 }
 
 /// 解析项目作用域 app：不存在的项目报结构化错误码。
-fn project_scoped_app(
+pub(crate) fn project_scoped_app(
     context: &crate::state::DesktopContext,
     project_id: &str,
 ) -> CommandResult<(gold_band::app::App, String)> {
@@ -124,7 +126,8 @@ pub async fn forge_source_digest(
     .await
 }
 
-/// 入口 A：创建 Forge 铸造会话（origin=Forge，对话型单节点工作流）。
+/// Production uses create_conversation_run, never this test fixture.
+#[cfg(test)]
 #[tauri::command]
 pub async fn forge_create_session(
     state: State<'_, DesktopState>,
@@ -163,11 +166,73 @@ pub async fn forge_get_spec(
     project_id: String,
     task_id: String,
     task_uuid: String,
-) -> CommandResult<Option<ForgeSpec>> {
+) -> CommandResult<Option<gold_band::app::forge_service::ForgePreview>> {
     let context = state.context().map_err(command_error)?;
     spawn_blocking_command(move || {
         let (app, _project_id) = project_scoped_app(&context, &project_id)?;
         app.forge_spec_for_instance(&task_id, &task_uuid)
+            .map_err(command_error)
+    })
+    .await
+}
+
+/// 会话头部的轻量草稿摘要：只取 revision 与待决定数量，不读发布回执、模板库
+/// 或材料正文（同一存档的轻量投影，预览命令保持唯一全量读取入口）。
+#[tauri::command]
+pub async fn forge_get_spec_summary(
+    state: State<'_, DesktopState>,
+    project_id: String,
+    task_id: String,
+    task_uuid: String,
+) -> CommandResult<Option<gold_band::app::forge_service::ForgeSpecSummary>> {
+    let context = state.context().map_err(command_error)?;
+    spawn_blocking_command(move || {
+        let (app, _project_id) = project_scoped_app(&context, &project_id)?;
+        app.forge_spec_summary_for_instance(&task_id, &task_uuid)
+            .map_err(command_error)
+    })
+    .await
+}
+
+/// Approve the reviewed revision for one ACP prompt; the conversation owns dispatch.
+#[tauri::command]
+pub async fn forge_confirm_generation(
+    state: State<'_, DesktopState>,
+    project_id: String,
+    task_id: String,
+    task_uuid: String,
+    revision: u64,
+    prompt_id: String,
+    decisions: Option<Vec<gold_band::workflow_dependency::DependencyDecision>>,
+) -> CommandResult<gold_band::app::forge_service::ForgePreview> {
+    let context = state.context().map_err(command_error)?;
+    spawn_blocking_command(move || {
+        let (app, _) = project_scoped_app(&context, &project_id)?;
+        app.forge_confirm_generation_with_dependencies(
+            &task_id,
+            &task_uuid,
+            revision,
+            &prompt_id,
+            decisions.unwrap_or_default(),
+        )
+        .map_err(command_error)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn forge_review_dependencies(
+    state: State<'_, DesktopState>,
+    project_id: String,
+    task_id: String,
+    task_uuid: String,
+    revision: u64,
+    decisions: Vec<gold_band::workflow_dependency::DependencyDecision>,
+) -> CommandResult<gold_band::app::forge_service::ForgePreview> {
+    let context = state.context().map_err(command_error)?;
+    spawn_blocking_command(move || {
+        let (app, _) = project_scoped_app(&context, &project_id)?;
+        app.forge_review_dependencies(&task_id, &task_uuid, revision, decisions)
             .map_err(command_error)
     })
     .await
@@ -229,7 +294,12 @@ pub async fn forge_compile(
         };
         match result.map_err(command_error)? {
             gold_band::app::forge_service::ForgeCompileOutcome::Saved(saved) => {
-                let templates = app.workflow_templates().map_err(command_error)?;
+                let templates = app
+                    .workflow_templates()
+                    .inspect_err(|error| {
+                        tracing::warn!(%error, "Forge published; failed to refresh template list");
+                    })
+                    .ok();
                 Ok(ForgeCompileOutcomeVm::Saved {
                     trial: saved.trial,
                     spec: saved.spec,
@@ -472,7 +542,7 @@ pub enum ForgeCompileOutcomeVm {
         template_ids: Vec<String>,
         created_count: usize,
         updated_count: usize,
-        templates: gold_band::app::WorkflowTemplateStore,
+        templates: Option<gold_band::app::WorkflowTemplateStore>,
     },
     #[serde(rename_all = "camelCase")]
     Repairable {
@@ -550,6 +620,30 @@ pub async fn forge_set_stage_failure(
         let (app, _resolved_project_id) = project_scoped_app(&context, &project_id)?;
         app.forge_update_stage_failure_for_instance(
             &task_id, &task_uuid, &stage_id, on_failure, &expected,
+        )
+        .map_err(command_error)
+    })
+    .await
+}
+
+/// 在工作流预览里改某个并行组自身的失败策略，返回合并后的 Spec。组路由破坏
+/// （组上 manual-check、成员目标、带 continueSession 的组跳转）与基线过期
+/// （`forge/revision-conflict`）都不落盘。
+#[tauri::command]
+pub async fn forge_set_group_failure(
+    state: State<'_, DesktopState>,
+    project_id: String,
+    task_id: String,
+    task_uuid: String,
+    group_id: String,
+    on_failure: gold_band::forge::OnFailure,
+    expected: gold_band::app::forge_service::ForgeGroupFailureBaseline,
+) -> CommandResult<ForgeSpec> {
+    let context = state.context().map_err(command_error)?;
+    spawn_blocking_command(move || {
+        let (app, _resolved_project_id) = project_scoped_app(&context, &project_id)?;
+        app.forge_update_group_failure_for_instance(
+            &task_id, &task_uuid, &group_id, on_failure, &expected,
         )
         .map_err(command_error)
     })

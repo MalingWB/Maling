@@ -20,7 +20,7 @@ import {
   type WorkspaceLayoutDiagnosticStage,
 } from '@/lib/workspace-layout-diagnostics';
 import { useThemeWallpaperSurface } from '@/components/theme/ThemeAssetsContext';
-import { PanelEnvironmentContext, type PanelEnvironment } from '@/lib/workspace-detached';
+import { PanelEnvironmentContext, useWorkspaceWindow, type PanelEnvironment } from '@/lib/workspace-detached';
 import { RightWorkspaceDock, RightWorkspaceIconRail, RIGHT_WORKSPACE_ICON_RAIL_WIDTH } from './RightWorkspaceDock';
 import {
   ConversationWorkspaceStore,
@@ -28,6 +28,7 @@ import {
   createConversationWorkspaceScope,
   createDraftConversationWorkspaceScope,
   RightWorkspaceProvider,
+  isFileSurface,
   useRightWorkspace,
   type RightWorkspaceResource,
 } from './right-workspace-context';
@@ -36,8 +37,13 @@ import { revokeAttachmentPreviewUrls } from '@/lib/attachment-service';
 import { fileContentStore } from './files/file-content-store';
 import { fileExplorerStore } from './files/file-explorer-store';
 import { terminalWorkspace } from '@/lib/workspace-root';
+import { useFeatureAvailability } from '@/lib/feature-availability';
+import { isTauriRuntime } from '@/api/shared';
+import { WindowAction } from './WorkspaceWindowActions';
+import type { TerminalWorkspaceResource } from './right-workspace-context';
 import { WorkspaceFileLinkProvider } from './files/WorkspaceFileLinkProvider';
 import { WorkspaceFileReferencePresentationProvider } from './workspace-file-reference-bridge';
+import { WorkspaceComposerFocusContext, useWorkspaceComposerFocus } from './workspace-composer-focus';
 import { TerminalAuthAutoOpen } from '@/components/terminal/TerminalAuthAutoOpen';
 import {
   conversationPageHasDraftWorkspaceScope,
@@ -171,6 +177,28 @@ const LazyDraftAttachmentWorkspacePanel = lazy(() => import('./files/DraftAttach
 const LazyConversationDirectoryWorkspacePanel = lazy(() => import('./ConversationDirectoryWorkspacePanel').then((module) => ({ default: module.ConversationDirectoryWorkspacePanel })));
 const LazySourceControlWorkspacePanel = lazy(() => import('./source-control/SourceControlWorkspacePanel').then((module) => ({ default: module.SourceControlWorkspacePanel })));
 const LazyBrowserWorkspacePanel = lazy(() => import('./browser/BrowserWorkspacePanel').then((module) => ({ default: module.BrowserWorkspacePanel })));
+
+function DockTerminal({ resource, scopeKey, activeWorkspacePath, workspaces }: {
+  resource: TerminalWorkspaceResource; scopeKey: string | null; activeWorkspacePath: string | null;
+  workspaces: ConversationSidebarVm['workspaces'];
+}) {
+  const { t } = useTranslation();
+  const panel = useWorkspaceWindow(resource);
+  const { rememberTerminalSelection } = useRightWorkspace();
+  const onSelection = useCallback((id: string | null) => {
+    rememberTerminalSelection(resource, scopeKey, id);
+  }, [rememberTerminalSelection, resource, scopeKey]);
+  const { remoteConnectionsEnabled } = useFeatureAvailability();
+  return <>
+    {panel.error ? <p role="alert">{t('workspace.windows.failed')}</p> : null}
+    <LazyTerminalPanel workspaces={workspaces} scopeKey={scopeKey} activeWorkspacePath={activeWorkspacePath} onSelection={onSelection}
+      initialSessionId={resource.selection?.scopeKey === scopeKey ? resource.selection.sessionId : null}
+      windowAction={(id, blocked) => isTauriRuntime() && <WindowAction action="open" busy={panel.busy} disabled={blocked}
+        onAction={() => void panel.openTerminal({scopeKey, activeWorkspacePath, remoteConnectionsEnabled,
+          workspaces: workspaces.map(({projectId, name}) => ({projectId, name}))}, id)} />} />
+  </>;
+}
+
 const LazyTerminalPanel = lazy(() => import('../terminal/TerminalPanel').then((module) => ({ default: module.TerminalPanel })));
 const workspaceLayoutDiagnosticsEnabled = isWorkspaceLayoutDiagnosticsEnabled();
 
@@ -324,7 +352,6 @@ export function WorkspaceShell(props: WorkspaceShellProps) {
         store={props.conversationWorkspaceStore}
       >
         <WorkspaceFileLinkProvider browserPreferences={props.browserPreferences}>
-          <TerminalAuthAutoOpen />
           <WorkspaceShellLayout {...props} />
         </WorkspaceFileLinkProvider>
       </RightWorkspaceProvider>
@@ -402,12 +429,16 @@ function WorkspaceShellLayout({
   const terminalProjectId = active.kind === 'conversation-run' ? active.projectId
     : conversationPageHasDraftWorkspaceScope(active) ? activeWorkspaceId : null;
   const terminalPending = active.kind === 'conversation-run' && !workLocation;
-  const { scopeKey: terminalScope, activeWorkspacePath, workspaceName } = terminalWorkspace(
+  const { scopeKey: terminalScope, activeWorkspacePath } = terminalWorkspace(
     vm.workspaces, terminalProjectId, workLocation,
   );
   const openTerminalResource = useCallback(() => {
     const scopeKey = workspace.scopeKey;
     if (!scopeKey) return;
+    if (workspace.tabs.some(tab => tab.kind === 'terminal')) {
+      void workspace.activateTab('terminal');
+      return;
+    }
     void workspace.openResource({
       kind: 'terminal',
       key: 'terminal',
@@ -419,9 +450,9 @@ function WorkspaceShellLayout({
 
   useLayoutEffect(() => workspace.registerResourceRenderer('terminal', (resource) => (
     resource.kind === 'terminal'
-      ? <Suspense fallback={<div className="flex flex-1 items-center justify-center text-xs text-muted-foreground">…</div>}>{terminalPending ? <span className="p-3 text-xs text-muted-foreground" role="status">…</span> : <LazyTerminalPanel workspaces={vm.workspaces} scopeKey={terminalScope} workspaceName={workspaceName} activeWorkspacePath={activeWorkspacePath} />}</Suspense>
+      ? <Suspense fallback={<div className="flex flex-1 items-center justify-center text-xs text-muted-foreground">…</div>}>{terminalPending ? <span className="p-3 text-xs text-muted-foreground" role="status">…</span> : <DockTerminal resource={resource} workspaces={vm.workspaces} scopeKey={terminalScope} activeWorkspacePath={activeWorkspacePath} />}</Suspense>
       : null
-  )), [workspace.registerResourceRenderer, vm.workspaces, terminalScope, workspaceName, activeWorkspacePath, terminalPending]);
+  )), [workspace.registerResourceRenderer, vm.workspaces, terminalScope, activeWorkspacePath, terminalPending]);
 
   // Global Cmd/Ctrl+T opens the terminal dock tab (Q6), unless focus is in a
   // text field where the browser/terminal owns the keystroke.
@@ -485,6 +516,8 @@ function WorkspaceShellLayout({
   const compactSheetContentRef = useRef<HTMLDivElement>(null);
   const handled = useRef({ scope: workspace.scopeKey, revision: workspace.openRevision });
   const [sheetScope, setSheetScope] = useState<string | null>(null);
+  const dismissCompactSheet = useCallback(() => setSheetScope(null), []);
+  const composerFocus = useWorkspaceComposerFocus(compactSheetContentRef, dismissCompactSheet, workspace.scopeKey);
   if (workspaceLayoutDiagnosticsEnabled) {
     diagnosticContextRef.current = {
       page: active.kind,
@@ -855,6 +888,7 @@ function WorkspaceShellLayout({
   return (
     <MarkdownLocalImageConfigProvider config={appConfig.workspaceFiles}>
     <WorkspaceFileReferencePresentationProvider value={workspaceFileReferencePresentation}>
+      {!terminalPending && <TerminalAuthAutoOpen terminalScope={terminalScope} />}
     <DesktopWindowFrame frameStyle={windowFrameStyle}>
     <div
       ref={shellRef}
@@ -937,7 +971,7 @@ function WorkspaceShellLayout({
               className={cn('relative flex h-full min-w-0 flex-col overflow-hidden border-t border-sidebar-border bg-gold-workspace', showLeft && 'rounded-tl-2xl border-l', rightWorkspaceAvailable && !showRightDock && 'rounded-tr-2xl')}
             >
               <CollisionBoundaryContext.Provider value={conversationCollisionBoundary}>
-                {children}
+                <WorkspaceComposerFocusContext.Provider value={composerFocus.focus}>{children}</WorkspaceComposerFocusContext.Provider>
               </CollisionBoundaryContext.Provider>
             </main>
           </ResizablePanel>
@@ -961,7 +995,8 @@ function WorkspaceShellLayout({
             collapsible
             groupResizeBehavior={autoCollapse.rightOwnsWindowResize ? 'preserve-relative-size' : 'preserve-pixel-size'}
             className={cn(
-              'relative z-10 overflow-hidden rounded-tr-2xl border-t border-workspace-divider [box-shadow:var(--workspace-main-surface-shadow)]',
+              'relative z-10 overflow-hidden border-t border-workspace-divider [box-shadow:var(--workspace-main-surface-shadow)]',
+              (!activeRightResource || !isFileSurface(activeRightResource)) && 'rounded-tr-2xl',
               !showRightDock && 'pointer-events-none overflow-hidden',
             )}
           >
@@ -996,7 +1031,9 @@ function WorkspaceShellLayout({
           showCloseButton={false}
           className="flex w-[min(92%,44rem)] flex-row gap-0 p-0 focus:outline-none sm:max-w-none"
           overlayProps={{ [overlayOwnerAttribute]: rightWorkspaceOverlayOwner }}
+          onCloseAutoFocus={composerFocus.afterClose}
           onOpenAutoFocus={(event) => {
+            composerFocus.cancel();
             event.preventDefault();
             compactSheetContentRef.current?.focus({ preventScroll: true });
           }}

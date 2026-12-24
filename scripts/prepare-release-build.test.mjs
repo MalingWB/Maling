@@ -1,5 +1,6 @@
 process.env.GOLD_BAND_WB_BASE_URL = 'https://example.invalid';
 process.env.GOLD_BAND_WB_MULTICA_URL = 'https://multica.example.invalid';
+process.env.GOLD_BAND_WB_ONBOARDING_GUIDE_URL = 'https://docs.example.invalid/setup#packages';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -55,6 +56,7 @@ for (const [overrides, message] of [
   [{ GOLD_BAND_WB_BASE_URL: 'https://example.invalid/path' }, /GOLD_BAND_WB_BASE_URL/],
   [{ GOLD_BAND_WB_MULTICA_URL: '' }, /GOLD_BAND_WB_MULTICA_URL/],
   [{ GOLD_BAND_WB_MULTICA_URL: 'https://example.invalid/path' }, /GOLD_BAND_WB_MULTICA_URL/],
+  [{ GOLD_BAND_WB_ONBOARDING_GUIDE_URL: '' }, /GOLD_BAND_WB_ONBOARDING_GUIDE_URL/],
   [{ TAURI_SIGNING_PRIVATE_KEY: '' }, /Missing TAURI_SIGNING_PRIVATE_KEY/],
   [{ TAURI_SIGNING_PRIVATE_KEY: '   ' }, /Missing TAURI_SIGNING_PRIVATE_KEY/],
   [{ GOLD_BAND_METRICS_API_KEY: '' }, /Missing required build secret GOLD_BAND_METRICS_API_KEY/],

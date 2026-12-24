@@ -603,6 +603,7 @@
     },
     "rightWorkspace": "右側のワークスペース",
     "openWorkspace": "右側のワークスペースを展開します",
+    "switchPreview": "右クリックで開いているファイルを切り替えます",
     "closeWorkspace": "右側のワークスペースを折りたたむ",
     "openNewTab": "新しいタブを開く",
     "panelFailed": "このタブを表示できません",
@@ -863,6 +864,8 @@
       "push-branch-not-current": "現在のブランチが変わりました。プッシュの確認を開き直してください。",
       "push-remote-required": "公開先のリモートを選択してください。",
       "push-confirmation-required": "先に送信元ブランチとプッシュ先を確認してください。",
+      "invalid-commit-subject": "コミットの件名を 1 行で入力してください。",
+      "commit-message-changed": "コミット元の設定またはメッセージが変更されたため、コミットしませんでした。メッセージを再度確認してください。",
       "push-target-changed": "送信元ブランチまたはプッシュ先が変わりました。もう一度確認してください。",
       "repository-locked": "別のリポジトリ書き込み操作が実行中です。",
       "workspace-locked": "別のワークスペース書き込み操作が実行中です。",
@@ -991,6 +994,8 @@
       "composer-history-stale": "入力履歴が変更されました。入力をクリアして、再試行してください。",
       "composer-history-not-found": "この履歴エントリは利用できなくなりました。",
       "composer-history-query-failed": "入力履歴を読み込めませんでした。もう一度試してください。",
+      "commit-origin-slash-unmarked": "メッセージはそのまま送信されました。今回はコミット元の表記ルールを添付していません。",
+      "commit-origin-command-unavailable": "この Agent ではコマンドを変更せずにコミット元の表記ルールを添付できないため、送信しませんでした。操作を通常の文章で指示するか、コンテキストを別に受け取れる Agent を選んでください。",
       "turn-execution-failed": "このメッセージは処理できませんでした。もう一度やり直してください。",
       "session-request-failed": "セッションを準備できませんでした。もう一度やり直してください。",
       "session-restore-reference-missing": "この ACP セッションには Provider セッション参照がないため、元のセッションを再開できません。新しいセッションを作成して、メッセージをもう一度送信してください。",
@@ -1152,6 +1157,20 @@
       },
       "session-restore-reference-missing": "このセッションには Provider セッション参照がありません。"
     },
+    "workflow-dependency": {
+      "invalid": "実行時の依存関係の定義が無効です。依存関係と、それを使用するノードを確認してください。",
+      "unavailable": "依存先を利用できません。リソースまたは対象環境を確認してください。",
+      "unsupported": "この使用方法にはまだ対応していません。依存関係を任意に変更するか、別の依存関係に置き換えてください。",
+      "unauthorized": "この端末での実行許可が必要です。ワークフローの該当ノードで許可してください。",
+      "changed": "依存関係またはワークフローが変更されました。もう一度確認してから再試行してください。",
+      "excluded": "このリソースは除外されています。取得元を選び直すか、処理方法を変更してください。",
+      "limit": "依存関係の上限を超えています。依存関係の数を減らすか、ファイルサイズを小さくしてください。",
+      "unverified": "依存先の使用結果を検証できませんでした。手動で確認してください。",
+      "execution-failed": "依存先の呼び出しに失敗しました。ツールと引数を確認してください。",
+      "unknown-result": "依存先の呼び出し結果が不明です。状況を確認してから、再試行するかどうかを判断してください。",
+      "review-required": "先に実行時の依存関係を確認して確定してください。",
+      "share-unsupported": "現在の共有プロトコルでは実行時の依存関係を保持できないため、このワークフローの共有もインストールも行われませんでした。"
+    },
     "workflow": {
       "retry": {
         "run-active": "Workflow は実行中です。現在のノードは再試行できません。",
@@ -1263,11 +1282,14 @@
       "missing-goal": "ステージ「{{stage}}」に目標がありません",
       "missing-goal-element": "ステージ「{{stage}}」の目標に「{{element}}」がありません",
       "missing-success-condition": "ステージ「{{stage}}」の JSON 成果物に成功条件がありません",
+      "invalid-success-expression": "「{{stage}}」の成功条件が有効な比較式ではありません",
+      "unknown-success-path": "「{{stage}}」の成功条件が出力スキーマにないパスを参照しています",
       "empty-stages": "ワークフロー「{{workflow}}」にステージがありません",
       "too-many-stages": "ワークフロー「{{workflow}}」は {{count}} ステージあり、上限 {{limit}} を超えています",
       "missing-name": "ワークフローに名前がありません",
       "compile-failed": "ワークフロー構造が検証を通りませんでした：{{detail}}",
       "unresolved-questions": "対話で確認が必要な質問があります",
+      "draft-missing": "この会話の草稿が見つかりません。保存データを復元するか、元の素材から生成し直してください。",
       "invalid-spec": "生成草稿の形式が正しくありません：{{detail}}",
       "unknown-failure-target": "「{{stage}}」の失敗時の移動先「{{target}}」がありません",
       "role-id-conflict": "{{stages}} で「{{role}}」の参照先が異なります",
@@ -1287,7 +1309,8 @@
     "plugin": {
       "asset-unavailable": "素材が変更されたか読み取れません。更新して再試行してください。",
       "bundle-unreadable": "Skill を完全に取り込めません。文字コード、ファイル数とサイズを確認してください。",
-      "role-exists": "「{{name}}」は既に存在するため上書きしませんでした。"
+      "role-exists": "「{{name}}」は既に存在するため上書きしませんでした。",
+      "package-limit": "プラグインの機能数、一覧の長さ、または合計サイズが上限を超えています。素材を減らしてください。"
     }
   },
   "status": {
@@ -1649,12 +1672,12 @@
       "forgeSelect": "{{name}} を選択",
       "forgeAnchorTitle": "紐付けプロジェクトを選択",
       "forgeAnchorInfo": "生成セッションと試実行は選択したプロジェクトに紐付けられます。生成されるワークフローテンプレートは全プロジェクトで利用できます。",
-      "forgeAnchorConfirm": "生成を開始",
+      "forgeAnchorConfirm": "次へ",
       "plugins": {
-        "tab": "Plugin",
+        "tab": "プラグイン",
         "loading": "プラグインの提供元を読み込み中…",
         "empty": "このスコープにはプラグインも手動で選択した提供元もありません。",
-        "noAssets": "素材にできる skill・command・agent がありません"
+        "noAssets": "素材として使える Skill、コマンド、Agent がありません"
       }
     },
     "importProfile": "役割のインポート",
@@ -1759,6 +1782,80 @@
       "failed": "失敗",
       "invalid": "構成の問題"
     }
+  },
+  "workflowDependency": {
+    "title": "実行時の依存関係",
+    "kind": {
+      "skill": "Skill",
+      "command": "コマンド",
+      "agent": "Agent",
+      "document": "ドキュメント",
+      "template": "テンプレート",
+      "script": "スクリプト",
+      "cli": "CLI",
+      "mcp": "MCP",
+      "hook": "フック"
+    },
+    "status": {
+      "available": "リソースが見つかりました",
+      "external": "外部からの提供が必要",
+      "excluded": "除外済み",
+      "unavailable": "利用不可",
+      "ambiguous": "参照先が不明確",
+      "unsupported": "未対応"
+    },
+    "action": {
+      "internalize": "ノードの処理に組み込む",
+      "retain": "リソースを保持する",
+      "external": "外部から提供する",
+      "omit": "使用しない"
+    },
+    "usage": {
+      "optional": "任意",
+      "required": "必須"
+    },
+    "reviewHint": "項目ごとに処理方法を確認してください。ワークフローを生成しても実行権限は付与されません。",
+    "internalizeHint": "ワークフローの生成時に、このリソースの内容がモデルに送信されます。",
+    "deliveryOnly": "参考資料として提供されるだけで、モデルが内容を理解したり実行したりする保証はありません。",
+    "problems": "対応が必要な取得元",
+    "unplanned": "提案なし",
+    "pending": "確認待ち：{{count}} 件",
+    "approve": "この項目を確定",
+    "approved": "確認済み",
+    "edit": "編集",
+    "apply": "依存関係の変更を適用",
+    "noSource": "保持するには、取得元を明示的に選び直してください。「使用しない」を選ぶこともできます。",
+    "type": "依存関係の種類",
+    "method": "処理方法",
+    "purpose": "用途または理由",
+    "stage": "使用するノード",
+    "stageHint": "ノードの識別子には英数字、アンダースコア、ハイフンのみ使用できます。長さは 64 文字以内です。",
+    "limits": "使用するノードの数と重複の有無を確認してください。",
+    "addStage": "使用するノードを追加",
+    "name": "依存関係の名前",
+    "add": "依存関係を追加",
+    "replace": "置き換え",
+    "pick": "ファイルを選択",
+    "invalid": "ノード「{{node}}」の実行時の依存関係が無効です。種類、名前、用途、重複の有無を確認してください。",
+    "saveFirst": "ワークフローを保存すると、ここで依存関係を確認し、この端末での実行権限を管理できます。",
+    "check": "利用可否を確認",
+    "verified": "チェック成功",
+    "grant": "今回のセッションでの実行許可",
+    "grantScope": "許可はアプリの今回のセッションでのみ有効です。このプロジェクトの管理下にある worktree も作業ディレクトリの対象になります。",
+    "invalidGrant": "引数の形式とサイズを確認してください。ツール名には英数字、ピリオド、ハイフン、アンダースコアのみ使用できます。",
+    "granted": "許可済み",
+    "nativeTitle": "実行許可の確認",
+    "nativeWarning": "以下のノード、プログラム、引数を確認してください。このノードは実行されるたびに、このプロジェクトとその管理下にある worktree でこの操作を行う可能性があります。信頼できる内容にのみ実行を許可してください。許可はアプリの終了時に失効します。",
+    "authorize": "実行を許可",
+    "revoke": "許可を取り消す",
+    "revoked": "許可を取り消しました",
+    "executable": "実行するプログラムを選択してください。固定引数は 1 行に 1 つずつ入力し、認証情報は含めないでください。",
+    "interpreter": "スクリプトのインタープリターを選択してください。固定引数は 1 行に 1 つずつ入力し、認証情報は含めないでください。",
+    "args": "固定引数",
+    "server": "MCP サービス",
+    "tool": "ツール名",
+    "arguments": "ツールの引数（JSON オブジェクト。認証情報は含めないでください）",
+    "noServers": "このワークスペースには利用可能な MCP サービスがありません。"
   },
   "workflow": {
     "moduleTitle": "タスク編成 / ワークフロー",
@@ -1884,6 +1981,9 @@
     "syncOverwriteCount": "上書き",
     "syncSkipCount": "スキップ",
     "syncConfirm": "同期を適用する",
+    "inspectRoute": "分岐先を確認",
+    "routeExecutionResult": "ノードの実行結果で判定",
+    "routeGroupResult": "各分岐の集約結果で判定",
     "edgeConfig": "エッジ構成",
     "nodeId": "ノードID",
     "agent": "Agent",
@@ -2221,6 +2321,7 @@
     "stageAll": "すべてをステージ",
     "unstageAll": "すべてアンステージ",
     "clean": "ワークスペースに変更はありません",
+    "commitMessagePreview": "コミットメッセージを確認",
     "commitSubject": "コミットの件名",
     "commitBody": "本文（任意）",
     "stagedCount": "ステージ済みのファイル {{count}} 件",
@@ -3216,6 +3317,10 @@
         "goToSettings": "設定に移動"
       }
     },
+    "commitSourceMarker": {
+      "label": "Maling 経由の Git コミットに印を付ける",
+      "description": "新規デスクトップタスクとソース管理パネルからのコミットでは、メッセージの末尾に Submitted-via: Maling を追加します。既存のタスクには影響しません。"
+    },
     "remoteImages": {
       "title": "信頼済みの画像ドメイン",
       "description": "これらのドメインの Markdown 内の Web 画像は自動で読み込まれます。その他の Web 画像は「読み込む」をクリックすると読み込まれます。",
@@ -3668,6 +3773,7 @@
     "checking": "環境を確認中…",
     "runtimeVersion": "推奨 Node.js {{version}}、検証済み範囲 {{ranges}}",
     "recheck": "再確認",
+    "documentGuide": "ドキュメント",
     "installGuide": "公式インストールガイド",
     "discovering": "ローカル Agent を確認中…",
     "discovered": "利用可能な Agent を {{count}} 件検出しました",
@@ -3870,7 +3976,8 @@
     }
   },
   "terminal": {
-    "panelTitle": "ターミナルセッション",
+    "panelTitle": "ターミナルとリモート接続",
+    "focusController": "このターミナルを使用中のウィンドウに切り替える",
     "panelDescription": "ローカルまたはリモートのターミナルを開く",
     "newLocal": "新規ローカルターミナル",
     "close": "セッションを閉じる",
@@ -3926,14 +4033,16 @@
   "forge": {
     "entry": {
       "action": "ワークフローを生成",
-      "fromHere": "ここからワークフローを生成"
+      "fromHere": "この返信を基にワークフローを生成"
     },
     "prefill": {
       "intro": "以下のソース会話からワークフローを生成します。要求を追記してから送信してください："
     },
     "preview": {
       "title": "ワークフロープレビュー",
+      "syncUnavailable": "現在、草稿を同期できません",
       "open": "プレビューを開く",
+      "openPending": "ワークフロー・プレビューを開く（未決定：{{count}} 件）",
       "loading": "生成草稿を読み込み中…",
       "empty": "対話で流れが整理されると、各ステージがここに表示されます。",
       "openQuestions": "未確定項目",
@@ -3996,8 +4105,13 @@
       "turnCancelled": "今回の生成はキャンセルされました。下書きは更新されていません。会話で続けられます。",
       "deltaInvalid": "直前の返信の Spec 増分は形式が正しくなく、適用されませんでした。出力し直すよう伝えてください。",
       "untitled": "無題のワークフロー",
+      "customAnswer": "自分で回答",
+      "customAnswerFor": "自分で回答（会話で入力）：{{question}}",
+      "customAnswerDraft": "質問：{{question}}\n私の回答：",
+      "composerUnavailable": "現在、会話の入力欄は編集できません。入力できる会話に戻って再度お試しください。",
+      "commandDraftPending": "入力欄にスラッシュコマンドがあります。下書きを保存するか別の場所に移してから回答してください。",
       "adoptRecommendation": "推奨案を採用",
-      "adoptAll": "すべて採用",
+      "adoptAll": "{{count}} 件の提案を採用",
       "adoptSent": "送信済み",
       "adoptUnavailable": "送信できません。会話で回答してください。",
       "recommendationLabel": "推奨案",
@@ -4017,11 +4131,40 @@
       "roleDefinition": "役割の責務",
       "failureTargetLabel": "戻り先",
       "restartTargetLabel": "次のラウンドの起点",
-      "failureTargetPlaceholder": "ステージを選択",
+      "historyInstruction": "過去の指示",
+      "returnToPreview": "ワークフローのプレビューに戻る",
+      "failureTargetPlaceholder": "移動先を選択",
+      "retryOnly": "このステップのみ再試行：{{stage}}",
+      "groupTarget": "並列グループ {{group}}（{{steps}}）",
+      "repeatGroup": "グループ全体を再実行：{{target}}",
+      "endBranch": "この分岐を終了し、グループで結果を集約",
       "continueSessionLabel": "前回のセッションを続行",
       "conversationActiveHint": "返信完了後に変更できます。",
       "trialSampleLabel": "試行実行のサンプル要件",
-      "trialSamplePlaceholder": "この実行で確認するサンプル要件を入力"
+      "trialSamplePlaceholder": "この実行で確認するサンプル要件を入力",
+      "consensus": "ワークフロー案",
+      "decisions": "決めること",
+      "materials": "資料とツール",
+      "decisionsPending": "未決定：{{count}} 件",
+      "materialsPending": "未確認の資料：{{count}} 件",
+      "sourceDetails": "出典とバージョン",
+      "sourceLabel": "出典",
+      "referencedBy": "参照元",
+      "contentDigest": "コンテンツのダイジェスト",
+      "clarifying": "会話で要件を補足し、案を確認してから生成してください。",
+      "repairDraft": "下書きを修正",
+      "draftRepairUnavailable": "修正依頼を送信できませんでした。もう一度お試しください。",
+      "draftUnchanged": "このターンでは下書きは変更されませんでした。",
+      "confirmGeneration": "確認して生成",
+      "confirmMessage": "この案で確定します。案に沿ってワークフローを生成してください。",
+      "confirmFailed": "ワークフローを生成できませんでした。案を確認して再試行してください。",
+      "publication": {
+        "published": "この版はワークフローテンプレートとして保存済み",
+        "modified": "保存後にこの版が修正され、再保存されていません",
+        "pending": "保存結果は未確認です",
+        "unverified": "この版が保存されたか確認できません",
+        "unpublished": "この版は未保存"
+      }
     },
     "modifyPrefill": {
       "intro": "ワークフロー「{{name}}」（{{count}} ステージ）を読み込みました。変更内容を記述して送信するとガイド調整が始まります：",
@@ -4041,6 +4184,7 @@
       "turnFailed": "自動修正ラウンドの実行に失敗しました。再コンパイルできます。",
       "noChange": "この修正ラウンドで有効な変更はありませんでした。対話で変更内容を伝えてください。",
       "compileFailed": "再コンパイルに失敗しました。再試行できます。",
+      "superseded": "修正中に草稿が更新されたため、この修正は停止しました。最新の草稿を確認してから保存してください。",
       "aborted": "自動修正を停止しました。",
       "invalidDelta": "モデルがこのラウンド出力した Spec 増分の形式が正しくなく、適用されませんでした。もう一度コンパイルしてください。"
     },
@@ -4060,13 +4204,14 @@
       "lastActivity": "最終更新：{{time}}"
     },
     "itemsPrefill": {
-      "intro": "以下の素材からワークフローを生成してください：",
+      "intro": "まず、次の素材の使い方とワークフローの流れを一緒に確認してください：",
       "title": "{{count}} 件の素材からワークフローを生成",
       "kind": {
         "role": "役割",
-        "skill": "skill",
-        "command": "command",
-        "agent": "agent"
+        "skill": "Skill",
+        "command": "コマンド",
+        "agent": "Agent",
+        "pluginPackage": "プラグイン全体"
       },
       "scope": {
         "built-in": "内蔵",
@@ -4121,9 +4266,24 @@
     "replaceDirectory": "フォルダーを変更",
     "directoryHint": "WorkBuddy のインストール先、SKILL.md を含むフォルダー、または展開済みのエキスパートパッケージを選んでください。素材の一覧に追加するだけで、プラグインはインストールされません。",
     "assetCount": "機能 {{count}} 件",
-    "showRemaining": "残り {{count}} 件を表示",
-    "collapse": "折りたたむ",
     "workBuddyCompatible": "WorkBuddy のコード開発モードで読み取り可能",
-    "roleImported": "役割ライブラリに追加しました。"
+    "roleImported": "役割ライブラリに追加しました。",
+    "selectPackage": "プラグイン全体を選択：{{name}}",
+    "packageSelection": "全 {{total}} 件の機能のうち {{selected}} 件を選択中",
+    "packageUnavailable": "選択したプラグインまたは除外項目が無効になったため、プラグイン全体の選択を解除しました。素材を再確認してください。",
+    "showNext": "さらに {{count}} 件表示",
+    "details": "詳細を見る",
+    "openDetails": "プラグインの詳細を見る：{{name}}",
+    "search": "機能名または説明で検索",
+    "all": "すべて",
+    "noMatches": "一致する機能がありません",
+    "selectAll": "プラグイン全体を選択",
+    "done": "完了",
+    "summaryTotal": "機能は全 {{count}} 件",
+    "type": {
+      "skill": "Skill",
+      "agent": "Agent",
+      "command": "コマンド"
+    }
   }
 }

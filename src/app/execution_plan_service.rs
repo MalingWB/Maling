@@ -469,6 +469,20 @@ impl App {
         })
     }
 
+    fn preflight_dependencies(&self, run: &RunState, workflow: &WorkflowDsl) -> PlanResult<()> {
+        crate::workflow_dependency::execution::preflight_snapshot(
+            self,
+            &run.task_id,
+            Some(&run.id),
+            run.worktree.as_ref().and_then(|ws| ws.graph_owner.as_ref()),
+            workflow,
+        )
+        .map_err(|error| {
+            let info = crate::runtime_error::normalize_runtime_error(&error);
+            ExecutionPlanError::new(info.code.code, info.params)
+        })
+    }
+
     fn preflight_for(
         &self,
         run: &RunState,
@@ -494,6 +508,9 @@ impl App {
             match staged {
                 Ok(Some(staged)) => {
                     let next_workflow = workflow_from_payload(&staged.payload);
+                    if let Err(error) = self.preflight_dependencies(run, &next_workflow) {
+                        blocking.push(error);
+                    }
                     let previous = workflow_from_snapshot(snapshot);
                     let guard = current_guard(&self.paths, &run.task_id, run)?;
                     let issues = evaluate_current_workflow(&previous, &next_workflow, &guard);

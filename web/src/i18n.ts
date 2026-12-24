@@ -51,7 +51,7 @@ export function displayAppError(t: TFunction, error: unknown) {
       return error.params.codes
         .filter((code): code is string => typeof code === "string")
         .map((code) => {
-          const key = `conversation.validation.${code}`;
+          const key = code.startsWith('workflow-dependency.') ? `errors.${code}` : `conversation.validation.${code}`;
           return t(key, { defaultValue: key });
         })
         .join("\n");

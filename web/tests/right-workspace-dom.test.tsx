@@ -24,6 +24,8 @@ import { RightWorkspaceDock, RightWorkspaceIconRail } from '@/components/workspa
 import { TooltipProvider } from '@/components/ui/tooltip';
 import {
   agentTranscriptResourceKey,
+  useRightWorkspaceCommands,
+  createDraftAttachmentWorkspaceResource,
   conversationDirectoryWorkspaceResourceKey,
   ConversationWorkspaceStore,
   createConversationWorkspaceScope,
@@ -196,13 +198,196 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
+async function closeRailResource(container: HTMLElement) {
+  const icon = container.querySelector<HTMLElement>('[data-right-workspace-rail-dynamic][aria-pressed="true"], [data-file-key][aria-pressed="true"]')!;
+  await act(async () => { icon.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2 })); });
+  await act(async () => document.querySelector<HTMLElement>('[data-resource-close]')!.click());
+}
+
 function LifecycleRail() {
   const w = useRightWorkspace();
-  return <><RightWorkspaceIconRail expanded={w.requestedOpen} onToggleExpanded={() => void w.closeWorkspace()} />
+  return <><RightWorkspaceIconRail expanded={w.requestedOpen} onToggleExpanded={() => w.requestedOpen ? void w.closeWorkspace() : w.openWorkspace()} />
     {w.requestedOpen && <RightWorkspaceDock />}<WorkspaceProbe /></>;
 }
 
 describe('right workspace DOM lifecycle', () => {
+  it('keeps a newer terminal selection across collapse and rejects callbacks from a replaced panel', async () => {
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    let w!: ReturnType<typeof useRightWorkspace>;
+    function Probe() { w = useRightWorkspace(); return null; }
+    const terminal = { kind: 'terminal', key: 'terminal', scopeKey: 'draft:default', title: 'Terminal', attention: false,
+      selection: { scopeKey: 'local', sessionId: 'returned' } } as const;
+    try {
+      await act(async () => root.render(<RightWorkspaceProvider><Probe /></RightWorkspaceProvider>));
+      await act(async () => w.openResource(terminal));
+      const previous = w.tabs[0];
+      await act(async () => w.rememberTerminalSelection(previous, 'local', 'newer'));
+      await act(async () => w.rememberTerminalSelection(previous, 'local', 'late'));
+      await act(async () => w.closeWorkspace());
+      await act(async () => w.openWorkspace());
+      expect(w.tabs[0]).toMatchObject({ selection: { scopeKey: 'local', sessionId: 'newer' } });
+    } finally { await act(async () => root.unmount()); host.remove(); }
+  });
+
+  it('guards sent attachment aliases and rejects a changed alias after an async confirmation', async () => {
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    let w!: ReturnType<typeof useRightWorkspace>;
+    let commands!: ReturnType<typeof useRightWorkspaceCommands>;
+    function Probe() { w = useRightWorkspace(); commands = useRightWorkspaceCommands(); return <LifecycleRail />; }
+    const scopeKey = 'draft:default';
+    const draft = createDraftAttachmentWorkspaceResource({ scopeKey, projectId: 'default',
+      attachment: { id: 'one', name: 'preview.png', size: 128, mime: 'image/png', source: 'paste' } });
+    try {
+      await act(async () => root.render(<TooltipProvider><RightWorkspaceProvider><Probe /></RightWorkspaceProvider></TooltipProvider>));
+      await act(async () => w.openResource(draft));
+      expect(commands.aliasOpenDraftAttachment('one', 'sent')).toBe(true);
+      await act(async () => w.openResource({ scopeKey, kind: 'workflow-edit', key: 'edit', mode: 'edit', title: 'Edit',
+        attention: false, locator: { projectId: 'default', taskId: 't', runId: 'r' } }));
+      const release = w.registerResourceCloseResolver('workflow-edit', () => false);
+      await act(async () => { expect(commands.activatePreviewAlias('sent')).toBe(true); });
+      expect(w.activeTabKey).toBe('edit');
+      release();
+      let confirm!: (allow: boolean) => void;
+      const pending = new Promise<boolean>(resolve => { confirm = resolve; });
+      const unregister = w.registerResourceCloseResolver('workflow-edit', () => pending);
+      await act(async () => { commands.activatePreviewAlias('sent'); });
+      expect(commands.aliasOpenDraftAttachment('one', 'replacement')).toBe(true);
+      await act(async () => confirm(true));
+      expect(w.activeTabKey).toBe('edit');
+      unregister();
+      await act(async () => { commands.activatePreviewAlias('replacement'); });
+      expect(w.activeTabKey).toBe(draft.key);
+    } finally { await act(async () => root.unmount()); host.remove(); }
+  });
+
+  it('dismisses stale group menus on selection changes', async () => {
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    let w!: ReturnType<typeof useRightWorkspace>;
+    function Probe() { w = useRightWorkspace(); return <LifecycleRail />; }
+    try {
+      await act(async () => root.render(<TooltipProvider><RightWorkspaceProvider><Probe /></RightWorkspaceProvider></TooltipProvider>));
+      for (const key of ['a', 'b']) await act(async () => w.openResource({ scopeKey: 'draft:default', kind: 'mermaid-diagram', key, title: 'Diagram', source: key, attention: false }));
+      const icon = host.querySelector<HTMLElement>('[data-right-workspace-rail-dynamic="b"]')!;
+      await act(async () => { icon.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2 })); });
+      expect(document.querySelector('[data-resource-close="b"]')).not.toBeNull();
+      await act(async () => w.activateTab('a'));
+      expect(document.querySelector('[data-resource-close]')).toBeNull();
+    } finally { await act(async () => root.unmount()); host.remove(); }
+  });
+
+  it('separates Git from Auto workflow and restores guarded views within one tool', async () => {
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    let w!: ReturnType<typeof useRightWorkspace>;
+    function Probe() { w = useRightWorkspace(); return <LifecycleRail />; }
+    const base = { scopeKey: 'draft:default', attention: false, locator: { projectId: 'default', taskId: 't', runId: 'r' } };
+    const rail = () => [...host.querySelectorAll<HTMLButtonElement>('[data-right-workspace-rail-dynamic]')];
+    const switchTo = (key: string) => act(async () => host.querySelector<HTMLElement>(`[data-tool-key="${key}"]`)!.click());
+    try {
+      await act(async () => root.render(<TooltipProvider><RightWorkspaceProvider><Probe /></RightWorkspaceProvider></TooltipProvider>));
+      await act(async () => w.openResource({ ...base, kind: 'workflow-view', key: 'view', title: 'View' }));
+      expect.soft(host.querySelectorAll('.lucide-git-branch')).toHaveLength(1);
+      await act(async () => w.openResource({ ...base, kind: 'auto-config', key: 'config', title: 'Auto' }));
+      await act(async () => w.openResource({ ...base, kind: 'workflow-edit', mode: 'edit', key: 'edit', title: 'Edit' }));
+      expect(rail()).toHaveLength(1);
+      expect(rail()[0].querySelector('.lucide-workflow')).not.toBeNull();
+      const release = w.registerResourceCloseResolver('workflow-edit', () => false);
+      await switchTo('view');
+      await closeRailResource(host);
+      expect(w.activeTabKey).toBe('edit');
+      release();
+      await switchTo('view');
+      for (const key of ['a', 'b']) await act(async () => w.openResource({ ...base, kind: 'mermaid-diagram', key, title: 'Diagram', source: key }));
+      expect(rail()).toHaveLength(2);
+      expect(rail()[1].querySelector('.lucide-network')).not.toBeNull();
+      await act(async () => rail()[0].click());
+      expect(w.activeTabKey).toBe('view');
+      await closeRailResource(host);
+      expect(w.activeTabKey).toBe('edit');
+      await closeRailResource(host);
+      expect(w.activeTabKey).toBe('config');
+      await closeRailResource(host);
+      expect(rail()).toHaveLength(1);
+    } finally { await act(async () => root.unmount()); host.remove(); }
+  });
+
+  it('keeps previews reachable from a detached tree and offers browser release', async () => {
+    const windows = await import('@/lib/workspace-detached');
+    const owner = vi.spyOn(windows, 'workspaceWindowOwner');
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    let w!: ReturnType<typeof useRightWorkspace>;
+    function Probe() { w = useRightWorkspace(); return <LifecycleRail />; }
+    const icon = (id: string) => host.querySelector<HTMLElement>(`[data-right-workspace-rail-option="${id}"]`)!;
+    const menu = async (id: string) => act(async () => { icon(id).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2 })); });
+    try {
+      await act(async () => root.render(<TooltipProvider><RightWorkspaceProvider><Probe /></RightWorkspaceProvider></TooltipProvider>));
+      await act(async () => w.openResource({ scopeKey: 'draft:default', attention: false, title: 'a', key: 'git', kind: 'file-diff', projectId: 'default', gitSource: { kind: 'workspace', workspacePath: null, path: 'a', area: 'unstaged' } }));
+      await act(async () => host.querySelector<HTMLElement>('[data-document-tree]')!.click());
+      await menu('file-browser');
+      expect.soft(document.querySelector('[data-preview-select="git"]')).not.toBeNull();
+      await act(async () => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+      owner.mockImplementation(tab => tab?.kind === 'file-browser' ? 'detached' : null);
+      await act(async () => icon('terminal').click());
+      expect.soft(icon('file-browser').dataset.fileKey).toBe('git');
+      await act(async () => icon('browser').click());
+      await menu('browser');
+      const close = document.querySelector<HTMLElement>('[data-resource-close]');
+      expect(close).not.toBeNull();
+      await act(async () => close!.click());
+      expect(w.tabs.some(tab => tab.kind === 'browser')).toBe(false);
+    } finally { owner.mockRestore(); await act(async () => root.unmount()); host.remove(); }
+  });
+
+  it('shares the folder across conversation files and Git without merging their identities', async () => {
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    let w!: ReturnType<typeof useRightWorkspace>;
+    function Probe() { w = useRightWorkspace(); return <LifecycleRail />; }
+    const base = { scopeKey: 'draft:default', title: 'report.md', attention: false };
+    const turn = { ...base, locator: locator('main'), changeSetId: 'set', changeId: 'one' };
+    const icon = () => host.querySelector<HTMLElement>('[data-right-workspace-rail-preview]')!;
+    try {
+      await act(async () => root.render(<TooltipProvider><RightWorkspaceProvider><Probe /></RightWorkspaceProvider></TooltipProvider>));
+      await act(async () => w.openResource({ ...turn, key: 'one', kind: 'file-version' }));
+      await act(async () => w.openResource({ ...turn, key: 'two', kind: 'file-diff', changeId: 'two' }));
+      await act(async () => w.openResource({ ...turn, key: 'three', kind: 'turn-attachment', attachmentId: 'three' }));
+      expect(host.querySelectorAll('[data-right-workspace-rail-dynamic]')).toHaveLength(0);
+      expect(icon().dataset.fileKey).toBe('three');
+      const chooseFirst = async () => {
+        await act(async () => { icon().dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2 })); });
+        await act(async () => document.querySelector<HTMLElement>('[data-preview-select="one"]')!.click());
+      };
+      const guard = vi.fn().mockResolvedValue(false);
+      const unregister = w.registerResourceCloseResolver('turn-attachment', guard);
+      await chooseFirst();
+      expect(w.activeTabKey).toBe('three');
+      await closeRailResource(host);
+      expect(guard).toHaveBeenLastCalledWith(expect.objectContaining({ key: 'three' }), 'close');
+      expect(w.tabs).toHaveLength(3);
+      unregister();
+      await chooseFirst();
+      expect(w.activeTabKey).toBe('one');
+      await act(async () => w.openResource({ ...base, key: 'git', kind: 'file-diff', projectId: 'default', gitSource: { kind: 'workspace', workspacePath: null, path: 'report.md', area: 'unstaged' } }));
+      expect(icon().dataset.rightWorkspaceRailOption).toBe('file-browser');
+      expect(host.querySelectorAll('[data-right-workspace-rail-dynamic]')).toHaveLength(0);
+      expect(host.querySelectorAll('[data-document-key]')).toHaveLength(4);
+      await act(async () => host.querySelector<HTMLElement>('[data-document-key="one"]')!.click());
+      expect(w.activeTabKey).toBe('one');
+      await act(async () => icon().click());
+      expect(w.requestedOpen).toBe(false);
+      await act(async () => icon().click());
+      await closeRailResource(host);
+      expect(w.activeTabKey).toBe('git');
+      expect(w.tabs.map(tab => tab.key)).not.toContain('one');
+      await act(async () => host.querySelector<HTMLElement>('[data-document-tree]')!.click());
+      expect(w.tabs.find(tab => tab.key === w.activeTabKey)?.kind).toBe('file-browser');
+      expect(icon().getAttribute('aria-pressed')).toBe('true');
+    } finally { await act(async () => root.unmount()); }
+  });
   it.each(['browser', 'dynamic', 'last'])('preserves presentation and close semantics: %s', async kind => {
     const container = document.body.appendChild(document.createElement('div'));
     const root = createRoot(container);
@@ -382,7 +567,7 @@ describe('right workspace DOM lifecycle', () => {
     function PreviewHost() {
       const workspace = useRightWorkspace();
       useEffect(() => workspace.registerResourceRenderer('forge-preview', (active) => (
-        <output data-preview-scope={active.scopeKey}>{active.key}</output>
+        <output key={active.key} data-preview-scope={active.scopeKey}>{active.key}</output>
       )), [workspace.registerResourceRenderer]);
       return <>{workspace.tabs.map((tab) => workspace.renderResource(tab))}</>;
     }
@@ -571,6 +756,26 @@ describe('right workspace DOM lifecycle', () => {
     }
   });
 
+  it.each([false, true])('distinguishes workflow view from source control on the rail (expanded=%s)', async expanded => {
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    const locator = { projectId: 'p', taskId: 't', taskUuid: 'uuid', runId: 'r' };
+    const scope = createConversationWorkspaceScope(locator);
+    function OpenWorkflow() {
+      const { openResource } = useRightWorkspace();
+      useEffect(() => { void openResource({ kind: 'workflow-view', key: 'view', scopeKey: scope.key, title: '查看工作流', attention: false, locator }); }, [openResource]);
+      return null;
+    }
+    try {
+      await act(async () => root.render(<TooltipProvider><RightWorkspaceProvider scope={scope}>
+        <OpenWorkflow /><RightWorkspaceIconRail expanded={expanded} />
+      </RightWorkspaceProvider></TooltipProvider>));
+      expect(container.querySelector('[data-right-workspace-rail-option="source-control"] .lucide-git-branch')).not.toBeNull();
+      expect(container.querySelector('[data-right-workspace-rail-dynamic="view"] .lucide-eye')).not.toBeNull();
+    } finally { await act(async () => root.unmount()); }
+  });
+
   it('keeps one source-control tab while following the current workspace identity', async () => {
     const container = document.createElement('div');
     document.body.append(container);
@@ -646,8 +851,8 @@ describe('right workspace DOM lifecycle', () => {
         );
       });
       expect(container.querySelector('[data-rendered-resource="workflow-view"]')?.textContent).toBe('Workflow');
-      const closeButton = container.querySelector<HTMLButtonElement>('[data-right-workspace-rail-close]');
-      await act(async () => closeButton!.click());
+      expect(container.querySelector('[data-right-workspace-rail-close]')).toBeNull();
+      await closeRailResource(container);
       expect(container.querySelector('output')?.getAttribute('data-workspace-tab-count')).toBe('1');
     } finally {
       await act(async () => root.unmount());
@@ -707,7 +912,13 @@ describe('right workspace DOM lifecycle', () => {
       expect(container.querySelectorAll('[data-right-workspace-rail-dynamic]')).toHaveLength(2);
       await act(async () => iconFor('agent-a')!.click());
       expect(container.querySelector('[data-rendered-agent-branch="agent-a"]')).not.toBeNull();
-      const closeActive = () => act(async () => container.querySelector<HTMLButtonElement>('[data-right-workspace-rail-close]')!.click());
+      const toggle = () => container.querySelector<HTMLButtonElement>('[data-right-workspace-rail-toggle]')!.click();
+      await act(async () => toggle());
+      expect(container.querySelector('[data-right-workspace-dock]')).toBeNull();
+      await act(async () => toggle());
+      expect(container.querySelector('[data-rendered-agent-branch="agent-a"]')).not.toBeNull();
+      expect(container.querySelectorAll('[data-right-workspace-rail-dynamic]')).toHaveLength(2);
+      const closeActive = () => closeRailResource(container);
       await closeActive();
       expect(container.querySelectorAll('[data-right-workspace-rail-dynamic]')).toHaveLength(1);
       expect(container.querySelector('[data-rendered-agent-branch="agent-b"]')).not.toBeNull();

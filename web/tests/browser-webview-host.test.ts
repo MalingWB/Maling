@@ -177,6 +177,28 @@ describe('browser webview host lifecycle', () => {
     expect(api.browserShowPage).toHaveBeenCalledTimes(2);
   });
 
+  it('applies the receiving window pixel ratio before showing a transferred page at the same CSS bounds', async () => {
+    const page = liveNativePage();
+    await browserWebviewHost.ensurePage(page, bounds, true);
+    const snapshot = await browserWebviewHost.prepareHandoff();
+    api.browserSetBounds.mockClear();
+    api.browserShowPage.mockClear();
+    vi.stubGlobal('devicePixelRatio', 1.5);
+    try {
+      await browserWebviewHost.restoreHandoff(snapshot, async () => ({ [page.pageId]: page.url }));
+      await browserWebviewHost.ensurePage(page, bounds, true);
+      expect(api.browserSetBounds).toHaveBeenCalledExactlyOnceWith({
+        pageId: page.pageId,
+        bounds: { x: 30, y: 60, width: 960, height: 720 },
+      });
+      expect(api.browserSetBounds).toHaveBeenCalledBefore(api.browserShowPage);
+      expect(api.browserShowPage).toHaveBeenCalledExactlyOnceWith({ pageId: page.pageId });
+      expect(api.browserCreatePage).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('opens an internal page when the native webview reports a new-window url', () => {
     const page = livePage('https://www.google.com/search?q=github');
     browserWebviewHost.handleNativeEvent({

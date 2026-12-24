@@ -626,6 +626,9 @@ pub struct GraphAttemptVm {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GraphEdgeVm {
+    /// Stable source of a declared route, before any canvas-only fork/join projection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub definition_source: Option<String>,
     pub from: String,
     pub to: String,
     pub label: String,
@@ -2344,6 +2347,7 @@ pub fn workflow_graph_vm(app: &App, workflow: &WorkflowDsl) -> GraphVm {
             .edges
             .iter()
             .map(|edge| GraphEdgeVm {
+                definition_source: Some(edge.from.clone()),
                 from: edge.from.clone(),
                 to: edge.to.clone(),
                 label: enum_label(&edge.on),
@@ -2460,6 +2464,7 @@ fn observed_round_graph_vm(
     let edges = graph_nodes
         .windows(2)
         .map(|pair| GraphEdgeVm {
+            definition_source: None,
             from: pair[0].id.clone(),
             to: pair[1].id.clone(),
             label: "observed".to_string(),
@@ -2749,6 +2754,7 @@ fn round_trace_graph_vm(
                 (from_match && to_match && outcome_match).then(|| failure.clone())
             });
             graph_edges.push(GraphEdgeVm {
+                definition_source: None,
                 from,
                 to: to_id.clone(),
                 label: label.clone(),
@@ -3121,6 +3127,7 @@ fn dynamic_graph_relations(graph: &DynamicGraphState) -> Vec<GraphEdgeVm> {
         };
         if seen.insert((from.to_string(), to.to_string(), relation)) {
             edges.push(GraphEdgeVm {
+                definition_source: None,
                 from: from.to_string(),
                 to: to.to_string(),
                 label: label.to_string(),
@@ -7161,6 +7168,7 @@ fn compact_raw_value(value: serde_json::Value) -> serde_json::Value {
         "entries",
         "_meta",
         "source",
+        "commitOriginWarning",
         "synthetic",
         "optimistic",
     ] {

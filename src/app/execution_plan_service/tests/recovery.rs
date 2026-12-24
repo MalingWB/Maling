@@ -94,6 +94,7 @@ fn frozen_current_rechecks_task_instance_after_selection() {
 fn frozen_auto_task_uses_task_settings_during_interrupted_projection() {
     let _guard = env_guard();
     let (_temp, app, task) = fixture();
+    crate::app::tests::init_auto_repo(app.paths.repo_root.as_std_path());
     let mut previous = auto_config(2);
     previous.permission_mode = Some("workspace-write".into());
     let mut reduced = previous.clone();

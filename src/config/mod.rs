@@ -1063,6 +1063,8 @@ pub struct SettingsConfig {
     /// running reply. Absent means the default (ask).
     pub confirm_queued_prompt_interrupt: Option<bool>,
     #[serde(default)]
+    pub commit_source_marker_enabled: bool,
+    #[serde(default)]
     pub im_integrations: crate::im::ImIntegrationSettings,
     #[serde(default)]
     pub context_servers: Option<Vec<McpServerConfig>>,

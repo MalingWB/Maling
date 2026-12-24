@@ -1072,6 +1072,27 @@ const BROWSER_COMPOSER_DRAFT_LIMIT = 20;
 const BROWSER_COMPOSER_DRAFT_PREVIEW_CHARS = 280;
 const browserComposerDrafts = new Map<string, { revision: number; items: (ConversationQueuedPromptDraftVm & { id: string; createdAt: string })[] }>();
 let browserComposerDraftSequence = 0;
+// Browser demo data only. Desktop preview and validation are both owned by Rust.
+let browserCommitSourceMarkerEnabled = false;
+const browserCommitTrailer = 'Submitted-via: Maling';
+function browserCommitPreview(projectId: string, workspacePath: string | null | undefined, subject: string, body: string | null): import('../types').GitCommitMessagePreviewVm {
+  const title = subject.trim();
+  if (!title || /[\r\n]/.test(title)) throw { code: 'git.invalid-commit-subject', params: {} };
+  if (!browserCommitSourceMarkerEnabled) return { commitSourceMarkerEnabled: false, stagedRevision: null, message: [title, body?.trim()].filter(Boolean).join('\n\n') + '\n' };
+  const lines = (body ?? '').replaceAll('\r\n', '\n').split('\n');
+  const companyHeader = /^--story=\[.+?\] \S/.test(title) && /^[a-z]+(?:\(.+?\))?!?: \S/.test(lines[0]) && lines[1] === '#AI COMMIT#';
+  const marker = /^Submitted-via:\s*Maling\s*$/i;
+  while (lines.length && (!lines.at(-1)?.trim() || marker.test(lines.at(-1)!))) lines.pop();
+  let start = lines.length;
+  while (start > 0 && lines[start - 1].trim()) start--;
+  const footer = lines.slice(start);
+  const trailers = footer.length > 0 && footer.every((line, i) => /^[\w-]+:/.test(line) || (i > 0 && /^[ \t]/.test(line)));
+  const content = trailers ? [...lines.slice(0, start), ...footer.filter((line) => !marker.test(line))] : lines;
+  const message = title + (content.length ? (companyHeader ? '\n' : '\n\n') + content.join('\n') : '') + (trailers ? '\n' : '\n\n') + browserCommitTrailer + '\n';
+  const stagedRevision = JSON.stringify([projectId, workspacePath ?? '/preview/gold-band', browserGitStagePreviewApplied]);
+  return { commitSourceMarkerEnabled: true, stagedRevision, message };
+}
+
 let browserPromptQueueSettings: PromptQueueSettingsVm = { confirmInterrupt: true };
 
 function browserComposerDraftBox(projectId: string | null | undefined, taskId: string) {
@@ -1811,8 +1832,25 @@ export const browserApi: RuntimeApi = {
       parentOids: [...commit.parentOids],
     });
   },
+  async getCommitSourceMarkerSettings() {
+    return { commitSourceMarkerEnabled: browserCommitSourceMarkerEnabled };
+  },
+  async saveCommitSourceMarkerSettings(commitSourceMarkerEnabled) {
+    browserCommitSourceMarkerEnabled = commitSourceMarkerEnabled;
+    return { commitSourceMarkerEnabled };
+  },
+  async previewGitCommitMessage(projectId, workspacePath, subject, body) {
+    return browserCommitPreview(projectId, workspacePath, subject, body);
+  },
   async executeGitMutation(projectId, workspacePath, input) {
     await new Promise((resolve) => setTimeout(resolve, browserGitMutationPreviewDelayMs));
+    if (input.kind === 'commit') {
+      const preview = browserCommitPreview(projectId, workspacePath, input.subject, input.body ?? null);
+      if ((input.expectedMessage ?? null) !== (preview.commitSourceMarkerEnabled ? preview.message : null)) {
+        throw { code: 'git.commit-message-changed', params: {} };
+      }
+      if ((input.expectedStagedRevision ?? null) !== preview.stagedRevision) throw { code: 'git.ref-changed', params: {} };
+    }
     if (input.kind === 'stage-paths' && input.paths.includes(browserGitStagePreviewPath)) {
       browserGitStagePreviewApplied = true;
     }
@@ -2509,13 +2547,13 @@ export const browserApi: RuntimeApi = {
     });
     return Promise.resolve(session);
   },
-  openRemoteTerminal(connectionId: string) {
+  openRemoteTerminal(connectionId: string, scopeKey: string | null = null) {
     const sessionId = `sess-${crypto.randomUUID().replaceAll('-', '')}`;
     const connection = browserServerConnections.find((entry) => entry.id === connectionId);
     const label = connection
       ? `${connection.name} (${connection.host}:${connection.port})`
       : `connection ${connectionId}`;
-    const session: TerminalSessionVm = { sessionId, kind: 'remote', label, status: 'Connected' };
+    const session: TerminalSessionVm = { sessionId, scopeKey, kind: 'remote', label, status: 'Connected' };
     browserTerminalSessions.push(session);
     browserTerminalSessionMap.set(sessionId, session);
     const banner = `${label}\r\nConnected (browser preview)\r\n$ `;
@@ -4120,6 +4158,18 @@ export const browserApi: RuntimeApi = {
   forgeGetSpec(_projectId: string, _taskId: string) {
     return Promise.resolve(null);
   },
+  forgeGetSpecSummary(_projectId: string, _taskId: string, _taskUuid: string) {
+    return Promise.resolve(null);
+  },
+  forgeReviewDependencies() { return browserCommandError('workflow-dependency.unsupported'); },
+  pickWorkflowDependency() { return browserCommandError('workflow-dependency.unsupported'); },
+  listWorkflowDependencyServers() { return browserCommandError('workflow-dependency.unsupported'); },
+  checkWorkflowDependency() { return browserCommandError('workflow-dependency.unsupported'); },
+  grantWorkflowDependency() { return browserCommandError('workflow-dependency.unsupported'); },
+  revokeWorkflowDependency() { return browserCommandError('workflow-dependency.unsupported'); },
+  forgeConfirmGeneration() {
+    return Promise.reject(new Error('forge is desktop-only'));
+  },
   forgeSaveSpec() {
     return Promise.reject(new Error('forge is desktop-only'));
   },
@@ -4136,6 +4186,9 @@ export const browserApi: RuntimeApi = {
     return Promise.reject(new Error('forge is desktop-only'));
   },
   forgeSetStageFailure(_projectId: string, _taskId: string, _stageId: string, _onFailure) {
+    return Promise.reject(new Error('forge is desktop-only'));
+  },
+  forgeSetGroupFailure(_projectId: string, _taskId: string, _taskUuid: string, _groupId: string, _onFailure) {
     return Promise.reject(new Error('forge is desktop-only'));
   },
   async createConversationRun(input) {

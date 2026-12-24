@@ -18,6 +18,8 @@ struct ChannelConfig {
     updater_public_key: String,
     allow_http_updater: bool,
     release_notes_url: String,
+    #[serde(default)]
+    onboarding_guide_url: String,
     metrics_enabled: bool,
     #[serde(default)]
     feedback_enabled: bool,
@@ -42,10 +44,42 @@ struct ChannelConfig {
     remote_connections_enabled: bool,
 }
 
+// Native grant dialogs must not accept their security warning from the requesting WebView.
+// Extract only these two labels from the client catalogs, not seven full language bundles.
+fn dependency_dialog_labels() {
+    let mut labels = serde_json::Map::new();
+    for tag in ["zh-CN", "zh-TW", "en", "ja-JP", "ko-KR", "pt-BR", "es"] {
+        let path = format!("../web/src/locales/{tag}.json");
+        println!("cargo:rerun-if-changed={path}");
+        let catalog: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).expect("UI catalog"))
+                .expect("valid UI catalog");
+        let section = &catalog["workflowDependency"];
+        let title = section["nativeTitle"]
+            .as_str()
+            .expect("dependency dialog title");
+        let warning = section["nativeWarning"]
+            .as_str()
+            .expect("dependency dialog warning");
+        labels.insert(
+            tag.to_ascii_lowercase(),
+            serde_json::json!([title, warning]),
+        );
+    }
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    fs::write(
+        out.join("dependency-dialog.json"),
+        serde_json::to_vec(&labels).unwrap(),
+    )
+    .expect("native dialog catalog");
+}
+
 fn main() {
+    dependency_dialog_labels();
     println!("cargo:rerun-if-env-changed=GOLD_BAND_RELEASE_CHANNEL");
     println!("cargo:rerun-if-env-changed=GOLD_BAND_WB_BASE_URL");
     println!("cargo:rerun-if-env-changed=GOLD_BAND_WB_MULTICA_URL");
+    println!("cargo:rerun-if-env-changed=GOLD_BAND_WB_ONBOARDING_GUIDE_URL");
     println!("cargo:rerun-if-env-changed=GOLD_BAND_METRICS_API_KEY");
     println!("cargo:rerun-if-env-changed=GOLD_BAND_METRICS_BASE_URL");
     println!("cargo:rerun-if-env-changed=GOLD_BAND_MULTICA_ENABLED");
@@ -131,6 +165,10 @@ fn main() {
     println!(
         "cargo:rustc-env=GOLD_BAND_RELEASE_NOTES_URL={}",
         config.release_notes_url
+    );
+    println!(
+        "cargo:rustc-env=GOLD_BAND_ONBOARDING_GUIDE_URL={}",
+        config.onboarding_guide_url
     );
     println!(
         "cargo:rustc-env=GOLD_BAND_METRICS_ENABLED={}",

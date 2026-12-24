@@ -23,12 +23,45 @@ pub enum ControlDecision {
 
 pub fn decide_next_step(
     workflow: &ValidatedWorkflow,
-    _run: &crate::runtime::RunState,
-    _round: &RoundState,
+    run: &crate::runtime::RunState,
+    round: &RoundState,
+    node: &NodeState,
+) -> ControlDecision {
+    // A caller-provided NodeState, including resolved_config, is not host
+    // evidence. Runtime can also verify the project-scoped receipt below.
+    decide(None, workflow, run, round, node)
+}
+
+pub(crate) fn decide_runtime_step(
+    app: &crate::app::App,
+    workflow: &ValidatedWorkflow,
+    run: &crate::runtime::RunState,
+    round: &RoundState,
+    node: &NodeState,
+) -> ControlDecision {
+    decide(Some(app), workflow, run, round, node)
+}
+
+fn decide(
+    app: Option<&crate::app::App>,
+    workflow: &ValidatedWorkflow,
+    run: &crate::runtime::RunState,
+    round: &RoundState,
     node: &NodeState,
 ) -> ControlDecision {
     match node.outcome {
         Some(crate::domain::NodeOutcome::Success) => {
+            use crate::workflow_dependency::execution::{needs_receipts, verify};
+            if workflow.get_node(&node.node_id).is_none()
+                || run
+                    .current_node
+                    .as_deref()
+                    .is_some_and(|id| id != node.node_id && needs_receipts(workflow, id))
+                || needs_receipts(workflow, &node.node_id)
+                    && !app.is_some_and(|app| verify(app, workflow, run, round, node).is_ok())
+            {
+                return ControlDecision::CompleteRun(RunOutcome::Failure);
+            }
             match_edge_or_default(workflow, &node.node_id, EdgeOutcome::Success, || {
                 ControlDecision::CompleteRun(RunOutcome::Success)
             })

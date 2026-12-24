@@ -35,6 +35,7 @@ import { ACPChatDialog, createAcpEventWindowCacheKey, type AcpChatDialogHandle }
 import { useAcpComposerDraft, type AcpComposerDraft } from '@/lib/acp-composer-draft';
 import { getRuntimeApi } from '@/api/client';
 import i18n from '@/i18n';
+import { focusComposerEnd } from '@/components/workspace/workspace-composer-focus';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { RightWorkspaceProvider, useRightWorkspace } from '@/components/workspace/right-workspace-context';
 import { RightWorkspaceDock, RightWorkspaceIconRail } from '@/components/workspace/RightWorkspaceDock';
@@ -686,6 +687,39 @@ describe('ACP runtime continue submission', () => {
     quotes: [{ id: 'quote', source: { kind: 'agentMessage', messageKey: 'original-message' }, text: 'quoted message' }],
     workspaceFiles: [],
   });
+  it('hands the existing draft and chosen question to the real editor exactly once without sending', async () => {
+    const dialogRef = React.createRef<AcpChatDialogHandle>();
+    const draft = contextDraft();
+    const { container, root } = await renderPausedDialog({ dialogRef, initialDraft: draft });
+    const question = 'Question: Is HTML from review required?\nMy answer: ';
+    try {
+      for (let click = 0; click < 2; click++) {
+        await act(async () => { expect(dialogRef.current!.prefillPrompt(question.replace('review', '〔✦review〕'), focusComposerEnd)).toBe('prefilled'); });
+      }
+      const textarea = container.querySelector('textarea')!;
+      expect(document.activeElement).toBe(textarea);
+      expect(textarea.value).toBe(`${draft.content}\n\n${question}`);
+      expect(textarea.selectionStart).toBe(textarea.value.length);
+      expect(textarea.selectionEnd).toBe(textarea.value.length);
+      expectContext(container, true);
+      expect(apiMocks.submitConversationPrompt).not.toHaveBeenCalled();
+      expect(apiMocks.continueConversationRuntime).not.toHaveBeenCalled();
+    } finally { await unmount(root); }
+  });
+
+  it('does not append an answer to a slash-command draft', async () => {
+    const dialogRef = React.createRef<AcpChatDialogHandle>();
+    const { container, root } = await renderPausedDialog({ dialogRef, initialDraft: { ...contextDraft(), content: '/help' } });
+    try {
+      const focus = vi.fn();
+      expect(dialogRef.current!.prefillPrompt('My answer: ', focus)).toBe('command-draft');
+      expect(container.querySelector('textarea')!.value).toBe('/help');
+      expect(focus).not.toHaveBeenCalled();
+      expectContext(container, true);
+      expect(apiMocks.submitConversationPrompt).not.toHaveBeenCalled();
+    } finally { await unmount(root); }
+  });
+
   function mockHistory(text = 'history text') {
     const cursor = { generation: 1, position: 1, messageId: 'history' };
     vi.spyOn(getRuntimeApi(), 'listComposerHistory').mockImplementation(async (_, query) => ({
@@ -986,7 +1020,7 @@ describe('ACP runtime continue submission', () => {
         expect(container.querySelector('[data-attachment-workspace-path]')?.getAttribute('data-attachment-workspace-path')).toBe(paths[index]);
         expect(container.querySelector('[data-workspace-image-canvas] img')?.getAttribute('src')).toBe(images[index]);
         expect(container.querySelector('[data-attachment-workspace-count]')?.getAttribute('data-attachment-workspace-count')).toBe(String(index + 1));
-        expect(container.querySelectorAll('[data-right-workspace-rail-dynamic]')).toHaveLength(index + 1);
+        expect(container.querySelectorAll('[data-right-workspace-rail-option="file-browser"][aria-pressed="true"]')).toHaveLength(1);
         expect(apiMocks.showConversationMessageAttachment).toHaveBeenLastCalledWith(
           `project-${id}`, `task-${id}`, `run-${id}`, session.roundId, session.nodeId, session.attemptId,
           'image.png', paths[index], undefined, undefined,
@@ -997,9 +1031,13 @@ describe('ACP runtime continue submission', () => {
       expect(container.querySelector('[data-attachment-workspace-count]')?.getAttribute('data-attachment-workspace-count')).toBe('3');
       expect(container.querySelector('[data-workspace-image-canvas] img')?.getAttribute('src')).toBe(images[0]);
       expect(apiMocks.showConversationMessageAttachment).toHaveBeenCalledTimes(4);
-      const dynamicIcons = Array.from(container.querySelectorAll<HTMLElement>('[data-right-workspace-rail-dynamic]'));
       for (const index of [2, 1, 0]) {
-        await flushInteraction(() => dynamicIcons[index]!.click());
+        await flushInteraction(() => {
+          container.querySelector('[data-right-workspace-rail-preview]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2 }));
+        });
+        const items = document.querySelectorAll<HTMLElement>('[data-preview-select]');
+        expect(items).toHaveLength(3);
+        await flushInteraction(() => items[index]!.click());
         expect(container.querySelector('[data-workspace-image-canvas] img')?.getAttribute('src')).toBe(images[index]);
         expect(container.querySelector('[data-attachment-workspace-count]')?.getAttribute('data-attachment-workspace-count')).toBe('3');
       }
@@ -1018,8 +1056,8 @@ describe('ACP runtime continue submission', () => {
       await render(pausedLifecycle(), otherBranch);
       await flushInteraction(() => container.querySelector<HTMLButtonElement>('[data-acp-attachment-row="images"] button')!.click());
       expect(container.querySelector('[data-attachment-workspace-count]')?.getAttribute('data-attachment-workspace-count')).toBe('5');
-      const activeIcon = container.querySelector<HTMLElement>('[data-right-workspace-rail-dynamic][aria-pressed="true"]');
-      expect(activeIcon?.getAttribute('data-right-workspace-rail-dynamic')).toContain(':branch-other:');
+      const activeIcon = container.querySelector<HTMLElement>('[data-file-key][aria-pressed="true"]');
+      expect(activeIcon?.dataset.fileKey).toContain(':branch-other:');
       expect(container.querySelector('[data-workspace-image-canvas] img')?.getAttribute('src')).toBe(images[0]);
       await render(pausedLifecycle(), session);
       await flushInteraction(() => container.querySelector<HTMLButtonElement>('[data-acp-attachment-row="images"] button')!.click());

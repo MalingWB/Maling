@@ -67,6 +67,38 @@ describe('right workspace resource model', () => {
     expect(state.activeTabKey).toBe(first.key);
     expect((state.tabs[1] as ConversationAssetWorkspaceResource).locator.attemptId).toBe('attempt-b');
   });
+  it('returns to the chosen view rather than a hidden sibling when another tool closes', () => {
+    const base = { scopeKey: 'draft:default', title: 'Diagram', attention: false };
+    let state = createInitialRightWorkspaceState();
+    for (const key of ['first', 'second']) state = rightWorkspaceReducer(state, {
+      type: 'open', resource: { ...base, kind: 'mermaid-diagram', source: key, key },
+    });
+    state = rightWorkspaceReducer(state, { type: 'activate', key: 'first' });
+    state = rightWorkspaceReducer(state, { type: 'open', resource: { ...base, kind: 'terminal', key: 'terminal' } });
+    expect(rightWorkspaceReducer(state, { type: 'close', key: 'terminal' }).activeTabKey).toBe('first');
+  });
+
+  it('bounds read-only conversation previews and keeps the recently revisited file', () => {
+    let state = createInitialRightWorkspaceState();
+    const open = (key: string) => {
+      state = rightWorkspaceReducer(state, { type: 'open', resource: {
+        kind: 'file-version', key, scopeKey: 'draft:default', title: 'report.md', attention: false,
+        locator: locator('main'), changeSetId: 'set', changeId: key,
+      } });
+    };
+    state = rightWorkspaceReducer(state, { type: 'open', resource: {
+      kind: 'turn-attachment', key: 'editable', scopeKey: 'draft:default', title: 'report.md', attention: false,
+      locator: locator('main'), changeSetId: 'set', attachmentId: 'editable',
+    } });
+    for (let i = 0; i < 100; i++) open(String(i));
+    state = rightWorkspaceReducer(state, { type: 'activate', key: '88' });
+    open('100');
+    expect(state.tabs.filter(tab => tab.kind === 'file-version')).toHaveLength(12);
+    expect(state.tabs.some(tab => tab.key === 'editable')).toBe(true);
+    expect(state.tabs.some(tab => tab.key === '88')).toBe(true);
+    expect(state.tabs.some(tab => tab.key === '89')).toBe(false);
+    expect(state.activeTabKey).toBe('100');
+  });
   it('keeps one source-control tab and only projects a different workspace identity', () => {
     const resource: RightWorkspaceResource = {
       kind: 'source-control',
@@ -511,12 +543,14 @@ describe('right workspace resource model', () => {
         }),
       ],
       activeTabKey: draftAttachment.key,
+      toolKeys: [draftAttachment.key, draftAttachmentWorkspaceResourceKey(draft.key, sameName.id)],
     });
     store.openWorkspace(draft, { explicit: true });
     store.promoteDraft(draft, conversation);
 
     expect(store.has(draft)).toBe(false);
     const promoted = store.restore(conversation);
+    expect(promoted.toolKeys).toEqual([attachment.id, sameName.id].map(id => draftAttachmentWorkspaceResourceKey(conversation.key, id)));
     expect(promoted.tabs.filter((tab) => tab.kind === 'draft-attachment')).toEqual([
       expect.objectContaining({
         key: draftAttachmentWorkspaceResourceKey(conversation.key, attachment.id),

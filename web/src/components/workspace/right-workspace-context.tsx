@@ -199,6 +199,7 @@ export type MermaidDiagramWorkspaceResource = RightWorkspaceResourceBase & {
 
 export type TerminalWorkspaceResource = RightWorkspaceResourceBase & {
   kind: 'terminal';
+  selection?: { scopeKey: string | null; sessionId: string | null };
 };
 
 export type RightWorkspaceResource =
@@ -227,6 +228,10 @@ export type RightWorkspaceResource =
   | TerminalWorkspaceResource;
 
 export interface RightWorkspaceSessionState {
+  /** Most recent first, local to this conversation. Never used as file identity. */
+  previewKeys?: readonly string[];
+  /** MRU of open, grouped non-file views in this session only. */
+  toolKeys?: readonly string[];
   tabs: RightWorkspaceResource[];
   activeTabKey: string | null;
 }
@@ -261,6 +266,7 @@ interface RightWorkspaceContextValue extends RightWorkspaceState {
   projectId: string | null;
   conversationDirectoryEntry: ConversationDirectoryWorkspaceEntry | null;
   setConversationDirectoryEntry: (entry: ConversationDirectoryWorkspaceEntry | null) => void;
+  rememberTerminalSelection: (resource: RightWorkspaceResource, scopeKey: string | null, sessionId: string | null) => void;
   registerResourceRenderer: (kind: RightWorkspaceResourceKind, renderer: RightWorkspaceResourceRenderer) => () => void;
   registerResourceCloseResolver: (kind: RightWorkspaceResourceKind, resolver: RightWorkspaceResourceCloseResolver) => () => void;
 }
@@ -440,14 +446,16 @@ export class ConversationWorkspaceStore {
     const draftWorkspace = this.entries.peek(draft.key);
     if (!draftWorkspace) return;
     const promotedTabs = draftWorkspace.state.tabs.map((resource) => promoteDraftWorkspaceResource(resource, conversation));
+    const promotedKeys = new Map(draftWorkspace.state.tabs.map((tab, index) => [tab.key, promotedTabs[index].key]));
     const promotedActiveTabKey = draftWorkspace.state.activeTabKey == null
-      ? null
-      : promotedTabs[draftWorkspace.state.tabs.findIndex((resource) => resource.key === draftWorkspace.state.activeTabKey)]?.key ?? null;
+      ? null : promotedKeys.get(draftWorkspace.state.activeTabKey) ?? null;
     this.put(conversation.key, {
       scope: conversation,
       state: {
+        ...draftWorkspace.state,
         tabs: promotedTabs,
         activeTabKey: promotedActiveTabKey,
+        toolKeys: draftWorkspace.state.toolKeys?.flatMap(key => promotedKeys.get(key) ?? []),
       },
       presentation: { ...draftWorkspace.presentation },
     });
@@ -472,6 +480,7 @@ export class ConversationWorkspaceStore {
     this.put(next.key, {
       scope: next,
       state: {
+        ...source.state,
         tabs: source.state.tabs.map((resource) => rebindWorkspaceResourceScope(resource, next.key)),
         activeTabKey: source.state.activeTabKey,
       },
@@ -519,7 +528,7 @@ export class ConversationWorkspaceStore {
     tabs[index] = { ...current, previewAliasKey };
     this.put(scopeKey, {
       scope: stored.scope,
-      state: { tabs, activeTabKey: stored.state.activeTabKey },
+      state: { ...stored.state, tabs },
       presentation: stored.presentation,
     });
     return true;
@@ -539,6 +548,51 @@ export class ConversationWorkspaceStore {
   keys() {
     return this.entries.keys();
   }
+}
+
+export function isFileSurface(tab: RightWorkspaceResource) {
+  return tab.kind === 'file' || tab.kind === 'file-browser' || tab.kind === 'file-version' || tab.kind === 'file-diff'
+    || tab.kind === 'turn-attachment' || tab.kind === 'conversation-asset' || tab.kind === 'acp-image';
+}
+
+// Tool identity is for navigation only. Do not replace resource keys or close guards.
+export function workspaceToolGroup(tab: RightWorkspaceResource): string | null {
+  switch (tab.kind) {
+    case 'workflow-view': case 'workflow-edit': case 'auto-config':
+      return JSON.stringify(['workflow', tab.locator.projectId, tab.locator.taskUuid ?? tab.locator.taskId, tab.locator.runId]);
+    case 'mermaid-diagram': case 'draft-attachment': case 'system-prompt':
+    case 'hidden-prompt-section': case 'compaction-summary': case 'raw-frames':
+      return tab.kind;
+    default: return null;
+  }
+}
+
+const READONLY_PREVIEW_LIMIT = 12;
+
+function selectResource(state: RightWorkspaceSessionState, resource: RightWorkspaceResource): RightWorkspaceSessionState {
+  if (workspaceToolGroup(resource)) {
+    const toolKeys = [resource.key, ...(state.toolKeys ?? []).filter(key => key !== resource.key)];
+    return { ...state, toolKeys, activeTabKey: resource.key };
+  }
+  if (!isFileSurface(resource)) return { ...state, activeTabKey: resource.key };
+  const previews = state.tabs.filter(isFileSurface);
+  const byKey = new Map(previews.map(tab => [tab.key, tab]));
+  const recent = new Set([resource.key, ...(state.previewKeys ?? []), ...byKey.keys()]);
+  let remaining = READONLY_PREVIEW_LIMIT;
+  const previewKeys: string[] = [];
+  for (const key of recent) {
+    const tab = byKey.get(key);
+    if (!tab) continue;
+    // Editable attachments must always pass through their close guard.
+    if (tab.kind !== 'turn-attachment' && tab.kind !== 'file-browser' && tab.kind !== 'file' && !('gitSource' in tab)) {
+      if (!remaining) { byKey.delete(key); continue; }
+      remaining--;
+    }
+    previewKeys.push(key);
+  }
+  const tabs = byKey.size === previews.length ? state.tabs
+    : state.tabs.filter(tab => !isFileSurface(tab) || byKey.has(tab.key));
+  return { ...state, tabs, previewKeys, activeTabKey: resource.key };
 }
 
 export function rightWorkspaceReducer(state: RightWorkspaceSessionState, action: RightWorkspaceAction): RightWorkspaceSessionState {
@@ -567,11 +621,7 @@ export function rightWorkspaceReducer(state: RightWorkspaceSessionState, action:
       const tabs = existing < 0
         ? [...state.tabs, resource]
         : state.tabs.map((tab, index) => index === existing ? resource : tab);
-      return {
-        ...state,
-        tabs,
-        activeTabKey: resource.key,
-      };
+      return selectResource({ ...state, tabs }, resource);
     }
     case 'synchronize': {
       const existing = state.tabs.findIndex((tab) => tab.key === action.resource.key);
@@ -581,22 +631,36 @@ export function rightWorkspaceReducer(state: RightWorkspaceSessionState, action:
         tabs: state.tabs.map((tab, index) => index === existing ? action.resource : tab),
       };
     }
-    case 'activate':
-      return state.tabs.some((tab) => tab.key === action.key)
-        ? { ...state, activeTabKey: action.key }
-        : state;
+    case 'activate': {
+      const target = state.tabs.find(tab => tab.key === action.key);
+      return target ? selectResource(state, target) : state;
+    }
     case 'close': {
       const index = state.tabs.findIndex((tab) => tab.key === action.key);
       if (index < 0) return state;
       const tabs = state.tabs.filter((tab) => tab.key !== action.key);
-      const activeTabKey = state.activeTabKey === action.key
-        ? (tabs[Math.min(index, tabs.length - 1)]?.key ?? null)
-        : state.activeTabKey;
-      return {
-        ...state,
-        tabs,
-        activeTabKey,
+      const previewKeys = state.previewKeys?.filter(key => key !== action.key);
+      const nextPreview = isFileSurface(state.tabs[index]) ? previewKeys?.[0] : null;
+      const group = workspaceToolGroup(state.tabs[index]);
+      const toolKeys = group ? state.toolKeys?.filter(key => key !== action.key) : state.toolKeys;
+      const next = { ...state, tabs, previewKeys, toolKeys };
+      if (state.activeTabKey !== action.key) return next;
+      // The adjacent tab identifies a tool, not necessarily its selected view.
+      const adjacent = tabs[Math.min(index, tabs.length - 1)];
+      if (!adjacent) return { ...next, activeTabKey: null };
+      const byKey = new Map(tabs.map(tab => [tab.key, tab]));
+      const recentIn = (id: string | null) => {
+        if (!id) return undefined;
+        for (const key of toolKeys ?? []) {
+          const tab = byKey.get(key);
+          if (tab && workspaceToolGroup(tab) === id) return tab;
+        }
+        return tabs.find(tab => workspaceToolGroup(tab) === id);
       };
+      const sibling = nextPreview ? byKey.get(nextPreview) : recentIn(group);
+      const active = sibling ?? (isFileSurface(adjacent)
+        ? byKey.get(previewKeys?.[0] ?? '') : recentIn(workspaceToolGroup(adjacent))) ?? adjacent;
+      return selectResource(next, active);
     }
   }
 }
@@ -768,6 +832,12 @@ export function RightWorkspaceProvider({
     if (!currentScope) return null;
     return peekProjectedState(currentScope).tabs.find((tab) => tab.key === key) ?? null;
   }, [peekProjectedState]);
+  const rememberTerminalSelection = useCallback((resource: RightWorkspaceResource, scopeKey: string | null, sessionId: string | null) => {
+    if (resource.kind !== 'terminal' || getResource(resource.key) !== resource) return;
+    if (resource.selection?.scopeKey === scopeKey && resource.selection.sessionId === sessionId) return;
+    if (!resource.selection && !sessionId) return;
+    if (commit({ type: 'synchronize', resource: { ...resource, selection: { scopeKey, sessionId } } })) render();
+  }, [commit, getResource]);
   const currentFileRoot = useCallback((): WorkspaceRootRef | null => {
     const currentScope = scopeRef.current;
     if (!currentScope) return null;
@@ -784,21 +854,25 @@ export function RightWorkspaceProvider({
     effectiveStore.openWorkspace(currentScope, { explicit: true });
     render();
   }, [effectiveStore]);
-  const activateTab = useCallback(async (key: string) => {
+  const activateResource = useCallback(async (key: string, explicit: boolean, alias?: string) => {
     if (!scope || scopeRef.current?.key !== scope.key) return;
     const request = ++intent.current;
     const current = peekProjectedState(scope);
     const target = current.tabs.find((tab) => tab.key === key);
-    if (target && workspaceWindowOwner(target) && await focusWorkspaceWindow(target)) return;
+    if (!target || (alias !== undefined && (target.kind !== 'draft-attachment' || target.previewAliasKey !== alias))) return;
+    if (workspaceWindowOwner(target) && await focusWorkspaceWindow(target)) return;
     if (request !== intent.current) return;
     if (current.activeTabKey && current.activeTabKey !== key) {
       const active = current.tabs.find((tab) => tab.key === current.activeTabKey);
       if (active && await closeResolverRegistryRef.current.get(active.kind)?.(active, 'deactivate') === false) return;
     }
-    if (request !== intent.current || !target || scopeRef.current?.key !== scope.key || !commit({ type: 'activate', key })) return;
-    effectiveStore.openWorkspace(scope, { explicit: true });
+    if (request !== intent.current || scopeRef.current?.key !== scope.key) return;
+    if (alias !== undefined && effectiveStore.draftAttachmentForPreviewAlias(scope.key, alias) !== target) return;
+    if (!commit({ type: 'activate', key })) return;
+    effectiveStore.openWorkspace(scope, { explicit });
     render();
   }, [commit, effectiveStore, peekProjectedState, scope]);
+  const activateTab = useCallback((key: string) => activateResource(key, true), [activateResource]);
   const closeTab = useCallback(async (key: string) => {
     if (!scope || scopeRef.current?.key !== scope.key) return;
     const current = peekProjectedState(scope);
@@ -829,12 +903,10 @@ export function RightWorkspaceProvider({
     if (!currentScope) return false;
     const tab = effectiveStore.draftAttachmentForPreviewAlias(currentScope.key, previewAliasKey);
     if (!tab) return false;
-    intent.current++;
-    if (!commit({ type: 'activate', key: tab.key })) return true;
-    effectiveStore.openWorkspace(currentScope, { explicit: false });
-    render();
+    // Matching the alias consumes the click even if the active editor vetoes navigation.
+    void activateResource(tab.key, false, previewAliasKey);
     return true;
-  }, [commit, effectiveStore]);
+  }, [activateResource, effectiveStore]);
   const closeWorkspace = useCallback(async () => {
     if (!scope || scopeRef.current?.key !== scope.key) return;
     const request = ++intent.current;
@@ -883,6 +955,7 @@ export function RightWorkspaceProvider({
     projectId: scope?.projectId ?? null,
     conversationDirectoryEntry: conversationDirectoryEntry?.scopeKey === scope?.key ? conversationDirectoryEntry : null,
     setConversationDirectoryEntry,
+    rememberTerminalSelection,
     openResource,
     openWorkspace,
     activateTab,
@@ -893,7 +966,7 @@ export function RightWorkspaceProvider({
     refreshResourceRenderers,
     registerResourceRenderer,
     registerResourceCloseResolver,
-  }), [activateTab, closeTab, closeWorkspace, conversationDirectoryEntry, openResource, openWorkspace, refreshResourceRenderers, registerResourceCloseResolver, registerResourceRenderer, renderResource, rendererRevision, scope?.key, scope?.projectId, sessionState, setConversationDirectoryEntry, setWidth, shellState]);
+  }), [activateTab, closeTab, closeWorkspace, conversationDirectoryEntry, openResource, openWorkspace, refreshResourceRenderers, registerResourceCloseResolver, registerResourceRenderer, renderResource, rendererRevision, scope?.key, scope?.projectId, sessionState, rememberTerminalSelection, setConversationDirectoryEntry, setWidth, shellState]);
   const commands = useMemo<RightWorkspaceCommands>(() => ({
     scopeKey: scope?.key ?? null,
     projectId: scope?.projectId ?? null,

@@ -187,6 +187,7 @@ pub struct SetupStatus {
     pub platform: &'static str,
     pub state: OnboardingState,
     pub environment_policy: EnvironmentPolicy,
+    pub onboarding_guide_url: Option<&'static str>,
     pub git_minimum_version: &'static str,
     pub default_execution_profile: Option<DefaultExecutionProfile>,
     pub language: gold_band::config::DesktopLanguage,
@@ -278,6 +279,7 @@ pub fn get_onboarding_status(state: State<'_, DesktopState>) -> CommandResult<Se
             .onboarding
             .unwrap_or(OnboardingState::ExistingInstall),
         environment_policy: environment_policy().clone(),
+        onboarding_guide_url: crate::channel::current_channel_config().onboarding_guide_url,
         git_minimum_version: gold_band::git::MINIMUM_SUPPORTED_GIT_VERSION,
         default_execution_profile: settings.default_execution_profile,
         language: context.config.desktop_language,

@@ -2,9 +2,10 @@ import { useCallback, useMemo, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { ChevronDown, ChevronRight, RefreshCw } from 'lucide-react';
-import type { AgentRegistryVm, GraphVm, RoundSummaryVm, RunGroupVm, RunSummaryVm, TaskRowVm, WorkflowDsl, WorkflowModelBindings, WorkflowTemplateStore, WorkflowVm } from '../types';
+import type { AgentRegistryVm, GraphEdgeVm, GraphVm, RoundSummaryVm, RunGroupVm, RunSummaryVm, TaskRowVm, WorkflowDsl, WorkflowModelBindings, WorkflowTemplateStore, WorkflowVm } from '../types';
 import { displayAppError, displayStatus, displayWorkflowError } from '../i18n';
 import { getWorkflowTemplates } from '../api';
+import { WorkflowRouteFacts } from '@/components/WorkflowRouteFacts';
 import { GraphView } from '../components/GraphView';
 import { WorkflowEditor, parseWorkflowJson } from '../components/WorkflowEditor';
 import { StatusBadge } from '../components/StatusBadge';
@@ -26,6 +27,7 @@ import { useWorkflowProfileCatalog } from '@/lib/workflow-profile-catalog';
 interface WorkflowPageProps {
   vm: WorkflowVm | null;
   agentRegistry: AgentRegistryVm | null;
+  dependencyProjects?: import('@/types').ConversationWorkspaceVm[];
   busy: boolean;
   refreshing: boolean;
   breadcrumbs?: ReactNode;
@@ -55,7 +57,7 @@ function historyBodyMinHeightFor(pageSize: number) {
   return Math.max(320, pageSize * collapsedRunRowMinHeight);
 }
 
-export function WorkflowPage({ vm, agentRegistry, busy, refreshing, breadcrumbs, onOpenRound, onRefresh, onStartRun, onStopRun, onSaveWorkflow, onOpenProfileManagement }: WorkflowPageProps) {
+export function WorkflowPage({ vm, dependencyProjects, agentRegistry, busy, refreshing, breadcrumbs, onOpenRound, onRefresh, onStartRun, onStopRun, onSaveWorkflow, onOpenProfileManagement }: WorkflowPageProps) {
   const { t } = useTranslation();
   const [requirementOpen, setRequirementOpen] = useState(false);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
@@ -290,12 +292,12 @@ export function WorkflowPage({ vm, agentRegistry, busy, refreshing, breadcrumbs,
                 workflowDraft ? (
                   <>
                     {workflowSaveError ? <div className="rounded-lg border border-destructive/25 bg-destructive/5 px-3 py-2 text-sm text-destructive">{workflowSaveError}</div> : null}
-                    <WorkflowEditor value={workflowDraft} modelBindings={modelBindingsDraft ?? vm.modelBindings} agentRegistry={agentRegistry} profileCatalog={profileCatalog} onOpenProfileManagement={onOpenProfileManagement} defaultWorkflow={defaultWorkflow} workflowTemplates={templateStore} validateTemplateDuplicateId={false} validateModelBindings={false} allowAiDynamic saving={savingWorkflow || busy} validationRequestId={agentRegistry ? validationRequestId : 0} onSave={saveWorkflow} onChange={(next) => { setWorkflowDraft(next); setWorkflowSaveError(null); }} onModelBindingsChange={setModelBindingsDraft} />
+                    <WorkflowEditor value={workflowDraft} dependencyProjects={dependencyProjects} modelBindings={modelBindingsDraft ?? vm.modelBindings} agentRegistry={agentRegistry} profileCatalog={profileCatalog} onOpenProfileManagement={onOpenProfileManagement} defaultWorkflow={defaultWorkflow} workflowTemplates={templateStore} validateTemplateDuplicateId={false} validateModelBindings={false} allowAiDynamic saving={savingWorkflow || busy} validationRequestId={agentRegistry ? validationRequestId : 0} onSave={saveWorkflow} onChange={(next) => { setWorkflowDraft(next); setWorkflowSaveError(null); }} onModelBindingsChange={setModelBindingsDraft} />
                   </>
                 ) : <EmptyState>{templateStore ? t('workflow.noWorkflowTemplate') : t('common.loading')}</EmptyState>
               ) : vm.task.workflowExists ? (
                 <>
-                  <GraphView graph={vm.graph} variant="workflow" activeNodeId={activeWorkflowNodeId} />
+                  <DefinitionGraph key={vm.task.id} graph={vm.graph} definition={vm.workflowJson} activeNodeId={activeWorkflowNodeId} />
                   {vm.workflowJson ? <div className="mt-4"><CodeBlock>{vm.workflowJson}</CodeBlock></div> : null}
                   <div className="mt-4 flex justify-end">
                     <Button variant="outline" onClick={() => openWorkflowDrawer('edit')}>{t('workflow.editWorkflow')}</Button>
@@ -308,6 +310,30 @@ export function WorkflowPage({ vm, agentRegistry, busy, refreshing, breadcrumbs,
       </Sheet>
     </Page>
   );
+}
+
+/** Inspect declared routes by their original source, not a synthetic fork/join id. */
+export function DefinitionGraph({ graph, definition, activeNodeId }: { graph: GraphVm; definition?: string | null; activeNodeId?: string | null }) {
+  const { t } = useTranslation();
+  const workflow = useMemo(() => parseWorkflowJson(definition), [definition]);
+  const [selection, setSelection] = useState('');
+  const routes = useMemo(() => new Map((Array.isArray(workflow?.edges) ? workflow.edges : [])
+    .filter(e => e && typeof e.from === 'string' && typeof e.to === 'string' && (e.on === 'success' || e.on === 'failure'))
+    .map(e => [JSON.stringify([e.from, e.on]), e])), [workflow]);
+  const selectEdge = useCallback((edge: GraphEdgeVm) => {
+    if (edge.definitionSource) setSelection(JSON.stringify([edge.definitionSource, edge.label]));
+  }, []);
+  const edge = routes.get(selection);
+  return <>
+    <GraphView graph={graph} variant="workflow" activeNodeId={activeNodeId} onEdgeSelect={selectEdge} />
+    {routes.size > 0 && <div className="mt-2 flex min-w-0 flex-wrap items-center gap-2 text-sm">
+      <Select value={edge ? selection : ''} onValueChange={setSelection}>
+        <SelectTrigger className="max-w-full" aria-label={t('workflowEditor.inspectRoute')}><SelectValue placeholder={t('workflowEditor.inspectRoute')} /></SelectTrigger>
+        <SelectContent>{[...routes].map(([key, route]) => <SelectItem key={key} value={key}>{route.from} · {displayStatus(t, route.on)}</SelectItem>)}</SelectContent>
+      </Select>
+      {edge && workflow && <WorkflowRouteFacts workflow={workflow} edge={edge} />}
+    </div>}
+  </>;
 }
 
 function WorkflowMetricCard({ lifecycle, onOpen, t }: { lifecycle: WorkflowLifecycle; onOpen: (mode: WorkflowDrawerMode) => void; t: TFunction }) {

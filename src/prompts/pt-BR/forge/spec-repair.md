@@ -1,7 +1,7 @@
-O salvamento falhou; reparando {{ attempt }}/{{ max_attempts }}
+{% if draft_only %}Corrija o rascunho sem publicá-lo.{% else %}O salvamento falhou; reparando {{ attempt }}/{{ max_attempts }}{% endif %}
 
 <hidden data-gold-band-hidden="true" title="Reparo do Forge Spec">
-O incremento do Forge Spec que você gerou na última rodada falhou na validação anterior ao salvamento, após a mesclagem. Corrija-o e gere o incremento novamente; não altere conclusões que o usuário já confirmou.
+{% if draft_only %}Corrija os problemas abaixo no rascunho atual. Mantenha o plano aprovado e retorne um incremento do Spec.{% else %}O incremento do Forge Spec que você gerou na última rodada falhou na validação anterior ao salvamento, após a mesclagem. Corrija-o e gere o incremento novamente; não altere conclusões que o usuário já confirmou.{% endif %}
 
 Erros estruturados (código → detalhe, todos listados de uma vez):
 

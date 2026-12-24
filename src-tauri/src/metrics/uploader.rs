@@ -377,7 +377,7 @@ fn retry_delay_seconds(attempt_count: u32) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::time::Instant;
 
@@ -475,15 +475,47 @@ mod tests {
                     Err(error) => panic!("metrics test server failed: {error}"),
                 }
             };
-            let mut request = [0_u8; 8192];
-            let size = stream.read(&mut request).unwrap();
-            let request = String::from_utf8_lossy(&request[..size]);
+            // Windows can inherit nonblocking mode from the listener. TCP does not
+            // guarantee that accept() makes the full HTTP request available at once.
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = BufReader::new((&stream).take(8192));
+            let mut headers = String::new();
+            loop {
+                let start = headers.len();
+                assert_ne!(
+                    request.read_line(&mut headers).unwrap(),
+                    0,
+                    "incomplete HTTP headers"
+                );
+                if &headers[start..] == "\r\n" {
+                    break;
+                }
+            }
             assert!(
-                request
+                headers
                     .to_ascii_lowercase()
                     .contains("x-maling-report-key: key")
             );
-            assert!(request.contains("\"eventId\":\"accepted\""));
+            let length: usize = headers
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .expect("batch body length")
+                .1
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(length <= 8192 - headers.len());
+            let mut payload = vec![0; length];
+            request.read_exact(&mut payload).unwrap();
+            assert!(
+                std::str::from_utf8(&payload)
+                    .unwrap()
+                    .contains("\"eventId\":\"accepted\"")
+            );
             let body = r#"{"code":200,"msg":"","ok":true,"data":{"acceptedEventIds":["accepted"],"duplicateEventIds":["duplicate"],"rejected":[{"eventId":"rejected","error":{"code":"METRICS_FIELD_INVALID"}}]}}"#;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

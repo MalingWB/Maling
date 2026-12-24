@@ -7,7 +7,7 @@
 3. task 관련 변경이 없으면 empty commit을 만들지 않습니다. "커밋 불필요", 근거, 포함하지 않은 uncommitted 변경을 기록합니다.
 4. task 관련 diff에서 표준 Conventional Commits type token과 간결한 한국어 설명을 선택합니다. 실행 과정·모델 이름·일반 설명이 아니라 전달 결과에 초점을 맞춥니다.
 5. `git add`는 구체 path만 사용합니다. `git add -A` 금지, 무관 변경 포함 금지. node 성공 실행마다 논리 commit 하나.
-6. commit message는 정확히 세 줄:
+6. 전체 커밋 메시지는 다음 세 줄로 제한한다. 단, 호스트가 이번 호출의 출처 trailer를 명시한 경우 세 줄을 본문으로 사용하고 셋째 줄 뒤에 빈 줄 하나를 둔 다음 마지막 줄에 지정된 trailer를 쓴다:
 
 ```text
 --story=[{storyId}] {storyName}
@@ -16,6 +16,6 @@
 ```
 
 7. commit 후 commit OID, 전체 commit message, task 관련 path 상태를 검증합니다. commit 또는 검증 실패 시 node 완료를 주장하지 마십시오.
-8. development-and-testing report에 commit OID, 세 줄 message, 포함 path, 제외 path, 사유를 기록합니다. CI/CD는 이 commit OID로 unpushed commit 여부를 판단합니다.
+8. development-and-testing report에 commit OID, 전체 commit message, 포함 path, 제외 path, 사유를 기록합니다. CI/CD는 이 commit OID로 unpushed commit 여부를 판단합니다.
 9. commit message나 형식 확인을 사용자에게 요청하지 않습니다. 기존 ACP command-permission 규칙은 유지하며 auto-commit을 위해 permission 경계를 우회하지 마십시오.
 10. commit 실패 시 원래 error와 현재 Git 상태를 보존하고 기존 node-failure, manual-recovery, acceptance-failure 경로에 맡깁니다. 대체 commit이나 history rewrite를 하지 마십시오.

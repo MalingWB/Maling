@@ -6,7 +6,7 @@ import type { AgentRegistryVm, CreateTaskInput, TaskListVm, TaskPage, TaskRowVm,
 import { displayAppError, displayStatus, displayWorkflowError } from '../i18n';
 import { deleteWorkflowTemplate, getWorkflowTemplates, saveWorkflowTemplate, updateWorkflowTemplate } from '../api';
 import { StatusBadge } from '../components/StatusBadge';
-import { validateWorkflowForSave, WorkflowEditor } from '../components/WorkflowEditor';
+import { activeWorkflowEditorDefinition, validateWorkflowForSave, WorkflowEditor, type WorkflowEditorSessionDraft } from '../components/WorkflowEditor';
 import { AppCard } from '@/components/AppCard';
 import { CodeBlock, EmptyState, Page, PageHeader } from '@/components/PageScaffold';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
@@ -34,6 +34,7 @@ type TaskListLoading = 'initial' | 'manual' | null;
 interface TaskListPageProps {
   vm: TaskListVm | null;
   agentRegistry: AgentRegistryVm | null;
+  dependencyProjects?: import('@/types').ConversationWorkspaceVm[];
   loading: TaskListLoading;
   breadcrumbs?: ReactNode;
   onNavigate: (page: TaskPage) => void;
@@ -82,7 +83,7 @@ export function createInitialCreateTaskDraft(): CreateTaskDraftState {
   };
 }
 
-export function TaskListPage({ vm, agentRegistry, loading, breadcrumbs, onNavigate, onRefresh, onCreateTask, onOpenProfileManagement, createTaskDraft, onCreateTaskDraftChange }: TaskListPageProps) {
+export function TaskListPage({ vm, dependencyProjects, agentRegistry, loading, breadcrumbs, onNavigate, onRefresh, onCreateTask, onOpenProfileManagement, createTaskDraft, onCreateTaskDraftChange }: TaskListPageProps) {
   const { t } = useTranslation();
   const [previewTaskId, setPreviewTaskId] = useState<string | null>(null);
   const [isPreviewOpen, setIsPreviewOpen] = useState(false);
@@ -277,6 +278,7 @@ export function TaskListPage({ vm, agentRegistry, loading, breadcrumbs, onNaviga
         </div>
       ) : null}
       <CreateTaskSheet
+        dependencyProjects={dependencyProjects}
         draft={createTaskDraft}
         agentRegistry={agentRegistry}
         onDraftChange={onCreateTaskDraftChange}
@@ -294,15 +296,17 @@ export function TaskListPage({ vm, agentRegistry, loading, breadcrumbs, onNaviga
   );
 }
 
-function CreateTaskSheet({ draft, agentRegistry, onDraftChange, onCreateTask, onOpenProfileManagement }: {
+function CreateTaskSheet({ draft, dependencyProjects, agentRegistry, onDraftChange, onCreateTask, onOpenProfileManagement }: {
   draft: CreateTaskDraftState;
   agentRegistry: AgentRegistryVm | null;
+  dependencyProjects?: TaskListPageProps['dependencyProjects'];
   onDraftChange: Dispatch<SetStateAction<CreateTaskDraftState>>;
   onCreateTask: (input: CreateTaskInput) => Promise<WorkflowVm | undefined>;
   onOpenProfileManagement: () => void;
 }) {
   const { t } = useTranslation();
   const profileCatalog = useWorkflowProfileCatalog(draft.open);
+  const editorSession = useRef<WorkflowEditorSessionDraft | null>(null);
   const [templateStore, setTemplateStore] = useState<WorkflowTemplateStore | null>(null);
   const [templatePickerOpen, setTemplatePickerOpen] = useState(false);
   const [deleteTemplateTarget, setDeleteTemplateTarget] = useState<WorkflowTemplate | null>(null);
@@ -479,7 +483,13 @@ function CreateTaskSheet({ draft, agentRegistry, onDraftChange, onCreateTask, on
       setWorkflowError(profileCatalog.status === 'error' ? profileCatalog.error.message : t('common.loading'));
       return null;
     }
-    const validation = validateWorkflowForSave(workflowDraft, profileCatalog, agentRegistry.agents.filter((agent) => agent.diagnostic?.available === true), t, templateStore ?? null, selectedTemplateId, selectedTemplate ? workflowTemplateDisplayName(selectedTemplate, t) : null, validateTemplateDuplicateId, modelBindings, false);
+    const snapshot = editorSession.current;
+    const submitted = snapshot ? activeWorkflowEditorDefinition(snapshot) : workflowDraft;
+    if (!submitted) {
+      setWorkflowError(t('workflowEditor.outputSchemaInvalid'));
+      return null;
+    }
+    const validation = validateWorkflowForSave(submitted, profileCatalog, agentRegistry.agents.filter((agent) => agent.diagnostic?.available === true), t, templateStore ?? null, selectedTemplateId, selectedTemplate ? workflowTemplateDisplayName(selectedTemplate, t) : null, validateTemplateDuplicateId, modelBindings, false);
     if (!validation.valid) {
       setWorkflowNotice(null);
       setWorkflowError(validation.issues.map((issue) => issue.message).join('\n'));
@@ -808,6 +818,8 @@ function CreateTaskSheet({ draft, agentRegistry, onDraftChange, onCreateTask, on
                   defaultWorkflow={defaultWorkflow}
                   workflowTemplates={templateStore}
                   currentTemplateId={selectedTemplateId}
+                  dependencyProjects={dependencyProjects}
+                  sessionSnapshotRef={editorSession}
                   validateModelBindings={false}
                   currentTemplateName={selectedTemplate ? workflowTemplateDisplayName(selectedTemplate, t) : null}
                   allowAiDynamic

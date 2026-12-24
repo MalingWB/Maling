@@ -62,7 +62,7 @@
 - 没有 `output` DSL 时，runtime 不因为 artifact 名称自动向 `systemPrompt` 注入结构化输出格式。
 - 没有 `output` 时，runtime 会在 `systemPrompt` 明确告知 agent 不需要产出 canonical artifact，也不需要查找、推断或读取 artifact/output 约束。
 - `success_condition.path` 当前是简单 dot path，例如 `passed` 或 `result.passed`。
-- 字段值等于 `equals` 时节点 outcome 为 `success`；不等于时为 `failure`；声明了 `output.schema` 且 JSON 非法或字段不合法时触发既有隐藏修复，修复耗尽后 workflow failure。没有 artifact 不等于业务失败。
+- 字段值等于 `equals` 时节点 outcome 为 `success`，不等于时为 `failure`。声明了 `output.schema` 且 JSON 非法或字段不合法时，走同 attempt 的隐藏修复，不匹配失败边；修复额度耗尽是可恢复的运行异常暂停。没有 artifact 走独立的提交提醒，也不等于业务失败。
 
 ### Artifact 提交与停止恢复
 

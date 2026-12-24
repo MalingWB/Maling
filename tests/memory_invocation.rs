@@ -239,6 +239,7 @@ fn test_worker_invocation(attempt_dir: Utf8PathBuf) -> WorkerInvocation {
         task_inputs_dir: None,
     };
     WorkerInvocation {
+        commit_origin_enabled: false,
         invocation_kind: InvocationKind::WorkerGeneric,
         turn_control_mode: TurnControlMode::RuntimeControlled,
         runtime_control_intent: RuntimeControlIntent::Unchanged,

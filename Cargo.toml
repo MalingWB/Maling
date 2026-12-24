@@ -25,6 +25,7 @@ camino = { version = "1", features = ["serde1"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 chrono-tz = "0.10"
 hmac = "0.12"
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 futures-util = "0.3"
 flate2 = "1"
 iana-time-zone = "0.1"
@@ -52,6 +53,7 @@ prost = "0.14"
 pulldown-cmark = "0.13"
 thiserror = "2"
 tempfile = "3"
+same-file = "1"
 tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "fs", "io-util", "net", "sync", "time", "test-util", "signal"] }
 tokio-util = { version = "0.7", features = ["time"] }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-native-roots"] }
@@ -91,7 +93,7 @@ serde_json = "1"
 winreg = "0.55"
 winx = "0.36"
 windows-sys = { version = "0.59", features = [
-    "Win32_Storage_FileSystem", "Win32_Security",
+    "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_Pipes",
     "Win32_System_JobObjects", "Win32_System_Threading",
     "Win32_System_Kernel", "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ProcessSnapshotting",

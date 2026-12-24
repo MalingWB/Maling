@@ -98,6 +98,7 @@ pub struct SshOpenRequest {
     /// 用户在终端面板手动打开时为 `None`。决定口令输入由谁承接（会话内输入框 /
     /// 壳层弹窗），随会话条目存续到会话结束。
     pub origin: Option<ConnectionRunLocator>,
+    pub scope_key: Option<String>,
 }
 
 impl SshOpenRequest {
@@ -232,8 +233,10 @@ struct SshSessionEntry {
     /// 发起该会话的对话 run（见 [`SshOpenRequest::origin`]）。存续到会话结束，
     /// 每次口令提示都据此路由输入界面。
     origin: Option<ConnectionRunLocator>,
+    scope_key: Option<String>,
     writer: Arc<tokio::sync::Mutex<Option<ChannelWriteHalf<Msg>>>>,
     auth_tx: Option<oneshot::Sender<Vec<String>>>,
+    pending_auth: Option<super::terminal_sessions::PendingAuth>,
     reader_task: Option<tokio::task::JoinHandle<()>>,
     handle: Option<Handle<ClientHandler>>,
     /// The gateway session the target's `direct-tcpip` channel rides on. Held
@@ -262,7 +265,7 @@ pub struct SshSessionManager {
     /// otherwise lose the reason. Bounded to the most recent
     /// `RECENT_FAILURE_CAPACITY` entries — a session is only looked up right
     /// after it dies, so a small ring is sufficient and cannot grow unbounded.
-    recent_failures: Mutex<std::collections::VecDeque<(String, String)>>,
+    recent_failures: Mutex<std::collections::VecDeque<(String, &'static str)>>,
     /// Ownership records for sessions that have left the live map (`close` /
     /// `fail_session` / natural exit remove the entry). The connection tools'
     /// ownership check (T03) must keep accepting the opening run's reads on a
@@ -305,21 +308,21 @@ impl SshSessionManager {
     /// The failure code that ended `session_id`, if that session has already
     /// terminated. Survives the entry removal in `fail_session` so a consumer
     /// observing the session disappear can still report *why*.
-    pub fn recent_failure_code(&self, session_id: &str) -> Option<String> {
+    pub fn recent_failure_code(&self, session_id: &str) -> Option<&'static str> {
         self.recent_failures
             .lock()
             .ok()?
             .iter()
             .rev()
             .find(|(id, _)| id == session_id)
-            .map(|(_, code)| code.clone())
+            .map(|(_, code)| *code)
     }
 
-    pub(crate) fn record_terminal_failure(&self, session_id: &str, code: &str) {
+    pub(crate) fn record_terminal_failure(&self, session_id: &str, code: &'static str) {
         let Ok(mut failures) = self.recent_failures.lock() else {
             return;
         };
-        failures.push_back((session_id.to_string(), code.to_string()));
+        failures.push_back((session_id.to_string(), code));
         while failures.len() > RECENT_FAILURE_CAPACITY {
             failures.pop_front();
         }
@@ -390,7 +393,8 @@ impl SshSessionManager {
             .map(|entry| TerminalSessionView {
                 session_id: entry.session_id.clone(),
                 kind: TerminalSessionKind::Remote,
-                scope_key: None,
+                pending_auth: entry.pending_auth.clone(),
+                scope_key: entry.scope_key.clone(),
                 cwd: None,
                 label: Some(remote_label(
                     &entry.connection_name,
@@ -421,8 +425,10 @@ impl SshSessionManager {
             port: request.port,
             status: TerminalSessionStatus::Connecting,
             origin: request.origin.clone(),
+            scope_key: request.scope_key.clone(),
             writer: Arc::new(tokio::sync::Mutex::new(None)),
             auth_tx: None,
+            pending_auth: None,
             reader_task: None,
             handle: None,
             gateway_handle: None,
@@ -436,6 +442,7 @@ impl SshSessionManager {
         // Compute the label + origin before `request` is moved into the connect flow.
         let label = remote_label(&request.connection_name, &request.host, request.port);
         let request_origin = request.origin.clone();
+        let scope_key = request.scope_key.clone();
         let manager = Arc::clone(self);
         let sid = session_id.clone();
         self.runtime.spawn(async move {
@@ -446,7 +453,8 @@ impl SshSessionManager {
         Ok(TerminalSessionView {
             session_id,
             kind: TerminalSessionKind::Remote,
-            scope_key: None,
+            pending_auth: None,
+            scope_key,
             cwd: None,
             label: Some(label),
             status: TerminalSessionStatus::Connecting,
@@ -474,8 +482,10 @@ impl SshSessionManager {
             port: 0,
             status: TerminalSessionStatus::Connected,
             origin,
+            scope_key: None,
             writer: Arc::new(tokio::sync::Mutex::new(None)),
             auth_tx: None,
+            pending_auth: None,
             reader_task: None,
             handle: None,
             gateway_handle: None,
@@ -495,12 +505,25 @@ impl SshSessionManager {
             let entry = inner
                 .get_mut(session_id)
                 .ok_or_else(|| SshSessionCommandError::SessionNotFound)?;
-            entry
+            if entry
+                .pending_auth
+                .as_ref()
+                .is_some_and(|pending| pending.prompts.len() != answers.len())
+            {
+                return Err(SshSessionCommandError::Io {
+                    reason: "unexpected authentication answer count".into(),
+                }
+                .into());
+            }
+            let tx = entry
                 .auth_tx
                 .take()
                 .ok_or_else(|| SshSessionCommandError::Io {
                     reason: "no pending authentication prompt".into(),
-                })?
+                })?;
+            entry.pending_auth = None;
+            entry.status = TerminalSessionStatus::Connecting;
+            tx
         };
         // If the receiver is gone the connect flow ended; nothing to alert on.
         let _ = tx.send(answers);
@@ -551,14 +574,9 @@ impl SshSessionManager {
     /// Closes a session: aborts the reader task, drops the SSH handle so the
     /// connection is torn down, releases the slot, and emits a terminal `Exited`.
     pub fn close(&self, session_id: &str) -> Result<()> {
-        let entry = {
-            let mut inner = self.inner.lock().map_err(poisoned)?;
-            inner.remove(session_id)
-        };
-        let Some(mut entry) = entry else {
-            return Err(SshSessionCommandError::SessionNotFound.into());
-        };
-        self.record_ended_origin(&entry.session_id, entry.origin.as_ref());
+        let mut entry = self
+            .remove_session(session_id, None)?
+            .ok_or(SshSessionCommandError::SessionNotFound)?;
         if let Some(task) = entry.reader_task.take() {
             task.abort();
         }
@@ -603,6 +621,7 @@ impl SshSessionManager {
                 release_session_slot(&self.session_count);
             }
             entry.handle = None;
+            entry.gateway_handle = None;
             entry.reader_task = None;
             entry.status = TerminalSessionStatus::Closed;
             Arc::clone(&entry.writer)
@@ -615,17 +634,28 @@ impl SshSessionManager {
         });
     }
 
-    /// Connect-flow failure path: remove the failed attempt, release the slot, and
-    /// surface a structured `Failed` event plus a terminal `Exited`.
-    fn fail_session(&self, session_id: &str, error: SshSessionCommandError) {
-        let entry = {
-            let inner = self.inner.lock().map_err(poisoned).ok();
-            inner.and_then(|mut inner| inner.remove(session_id))
+    // Publish the final metadata before list() can observe the removal. Keep
+    // resource teardown and event delivery outside the live-map lock.
+    fn remove_session(
+        &self,
+        session_id: &str,
+        failure: Option<&'static str>,
+    ) -> Result<Option<SshSessionEntry>> {
+        let mut inner = self.inner.lock().map_err(poisoned)?;
+        let Some(entry) = inner.remove(session_id) else {
+            return Ok(None);
         };
-        let Some(mut entry) = entry else {
+        self.record_ended_origin(session_id, entry.origin.as_ref());
+        if let Some(code) = failure {
+            self.record_terminal_failure(session_id, code);
+        }
+        Ok(Some(entry))
+    }
+
+    fn fail_session(&self, session_id: &str, error: SshSessionCommandError) {
+        let Ok(Some(mut entry)) = self.remove_session(session_id, Some(error.code())) else {
             return;
         };
-        self.record_ended_origin(&entry.session_id, entry.origin.as_ref());
         if let Some(task) = entry.reader_task.take() {
             task.abort();
         }
@@ -634,11 +664,10 @@ impl SshSessionManager {
         }
         let code = error.code().to_string();
         let params = error.params();
+        let scope_key = entry.scope_key.take();
         drop(entry);
-        // Retain the reason so a consumer that sees the session disappear (the
-        // agent's `read_output` tool) can still report why it failed.
-        self.record_terminal_failure(session_id, &code);
         (self.sink)(TerminalEvent::Failed {
+            scope_key,
             session_id: session_id.to_string(),
             code,
             params,
@@ -789,16 +818,8 @@ async fn connect_and_serve(
         })?;
     let (read_half, write_half) = channel.split();
 
-    // Stream remote output; on natural exit the reader finalizes the session. The
-    // read half is owned entirely by the reader task.
-    let reader = spawn_reader(
-        manager.sink.clone(),
-        session_id.clone(),
-        manager.clone(),
-        read_half,
-    );
-
-    // Hand the write half to the entry, then publish the live handle + status.
+    // Publish the writer before starting the reader. An immediate EOF must not
+    // race a late Connected transition or leave a detached reader after close.
     let writer = {
         let inner = manager.inner.lock().map_err(poisoned)?;
         inner
@@ -814,8 +835,13 @@ async fn connect_and_serve(
             .ok_or_else(|| SshSessionCommandError::SessionNotFound)?;
         entry.handle = Some(handle);
         entry.gateway_handle = gateway_handle;
-        entry.reader_task = Some(reader);
         entry.status = TerminalSessionStatus::Connected;
+        entry.reader_task = Some(spawn_reader(
+            manager.sink.clone(),
+            session_id.clone(),
+            manager.clone(),
+            read_half,
+        ));
     }
     // pty 层保活（连接→对话）：仅对经跳板的堡垒机会话启用（14：按
     // `SshOpenRequest.jump` 判定，Q7 产品决策）。普通直连会话只靠传输层 30s
@@ -956,14 +982,18 @@ async fn keyboard_interactive(
                     .collect();
                 let prompt_count = prompt_list.len();
                 let (tx, rx) = oneshot::channel();
-                let origin = {
+                let (origin, scope_key) = {
                     let mut inner = manager.inner.lock().map_err(poisoned)?;
                     let entry = inner
                         .get_mut(session_id)
                         .ok_or_else(|| SshSessionCommandError::SessionNotFound)?;
+                    entry.pending_auth = Some(super::terminal_sessions::PendingAuth {
+                        message: message.clone(),
+                        prompts: prompt_list.clone(),
+                    });
                     entry.auth_tx = Some(tx);
                     entry.status = TerminalSessionStatus::AwaitingAuth;
-                    entry.origin.clone()
+                    (entry.origin.clone(), entry.scope_key.clone())
                 };
                 // 事故可审计：口令等待是 120s 的持续状态，但界面只由本事件触发；
                 // 没有这条日志时「没弹输入框」无法区分「事件没发」和「前端没收」。
@@ -980,6 +1010,7 @@ async fn keyboard_interactive(
                     session_id: session_id.to_string(),
                     message,
                     prompts: prompt_list,
+                    scope_key,
                     origin,
                 });
                 // Bounded wait: a prompt nobody answers (e.g. an agent-driven
@@ -1137,6 +1168,7 @@ mod tests {
                 },
                 jump: None,
                 origin: None,
+                scope_key: None,
             })
         });
         SshOpenRequest {
@@ -1150,6 +1182,7 @@ mod tests {
             },
             jump,
             origin: None,
+            scope_key: None,
         }
     }
 
@@ -1308,7 +1341,7 @@ mod tests {
         let gateway_port = gateway_port_rx.recv().expect("gateway reported a port");
 
         let (sink, rx) = channel_sink();
-        let mut manager = terminal_manager(sink);
+        let (manager, slots) = ssh_manager(sink);
         let view = manager
             .open_remote(request(
                 "127.0.0.1",
@@ -1329,6 +1362,27 @@ mod tests {
             session_output_contains(&rx, "echo x"),
             "expected the target to echo input through the gateway"
         );
+        manager
+            .write(&view.session_id, &STANDARD.encode(b"exit\r"))
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let event = rx
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .expect("remote shell exit");
+            if matches!(event,TerminalEvent::Exited{session_id,..} if session_id==view.session_id) {
+                break;
+            }
+        }
+        let released = {
+            let inner = manager.inner.lock().unwrap();
+            let entry = &inner[&view.session_id];
+            entry.status == TerminalSessionStatus::Closed
+                && entry.handle.is_none()
+                && entry.gateway_handle.is_none()
+        };
+        assert!(released, "a closed tab must release both SSH handles");
+        assert_eq!(slots.load(std::sync::atomic::Ordering::SeqCst), 0);
         manager.close(&view.session_id).unwrap();
         assert_eq!(manager.len(), 0);
     }
@@ -1606,9 +1660,11 @@ mod tests {
 
         // 会话驱动路径（连接 MCP 工具）：origin 必须随会话建立、视图与口令事件
         // 全程带出——前端据此把口令输入路由回发起它的对话。
-        let view = manager
-            .open_remote(request_for_run("127.0.0.1", port, "run-otp"))
-            .unwrap();
+        let mut req = request_for_run("127.0.0.1", port, "run-otp");
+        req.scope_key = Some("project-a\0/tree".into());
+        let view = manager.open_remote(req).unwrap();
+        assert_eq!(view.scope_key.as_deref(), Some("project-a\0/tree"));
+        assert_eq!(manager.list()[0].scope_key, view.scope_key);
         assert_eq!(
             view.origin.as_ref().map(|origin| origin.run_id.as_str()),
             Some("run-otp"),
@@ -1621,7 +1677,10 @@ mod tests {
         let deadline = std::time::Duration::from_secs(10);
         while let Ok(event) = rx.recv_timeout(deadline) {
             match event {
-                TerminalEvent::AuthPrompt { origin, .. } => {
+                TerminalEvent::AuthPrompt {
+                    origin, scope_key, ..
+                } => {
+                    assert_eq!(scope_key, view.scope_key);
                     saw_prompt = true;
                     prompt_origin_run = origin.map(|origin| origin.run_id);
                 }
@@ -1653,7 +1712,7 @@ mod tests {
         // The failure reason survives the entry removal, so a consumer that saw
         // the session disappear can still report *why*.
         assert_eq!(
-            manager.recent_failure_code(&view.session_id).as_deref(),
+            manager.recent_failure_code(&view.session_id),
             Some("terminal.auth-required"),
         );
 
@@ -1798,6 +1857,16 @@ mod tests {
                         && !prompts[1].echo
                     {
                         saw_both_prompts = true;
+                        let snapshot = serde_json::to_value(manager.list()).unwrap();
+                        assert_eq!(
+                            snapshot[0]["pendingAuth"]["prompts"],
+                            serde_json::to_value(&prompts).unwrap()
+                        );
+                        assert!(
+                            manager
+                                .provide_auth(&view.session_id, vec![String::new()])
+                                .is_err()
+                        );
                         // Both answers submitted together, in server order.
                         manager
                             .provide_auth(
@@ -2392,8 +2461,11 @@ mod tests {
             data: &[u8],
             session: &mut Session,
         ) -> Result<(), Self::Error> {
-            // Echo the client's input so a write round-trip can be observed.
-            session.data(channel, data.to_vec())?;
+            if data == b"exit\r" {
+                session.close(channel)?;
+            } else {
+                session.data(channel, data.to_vec())?;
+            }
             Ok(())
         }
 

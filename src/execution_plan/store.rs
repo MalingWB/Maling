@@ -86,6 +86,30 @@ pub fn workflow_from_snapshot(snapshot: &ExecutionPlanSnapshot) -> WorkflowDsl {
     }
 }
 
+/// Pin an already validated immutable revision for admission. Preflight and
+/// legacy migration run outside the lock; only the manifest is reread here.
+pub(crate) fn acquire_dispatch_read_at_revision(
+    paths: &GoldBandPaths,
+    task_id: &str,
+    run_id: &str,
+    expected: u64,
+) -> PlanResult<lock::DispatchReadGuard> {
+    let guard = lock::acquire_dispatch_read(&lock_key(paths, task_id, run_id))?;
+    let manifest = read_manifest(paths, task_id, run_id)?;
+    check_plan_revision(expected, manifest.plan_revision)?;
+    Ok(guard)
+}
+
+fn check_plan_revision(expected: u64, current: u64) -> PlanResult<()> {
+    if current != expected {
+        return Err(ExecutionPlanError::new(
+            error::REVISION_CONFLICT,
+            serde_json::json!({ "expectedPlanRevision": expected, "planRevision": current }),
+        ));
+    }
+    Ok(())
+}
+
 pub fn ai_dynamic_node_for_dispatch(
     paths: &GoldBandPaths,
     task_id: &str,
@@ -222,15 +246,7 @@ pub fn publish_revision_checked(
 ) -> PlanResult<ExecutionPlanSnapshot> {
     let _write = lock::try_acquire_plan_write(&lock_key(paths, task_id, run_id))?;
     let current = read_manifest_snapshot(paths, task_id, run_id)?;
-    if current.plan_revision != expected_plan_revision {
-        return Err(ExecutionPlanError::new(
-            error::REVISION_CONFLICT,
-            serde_json::json!({
-                "expectedPlanRevision": expected_plan_revision,
-                "planRevision": current.plan_revision,
-            }),
-        ));
-    }
+    check_plan_revision(expected_plan_revision, current.plan_revision)?;
     check(&current)?;
     write_next_revision(
         paths,
@@ -530,11 +546,11 @@ fn ensure_manifest(
     .map_err(|error| io_error("plan-manifest", &error.to_string()))
 }
 
-pub(crate) fn read_manifest_snapshot(
+fn read_manifest(
     paths: &GoldBandPaths,
     task_id: &str,
     run_id: &str,
-) -> PlanResult<ExecutionPlanSnapshot> {
+) -> PlanResult<ExecutionPlanManifest> {
     let manifest_path = paths.execution_plan_manifest_file(task_id, run_id);
     if !manifest_path.exists() {
         return Err(ExecutionPlanError::new(
@@ -542,8 +558,17 @@ pub(crate) fn read_manifest_snapshot(
             serde_json::json!({ "taskId": task_id, "runId": run_id }),
         ));
     }
-    let manifest: ExecutionPlanManifest =
-        read_json(&manifest_path).map_err(|error| io_error("plan-manifest", &error.to_string()))?;
+    read_json(&manifest_path).map_err(|error| io_error("plan-manifest", &error.to_string()))
+}
+
+/// Read only the published plan. Dispatch readers cannot call `load_current`:
+/// migrating a missing manifest would wait for their own read guard.
+pub(crate) fn read_manifest_snapshot(
+    paths: &GoldBandPaths,
+    task_id: &str,
+    run_id: &str,
+) -> PlanResult<ExecutionPlanSnapshot> {
+    let manifest = read_manifest(paths, task_id, run_id)?;
     let revision_path = paths.execution_plan_revision_file(task_id, run_id, manifest.plan_revision);
     if !revision_path.exists() {
         return Err(ExecutionPlanError::new(
