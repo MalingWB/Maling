@@ -1,5 +1,5 @@
-//! Transient offers for a Workflow successor or AUTO Acceptance. Neither the
-//! staging call nor its control turns open a draft.
+//! Transient offers from a Workflow predecessor to its direct successor. The
+//! staging call opens no draft.
 use super::*;
 use crate::{
     domain::{NodeOutcome, NodeType},
@@ -12,20 +12,13 @@ use crate::{
 use std::sync::OnceLock;
 
 pub(super) struct Staged {
-    pub(super) source: DeliverySource,
-    pub(super) frozen: OnceLock<Arc<FrozenMaterials>>,
+    source: DeliverySource,
+    frozen: OnceLock<Arc<FrozenMaterials>>,
 }
 
 pub(super) struct MaterialCall {
     staged: Arc<Staged>,
     turn: MaterialTurn,
-}
-
-#[cfg(test)]
-impl MaterialCall {
-    pub(super) fn fill_test_budget(&self) {
-        self.turn.fill_test_budget();
-    }
 }
 
 impl Binding {
@@ -55,7 +48,6 @@ impl Binding {
         if designation == WorkflowDesignation::Materials {
             handle.access = DeliveryAccess::Materials {
                 slot: Arc::new(Mutex::new(None)),
-                branch: None,
             };
         } else if let DeliveryAccess::Author { materials, .. } = &mut handle.access {
             let staged = self
@@ -127,7 +119,6 @@ impl Binding {
         slot: &Mutex<Option<MaterialCall>>,
         source: DeliverySource,
         language: DesktopLanguage,
-        branch: Option<&BranchOffer>,
     ) -> Result<Option<(MaterialCall, PromptHiddenSection)>> {
         // Revoke both the prior offer and the pending call before any fallible
         // preparation. A retry sent without a directory must not freeze its predecessor.
@@ -135,8 +126,8 @@ impl Binding {
             source,
             frozen: OnceLock::new(),
         });
-        let previous = branch
-            .map_or(&self.staged, |offer| &offer.staged)
+        let previous = self
+            .staged
             .lock()
             .map_err(|_| StoreError::Unavailable)?
             .replace(Arc::clone(&staged));
@@ -155,11 +146,7 @@ impl Binding {
         Ok(Some((MaterialCall { staged, turn }, section)))
     }
 
-    pub(super) fn freeze_materials(
-        &self,
-        call: MaterialCall,
-        branch: Option<&BranchOffer>,
-    ) -> Result<()> {
+    pub(super) fn freeze_materials(&self, call: MaterialCall) -> Result<()> {
         let source = &call.staged.source;
         let l = &source.locator;
         let attempt = self.attempt_dir(l);
@@ -171,15 +158,6 @@ impl Binding {
             source.can_freeze(&self.call(&run, l, &prompt), &header, None),
             StoreError::InvalidSource
         );
-        if let Some(branch) = branch {
-            branch.check_owner(&prompt, &header, AcpLiveTurnActivity::Idle)?;
-            // A sibling can keep the outer Run running after this execution
-            // lost its lease. Recheck before reserving any shared file budget.
-            ensure!(
-                branch.branch.running(l, &self.graph(l)?),
-                StoreError::InvalidSource
-            );
-        }
         let frozen = self.store.freeze_materials(call.turn)?;
         call.staged
             .frozen
@@ -193,8 +171,12 @@ impl Binding {
 mod tests {
     use super::*;
     use crate::app::{default_lightweight_workflow_template, ensure_default_user_profiles};
+    use crate::config::{RemoteRetryOwner, RemoteTranscriptOrigin};
+    use crate::domain::VERSION;
     use crate::dsl::validate_workflow;
     use crate::multica_delivery::local::MATERIALS_MARKER;
+    use crate::storage::write_json;
+    use serde_json::json;
 
     /// 三节点链路 a → b → $end（b 为 sink；a 为中段节点）。
     fn designation_test_workflow() -> crate::dsl::ValidatedWorkflow {
@@ -344,5 +326,208 @@ mod tests {
             workflow_node_designation(&validated, "dev-test", None, None),
             WorkflowDesignation::Prohibited
         );
+    }
+
+    /// A static Workflow predecessor bound to a remote task, with its visible
+    /// business turn about to be sent: the staging handle a `Materials` node
+    /// receives. The Run is running and the attempt's ACP snapshot matches the
+    /// returned prompt.
+    fn staged_handle() -> (tempfile::TempDir, DeliveryHandle, AcpPromptRetryState) {
+        let temp = tempfile::tempdir().unwrap();
+        let mut paths = GoldBandPaths::new(temp.path().to_str().unwrap());
+        paths.user_gold_band_root = temp.path().join("home").try_into().unwrap();
+        paths.runtime_root = paths
+            .user_gold_band_root
+            .join("projects")
+            .join(&paths.project_id);
+        let locator = PromptFileAttemptLocator {
+            project_id: paths.project_id.clone(),
+            task_id: "task-001".into(),
+            task_uuid: Some("59c66833-4ebf-46b0-8baf-2566a0649b15".into()),
+            run_id: "run-001".into(),
+            round_id: "round-001".into(),
+            node_id: "dev".into(),
+            attempt_id: "attempt-001".into(),
+            branch_id: ROOT_BRANCH_ID.into(),
+            outer_node_id: None,
+            outer_attempt_id: None,
+        };
+        let mut run: RunState = serde_json::from_value(json!({
+            "version": VERSION, "id": locator.run_id, "task_id": locator.task_id,
+            "task_uuid": locator.task_uuid, "uuid": "f23cedf2-45a1-4d48-bc8f-4fd48aef461c",
+            "status": "running", "started_at": "1", "updated_at": "1",
+            "workflow_snapshot": "snapshot", "current_round": locator.round_id,
+            "current_node": locator.node_id, "current_attempt": locator.attempt_id,
+            "new_rounds_opened": 0
+        }))
+        .unwrap();
+        run.execution.remote_managed = Some(true);
+        run.execution.phase = RuntimeExecutionPhase::RunningNode;
+        run.execution.locator = run.current_execution_locator();
+        write_json(
+            &paths.task_file(&locator.task_id),
+            &json!({"version": VERSION, "id": locator.task_id, "uuid": locator.task_uuid}),
+        )
+        .unwrap();
+        write_json(&paths.run_file(&locator.task_id, &locator.run_id), &run).unwrap();
+        let task = DeliveryTask {
+            owner: RemoteRetryOwner {
+                origin: RemoteTranscriptOrigin {
+                    server: "https://cloud.test".into(),
+                    account: "me@test".into(),
+                },
+                workspace_id: "workspace-1".into(),
+                runtime_id: "runtime-1".into(),
+                agent_id: "agent-1".into(),
+                issue_id: Some("issue-1".into()),
+                project_id: paths.project_id.clone(),
+                task_uuid: locator.task_uuid.clone().unwrap(),
+                run_uuid: run.uuid.clone().unwrap(),
+            },
+            remote_task_id: "remote-1".into(),
+            flow_run_id: "flow-1".into(),
+            flow_node_id: "dev".into(),
+            flow_round: 1,
+        };
+        let prompt = AcpPromptRetryState {
+            prompt_id: "prompt-1".into(),
+            retry_attempt: 0,
+            hidden_from_chat: false,
+            prompt_event_id: Some("event-1".into()),
+            prompt_event_seq: Some(1),
+            prompt_event_timestamp: Some("1".into()),
+        };
+        let binding = Arc::new(Binding {
+            store: DeliveryStore::open(&paths).unwrap(),
+            paths,
+            initial_locator: locator.clone(),
+            follow_up: None,
+            mode: ConversationRunMode::Workflow,
+            task: task.clone(),
+            output_schema: None,
+            current_claim: Box::new(move |_| Some(task.clone())),
+            staged: Default::default(),
+            candidate: Mutex::new(Candidate {
+                version: DeliveryVersion::unedited(0),
+                frozen: None,
+                control: None,
+            }),
+        });
+        let dir = binding.attempt_dir(&locator);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_json(
+            &snapshot(&dir),
+            &json!({
+                "turnId": prompt.prompt_id,
+                "lifecycleOperationId": "operation",
+                "promptEventId": prompt.prompt_event_id,
+                "acpRevision": 1,
+                "promptRetry": prompt,
+                "latestTurnStatus": "none",
+                "liveTurnActivity": "running",
+            }),
+        )
+        .unwrap();
+        let handle = DeliveryHandle {
+            binding,
+            locator,
+            access: DeliveryAccess::Materials {
+                slot: Default::default(),
+            },
+        };
+        (temp, handle, prompt)
+    }
+
+    fn delivery_db(handle: &DeliveryHandle) -> (Utf8PathBuf, rusqlite::Connection) {
+        let root = handle
+            .binding
+            .paths
+            .user_gold_band_dir()
+            .join("multica-delivery");
+        let conn = rusqlite::Connection::open_with_flags(
+            root.join("delivery.db").as_std_path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .unwrap();
+        (root, conn)
+    }
+
+    /// A send rejected at admission releases its materials turn only after the
+    /// ACP session guard has been dropped, never under it.
+    #[test]
+    fn rejected_send_releases_the_turn_after_session_unlock() {
+        use crate::acp::events::{BEFORE_PROMPT_SNAPSHOT, BEFORE_PROMPT_SNAPSHOT_UNLOCK};
+
+        let (_temp, handle, prompt) = staged_handle();
+        let (root, conn) = delivery_db(&handle);
+        let next_retry = prompt.retry_attempt + 1;
+        let observed = std::rc::Rc::new(std::cell::Cell::new(None));
+        let at_unlock = observed.clone();
+        BEFORE_PROMPT_SNAPSHOT.set(Some(Box::new(move |path| {
+            let id: String = conn
+                .query_row(
+                    "SELECT id FROM delivery_resources WHERE kind = 'turn'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let turn = root.join(format!("turn-{id}"));
+            assert!(turn.is_dir());
+            // Supersede only the retry identity: admission must reject this send.
+            let mut snapshot: serde_json::Value = read_json(path).unwrap();
+            snapshot["promptRetry"]["retryAttempt"] = json!(next_retry);
+            write_json(path, &snapshot).unwrap();
+
+            // Record under the real session guard; assert outside it to avoid
+            // poisoning the stripe.
+            BEFORE_PROMPT_SNAPSHOT_UNLOCK.set(Some(Box::new(move |_| {
+                at_unlock.set(Some((turn.is_dir(), turn)));
+            })));
+        })));
+
+        let dir = handle.binding.attempt_dir(&handle.locator);
+        let error = handle
+            .prepare(&dir, &prompt, DesktopLanguage::En)
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<StoreError>(),
+            Some(StoreError::InvalidSource)
+        ));
+        let (still_present, turn) = observed.take().expect("send admission was not observed");
+        assert!(
+            still_present,
+            "materials removed under the ACP session lock"
+        );
+        assert!(
+            !turn.try_exists().unwrap(),
+            "rejected turn was not released"
+        );
+    }
+
+    /// Failing to register the materials turn is not an optional-directory case:
+    /// the send is rejected and nothing is left staged.
+    #[test]
+    fn registration_failure_rejects_the_send() {
+        let (_temp, handle, prompt) = staged_handle();
+        let (_, conn) = delivery_db(&handle);
+        conn.execute_batch(
+            "CREATE TRIGGER reject_turn BEFORE INSERT ON delivery_resources
+             WHEN NEW.kind = 'turn'
+             BEGIN SELECT RAISE(ABORT, 'registration failed'); END;",
+        )
+        .unwrap();
+
+        let dir = handle.binding.attempt_dir(&handle.locator);
+        let error = handle
+            .prepare(&dir, &prompt, DesktopLanguage::En)
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<StoreError>(),
+            Some(StoreError::Sqlite(e)) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
+        ));
+        let DeliveryAccess::Materials { slot } = &handle.access else {
+            unreachable!()
+        };
+        assert!(slot.lock().unwrap().is_none());
     }
 }

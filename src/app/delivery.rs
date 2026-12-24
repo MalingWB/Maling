@@ -4,11 +4,8 @@
 //! completion fact of the Run.
 use std::sync::{Arc, Mutex};
 
-mod auto;
 mod materials;
 use crate::multica_delivery::local::FrozenMaterials;
-use auto::{AutoAuthor, BranchOffer};
-pub(super) use auto::{AutoJob, AutoMaterials};
 use materials::{MaterialCall, Staged};
 
 use anyhow::{Result, ensure};
@@ -33,14 +30,12 @@ use crate::{
     config::{ConversationRunMode, DesktopLanguage},
     domain::{RunOutcome, RunStatus},
     dsl::{ValidatedWorkflow, validate_workflow_snapshot},
-    dynamic::{DynamicGraphState, DynamicNodeState},
-    dynamic_store::load_dynamic_graph,
     execution_plan::load_workflow_projection,
     multica_delivery::{
         local::{
-            AutoBranch, DeliveryCompletion, DeliveryControl, DeliveryFinish, DeliveryInvocation,
+            DeliveryCompletion, DeliveryControl, DeliveryFinish, DeliveryInvocation,
             DeliverySource, DeliveryStore, DeliveryTask, DeliveryTurn, DeliveryVersion,
-            DirectDeliveryTurn, FrozenDelivery, StoreError, direct_event_matches, outer_candidate,
+            DirectDeliveryTurn, FrozenDelivery, StoreError, direct_event_matches,
         },
         safe_file_name,
     },
@@ -125,13 +120,10 @@ enum DeliveryAccess {
     Author {
         slot: Arc<Mutex<Option<DeliveryTurn>>>,
         materials: Vec<Arc<FrozenMaterials>>,
-        auto: Option<AutoAuthor>,
     },
     Materials {
         slot: Arc<Mutex<Option<MaterialCall>>>,
-        branch: Option<Arc<BranchOffer>>,
     },
-    MaterialControl(Arc<BranchOffer>),
     // A retry may replace a candidate without changing the attempt locator.
     Control {
         revision: u64,
@@ -170,13 +162,9 @@ pub(crate) enum DeliveryNode<'a> {
         profile_content: Option<&'a str>,
         direct_first_turn: bool,
     },
-    /// A leaf of the Run's top-level dynamic graph.
-    Dynamic {
-        graph: &'a DynamicGraphState,
-        node: &'a DynamicNodeState,
-        profile_content: Option<&'a str>,
-        job: &'a mut AutoJob,
-    },
+    /// A leaf of the Run's top-level dynamic graph. AUTO remote delivery is
+    /// postponed, so it never carries a delivery.
+    Dynamic,
 }
 
 fn snapshot(attempt_dir: &Utf8Path) -> Utf8PathBuf {
@@ -315,14 +303,11 @@ impl App {
                 .join("authoring/conversation.json"),
         )
         .map_err(|_| StoreError::InvalidSource)?;
-        let mode = [
-            ConversationRunMode::Direct,
-            ConversationRunMode::Workflow,
-            ConversationRunMode::Auto,
-        ]
-        .into_iter()
-        .find(|mode| mode.as_str() == metadata.run_mode)
-        .ok_or(StoreError::InvalidSource)?;
+        // AUTO remote delivery is postponed: only Direct and Workflow may bind.
+        let mode = [ConversationRunMode::Direct, ConversationRunMode::Workflow]
+            .into_iter()
+            .find(|mode| mode.as_str() == metadata.run_mode)
+            .ok_or(StoreError::InvalidSource)?;
         ensure!(
             metadata.version == CONVERSATION_METADATA_VERSION
                 && (mode != ConversationRunMode::Direct || metadata.direct_config.is_some()),
@@ -522,15 +507,6 @@ impl App {
             {
                 return Ok(None);
             }
-            if let DeliveryNode::Dynamic { job, .. } = &node
-                && let Some(branch) = job.control(&locator)
-            {
-                return Ok(Some(DeliveryHandle {
-                    binding: Arc::clone(binding),
-                    locator,
-                    access: DeliveryAccess::MaterialControl(branch),
-                }));
-            }
             let revision = binding
                 .candidate
                 .lock()
@@ -542,13 +518,10 @@ impl App {
                 access: DeliveryAccess::Control { revision },
             }));
         }
-        // A Workflow/AUTO successor can start its own business turn in a reused session.
+        // A Workflow successor can start its own business turn in a reused session.
         if mode != UserPromptRenderMode::RequirementTask
             && !(mode == UserPromptRenderMode::WorkflowResume
-                && matches!(
-                    binding.mode,
-                    ConversationRunMode::Workflow | ConversationRunMode::Auto
-                ))
+                && binding.mode == ConversationRunMode::Workflow)
         {
             return Ok(None);
         }
@@ -576,17 +549,6 @@ impl App {
                     profile_content,
                 );
             }
-            (
-                DeliveryNode::Dynamic {
-                    graph,
-                    node,
-                    profile_content,
-                    job,
-                },
-                ConversationRunMode::Auto,
-            ) => {
-                return job.handle(binding, &locator, context, graph, node, profile_content);
-            }
             _ => false,
         };
         if !owns_deliverable {
@@ -595,7 +557,7 @@ impl App {
         binding.handle(&locator, context)
     }
 
-    /// Called after a control decision left a bound Workflow/AUTO run
+    /// Called after a control decision left a bound Workflow run
     /// `Completed + Success`, with no runtime state lock or dispatch lock held.
     pub(crate) fn publish_delivery(&self, run: &RunState) {
         let Some(binding) = &self.delivery else {
@@ -692,7 +654,6 @@ impl Binding {
             access: DeliveryAccess::Author {
                 slot: Arc::new(Mutex::new(None)),
                 materials: Vec::new(),
-                auto: None,
             },
         }))
     }
@@ -751,24 +712,6 @@ impl Binding {
         )?)?)
     }
 
-    fn graph(&self, l: &PromptFileAttemptLocator) -> Result<DynamicGraphState> {
-        let (Some(outer_node_id), Some(outer_attempt_id)) =
-            (l.outer_node_id.as_deref(), l.outer_attempt_id.as_deref())
-        else {
-            return Err(StoreError::InvalidSource.into());
-        };
-        Ok(load_dynamic_graph(
-            &self.paths.dynamic_graph_file(
-                &l.task_id,
-                &l.run_id,
-                &l.round_id,
-                outer_node_id,
-                outer_attempt_id,
-            ),
-            &self.paths.repo_root,
-        )?)
-    }
-
     fn source(
         &self,
         run: &RunState,
@@ -787,21 +730,8 @@ impl Binding {
                 },
             ),
             ConversationRunMode::Workflow => DeliverySource::dispatched_workflow(&call),
-            ConversationRunMode::Auto => {
-                let graph = self.graph(l)?;
-                match access {
-                    DeliveryAccess::Materials {
-                        branch: Some(offer),
-                        ..
-                    } => DeliverySource::auto_materials(&call, &graph, &offer.branch),
-                    DeliveryAccess::Author {
-                        auto: Some(author), ..
-                    } => {
-                        return author.source(self, &call, &graph);
-                    }
-                    _ => None,
-                }
-            }
+            // No binding exists for AUTO: bind_delivery refuses it.
+            ConversationRunMode::Auto => None,
         };
         let materials = match access {
             DeliveryAccess::Author { materials, .. } => materials.clone(),
@@ -811,13 +741,11 @@ impl Binding {
     }
 
     fn accepts_control(&self, mode: UserPromptRenderMode) -> bool {
-        matches!(
-            self.mode,
-            ConversationRunMode::Workflow | ConversationRunMode::Auto
-        ) && matches!(
-            mode,
-            UserPromptRenderMode::RuntimeFinalize | UserPromptRenderMode::RuntimeRepair
-        )
+        self.mode == ConversationRunMode::Workflow
+            && matches!(
+                mode,
+                UserPromptRenderMode::RuntimeFinalize | UserPromptRenderMode::RuntimeRepair
+            )
     }
 
     fn settle(&self, frozen: FrozenDelivery, event: &RuntimeLifecycleEvent) -> Result<()> {
@@ -876,13 +804,16 @@ impl Binding {
         }
     }
 
-    /// Re-read every completion fact. Graph-level validation inspects whole
+    /// Re-read every completion fact. Workflow validation inspects whole
     /// structures, so it stays outside the SQLite reservation.
     fn publish(&self, frozen: FrozenDelivery, control: Option<ControlTurn>) -> Result<()> {
         let business = frozen.source().clone();
         let locator = &business.locator;
         let end = match self.mode {
-            ConversationRunMode::Direct => return Err(StoreError::InvalidSource.into()),
+            // Direct settles per turn; AUTO has no binding.
+            ConversationRunMode::Direct | ConversationRunMode::Auto => {
+                return Err(StoreError::InvalidSource.into());
+            }
             ConversationRunMode::Workflow => {
                 let workflow = self.workflow(locator)?;
                 let node = read_json(&self.paths.node_file(
@@ -897,9 +828,6 @@ impl Binding {
                     workflow: &workflow,
                     node: &node,
                 })
-            }
-            ConversationRunMode::Auto => {
-                business.verify_run_end(DeliveryCompletion::Auto(&self.graph(locator)?))
             }
         }
         .ok_or(StoreError::InvalidSource)?;
@@ -947,23 +875,9 @@ impl DeliveryHandle {
         }
         match (&self.access, visibility) {
             (
-                DeliveryAccess::Materials {
-                    branch: Some(branch),
-                    ..
-                },
-                PromptVisibility::Visible,
-            ) => {
-                branch.record(owner, false)?;
-                Some(self.clone())
-            }
-            (
                 DeliveryAccess::Author { .. } | DeliveryAccess::Materials { .. },
                 PromptVisibility::Visible,
             ) => Some(self.clone()),
-            (DeliveryAccess::MaterialControl(branch), PromptVisibility::Hidden) => {
-                branch.record(owner, true)?;
-                None
-            }
             (DeliveryAccess::Control { revision }, PromptVisibility::Hidden) => {
                 let mut candidate = self.binding.candidate.lock().ok()?;
                 if candidate.frozen_revision(&self.locator) == Some(*revision) {
@@ -999,21 +913,11 @@ impl DeliveryHandle {
                 check_acp_owner(owner, &header, AcpLiveTurnActivity::Running)?;
             }
             let live = self.binding.owned_run(&self.locator)?;
-            let phase_valid = if let DeliveryAccess::Materials {
-                branch: Some(offer),
-                ..
-            } = &self.access
-            {
-                offer.check_owner(&current, &header, AcpLiveTurnActivity::Running)?;
-                AutoBranch::outer_running(run) && AutoBranch::outer_running(&live)
-            } else {
-                live.execution.phase == run.execution.phase
-            };
             ensure!(
                 matches_locator(&live, &self.locator)
                     && live.status == run.status
                     && live.outcome == run.outcome
-                    && phase_valid,
+                    && live.execution.phase == run.execution.phase,
                 StoreError::InvalidSource
             );
             commit()
@@ -1044,10 +948,9 @@ impl DeliveryHandle {
         let run = binding.owned_run(locator)?;
         let (source, materials) = binding.source(&run, locator, prompt, &self.access)?;
         let slot = match &self.access {
-            DeliveryAccess::Materials { slot, branch } => {
-                let (mut call, section) = binding
-                    .prepare_materials(slot, source, language, branch.as_deref())?
-                    .unzip();
+            DeliveryAccess::Materials { slot } => {
+                let (mut call, section) =
+                    binding.prepare_materials(slot, source, language)?.unzip();
                 // Even an omitted offer needs admission. Keep the rejected or displaced
                 // call outside the closure so directory cleanup runs under neither lock.
                 self.with_admitted_send(attempt_dir, prompt, &run, || {
@@ -1060,13 +963,13 @@ impl DeliveryHandle {
                 drop(call);
                 return Ok(section);
             }
-            DeliveryAccess::Control { .. } | DeliveryAccess::MaterialControl(_) => {
+            DeliveryAccess::Control { .. } => {
                 return Err(StoreError::InvalidSource.into());
             }
             DeliveryAccess::Author { slot, .. } => slot,
         };
-        // Parallel dynamic candidates share one row. Serialize begin with the
-        // candidate it replaces, so each turn observes the latest revision.
+        // Serialize begin with the candidate it replaces, so each turn observes
+        // the latest revision.
         let (turn, retired) = {
             let mut candidate = binding
                 .candidate
@@ -1078,7 +981,7 @@ impl DeliveryHandle {
                 source,
                 candidate.version,
                 |pending| {
-                    // Writer → session, without reloading the dynamic graph.
+                    // Writer → session.
                     self.with_admitted_send(attempt_dir, prompt, &run, || Ok(pending.commit()?))
                 },
             )?;
@@ -1105,15 +1008,14 @@ impl DeliveryHandle {
     pub(crate) fn provider_finished(&mut self, success: bool) {
         let slot = match &self.access {
             DeliveryAccess::Author { slot, .. } => slot,
-            DeliveryAccess::Control { .. } | DeliveryAccess::MaterialControl(_) => return,
-            DeliveryAccess::Materials { slot, branch } => {
+            DeliveryAccess::Control { .. } => return,
+            DeliveryAccess::Materials { slot } => {
                 let call = slot.lock().ok().and_then(|mut slot| slot.take());
-                if success && let Some(call) = call {
-                    if let Err(error) = self.binding.freeze_materials(call, branch.as_deref()) {
-                        report_delivery_error("materials", &error);
-                    } else if let Some(branch) = branch {
-                        self.access = DeliveryAccess::MaterialControl(Arc::clone(branch));
-                    }
+                if success
+                    && let Some(call) = call
+                    && let Err(error) = self.binding.freeze_materials(call)
+                {
+                    report_delivery_error("materials", &error);
                 }
                 return;
             }
