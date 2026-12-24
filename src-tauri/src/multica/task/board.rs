@@ -95,7 +95,7 @@ pub(crate) struct RemoteTaskOptionsQuery {
     pub cursor: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct RemoteQueueLocator {
     pub workspace_id: String,

@@ -13,18 +13,12 @@ use gold_band::{
     },
     config::{ConversationDirectConfig, ConversationRunMode},
     domain::{RunOutcome, RunStatus},
-    multica_delivery::{
-        Delivery,
-        local::{
-            DeliveryRecord, PendingScope, StoreError, Submission, SubmissionMode, SubmissionState,
-            SubmissionStep,
-        },
-    },
+    multica_delivery::local::{PendingScope, StoreError},
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime};
 
-use super::{Access, MulticaError, board::RemoteQueueLocator, bridge, with_registration};
+use super::{Access, MulticaError, board::RemoteQueueLocator, bridge, pending, with_registration};
 use crate::{
     commands::{CommandErrorVm, CommandResult, command_error},
     multica::client::RUNTIME_TASK_DELIVERY_V1,
@@ -51,33 +45,7 @@ pub(crate) struct StartRemoteTaskVm {
     run_id: String,
     run_status: &'static str,
     run_outcome: Option<&'static str>,
-    delivery: Option<DeliveryOutcomeVm>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct DeliveryOutcomeVm {
-    revision: u64,
-    conclusion: Option<&'static str>,
-    missing_result: bool,
-    manual_only: bool,
-    edit_generation: u64,
-    submission: Option<SubmissionOutcomeVm>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct SubmissionOutcomeVm {
-    // Kept crate-visible with `DeliveryOutcomeVm` so local delivery commands
-    // can reuse the exact same outcome projection.
-    revision: u64,
-    mode: &'static str,
-    state: &'static str,
-    step: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    field: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ordinal: Option<u64>,
+    delivery: Option<pending::DeliveryVm>,
 }
 
 fn ipc_error(error: MulticaError) -> CommandErrorVm {
@@ -98,47 +66,6 @@ fn start_error(error: anyhow::Error) -> CommandErrorVm {
     command_error(error)
 }
 
-fn submission_vm(submission: &Submission) -> SubmissionOutcomeVm {
-    let (step, field, ordinal) = match &submission.step {
-        SubmissionStep::Upload { field } => ("upload", Some(field.clone()), None),
-        SubmissionStep::CreateDefect { ordinal } => ("create_defect", None, Some(*ordinal as u64)),
-        SubmissionStep::Conclusion => ("conclusion", None, None),
-    };
-    SubmissionOutcomeVm {
-        revision: submission.revision,
-        mode: match submission.mode {
-            SubmissionMode::Automatic => "automatic",
-            SubmissionMode::Explicit => "explicit",
-        },
-        state: match submission.state {
-            SubmissionState::Intent => "intent",
-            SubmissionState::Ready => "ready",
-            SubmissionState::NotSent => "not_sent",
-            SubmissionState::Accepted => "accepted",
-            SubmissionState::Rejected => "rejected",
-            SubmissionState::Unknown => "unknown",
-        },
-        step,
-        field,
-        ordinal,
-    }
-}
-
-pub(crate) fn delivery_vm(record: &DeliveryRecord) -> DeliveryOutcomeVm {
-    DeliveryOutcomeVm {
-        revision: record.revision,
-        conclusion: record.draft.as_ref().map(|delivery| match delivery {
-            Delivery::Pass { .. } => "pass",
-            Delivery::Fail { .. } => "fail",
-            Delivery::Blocked { .. } => "blocked",
-        }),
-        missing_result: record.has_missing_result(),
-        manual_only: record.manual_only,
-        edit_generation: record.edit_generation,
-        submission: record.submission.as_ref().map(submission_vm),
-    }
-}
-
 fn start_vm(outcome: Outcome) -> StartRemoteTaskVm {
     let Outcome { task, run, record } = outcome;
     let run_status = match run.status {
@@ -156,7 +83,7 @@ fn start_vm(outcome: Outcome) -> StartRemoteTaskVm {
         run_id: run.id,
         run_status,
         run_outcome,
-        delivery: record.as_ref().map(delivery_vm),
+        delivery: record.as_ref().map(pending::delivery_vm),
     }
 }
 

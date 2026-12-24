@@ -375,10 +375,7 @@ async fn start_direct_remote_task_executes_and_reports_submission() {
     assert_eq!(vm["delivery"]["revision"], 2);
     assert_eq!(vm["delivery"]["conclusion"], "pass");
     assert_eq!(vm["delivery"]["missingResult"], false);
-    assert_eq!(vm["delivery"]["manualOnly"], false);
-    assert_eq!(vm["delivery"]["submission"]["mode"], "automatic");
-    assert_eq!(vm["delivery"]["submission"]["step"], "conclusion");
-    assert_eq!(vm["delivery"]["submission"]["state"], "accepted");
+    assert_eq!(vm["delivery"]["submission"], json!({"state": "accepted"}));
     assert_eq!(gateway.claims.load(Ordering::SeqCst), 1);
     assert_eq!(
         *gateway.calls.lock().unwrap(),
@@ -462,10 +459,7 @@ async fn start_workflow_remote_task_uses_saved_template_and_reports_submission()
     assert_eq!(vm["delivery"]["revision"], 2);
     assert_eq!(vm["delivery"]["conclusion"], "pass");
     assert_eq!(vm["delivery"]["missingResult"], false);
-    assert_eq!(vm["delivery"]["manualOnly"], false);
-    assert_eq!(vm["delivery"]["submission"]["mode"], "automatic");
-    assert_eq!(vm["delivery"]["submission"]["step"], "conclusion");
-    assert_eq!(vm["delivery"]["submission"]["state"], "accepted");
+    assert_eq!(vm["delivery"]["submission"], json!({"state": "accepted"}));
     assert_eq!(gateway.claims.load(Ordering::SeqCst), 1);
     assert_eq!(
         *gateway.calls.lock().unwrap(),

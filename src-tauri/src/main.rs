@@ -425,7 +425,6 @@ fn run() -> anyhow::Result<()> {
             // Install proven owners before any ACP emitter or lifecycle subscriber is registered.
             transcripts.install(app.handle(), 0);
             app.manage(onboarding::SetupController::default());
-            app.manage(multica::task::delivery_actions::DeliveryTicketStore::default());
             #[cfg(target_os = "windows")]
             if let Some(window) = app.get_webview_window("main") {
                 window_chrome::ensure_undecorated_edge_resize(&window);
@@ -778,18 +777,11 @@ fn run() -> anyhow::Result<()> {
             multica::task::board::preview_remote_queued_task,
             multica::task::execute::start_remote_queued_task,
             multica::task::pending::list_local_pending_submissions,
-            multica::task::pending::get_local_pending_draft,
-            multica::task::operations::continue_local_pending_submission,
-            multica::task::delivery_actions::review_local_delivery_defects,
+            multica::task::delivery_actions::review_local_delivery,
+            multica::task::delivery_actions::save_local_delivery,
             multica::task::delivery_actions::confirm_local_delivery_defects,
             multica::task::delivery_actions::revoke_local_delivery_defects,
             multica::task::delivery_actions::submit_local_delivery,
-            multica::task::delivery_actions::review_local_delivery_supplement,
-            multica::task::delivery_actions::save_local_delivery_supplement,
-            multica::task::delivery_actions::review_local_delivery_revision,
-            multica::task::delivery_actions::save_local_delivery_revision,
-            multica::task::delivery_actions::review_local_delivery_edit,
-            multica::task::delivery_actions::save_local_delivery_edit,
             multica::task::delivery_actions::record_local_manual_check,
             remove_remote_completed_task,
             get_remote_execution_summary,

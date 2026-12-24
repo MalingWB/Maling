@@ -33,7 +33,6 @@ pub(crate) mod board;
 pub(crate) mod delivery_actions;
 pub(crate) mod execute;
 pub(crate) mod gateway;
-pub(crate) mod operations;
 pub(crate) mod pending;
 pub(crate) mod source;
 #[cfg(test)]

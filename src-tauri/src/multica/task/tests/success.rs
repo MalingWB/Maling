@@ -5,10 +5,7 @@ use gold_band::{
     domain::RunStatus,
     multica_delivery::{
         Delivery,
-        local::{
-            DeliveryRecord, DeliveryStore, Submission, SubmissionMode, SubmissionState,
-            SubmissionStep,
-        },
+        local::{DeliveryRecord, DeliveryStore, Submission, SubmissionState, SubmissionStep},
     },
     storage::{
         GoldBandPaths, StoragePathConfig, active_storage_path_config, configure_storage_paths,
@@ -23,7 +20,7 @@ struct AcceptedRemote {
     content: String,
     calls: Mutex<Vec<&'static str>>,
     registered: OnceLock<(DeliveryTask, String, String)>,
-    intent: OnceLock<Submission>,
+    sending: OnceLock<Submission>,
 }
 
 impl AcceptedRemote {
@@ -100,13 +97,11 @@ impl Gateway for AcceptedRemote {
         assert_eq!(&row.task, request.task);
         assert_eq!(row.revision, request.revision);
         assert_eq!(row.draft.as_ref(), Some(request.delivery));
-        let intent = row.submission.unwrap();
-        assert_eq!(intent.operation_id, request.operation_id);
-        assert_eq!(intent.revision, request.revision);
-        assert_eq!(intent.mode, SubmissionMode::Automatic);
-        assert_eq!(intent.step, SubmissionStep::Conclusion);
-        assert_eq!(intent.state, SubmissionState::Intent);
-        self.intent.set(intent).expect("duplicate submission");
+        // Transport runs only between the slot claim and the settlement.
+        let sending = row.submission;
+        assert_eq!(sending.step, Some(SubmissionStep::Conclusion));
+        assert_eq!(sending.state, SubmissionState::Sending);
+        self.sending.set(sending).expect("duplicate submission");
         self.calls.lock().unwrap().push("send");
         SubmissionReply::Accepted
     }
@@ -155,7 +150,7 @@ async fn submitted(fixture: &str, command: CreateConversationTaskCommand) {
         content: command.content.clone(),
         calls: Mutex::new(Vec::new()),
         registered: OnceLock::new(),
-        intent: OnceLock::new(),
+        sending: OnceLock::new(),
     });
 
     // MockRuntime uses the bridge's generic test entry. Hold the real terminal
@@ -207,10 +202,16 @@ async fn submitted(fixture: &str, command: CreateConversationTaskCommand) {
             note: (fixture == "delivery-workflow").then(|| "dev".into()),
         })
     );
-    let mut accepted = remote.intent.get().unwrap().clone();
-    accepted.state = SubmissionState::Accepted;
-    assert_eq!(row.submission.as_ref(), Some(&accepted));
-    assert_eq!(remote.reopen().submission, Some(accepted));
+    // Settlement clears the step; state, stop and manual fields are what the next start reads.
+    assert_eq!(remote.reopen().submission, row.submission);
+    assert_eq!(
+        (
+            row.submission.state,
+            row.submission.step,
+            row.submission.detail
+        ),
+        (SubmissionState::Accepted, None, None)
+    );
     remote.check_active(&outcome.task);
     for event in events.try_iter() {
         deliver_test_event(app.handle(), event, || {}).await;

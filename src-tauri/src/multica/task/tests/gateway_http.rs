@@ -241,9 +241,8 @@ async fn http_gateway_claims_starts_executes_and_submits_pass_over_contract_http
     assert_eq!(vm["runOutcome"], "success");
     assert_eq!(vm["delivery"]["revision"], 2);
     assert_eq!(vm["delivery"]["conclusion"], "pass");
-    assert_eq!(vm["delivery"]["submission"]["mode"], "automatic");
-    assert_eq!(vm["delivery"]["submission"]["step"], "conclusion");
-    assert_eq!(vm["delivery"]["submission"]["state"], "accepted");
+    assert_eq!(vm["delivery"]["confirmed"], false);
+    assert_eq!(vm["delivery"]["submission"], json!({"state": "accepted"}));
 
     let requests = server.join().unwrap();
     assert_eq!(requests.len(), 3, "{requests:?}");
