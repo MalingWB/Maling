@@ -984,3 +984,9 @@ resume/load 请求都携带 `sessionId`、`cwd`、过滤后的 `mcpServers` 与�
 - 过度设计评审：原 prompt/session 计数无法表达初始化和恢复阶段的连接使用，新增一个作用域计数恰好补足这一不变量；不重复 canonical session 模型，不引入依赖或后台系统。
 - 性能评审：每次取得/释放 guard 为 O(1) 原子计数，复用路径增加一次短暂池锁用于成员重验证；回收候选判断增加一次 O(1) 读取，原 TTL/LRU 扫描复杂度不变。无新增全量历史读取、网络 I/O、队列或 token 热路径日志，锁外进行进程检查与创建，风险不需要单独 benchmark。
 - 验收结果：`cargo test --lib acp:: --quiet` 通过 448 项、忽略 1 项外部历史 fixture；`cargo test --test acp_connection_logging --test acp_claude_execution_policy --quiet` 分别通过 6 项连接测试和 4 项策略测试，3 项子进程 fixture 按设计 ignored。`git diff --check` 通过。未运行真实 Provider 会话或替换用户当前 EXE，桌面安装包需后续构建部署后生效。
+
+## 2026-12-24 重新挂载时的可选 MCP
+
+先按原意图和能力选定方法。resume 保持无重放阶段，成功后进入等待新回合阶段。仅续接的 load 在禁用外部历史导入时沿用重放抑制和收尾排空。首次绑定前的通知暂存在连接层 EarlySessionFrames。load 失败时仅清理该 sessionId 的未绑定帧，有缓冲帧、已有路由或无法证明安全时停止降级，不注销其他挂载。外部历史同步的 load 可能在 RPC 完成前消耗 anchor、导入消息和 Tool Call。通知只关联 sessionId，无法分辨迟到事件属于哪次请求，因此即使暂未看到事件也不在该连接上重发同步 load。失败不调用 finish、不发布同步完成水位，不把已写入的有效 Timeline 项回滚。后续显式恢复仍走原锚点与去重路径。
+
+成功挂载保留期望配置指纹与本次排除项。同一挂载复用不重发 RPC，重建时重新尝试完整集合。详见[故障隔离方案](ACP会话创建时的MCP故障隔离技术方案.md)。

@@ -1825,6 +1825,19 @@ impl AdapterConnection {
             .map_err(|error| anyhow!("ACP session control write unconfirmed: {error}"))?
     }
 
+    pub(super) fn discard_failed_load_and_check_quiet(&self, session_id: &str) -> bool {
+        let Ok(routes) = self.session_routes.lock() else {
+            return false;
+        };
+        if routes.contains_key(session_id) {
+            return false;
+        }
+        let Ok(mut early) = self.early_session_frames.lock() else {
+            return false;
+        };
+        early.take(session_id, Instant::now()).is_empty()
+    }
+
     pub fn register_session_route(&self, session_id: &str) -> SessionRouteReceiver {
         register_session_route_state(
             &self.adapter.adapter_id,

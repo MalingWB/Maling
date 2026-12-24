@@ -1,14 +1,14 @@
-# ACP 会话创建时的 MCP 故障隔离技术方案
+# ACP 会话创建与恢复时的 MCP 故障隔离技术方案
 
-2026-12-23 · 已实施 · 静默降级
+2026-12-24 · 已实施 · 静默降级
 
 ## 1. 决策与边界
 
-当 Agent 明确拒绝创建会话，且错误唯一指向一个允许降级的 MCP 时，客户端只在这次创建中移除该服务，最多重试一次 `session/new`。成功后静默继续，仅记录结构化诊断，不发会话提示、Toast 或全局通知。其他错误保留原有失败语义。**绝不重发 `session/prompt`，不修改用户的 MCP 开关。**
+当 Agent 明确拒绝建立或恢复会话，且错误唯一指向一个允许降级的 MCP 时，客户端只在这次挂载中移除该服务，原方法最多因 MCP 重试一次。成功后静默继续，仅记录结构化诊断，不发会话提示、Toast 或全局通知。其他错误保留原有失败语义。**绝不重发 `session/prompt`，不修改用户的 MCP 开关。**
 
 首期仅将 WB 渠道的代码图谱声明为可选。共享记忆、连接工具、用户自定义 MCP 及未声明策略的服务均保持严格。若调用方明确依赖某工具，则严格要求优先。首期不增加用户设置项。
 
-本方案只解决创建阶段的故障隔离。网关 502 仍需服务端修复。会话能继续对话不代表代码图谱可用，也不保证依赖缺失工具的业务任务能完成。
+隔离仅发生在业务 prompt 之前。网关 502 仍需服务端修复。会话能继续对话不代表代码图谱可用，也不保证依赖缺失工具的业务任务能完成。
 
 ## 2. 现场证据与根因
 
@@ -39,11 +39,11 @@
 1. `McpManager` 在仍持有 `McpServerConfig` 时构造内部条目。覆盖 `App::acp_mcp_servers` 和 `node_executor` 两个入口，沿 `WorkerInvocation`、provider 请求直达 `run_prompt`，避免平行数组失配。盘点 Direct、Workflow、AUTO 及后台调用者，未携带可信策略的入口默认严格。
 2. `prepare_acp_mcp_servers` 保留已有 transport 筛选语义。只在最终入选集合上归因。内存服务参数注入、连接 URL 的 epoch 和原始顺序在两次请求间保持一致。禁止向 Agent 发送内部策略字段。
 3. `classify_mcp_startup_failure(error)` 只解析原始 RPC 错误。独立的 `plan_mcp_retry(failure, accepted)` 校验唯一映射和策略，返回一个可排除条目或拒绝。分类器没有修改配置或发送请求的权限。
-4. `setup_session` 只给允许新建的路径传递一次降级预算。`start_new_session` 持有该预算并执行请求。沿用原 `Result`、session ID 绑定、配置应用和取消路径。
+4. `setup_session` 选定恢复方法，创建与恢复共用一次挂载请求内的排除预算。沿用原 `Result`、session ID 绑定、配置应用和取消路径。
 
 ## 4. 归因契约
 
-在 [ACP 客户端](../../../../src/acp/client.rs) 中，`request_with_progress` 已将错误对象保存在 `RuntimeErrorInfo.raw`。只接收当前请求已经匹配 request ID 的 JSON-RPC 错误，要求领域为 Provider、错误码为 `acp.session-request-failed`，且 `params.method` 为 `session/new`。首个支持的已验证错误样本如下。
+在 [ACP 客户端](../../../../src/acp/client.rs) 中，`request_with_progress` 已将错误对象保存在 `RuntimeErrorInfo.raw`。只接收当前请求已经匹配 request ID 的 JSON-RPC 错误，要求领域为 Provider、错误码为 `acp.session-request-failed`，且 `params.method` 与正在执行的 `session/new`、`session/resume` 或 `session/load` 一致。首个支持的已验证错误样本如下。
 
 ```json
 {
@@ -97,15 +97,19 @@ sequenceDiagram
 | 相同配置、复用同一 live session | 沿用排除结果，不再建会。不得把缺失的工具投影为已挂载 |
 | 设置保存、连接工具 epoch 改变、会话释放或连接失效 | 沿现有失效和重建规则处理，清除旧挂载的排除记录 |
 | 新会话或原恢复策略已允许创建新会话 | 从完整入选集合开始，拥有独立的一次降级预算 |
-| `session/load`、`session/resume`、严格续接 | 沿原恢复契约提交当前配置，不自动删工具、改走新建或重放历史。服务仍异常时恢复可能失败 |
+| `session/load`、`session/resume`、严格续接 | 同一连接、方法、sessionId、cwd 和系统提示词，仅移除唯一可信失败项并换请求 ID。模型、权限和配置仅在成功后应用。严格续接不得改走 new。需导入外部历史时禁止重试，详见长连接方案 |
 | Doctor、能力探测、模型配置探测 | 不参与会话降级，真实诊断结果保持可见 |
 
-降级范围限于这次 live 挂载。客户端重启后的恢复与新建不同，首期不承诺跨重启自动降级。并发会话各自隔离，不能在共享连接、Agent 或 workspace 级写入禁用集合。
+降级范围限于这次 live 挂载。客户端重启、连接回收或进程重建后先发送完整入选集合。并发会话各自隔离，不能在共享连接、Agent 或 workspace 级写入禁用集合。
+
+### Windows 实测（2026-12-24）
+
+隔离 DSH 0.2.1-rc.2 的用户目录和凭证，用临时目录创建会话，退出 Adapter，在新进程初始化后带不可连接的回环 HTTP MCP 执行 resume。首次返回 -32603 和唯一的 MCP 启动错误。在同一进程、同一连接上仅移除该服务并更换 RPC ID，原 sessionId 恢复成功。随后让同一端点提供正常 MCP 服务，再次重启 Adapter 并带完整列表，首次 resume 即成功，观测到 initialize、notifications/initialized 与 tools/list。未发送模型请求。该版本没有声明 load 能力，不能据此推断 load 的重放安全性。
 
 ## 7. 静默降级与可观测性
 
 - 成功后继续原有消息发送流程，不生成 systemNotice、模型上下文、全局健康状态或持久化禁用记录。创建失败保留最终错误，认证失败和取消沿原路径处理。
-- `acp.mcp-startup-retry` 记录首次可归因失败与重试决策，`acp.mcp-startup-retry-result` 记录最终创建结果。记录请求 ID、尝试序号、服务 ID、原因枚举及总耗时，配合原 RPC timing 定位每次请求。未发出请求时请求 ID 为空。诊断写失败不影响建会。新增诊断不保存 URL、请求头、环境变量、完整帧、prompt 或原始错误正文。
+- `acp.mcp-startup-retry` 记录首次可归因失败与重试决策，`acp.mcp-startup-retry-result` 记录最终挂载请求结果及方法。记录请求 ID、尝试序号、服务 ID、原因枚举及总耗时，配合原 RPC timing 定位每次请求。未发出请求时请求 ID 为空。诊断写失败不影响建会。新增诊断不保存 URL、请求头、环境变量、完整帧、prompt 或原始错误正文。
 - 可选资格只来自当前渠道内置定义。名称规范化校验只作用于被报告名命中的条目：该条目必须为 1 至 64 个 ASCII 字母、数字、下划线或连字符，且与报告名逐字符一致；同级其他服务即便需要改写名称（如中文或带空格的显示名）也不阻断降级。仅当已入选集合中存在忽略 ASCII 大小写的同名碰撞时拒绝。
 
 ## 8. 自评审
@@ -121,7 +125,7 @@ sequenceDiagram
 - 在隔离临时目录运行真实 DSH 0.2.1-rc.2，使用本地 HTTP 502 端点复现。失败前后 session/list 均为 0，同连接移除故障项后建会成功。配套 stdio 探针在首次失败后退出，重试后正常运行，关闭连接后全部退出。该适配器未发送 prompt 时，成功会话也未出现在列表里，因此列表只能验证没有可见孤儿记录。
 - 将同一端点恢复为正常 MCP 服务，再次携带该服务建会，观测到 initialize、notifications/initialized 和 tools/list，成功返回测试工具目录。未向模型发送真实业务消息。
 - Rust 回归测试覆盖 MCP、认证交错、严格身份、能力筛选、指纹和连接重载等 95 项，另有恢复规划、挂载复用、取消和连接中断 11 项通过，共享记忆调用集成测试 6 项通过，共计 112 项。WB 桌面端以测试占位域名执行离线 cargo check 通过。正常路径 0、3、100 项各 1 次 new，Windows debug 夹具单次约 24、40、56 ms，含本地进程通信及诊断，不能推算生产延迟。
-- 尚未对真实 WB 内网发起请求。重试窗口内精确取消、跨进程恢复与多会话并发隔离未做专项端到端注入，以下表格保留验收标准。
+- 2026-12-24 回归覆盖同连接两会话隔离、降级后原挂载复用、恢复返回时已取消、二次失败及部分重放。DSH 回环实验覆盖跨进程恢复。未对真实 WB 内网发起请求，未注入两个 RPC 写入之间的精确取消时刻。
 
 | 验收场景 | 必须观察到的结果 |
 | --- | --- |

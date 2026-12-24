@@ -295,3 +295,7 @@ Claude 私有会话选项经 `_meta.claudeCode.options` 下发。是否下发只
 ## 5. 一句话总结
 
 > provider adapter 的最小职责，是让 Gold Band 能描述 provider、诊断 provider、运行 worker、拿到最终结果、获取 worker reference，并在需要时继续或打开原始会话；其中 A() 归 runtime 所有，B() 归 provider implementation 所有。
+
+## ACP 挂载边界（2026-12-24）
+
+新建、无历史恢复及可安全抑制重放的加载共用可选 MCP 策略。严格续接固定原会话和恢复方法，成功后只发送一次业务请求。认证、断线、取消、必需工具和 Doctor 检查不走可选降级。同步外部历史的加载失败保留原错误，避免重复导入。见[挂载与历史同步](../../开发计划/acp接入/ACP会话长连接与历史同步技术方案.md)。
