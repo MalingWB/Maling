@@ -43,6 +43,7 @@ type ReentryInput = Input<Reentry>;
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ReentryResult {
+    not_ready: bool,
     changed: bool,
     raw_changed: bool,
     raw_warning: Option<String>,
@@ -90,13 +91,13 @@ impl AttemptLocator {
 
 // Walk only the selected path. Do not resolve a redirected component and
 // then accept its new destination as the storage authority.
-fn local_path(root: &Utf8Path, path: &Utf8Path, required: bool) -> CommandResult<()> {
+fn local_path_exists(root: &Utf8Path, path: &Utf8Path) -> CommandResult<bool> {
     let mut current = root.to_owned();
     for part in path.strip_prefix(root).map_err(|_| invalid())?.iter() {
         current.push(part);
         let meta = match std::fs::symlink_metadata(&current) {
             Ok(meta) => meta,
-            Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(_) => return Err(invalid()),
         };
         if meta.is_symlink() {
@@ -110,7 +111,7 @@ fn local_path(root: &Utf8Path, path: &Utf8Path, required: bool) -> CommandResult
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 // The attempt path has already been checked up to its root. Read each
@@ -129,6 +130,10 @@ struct Scope {
 
 impl<T> Input<T> {
     fn resolve(&self, app: &App) -> CommandResult<Scope> {
+        self.resolve_storage(app, false)?.ok_or_else(invalid)
+    }
+
+    fn resolve_storage(&self, app: &App, initial_lookup: bool) -> CommandResult<Option<Scope>> {
         let l = &self.locator;
         let p = &app.paths;
         if p.project_id != self.project_id
@@ -140,7 +145,16 @@ impl<T> Input<T> {
         branches::validate_conversation_branch_id(&self.branch_id).map_err(|_| invalid())?;
         let dir = l.attempt_dir(app);
         let root = &p.user_gold_band_root;
-        local_path(root, &dir, true)?;
+        let exists = local_path_exists(root, &dir)?;
+        // For fixed nodes and Direct the attempt itself contains node.json.
+        // Only a dynamic leaf has an independent parent execution record.
+        if !exists
+            && (!initial_lookup
+                || self.branch_id != ROOT_BRANCH_ID
+                || l.dynamic_workspace_locator().is_none())
+        {
+            return Err(invalid());
+        }
         logs::open_evidence(&p.runtime_root, &p.project_manifest_file())
             .map_err(|_| invalid())?
             .ok_or_else(invalid)?;
@@ -155,16 +169,6 @@ impl<T> Input<T> {
             l.runtime_node_id(),
             l.runtime_attempt_id(),
         );
-        logs::open_evidence(&dir, &acp_lifecycle_path(&dir)).map_err(maintenance_error)?;
-        let has_queue = logs::open_evidence(&dir, &prompt_queue::queue_path(&dir))
-            .map_err(maintenance_error)?
-            .is_some();
-        if self.branch_id != ROOT_BRANCH_ID {
-            let path = branches::branch_timeline_path(&dir, &self.branch_id);
-            logs::open_evidence(&dir, &path)
-                .map_err(maintenance_error)?
-                .ok_or_else(invalid)?;
-        }
         let task: TaskState = read_state(&task_path)?;
         let mut run: RunState = read_state(&run_path)?;
         let round: RoundState = read_state(&round_path)?;
@@ -208,11 +212,12 @@ impl<T> Input<T> {
                 return Err(invalid());
             }
             let path = p.dynamic_graph_file(&l.task_id, &l.run_id, &l.round_id, outer, attempt);
-            local_path(
+            if !local_path_exists(
                 &p.attempt_dir(&l.task_id, &l.run_id, &l.round_id, outer, attempt),
                 &path,
-                true,
-            )?;
+            )? {
+                return Err(invalid());
+            }
             // The load-and-migrate helper writes projections. Inspections must not.
             let graph = gold_band::dynamic_store::dynamic_graph_from_snapshot(read_state(&path)?)
                 .map_err(|_| invalid())?;
@@ -229,6 +234,41 @@ impl<T> Input<T> {
                 || child.dynamic_run_id != parent.id
             {
                 return Err(invalid());
+            }
+            if !exists {
+                use gold_band::dynamic::{DynamicNodeKind, DynamicRunPhase, DynamicRunStatus};
+                // begin_runtime_execution advances a fresh leaf from revision 0
+                // to 1. A resumed execution must never hide lost storage.
+                let starting = run.status == RunStatus::Running
+                    && l.matches_run_current(&run)
+                    && crate::view_models_conversation::runtime_execution_applies_to_attempt(
+                        &run.execution,
+                        &l.round_id,
+                        &l.node_id,
+                        &l.attempt_id,
+                        Some(outer),
+                        Some(attempt),
+                    )
+                    && round.status == RunStatus::Running
+                    && node.status == RunStatus::Running
+                    && parent.status == DynamicRunStatus::Running
+                    && parent.phase == DynamicRunPhase::Executing
+                    && parent.current_node_ids.iter().any(|id| id == leaf)
+                    && child.kind != DynamicNodeKind::WorkflowInvocation
+                    && child.status == DynamicNodeStatus::Running
+                    && child
+                        .runtime_execution_id
+                        .as_deref()
+                        .is_some_and(|id| !id.trim().is_empty())
+                    && child.runtime_execution_phase
+                        == Some(runtime::RuntimeExecutionPhase::StartingNode)
+                    && child.runtime_lifecycle_revision == 1
+                    && child.started_at.is_some()
+                    && child.finished_at.is_none();
+                if !starting {
+                    return Err(invalid());
+                }
+                return Ok(None);
             }
             controlled |= child.status == DynamicNodeStatus::Running
                 || gold_band::dynamic::dynamic_runtime_owns_leaf_projection(&graph, child)
@@ -248,12 +288,22 @@ impl<T> Input<T> {
                 && !node.manual_check_pending
                 && conversation_is_orchestrated(app, &l.task_id);
         }
-        Ok(Scope {
+        logs::open_evidence(&dir, &acp_lifecycle_path(&dir)).map_err(maintenance_error)?;
+        let has_queue = logs::open_evidence(&dir, &prompt_queue::queue_path(&dir))
+            .map_err(maintenance_error)?
+            .is_some();
+        if self.branch_id != ROOT_BRANCH_ID {
+            let path = branches::branch_timeline_path(&dir, &self.branch_id);
+            logs::open_evidence(&dir, &path)
+                .map_err(maintenance_error)?
+                .ok_or_else(invalid)?;
+        }
+        Ok(Some(Scope {
             dir,
             task_uuid: task.uuid,
             controlled,
             has_queue,
-        })
+        }))
     }
 
     fn exclusive(
@@ -350,9 +400,9 @@ fn reconcile_idle_queue(app: &App, input: &ReentryInput, scope: &Scope) -> Comma
 }
 
 fn reenter_inner(app: &App, input: &ReentryInput) -> CommandResult<ReentryResult> {
-    let scope = input.resolve(app)?;
-    let path = acp_lifecycle_path(&scope.dir);
+    let scope = input.resolve_storage(app, input.operation.expected.is_none())?;
     let mut result = ReentryResult {
+        not_ready: scope.is_none(),
         changed: false,
         raw_changed: false,
         raw_warning: None,
@@ -362,6 +412,10 @@ fn reenter_inner(app: &App, input: &ReentryInput) -> CommandResult<ReentryResult
         warning: None,
         lifecycle: None,
     };
+    let Some(scope) = scope else {
+        return Ok(result);
+    };
+    let path = acp_lifecycle_path(&scope.dir);
     let mut refresh = input.operation.refresh_lifecycle;
     if let Some(expected) = &input.operation.expected {
         if input.branch_id != ROOT_BRANCH_ID {

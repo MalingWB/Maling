@@ -518,3 +518,9 @@ Windows 上运行 gold-band-desktop 的 Release 测试程序，使用实际队�
 | 相同夹具，准入与接收合并核验 | 8,398,168 | 8,400,335 |
 
 队列操作先在当前 attempt 的互斥范围内确定待核验的消息，再选择一次准入核验或带接收记录的准入核验。需要重放时，同一队列的其他写入可能等待。桌面端将认领和直接提交前的队列处理放在阻塞线程，停止请求可先设置进程内暂停标志。回归用例 `repaired_terminal_queue_claim_verifies_missing_index_in_one_pass` 和 `dispatch_receipts_require_user_records_and_replay_missing_ids_only_once` 检查从头读取日志的次数，不依赖机器速度。
+
+## 2026-12-24 首次初始化与重入
+
+维护请求只对目标 attempt 操作。先逐段拒绝路径越界、符号链接与 Windows reparse point，再校验项目、任务 UUID、Run、Round、trace 和父节点。固定节点和 Direct 的 node.json 就在 attempt 内，缺目录无法证明归属。AUTO 还须验证父执行定位、动态运行与叶节点归属、当前叶集合、首次执行版本和启动阶段。只有可证明首次启动、没有待核对旧回合的 root 重入可以返回 notReady，不能创建目录或触发修复。检查、确认、写入及历史分支保持严格。
+
+前端在已知首次启动期间不发维护请求。初始状态未知时允许一次查询，若返回 notReady，则按同一目标的就绪快照或生命周期变化重新检查，包括快照抢先到达的顺序。无轮询或等待秒数。真实维护提示仅由同目标检查更新。确认旧回合仍沿用 turnId、operationId 和 revision 校验及维护租约。

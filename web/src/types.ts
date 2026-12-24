@@ -2121,6 +2121,7 @@ export interface AcpReentryInput extends AcpAttemptWorkspaceLocator {
 }
 
 export interface AcpReentryVm {
+  notReady?: boolean;
   changed: boolean;
   historyOnly: boolean;
   maintenancePending: boolean;

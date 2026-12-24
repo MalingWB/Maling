@@ -2754,6 +2754,13 @@ export function ACPChatDialog(
     [visibleSession, optimisticEvents],
   );
   const experienceReadOnly = useReadOnlyExperience();
+  const storageObserved = baseSession != null || sessionEstablished || !!sessionReferenceId
+    || !!projectionLifecycle?.acp.turnId || projectionLifecycle?.acp.sessionAvailability === 'established'
+    || projectionLifecycle?.acp.sessionAvailability === 'restorable';
+  const initializingStorage = !storageObserved && branchId === 'root' && !runtimeStopAccepted
+    && !projectionLifecycle?.executionError && !projectionLifecycle?.acp.stopping
+    && (projectionLifecycle?.runtime.active && ['starting-node', 'preparing-workspace', 'launching-next-node'].includes(projectionLifecycle.runtime.phase)
+      || projectionLifecycle?.acp.liveTurnActivity === 'starting');
   const { notice: reentry, recheck, deferPublication } = useAcpSessionReentry(
     experienceReadOnly ? null : attemptWorkspaceLocator,
     lifecycleProjectionRef,
@@ -2765,6 +2772,9 @@ export function ACPChatDialog(
       sessionRefreshSeqRef.current += 1;
       setSessionQueryRetry(value => value + 1);
     },
+    initializingStorage ? 'initializing'
+      : storageObserved || branchId !== 'root' || runtimeStopAccepted || projectionLifecycle?.executionError
+        || (projectionLifecycle && !projectionLifecycle.runtime.active) ? 'ready' : 'unknown',
   );
   const historyOnly = Boolean(effective?.historyOnly || reentry?.historyOnly);
   const historyDamaged = hasRestrictedAcpHistory(effective) || historyOnly || Boolean(reentry?.maintenancePending);

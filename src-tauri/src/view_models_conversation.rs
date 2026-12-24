@@ -2831,7 +2831,7 @@ fn runtime_execution_phase_code(phase: RuntimeExecutionPhase) -> &'static str {
     }
 }
 
-fn runtime_execution_applies_to_attempt(
+pub(crate) fn runtime_execution_applies_to_attempt(
     execution: &RuntimeExecutionState,
     round_id: &str,
     node_id: &str,

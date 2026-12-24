@@ -7482,6 +7482,140 @@ describe('ACP maintenance', () => {
     return value;
   }
 
+  it('waits for readiness without polling during a slow first launch', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval'] });
+    const location = { ...target, branchId: 'root' };
+    const lifecycle = { current: null };
+    const root = createRoot(document.createElement('div'));
+    function Session({ phase }: { phase: 'unknown' | 'initializing' | 'ready' }) {
+      const { notice } = useAcpSessionReentry(location, lifecycle, vi.fn(), vi.fn(), phase);
+      return <span>{notice?.warning ? 'warning' : phase}</span>;
+    }
+    maintenance.reenterAcpSession.mockResolvedValueOnce({ notReady: true, changed: false });
+    try {
+      await act(async () => root.render(<Session phase="unknown" />));
+      await act(async () => root.render(<Session phase="initializing" />));
+      await act(async () => vi.advanceTimersByTimeAsync(45_000));
+      expect(maintenance.reenterAcpSession).toHaveBeenCalledOnce();
+      await act(async () => root.render(<Session phase="ready" />));
+      await act(async () => root.render(<Session phase="ready" />));
+      expect(maintenance.reenterAcpSession).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+      await unmount(root);
+    }
+  });
+
+  it('checks Direct on first storage readiness with an inactive workflow runtime', async () => {
+    const starting = completedRun(false);
+    starting.acp = { sessionAvailability: 'unavailable', liveTurnActivity: 'starting', latestTurnStatus: 'none', stopping: false };
+    vi.mocked(getAcpSession).mockResolvedValue(null);
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(<TestProviders><ACPChatDialog
+        {...locator} branchId="root" session={null} usageCompact
+        runtimeComposerContext={{ isOrchestrated: false, lifecycle: starting, workflowValid: true, runtimeStatus: 'idle' }}
+      /></TestProviders>));
+      expect(maintenance.reenterAcpSession).not.toHaveBeenCalled();
+      await act(async () => runtime.listener?.({ ...locator, branchId: 'root', session: history(false, false) }));
+      expect(maintenance.reenterAcpSession).toHaveBeenCalledOnce();
+      expect(container.querySelector('[data-acp-reentry-retry]')).toBeNull();
+    } finally { await unmount(root); }
+  });
+
+  it('revalidates an initial lookup error when the first storage snapshot arrives', async () => {
+    vi.mocked(getAcpSession).mockResolvedValue(null);
+    maintenance.reenterAcpSession.mockRejectedValueOnce({ code: 'acp.log-invalid-scope', params: {} })
+      .mockResolvedValueOnce({ changed: false });
+    const { container, root } = await renderDialog(null, 'root', undefined, undefined, target);
+    try {
+      expect(maintenance.reenterAcpSession).toHaveBeenCalledOnce();
+      await act(async () => runtime.listener?.({ ...target, branchId: 'root', session: history(false) }));
+      expect(maintenance.reenterAcpSession).toHaveBeenCalledTimes(2);
+      expect(container.querySelector('[data-acp-reentry-retry]')).toBeNull();
+    } finally { await unmount(root); }
+  });
+
+  it('rechecks notReady after a snapshot that beats the initial response and clears only on success', async () => {
+    vi.mocked(getAcpSession).mockResolvedValue(null);
+    let finish!: (result: unknown) => void;
+    maintenance.reenterAcpSession.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }))
+      .mockRejectedValueOnce({ code: 'acp.log-maintenance-pending', params: {} })
+      .mockResolvedValueOnce({ changed: false });
+    const { container, root } = await renderDialog(null, 'root', undefined, undefined, target);
+    try {
+      const snapshot = history(false);
+      await act(async () => runtime.listener?.({ ...target, branchId: 'root', session: snapshot }));
+      expect(container.textContent).toContain('Verified conversation');
+      await act(async () => finish({ notReady: true, changed: false }));
+      expect(maintenance.reenterAcpSession).toHaveBeenCalledTimes(2);
+      expect(container.querySelector('[data-acp-reentry-retry]')).not.toBeNull();
+      await act(async () => runtime.listener?.({ ...target, branchId: 'root', session: snapshot }));
+      expect(container.querySelector('[data-acp-reentry-retry]')).not.toBeNull();
+      await act(async () => container.querySelector<HTMLButtonElement>('[data-acp-reentry-retry]')!.click());
+      expect(container.querySelector('[data-acp-reentry-retry]')).toBeNull();
+    } finally { await unmount(root); }
+  });
+
+  it.each([true, false])('ignores late maintenance responses after switching leaves (error=%s)', async error => {
+    const first = history(false);
+    const second = { ...first, nodeId: 'second' };
+    vi.mocked(getAcpSession).mockResolvedValue(first);
+    let finish!: () => void;
+    maintenance.reenterAcpSession.mockReturnValueOnce(new Promise((resolve, reject) => {
+      finish = () => error ? reject({ code: 'acp.log-invalid-scope' }) : resolve({ changed: false });
+    })).mockResolvedValueOnce({ changed: false, maintenancePending: !error });
+    const { container, root } = await renderDialog(first, 'root', undefined, undefined, target);
+    try {
+      vi.mocked(getAcpSession).mockResolvedValue(second);
+      await act(async () => root.render(<TestProviders><ACPChatDialog
+        {...target} nodeId="second" session={second} branchId="root"
+        showSystemPromptAction={false} showRawFramesAction={false} usageCompact
+      /></TestProviders>));
+      expect(maintenance.reenterAcpSession).toHaveBeenCalledTimes(2);
+      await act(async () => finish());
+      expect(Boolean(container.querySelector('[data-acp-reentry-retry]'))).toBe(!error);
+    } finally { await unmount(root); }
+  });
+
+  it.each(['failed', 'cancelled'])('leaves initialization on %s without waiting for a session', async outcome => {
+    const starting = completedRun(false);
+    starting.runtime = { ...starting.runtime, status: 'running', active: true, current: true, phase: 'starting-node' };
+    starting.acp = { sessionAvailability: 'unavailable', liveTurnActivity: 'idle', latestTurnStatus: 'none', stopping: false };
+    vi.mocked(getAcpSession).mockResolvedValue(null);
+    const { root } = await renderDialog(null, 'root', undefined, undefined, target, undefined, starting);
+    try {
+      expect(maintenance.reenterAcpSession).not.toHaveBeenCalled();
+      const terminal = completedRun(false);
+      terminal.runtime.phase = 'terminal';
+      terminal.acp = { ...starting.acp, revision: 2, latestTurnStatus: outcome as 'failed' | 'cancelled' };
+      await act(async () => root.render(<TestProviders><ACPChatDialog
+        {...target} branchId="root" session={null} usageCompact
+        runtimeComposerContext={{ isOrchestrated: true, lifecycle: terminal, workflowValid: true, runtimeStatus: 'completed' }}
+      /></TestProviders>));
+      expect(maintenance.reenterAcpSession).toHaveBeenCalledOnce();
+    } finally { await unmount(root); }
+  });
+
+  it.each([target, locator])('defers maintenance until the first storage snapshot for $nodeId', async selection => {
+    const starting = completedRun(false);
+    starting.runtime = { ...starting.runtime, status: 'running', active: true, current: true, phase: 'starting-node' };
+    starting.acp = { sessionAvailability: 'unavailable', liveTurnActivity: 'idle', latestTurnStatus: 'none', stopping: false };
+    vi.mocked(getAcpSession).mockResolvedValue(null);
+    maintenance.reenterAcpSession.mockRejectedValue({ code: 'acp.log-invalid-scope', params: {} });
+    const { container, root } = await renderDialog(null, 'root', undefined, undefined, selection, undefined, starting);
+    try {
+      expect(container.querySelector('[data-acp-reentry-retry]')).toBeNull();
+      expect(maintenance.reenterAcpSession).not.toHaveBeenCalled();
+      maintenance.reenterAcpSession.mockResolvedValue({ changed: false });
+      const snapshot = history(false, selection === target);
+      await act(async () => runtime.listener?.({ ...selection, branchId: 'root', session: snapshot }));
+      expect(maintenance.reenterAcpSession).toHaveBeenCalledOnce();
+      expect(container.querySelector('[data-acp-reentry-retry]')).toBeNull();
+    } finally { await unmount(root); }
+  });
+
   it.each([[true, true], [false, true], [true, false], [false, false]])(
     'reenters once without blocking the visible conversation (damaged=%s, followup=%s)',
     async (damaged, active) => {

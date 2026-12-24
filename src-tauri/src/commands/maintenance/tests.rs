@@ -407,6 +407,100 @@ fn reentry_validates_the_complete_locator_before_claiming_maintenance() {
 }
 
 #[test]
+fn startup_reentry_requires_the_current_first_execution() {
+    let (_tmp, app, _, _) = project();
+    write_dynamic_lifecycle_fixture(
+        &app,
+        "running",
+        Value::Null,
+        "running",
+        vec!["good-morning"],
+    );
+    let target = json!({"projectId":app.paths.project_id,"taskId":"task-dyn","taskUuid":"task-dynamic-uuid",
+        "runId":"run-dyn","roundId":"round-001","outerNodeId":"ai-dynamic","outerAttemptId":"attempt-001",
+        "nodeId":"good-morning","attemptId":"attempt-001","branchId":"root"});
+    let dir = app.paths.dynamic_node_attempt_dir(
+        "task-dyn",
+        "run-dyn",
+        "round-001",
+        "ai-dynamic",
+        "attempt-001",
+        "good-morning",
+        "attempt-001",
+    );
+    assert!(!dir.exists());
+    let result = entered(&app, target.clone()).unwrap();
+    assert_eq!(json!(result)["notReady"], true);
+    assert!(!dir.exists());
+    for (key, value) in [
+        ("attemptId", "attempt-002"),
+        ("nodeId", "wrong"),
+        ("taskUuid", "wrong"),
+        ("branchId", "child"),
+    ] {
+        let mut bad = target.clone();
+        bad[key] = json!(value);
+        assert_eq!(
+            entered(&app, bad).unwrap_err().code,
+            "acp.log-invalid-scope"
+        );
+    }
+    let path = app.paths.dynamic_graph_file(
+        "task-dyn",
+        "run-dyn",
+        "round-001",
+        "ai-dynamic",
+        "attempt-001",
+    );
+    let initial: Value = read_json(&path).unwrap();
+    for (field, value) in [
+        ("runtimeLifecycleRevision", json!(3)),
+        ("runtimeExecutionPhase", json!("running-node")),
+        ("runtimeExecutionId", Value::Null),
+    ] {
+        let mut changed = initial.clone();
+        changed["nodes"][0][field] = value;
+        write_json(&path, &changed).unwrap();
+        assert_eq!(
+            entered(&app, target.clone()).unwrap_err().code,
+            "acp.log-invalid-scope"
+        );
+    }
+    write_json(&path, &initial).unwrap();
+    let mut expected = target.clone();
+    expected["expected"] = json!({"turnId":"previous","operationId":"previous","revision":1});
+    assert_eq!(
+        entered(&app, expected).unwrap_err().code,
+        "acp.log-invalid-scope"
+    );
+    #[cfg(any(unix, windows))]
+    {
+        let outside = _tmp.path().join("unrelated");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        // Use the project's junction fallback on unprivileged Windows hosts.
+        gold_band::skill::symlink::create_link(&outside, dir.as_std_path());
+        assert_eq!(
+            fs::canonicalize(&dir).unwrap(),
+            fs::canonicalize(&outside).unwrap()
+        );
+        assert_eq!(
+            entered(&app, target.clone()).unwrap_err().code,
+            "acp.log-invalid-scope"
+        );
+        gold_band::skill::symlink::remove_link_if_points_to(dir.as_std_path(), &outside);
+        assert!(!dir.exists());
+    }
+    write_dynamic_lifecycle_fixture(&app, "completed", Value::Null, "completed", vec![]);
+    assert_eq!(
+        entered(&app, target.clone()).unwrap_err().code,
+        "acp.log-invalid-scope"
+    );
+    fs::create_dir_all(&dir).unwrap();
+    assert_ne!(json!(entered(&app, target).unwrap())["notReady"], true);
+}
+
+#[test]
 fn dynamic_scope_requires_the_real_parent_graph_and_attempt() {
     let (_tmp, app, _, _) = project();
     write_dynamic_lifecycle_fixture(&app, "completed", Value::Null, "completed", vec![]);

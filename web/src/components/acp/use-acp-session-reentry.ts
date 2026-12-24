@@ -35,15 +35,18 @@ export function useAcpSessionReentry(
   lifecycle: RefObject<Lifecycle>,
   onLifecycle: (value: ConversationAttemptLifecycleVm) => void,
   onRefresh: () => void,
+  readiness: 'initializing' | 'unknown' | 'ready' = 'ready',
 ) {
-  const handlers = useRef({ onLifecycle, onRefresh });
+  const handlers = useRef({ onLifecycle, onRefresh, readiness });
   const request = useRef<symbol | null>(null);
+  const [awaitingStorage, setAwaitingStorage] = useState<AcpAttemptWorkspaceLocator | null>(null);
   const [notice, setNotice] = useState<ReentryNotice | null>(null);
-  useLayoutEffect(() => { handlers.current = { onLifecycle, onRefresh }; });
+  useLayoutEffect(() => { handlers.current = { onLifecycle, onRefresh, readiness }; });
   useLayoutEffect(() => () => { request.current = null; }, [locator]);
 
   const recheck = useCallback(async (wasPending = false, repair?: AcpLogRepairVm) => {
     if (!locator?.projectId?.trim() || (request.current && !repair)) return;
+    const phase = handlers.current.readiness;
     const owner = Symbol();
     request.current = owner;
     const target = { ...locator, taskUuid: locator.taskUuid?.trim() || undefined };
@@ -60,6 +63,12 @@ export function useAcpSessionReentry(
       let result = await reenterAcpSession({
         ...target, expected, refreshLifecycle: lookup || undefined,
       });
+      // A snapshot can beat the result. Remember the unfinished lookup even
+      // when that snapshot has already advanced the turn version.
+      if (result.notReady) {
+        if (request.current === owner && phase !== 'ready') setAwaitingStorage(locator);
+        return;
+      }
       if (lookup) discovered = result.lifecycle ?? null;
       if (!ownsResponse()) return;
       let changed = result.changed || !!repair;
@@ -84,6 +93,11 @@ export function useAcpSessionReentry(
       });
       if (changed || (wasPending && !result.maintenancePending)) handlers.current.onRefresh();
     } catch (warning) {
+      // A failed first lookup is not evidence of storage readiness. Keep the
+      // warning until a successful check, even when hydration wins the race.
+      if (request.current === owner && phase === 'unknown' && !discovered && !repair) {
+        setAwaitingStorage(locator);
+      }
       if (!ownsResponse()) return;
       if (discovered) handlers.current.onLifecycle(discovered);
       setNotice(previous => ({
@@ -95,12 +109,17 @@ export function useAcpSessionReentry(
     }
   }, [lifecycle, locator]);
 
+  // A notReady reply may arrive after the ready render.
+  // In that case the pending locator itself wakes up the check.
+  const pending = awaitingStorage === locator;
+  const deferred = readiness === 'initializing' || (pending && readiness !== 'ready');
   useEffect(() => {
+    if (deferred) return;
     let active = true;
     // Strict Mode remounts effects in the same tick. Send only for the surviving owner.
     queueMicrotask(() => { if (active) void recheck(); });
     return () => { active = false; };
-  }, [recheck]);
+  }, [deferred, pending, recheck]);
   function deferPublication(warning: unknown) {
     if (!locator) return;
     request.current = null;
