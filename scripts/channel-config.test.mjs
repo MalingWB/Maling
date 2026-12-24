@@ -1,5 +1,6 @@
 process.env.GOLD_BAND_WB_BASE_URL = 'https://example.invalid';
 process.env.GOLD_BAND_WB_MULTICA_URL = 'https://multica.example.invalid';
+process.env.GOLD_BAND_WB_ONBOARDING_GUIDE_URL = 'https://docs.example.invalid/setup#packages';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';

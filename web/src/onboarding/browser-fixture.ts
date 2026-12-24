@@ -11,6 +11,7 @@ export function createBrowserSetupApi(): SetupApi {
   const fixture = new URLSearchParams(location.search).get('onboardingFixture');
   const status: SetupStatus = {
     platform: 'windows',
+    onboardingGuideUrl: fixture === 'wb' ? 'https://docs.example.invalid/setup?platform=win#packages' : null,
     state: { status: 'pending', gitDecision: 'undecided' }, gitMinimumVersion: '2.36.0', language: 'zh-cn', defaultExecutionProfile: null,
     appearance: { schemaVersion: 2, themeId: 'builtin.gold-band', colorScheme: 'dark', visualQualityByTheme: {} },
     environmentPolicy: { node: { ranges: ['>=22.20.0 <23', '>=24 <25'], recommendedVersion: '24.22.0', helpUrl: 'https://nodejs.org/en/download' }, npm: { ranges: packagedPolicy.npm.ranges }, gitHelpUrl: 'https://git-scm.com/downloads' },
