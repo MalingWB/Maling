@@ -117,7 +117,7 @@ impl Drop for Slot {
 }
 
 struct HeldLock {
-    // Closing this original descriptor is the only release operation.
+    // The last owner releases this descriptor's lock before it closes.
     _file: File,
     slot: Arc<Slot>,
     proof: String,
@@ -126,6 +126,15 @@ struct HeldLock {
     // Local writers share the same physical attempt, including path aliases.
     // Queue reconciliation and replacement of its last admission must serialize.
     prompt_queue: std::sync::Mutex<()>,
+}
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        // A forked child keeps a copy of this descriptor until exec. Closing
+        // only our copy would leave the lock with that copy; LOCK_UN on the
+        // shared open file description releases it for every copy at once.
+        let _ = fs2::FileExt::unlock(&self._file);
+    }
 }
 
 #[must_use]
@@ -297,4 +306,30 @@ pub(super) fn regular_file_id(file: &File) -> Result<String> {
         meta.ctime(),
         meta.ctime_nsec()
     ))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    #[test]
+    fn release_does_not_wait_for_inherited_descriptor_copies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(tmp.path())
+            .unwrap()
+            .canonicalize_utf8()
+            .unwrap();
+        let lease = AttemptLease::try_write(&dir).unwrap();
+        // Model the fork -> exec window: another descriptor refers to the
+        // same open file description and outlives the lease.
+        let inherited =
+            unsafe { libc::fcntl(lease.held()._file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        assert!(inherited >= 0);
+        let inherited = unsafe { std::os::unix::io::OwnedFd::from_raw_fd(inherited) };
+        drop(lease);
+        let again = AttemptLease::try_write(&dir);
+        drop(inherited);
+        again.expect("a released lease must not stay busy behind a descriptor copy");
+    }
 }
