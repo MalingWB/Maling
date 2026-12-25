@@ -1,476 +1,244 @@
+import { useState, type ChangeEvent } from 'react';
 import { useTranslation } from 'react-i18next';
+import { Loader2 } from 'lucide-react';
 import { formatSize } from '@/lib/attachment-service';
+import { displayAppError } from '@/i18n';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
-import type { LocalPendingBlockCategory, LocalPendingDefectSeverity, LocalPendingFoundStage } from '@/types';
+import type {
+  DraftFieldVm, DraftInput, LocalDeliveryDraftVm, LocalPendingAttachmentVm, LocalPendingBlockCategory,
+} from '@/types';
 import {
-  BLOCK_CATEGORIES, CONCLUSIONS, FOUND_STAGES, MAX_DEFECTS, SEVERITIES,
-  type AppendedDraft, type DeliveryRevisionFieldVm, type DeliveryRevisionReview,
-  type RemainingDraft, type RevisionFormState,
+  BLOCK_CATEGORIES, CONCLUSIONS, FOUND_STAGES, MAX_DEFECTS, SEVERITIES, createFormState, evaluateDraft,
+  lockedBlocked, lockedConclusion, newDefect, type DefectDraft, type DraftFormState,
 } from './deliveryRevisionModel';
 
+/** The one scroll area and the fixed footer of the delivery sheet, in both of its layers. */
+export const DELIVERY_SCROLL_CLASS = 'min-h-0 min-w-0 flex-1 space-y-5 overflow-x-hidden overflow-y-auto px-4 pb-4 text-sm [overflow-wrap:anywhere]';
+export const DELIVERY_FOOTER_CLASS = 'shrink-0 space-y-2 border-t border-border/60 px-4 py-3';
+
+const FIELD_PLACEHOLDERS = { date: 'fieldDatePlaceholder', link: 'fieldLinkPlaceholder', file: 'fieldFilePlaceholder' } as const;
+
 export interface DeliveryRevisionFormProps {
-  testIdPrefix: string;
-  messageNamespace: 'remote.revision' | 'remote.edit';
-  review: DeliveryRevisionReview;
-  form: RevisionFormState;
+  draft: LocalDeliveryDraftVm;
   busy: boolean;
-  onUpdateForm: (patch: Partial<RevisionFormState>) => void;
-  onFieldChange: (key: string, value: string) => void;
-  onUpdateRemaining: (ordinal: number, patch: Partial<RemainingDraft>) => void;
-  onUpdateAppended: (index: number, patch: Partial<AppendedDraft>) => void;
-  onAddDefect: () => void;
-  onClearError?: () => void;
+  error: unknown;
+  onSave: (input: DraftInput) => void;
+  onBack: () => void;
+  onClearError: () => void;
 }
 
-export function DeliveryRevisionForm(props: DeliveryRevisionFormProps) {
-  const {
-    testIdPrefix, messageNamespace, review, form, busy,
-    onUpdateForm, onFieldChange, onUpdateRemaining, onUpdateAppended, onAddDefect, onClearError,
-  } = props;
+export function DeliveryRevisionForm({ draft, busy, error, onSave, onBack, onClearError }: DeliveryRevisionFormProps) {
   const { t } = useTranslation();
-  const idPrefix = testIdPrefix;
-  const messagePrefix = messageNamespace;
-  const activeRemainingCount = form.remaining.filter(defect => !defect.removed).length;
-  const testId = (suffix: string) => `${testIdPrefix}-${suffix}`;
-
-  return <div className="space-y-5">
-    <section className="space-y-2">
-      <Label>{t('remote.pending.conclusionLabel')}</Label>
-      <div role="group" aria-label={t('remote.pending.conclusionLabel')} className="flex flex-wrap gap-2">
-        {CONCLUSIONS.map(value => {
-          const lockedByBugs = review.lockedBugIds.length > 0 && value !== 'fail';
-          const lockedByAttachments = review.attachments.length > 0 && value === 'blocked';
-          return (
-            <Button
-              key={value}
-              type="button"
-              size="sm"
-              variant={form.conclusion === value ? 'default' : 'outline'}
-              aria-pressed={form.conclusion === value}
-              data-testid={testId(`conclusion-${value}`)}
-              disabled={busy || lockedByBugs || lockedByAttachments}
-              onClick={() => {
-                onUpdateForm({ conclusion: value });
-                onClearError?.();
-              }}
-            >
+  // The form draft lives here alone: a keystroke re-renders this subtree only.
+  const [form, setForm] = useState<DraftFormState>(() => createFormState(draft));
+  const evaluation = evaluateDraft(draft, form);
+  const patch = (change: Partial<DraftFormState>) => {
+    setForm(previous => ({ ...previous, ...change }));
+    onClearError();
+  };
+  const fail = form.conclusion === 'fail';
+  const blocked = form.conclusion === 'blocked';
+  const text = (key: 'note' | 'reason' | 'bugIdsText') => ({
+    value: form[key], disabled: busy, onChange: (event: ChangeEvent<HTMLTextAreaElement>) => patch({ [key]: event.target.value }),
+  });
+  return <>
+    <div className={DELIVERY_SCROLL_CLASS}>
+      <section className="space-y-2">
+        <Label>{t('remote.pending.conclusionLabel')}</Label>
+        <div role="group" aria-label={t('remote.pending.conclusionLabel')} className="flex flex-wrap gap-2">
+          {CONCLUSIONS.map(value => (
+            <Button key={value} type="button" size="sm" variant={form.conclusion === value ? 'default' : 'outline'}
+              aria-pressed={form.conclusion === value} data-testid={`remote-delivery-conclusion-${value}`}
+              disabled={busy || (lockedConclusion(draft) && value !== 'fail') || (lockedBlocked(draft) && value === 'blocked')}
+              onClick={() => patch({ conclusion: value })}>
               {t(`remote.pending.conclusion.${value}`)}
             </Button>
-          );
-        })}
-      </div>
-      {review.lockedBugIds.length > 0 && (
-        <p data-testid={testId('locked-conclusion')}
-          className="text-xs text-muted-foreground">{t(`${messagePrefix}.lockedConclusion`)}</p>
-      )}
-      {review.attachments.length > 0 && (
-        <p data-testid={testId('locked-blocked')}
-          className="text-xs text-muted-foreground">{t(`${messagePrefix}.lockedBlocked`)}</p>
-      )}
-    </section>
-
-    {form.conclusion !== 'blocked' && review.fields.length > 0 && (
-      <section className="space-y-3">
-        <div className="space-y-1">
-          <h3 className="text-xs font-medium text-muted-foreground">{t('remote.pending.fieldsLabel')}</h3>
-          {review.fields.some(field => field.required && !field.locked) && (
-            <p className="text-xs text-muted-foreground">{t('remote.supplement.fieldRequired')}</p>
-          )}
-        </div>
-        {review.fields.map((field, index) => (
-          <RevisionField
-            key={`${field.key}\u0000${index}`}
-            field={field}
-            index={index}
-            idPrefix={idPrefix}
-            testIdPrefix={testIdPrefix}
-            messagePrefix={messagePrefix}
-            value={form.fieldValues.get(field.key) ?? ''}
-            disabled={busy}
-            onChange={value => onFieldChange(field.key, value)}
-          />
-        ))}
-      </section>
-    )}
-
-    {review.attachments.length > 0 && (
-      <section className="space-y-2">
-        <h3 className="text-xs font-medium text-muted-foreground">{t('remote.pending.attachmentsLabel')}</h3>
-        <ul className="space-y-1">
-          {review.attachments.map((attachment, index) => (
-            <li key={`${attachment.field}\u0000${attachment.name}\u0000${index}`}
-              className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
-              <span className="min-w-0 break-words text-xs text-muted-foreground">{attachment.field}</span>
-              <span className="min-w-0 break-words">{attachment.name}</span>
-              <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{formatSize(attachment.bytes)}</span>
-            </li>
           ))}
-        </ul>
-      </section>
-    )}
-
-    {review.lockedBugIds.length > 0 && (
-      <section className="space-y-2">
-        <h3 className="text-xs font-medium text-muted-foreground">{t(`${messagePrefix}.lockedBugIdsLabel`)}</h3>
-        <p className="text-xs text-muted-foreground">{t(`${messagePrefix}.lockedBugIdsHint`)}</p>
-        <ul className="space-y-1">
-          {review.lockedBugIds.map((bugId, index) => (
-            <li key={`${bugId}\u0000${index}`} data-testid={testId(`locked-bug-${index}`)}
-              className="break-all font-mono text-xs">{bugId}</li>
-          ))}
-        </ul>
-      </section>
-    )}
-
-    {form.conclusion !== 'blocked' && (
-      <div className="space-y-2">
-        <Label htmlFor={testId('note')}>{t('remote.pending.noteLabel')}</Label>
-        <Textarea
-          id={testId('note')}
-          data-testid={testId('note')}
-          className="resize-y"
-          disabled={busy}
-          value={form.note}
-          onChange={event => onUpdateForm({ note: event.target.value })}
-        />
-      </div>
-    )}
-
-    {form.conclusion === 'fail' && <>
-      <div className="space-y-2">
-        <Label htmlFor={testId('reason')}>
-          {t('remote.pending.reasonLabel')} <span aria-hidden="true">*</span>
-        </Label>
-        <Textarea
-          id={testId('reason')}
-          data-testid={testId('reason')}
-          aria-required="true"
-          className="resize-y"
-          disabled={busy}
-          value={form.reason}
-          placeholder={t('remote.supplement.reasonPlaceholder')}
-          onChange={event => onUpdateForm({ reason: event.target.value })}
-        />
-      </div>
-
-      <div className="space-y-2">
-        <Label htmlFor={testId('bug-ids')}>{t('remote.supplement.bugIdsLabel')}</Label>
-        <Textarea
-          id={testId('bug-ids')}
-          data-testid={testId('bug-ids')}
-          className="min-h-20 resize-y font-mono text-xs"
-          disabled={busy}
-          value={form.bugIdsText}
-          placeholder={t('remote.supplement.bugIdsPlaceholder')}
-          onChange={event => onUpdateForm({ bugIdsText: event.target.value })}
-        />
-      </div>
-
-      <section className="space-y-2">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-xs font-medium text-muted-foreground">{t(`${messagePrefix}.remainingDefectsLabel`)}</h3>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            data-testid={testId('add-defect')}
-            disabled={busy || review.lockedBugIds.length + activeRemainingCount + form.appended.length >= MAX_DEFECTS}
-            onClick={onAddDefect}
-          >
-            {t(`${messagePrefix}.addDefect`)}
-          </Button>
         </div>
-        {form.remaining.some(defect => !defect.removed) && (
-          <ul className="space-y-3">
-            {form.remaining.filter(defect => !defect.removed).map(defect => (
-              <li key={`remaining-${defect.ordinal}`} className="min-w-0 space-y-2 rounded-md border border-border/60 p-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs tabular-nums text-muted-foreground">#{defect.ordinal + 1}</span>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    data-testid={testId(`remaining-remove-${defect.ordinal}`)}
-                    disabled={busy}
-                    onClick={() => onUpdateRemaining(defect.ordinal, { removed: true })}
-                  >
-                    {t(`${messagePrefix}.removeDefect`)}
-                  </Button>
-                </div>
-                <div className="space-y-2">
-                  <Label htmlFor={testId(`remaining-title-${defect.ordinal}`)}>
-                    {t('remote.supplement.defectTitle')}
-                  </Label>
-                  <Input
-                    id={testId(`remaining-title-${defect.ordinal}`)}
-                    data-testid={testId(`remaining-title-${defect.ordinal}`)}
-                    aria-required="true"
-                    disabled={busy}
-                    value={defect.title}
-                    onChange={event => onUpdateRemaining(defect.ordinal, { title: event.target.value })}
-                  />
-                </div>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <div className="min-w-0 space-y-2">
-                    <Label htmlFor={testId(`remaining-severity-${defect.ordinal}`)}>
-                      {t('remote.supplement.defectSeverity')}
-                    </Label>
-                    <Select
-                      value={defect.severity}
-                      disabled={busy}
-                      onValueChange={value => onUpdateRemaining(defect.ordinal, { severity: value as LocalPendingDefectSeverity })}
-                    >
-                      <SelectTrigger
-                        id={testId(`remaining-severity-${defect.ordinal}`)}
-                        data-testid={testId(`remaining-severity-${defect.ordinal}`)}
-                        className="w-full min-w-0"
-                      >
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {SEVERITIES.map(value => (
-                          <SelectItem key={value} value={value}>
-                            {t(`remote.pending.defectSeverity.${value}`)}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  <div className="min-w-0 space-y-2">
-                    <Label htmlFor={testId(`remaining-stage-${defect.ordinal}`)}>
-                      {t('remote.supplement.defectFoundStage')}
-                    </Label>
-                    <Select
-                      value={defect.foundStage}
-                      disabled={busy}
-                      onValueChange={value => onUpdateRemaining(defect.ordinal, { foundStage: value as LocalPendingFoundStage })}
-                    >
-                      <SelectTrigger
-                        id={testId(`remaining-stage-${defect.ordinal}`)}
-                        data-testid={testId(`remaining-stage-${defect.ordinal}`)}
-                        className="w-full min-w-0"
-                      >
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {FOUND_STAGES.map(value => (
-                          <SelectItem key={value} value={value}>
-                            {t(`remote.pending.foundStage.${value}`)}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                </div>
-              </li>
-            ))}
-          </ul>
-        )}
-        {form.appended.length > 0 && (
-          <ul className="space-y-3">
-            {form.appended.map((defect, index) => (
-              <li key={`appended-${index}`} className="min-w-0 space-y-2 rounded-md border border-border/60 p-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs tabular-nums text-muted-foreground">
-                    #{review.remaining.length + index + 1}
-                  </span>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    data-testid={testId(`appended-remove-${index}`)}
-                    disabled={busy}
-                    onClick={() => onUpdateForm({
-                      appended: form.appended.filter((_, current) => current !== index),
-                    })}
-                  >
-                    {t(`${messagePrefix}.removeDefect`)}
-                  </Button>
-                </div>
-                <div className="space-y-2">
-                  <Label htmlFor={testId(`appended-title-${index}`)}>
-                    {t('remote.supplement.defectTitle')}
-                  </Label>
-                  <Input
-                    id={testId(`appended-title-${index}`)}
-                    data-testid={testId(`appended-title-${index}`)}
-                    aria-required="true"
-                    disabled={busy}
-                    value={defect.title}
-                    onChange={event => onUpdateAppended(index, { title: event.target.value })}
-                  />
-                </div>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <div className="min-w-0 space-y-2">
-                    <Label htmlFor={testId(`appended-severity-${index}`)}>
-                      {t('remote.supplement.defectSeverity')}
-                    </Label>
-                    <Select
-                      value={defect.severity}
-                      disabled={busy}
-                      onValueChange={value => onUpdateAppended(index, { severity: value as LocalPendingDefectSeverity })}
-                    >
-                      <SelectTrigger
-                        id={testId(`appended-severity-${index}`)}
-                        data-testid={testId(`appended-severity-${index}`)}
-                        className="w-full min-w-0"
-                      >
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {SEVERITIES.map(value => (
-                          <SelectItem key={value} value={value}>
-                            {t(`remote.pending.defectSeverity.${value}`)}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  <div className="min-w-0 space-y-2">
-                    <Label htmlFor={testId(`appended-stage-${index}`)}>
-                      {t('remote.supplement.defectFoundStage')}
-                    </Label>
-                    <Select
-                      value={defect.foundStage}
-                      disabled={busy}
-                      onValueChange={value => onUpdateAppended(index, { foundStage: value as LocalPendingFoundStage })}
-                    >
-                      <SelectTrigger
-                        id={testId(`appended-stage-${index}`)}
-                        data-testid={testId(`appended-stage-${index}`)}
-                        className="w-full min-w-0"
-                      >
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {FOUND_STAGES.map(value => (
-                          <SelectItem key={value} value={value}>
-                            {t(`remote.pending.foundStage.${value}`)}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                </div>
-              </li>
-            ))}
-          </ul>
-        )}
+        {!form.conclusion && <p className="text-xs text-muted-foreground">{t('remote.delivery.conclusionRequired')}</p>}
+        {lockedConclusion(draft) && <p className="text-xs text-muted-foreground">{t('remote.delivery.lockedConclusion')}</p>}
+        {lockedBlocked(draft) && <p className="text-xs text-muted-foreground">{t('remote.delivery.lockedBlocked')}</p>}
       </section>
-    </>}
 
-    {form.conclusion === 'blocked' && <div className="space-y-4">
-      <div className="space-y-2">
-        <Label htmlFor={testId('category')}>
-          {t('remote.supplement.categoryLabel')} <span aria-hidden="true">*</span>
-        </Label>
-        <Select
-          value={form.blockCategory}
-          disabled={busy}
-          onValueChange={value => onUpdateForm({ blockCategory: value as LocalPendingBlockCategory })}
-        >
-          <SelectTrigger
-            id={testId('category')}
-            data-testid={testId('category')}
-            aria-required="true"
-            className="w-full min-w-0"
-          >
-            <SelectValue placeholder={t('remote.supplement.chooseCategory')} />
-          </SelectTrigger>
-          <SelectContent>
-            {BLOCK_CATEGORIES.map(value => (
-              <SelectItem key={value} value={value}>
-                {t(`remote.pending.blockCategory.${value}`)}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </div>
-      {form.blockCategory === 'issue' && (
+      {!blocked && draft.fields.length > 0 && (
+        <section className="space-y-3">
+          <div className="space-y-1">
+            <h3 className="text-xs font-medium text-muted-foreground">{t('remote.pending.fieldsLabel')}</h3>
+            {draft.fields.some(field => field.required && !field.frozen) && (
+              <p className="text-xs text-muted-foreground">{t('remote.delivery.fieldRequired')}</p>
+            )}
+          </div>
+          {draft.fields.map((field, index) => (
+            <DraftField key={`${field.key}\u0000${index}`} field={field} disabled={busy}
+              value={form.fieldValues.get(field.key) ?? ''}
+              onChange={value => patch({ fieldValues: new Map(form.fieldValues).set(field.key, value) })} />
+          ))}
+        </section>
+      )}
+
+      <DeliveryAttachments attachments={draft.attachments} />
+
+      {!blocked && <div className="space-y-2">
+        <Label htmlFor="remote-delivery-note">{t('remote.pending.noteLabel')}</Label>
+        <Textarea id="remote-delivery-note" data-testid="remote-delivery-note" className="resize-y" {...text('note')} />
+      </div>}
+
+      {fail && <>
         <div className="space-y-2">
-          <Label htmlFor={testId('block-issue')}>
-            {t('remote.supplement.blockIssueLabel')} <span aria-hidden="true">*</span>
-          </Label>
-          <Input
-            id={testId('block-issue')}
-            data-testid={testId('block-issue')}
-            aria-required="true"
-            disabled={busy}
-            value={form.blockIssueId}
-            placeholder={t('remote.supplement.blockIssuePlaceholder')}
-            onChange={event => onUpdateForm({ blockIssueId: event.target.value })}
-          />
+          <Label htmlFor="remote-delivery-reason">{t('remote.pending.reasonLabel')} <span aria-hidden="true">*</span></Label>
+          <Textarea id="remote-delivery-reason" data-testid="remote-delivery-reason" aria-required="true" className="resize-y"
+            placeholder={t('remote.delivery.reasonPlaceholder')} {...text('reason')} />
         </div>
+        <div className="space-y-2">
+          <Label htmlFor="remote-delivery-bug-ids">{t('remote.delivery.bugIdsLabel')}</Label>
+          <Textarea id="remote-delivery-bug-ids" data-testid="remote-delivery-bug-ids"
+            className="min-h-20 resize-y font-mono text-xs" placeholder={t('remote.delivery.bugIdsPlaceholder')}
+            {...text('bugIdsText')} />
+        </div>
+        <section className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-xs font-medium text-muted-foreground">{t('remote.pending.defectsLabel')}</h3>
+            <Button type="button" variant="outline" size="sm" data-testid="remote-delivery-add-defect"
+              disabled={busy || form.defects.length >= MAX_DEFECTS}
+              onClick={() => patch({ defects: [...form.defects, newDefect()] })}>
+              {t('remote.delivery.addDefect')}
+            </Button>
+          </div>
+          <ul className="space-y-3">
+            {form.defects.map((defect, index) => (
+              <DefectRow key={defect.key} defect={defect} index={index} disabled={busy}
+                onChange={change => patch({ defects: form.defects.map(item => item.key === defect.key ? { ...item, ...change } : item) })}
+                onRemove={() => patch({ defects: form.defects.filter(item => item.key !== defect.key) })} />
+            ))}
+          </ul>
+        </section>
+      </>}
+
+      {blocked && <div className="space-y-4">
+        <div className="space-y-2">
+          <Label htmlFor="remote-delivery-category">{t('remote.delivery.categoryLabel')} <span aria-hidden="true">*</span></Label>
+          <Select value={form.blockCategory} disabled={busy}
+            onValueChange={value => patch({ blockCategory: value as LocalPendingBlockCategory })}>
+            <SelectTrigger id="remote-delivery-category" data-testid="remote-delivery-category" aria-required="true" className="w-full min-w-0">
+              <SelectValue placeholder={t('remote.delivery.chooseCategory')} />
+            </SelectTrigger>
+            <SelectContent>
+              {BLOCK_CATEGORIES.map(value => (
+                <SelectItem key={value} value={value}>{t(`remote.pending.blockCategory.${value}`)}</SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+        {form.blockCategory === 'issue' && <div className="space-y-2">
+          <Label htmlFor="remote-delivery-block-issue">{t('remote.delivery.blockIssueLabel')} <span aria-hidden="true">*</span></Label>
+          <Input id="remote-delivery-block-issue" data-testid="remote-delivery-block-issue" aria-required="true" disabled={busy}
+            value={form.blockIssueId} placeholder={t('remote.delivery.blockIssuePlaceholder')}
+            onChange={event => patch({ blockIssueId: event.target.value })} />
+        </div>}
+        <div className="space-y-2">
+          <Label htmlFor="remote-delivery-reason">{t('remote.pending.reasonLabel')} <span aria-hidden="true">*</span></Label>
+          <Textarea id="remote-delivery-reason" data-testid="remote-delivery-reason" aria-required="true" className="resize-y"
+            placeholder={t('remote.delivery.reasonPlaceholder')} {...text('reason')} />
+        </div>
+      </div>}
+    </div>
+    <div className={DELIVERY_FOOTER_CLASS}>
+      {error !== null && <DeliveryErrorLine error={error} />}
+      {evaluation.hasFormatIssue && (
+        <p role="alert" data-testid="remote-delivery-validation" className="min-w-0 text-xs text-destructive [overflow-wrap:anywhere]">
+          {t('remote.delivery.invalidFormat')}
+        </p>
       )}
-      <div className="space-y-2">
-        <Label htmlFor={testId('reason')}>
-          {t('remote.pending.reasonLabel')} <span aria-hidden="true">*</span>
-        </Label>
-        <Textarea
-          id={testId('reason')}
-          data-testid={testId('reason')}
-          aria-required="true"
-          className="resize-y"
-          disabled={busy}
-          value={form.reason}
-          placeholder={t('remote.supplement.reasonPlaceholder')}
-          onChange={event => onUpdateForm({ reason: event.target.value })}
-        />
+      {evaluation.valid && !evaluation.changed && (
+        <p data-testid="remote-delivery-no-changes" className="min-w-0 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+          {t('remote.delivery.noChanges')}
+        </p>
+      )}
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <Button type="button" variant="outline" data-testid="remote-delivery-back" disabled={busy} onClick={onBack}>
+          {t('remote.delivery.back')}
+        </Button>
+        <Button type="button" data-testid="remote-delivery-save"
+          disabled={!evaluation.valid || !evaluation.changed || busy}
+          onClick={() => evaluation.input && onSave(evaluation.input)}>
+          {busy && <Loader2 className="animate-spin" />}
+          {busy ? t('remote.delivery.saving') : t('common.save')}
+        </Button>
       </div>
-    </div>}
-  </div>;
+    </div>
+  </>;
 }
 
-function RevisionField({ field, index, idPrefix, testIdPrefix, messagePrefix, value, disabled, onChange }: {
-  field: DeliveryRevisionFieldVm;
-  index: number;
-  idPrefix: string;
-  testIdPrefix: string;
-  messagePrefix: string;
+export function DeliveryErrorLine({ error }: { error: unknown }) {
+  const { t } = useTranslation();
+  return <p role="alert" data-testid="remote-delivery-error" className="min-w-0 text-sm text-destructive [overflow-wrap:anywhere]">
+    {displayAppError(t, error)}
+  </p>;
+}
+
+export function DeliveryAttachments({ attachments }: { attachments: LocalPendingAttachmentVm[] }) {
+  const { t } = useTranslation();
+  if (attachments.length === 0) return null;
+  return <section className="space-y-2">
+    <h3 className="text-xs font-medium text-muted-foreground">{t('remote.pending.attachmentsLabel')}</h3>
+    <ul className="space-y-1">
+      {attachments.map((attachment, index) => (
+        <li key={`${attachment.field}\u0000${attachment.name}\u0000${index}`}
+          className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+          <span className="min-w-0 break-words text-xs text-muted-foreground">{attachment.field}</span>
+          <span className="min-w-0 break-words">{attachment.name}</span>
+          <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{formatSize(attachment.bytes)}</span>
+        </li>
+      ))}
+    </ul>
+  </section>;
+}
+
+function DraftField({ field, value, disabled, onChange }: {
+  field: DraftFieldVm;
   value: string;
   disabled: boolean;
   onChange: (value: string) => void;
 }) {
   const { t } = useTranslation();
-  const id = `${idPrefix}-field-${index}`;
-  const testId = `${testIdPrefix}-field-${field.key}`;
-  if (field.locked) {
-    const current = field.current === undefined ? '—' : String(field.current);
-    return <div data-testid={testId} className="min-w-0 space-y-1">
-      <Label className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
-        <span className="break-words">{field.name ?? field.key}</span>
-        <span className="text-xs font-normal text-muted-foreground">
-          {t(`remote.supplement.fieldKind.${field.kind}`)}
-        </span>
-      </Label>
-      <p className="whitespace-pre-wrap rounded-md border border-border/60 px-3 py-2 [overflow-wrap:anywhere]">{current}</p>
-      <p className="text-xs text-muted-foreground">{t(`${messagePrefix}.lockedField`)}</p>
-    </div>;
-  }
-  const optionValues = field.kind === 'enum' && value && !field.options.includes(value)
-    ? [value, ...field.options]
-    : field.options;
-  return <div className="min-w-0 space-y-2">
-    <Label htmlFor={id} className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+  const id = `remote-delivery-field-${field.key}`;
+  const label = (
+    <Label htmlFor={field.frozen ? undefined : id} className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
       <span className="break-words">
         {field.name ?? field.key}
         {field.required && <span aria-hidden="true"> *</span>}
       </span>
-      <span className="text-xs font-normal text-muted-foreground">
-        {t(`remote.supplement.fieldKind.${field.kind}`)}
-      </span>
+      <span className="text-xs font-normal text-muted-foreground">{t(`remote.delivery.fieldKind.${field.kind}`)}</span>
     </Label>
+  );
+  if (field.frozen) {
+    return <div data-testid={id} className="min-w-0 space-y-1">
+      {label}
+      <p className="whitespace-pre-wrap rounded-md border border-border/60 px-3 py-2 [overflow-wrap:anywhere]">
+        {field.current === undefined ? '—' : String(field.current)}
+      </p>
+      <p className="text-xs text-muted-foreground">{t('remote.delivery.lockedField')}</p>
+    </div>;
+  }
+  // An enum value the schema no longer lists stays visible as the current choice, so the user sees
+  // what to change; it keeps the draft invalid until one of the listed options is picked.
+  const options = field.kind === 'enum' && value && !field.options.includes(value) ? [value, ...field.options] : field.options;
+  const shared = { id, 'data-testid': id, disabled, value, 'aria-required': field.required || undefined };
+  const placeholder = field.kind === 'date' || field.kind === 'link' || field.kind === 'file'
+    ? t(`remote.delivery.${FIELD_PLACEHOLDERS[field.kind]}`) : undefined;
+  return <div className="min-w-0 space-y-2">
+    {label}
     {field.kind === 'enum' ? (
       <Select value={value} disabled={disabled} onValueChange={onChange}>
-        <SelectTrigger id={id} data-testid={testId} aria-required={field.required || undefined} className="w-full min-w-0">
-          <SelectValue placeholder={t('remote.supplement.chooseOption')} />
+        <SelectTrigger {...shared} className="w-full min-w-0">
+          <SelectValue placeholder={t('remote.delivery.chooseOption')} />
         </SelectTrigger>
         <SelectContent className="w-(--radix-select-trigger-width)">
-          {optionValues.map(option => (
+          {options.map(option => (
             <SelectItem key={option} value={option} textValue={option}>
               <span className="min-w-0 [overflow-wrap:anywhere]">{option}</span>
             </SelectItem>
@@ -478,65 +246,61 @@ function RevisionField({ field, index, idPrefix, testIdPrefix, messagePrefix, va
         </SelectContent>
       </Select>
     ) : field.kind === 'long' ? (
-      <Textarea
-        id={id}
-        data-testid={testId}
-        aria-required={field.required || undefined}
-        className="resize-y"
-        disabled={disabled}
-        value={value}
-        onChange={event => onChange(event.target.value)}
-      />
-    ) : field.kind === 'number' ? (
-      <Input
-        id={id}
-        data-testid={testId}
-        aria-required={field.required || undefined}
-        type="number"
-        inputMode="decimal"
-        disabled={disabled}
-        value={value}
-        onChange={event => onChange(event.target.value)}
-      />
-    ) : field.kind === 'date' ? (
-      <Input
-        id={id}
-        data-testid={testId}
-        aria-required={field.required || undefined}
-        disabled={disabled}
-        value={value}
-        placeholder={t('remote.supplement.fieldDatePlaceholder')}
-        onChange={event => onChange(event.target.value)}
-      />
-    ) : field.kind === 'link' ? (
-      <Input
-        id={id}
-        data-testid={testId}
-        aria-required={field.required || undefined}
-        disabled={disabled}
-        value={value}
-        placeholder={t('remote.supplement.fieldLinkPlaceholder')}
-        onChange={event => onChange(event.target.value)}
-      />
-    ) : field.kind === 'file' ? (
-      <Input
-        id={id}
-        data-testid={testId}
-        aria-required={field.required || undefined}
-        disabled={disabled}
-        value={value}
-        placeholder={t('remote.supplement.fieldFilePlaceholder')}
-        onChange={event => onChange(event.target.value)}
-      />
+      <Textarea {...shared} className="resize-y" onChange={event => onChange(event.target.value)} />
     ) : (
-      <Input
-        id={id}
-        data-testid={testId}
-        aria-required={field.required || undefined}
-        disabled={disabled}
-        value={value}
-        onChange={event => onChange(event.target.value)}
-      />
+      <Input {...shared} type={field.kind === 'number' ? 'number' : 'text'} inputMode={field.kind === 'number' ? 'decimal' : undefined}
+        placeholder={placeholder} onChange={event => onChange(event.target.value)} />
     )}
+  </div>;
+}
+
+function DefectRow({ defect, index, disabled, onChange, onRemove }: {
+  defect: DefectDraft;
+  index: number;
+  disabled: boolean;
+  onChange: (change: Partial<DefectDraft>) => void;
+  onRemove: () => void;
+}) {
+  const { t } = useTranslation();
+  const id = (part: string) => `remote-delivery-defect-${part}-${defect.key}`;
+  return <li className="min-w-0 space-y-2 rounded-md border border-border/60 p-3">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <span className="text-xs tabular-nums text-muted-foreground">#{index + 1}</span>
+      <Button type="button" variant="ghost" size="sm" data-testid={id('remove')} disabled={disabled} onClick={onRemove}>
+        {t('remote.delivery.removeDefect')}
+      </Button>
+    </div>
+    <div className="space-y-2">
+      <Label htmlFor={id('title')}>{t('remote.delivery.defectTitle')}</Label>
+      <Input id={id('title')} data-testid={id('title')} aria-required="true" disabled={disabled} value={defect.title}
+        onChange={event => onChange({ title: event.target.value })} />
+    </div>
+    <div className="grid gap-3 sm:grid-cols-2">
+      <DefectSelect id={id('severity')} label={t('remote.delivery.defectSeverity')} value={defect.severity}
+        values={SEVERITIES} message="remote.pending.defectSeverity" disabled={disabled} onChange={severity => onChange({ severity })} />
+      <DefectSelect id={id('stage')} label={t('remote.delivery.defectFoundStage')} value={defect.foundStage}
+        values={FOUND_STAGES} message="remote.pending.foundStage" disabled={disabled} onChange={foundStage => onChange({ foundStage })} />
+    </div>
+  </li>;
+}
+
+function DefectSelect<T extends string>({ id, label, value, values, message, disabled, onChange }: {
+  id: string;
+  label: string;
+  value: T;
+  values: readonly T[];
+  message: string;
+  disabled: boolean;
+  onChange: (value: T) => void;
+}) {
+  const { t } = useTranslation();
+  return <div className="min-w-0 space-y-2">
+    <Label htmlFor={id}>{label}</Label>
+    <Select value={value} disabled={disabled} onValueChange={next => onChange(next as T)}>
+      <SelectTrigger id={id} data-testid={id} className="w-full min-w-0"><SelectValue /></SelectTrigger>
+      <SelectContent>
+        {values.map(item => <SelectItem key={item} value={item}>{t(`${message}.${item}`)}</SelectItem>)}
+      </SelectContent>
+    </Select>
   </div>;
 }

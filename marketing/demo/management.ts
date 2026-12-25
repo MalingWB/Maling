@@ -1,17 +1,9 @@
 import type { RuntimeApi } from '@/api/client';
 import type {
-  ContinueLocalSubmissionRequest, ContinuedSubmissionVm, RecordLocalManualCheckRequest, LocalManualCheckVm, DesktopLanguage, LocalDeliveryReviewRequest, LocalDeliveryReviewVm,
-  LocalDeliverySupplementReviewRequest, LocalDeliverySupplementReviewVm,
-  LocalDeliveryRevisionRequest, LocalDeliveryRevisionVm,
-  LocalDeliveryEditReviewRequest, LocalDeliveryEditReviewVm, LocalDeliveryEditResultVm,
-  LocalDeliveryTicketRequest, LocalDeliveryTicketVm, LocalPendingCategory, LocalPendingDraftQuery, LocalPendingDraftVm, LocalPendingItemVm,
-  LocalPendingOperationVm, LocalSupplementSavedVm, LocalRevisionSavedVm, RemoteBoardTaskVm, RemoteQueueLocator, RemoteQueuePreviewVm,
-  RemoteSkillListItemVm, RemoteSkillPullItemResultVm, RemoteTaskBoardQuery, RemoteTaskGroupVm,
-  RemoteTaskOptionsQuery, RemoteTaskVm,
-  SaveLocalDeliveryEditRequest,
-  SaveLocalDeliveryRevisionRequest,
-  SaveLocalDeliverySupplementRequest,
-  ScheduledOccurrenceVm, ScheduledTaskVm, SubmitLocalDeliveryRequest, SubmitLocalDeliveryVm,
+  DesktopLanguage, DraftFieldVm, LocalDeliveryDraftVm, LocalDeliveryReviewRequest, LocalManualCheckVm, LocalPendingCategory,
+  LocalPendingItemVm, RecordLocalManualCheckRequest, RemoteBoardTaskVm, RemoteQueueLocator, RemoteQueuePreviewVm,
+  RemoteSkillListItemVm, RemoteSkillPullItemResultVm, RemoteTaskBoardQuery, RemoteTaskGroupVm, RemoteTaskOptionsQuery,
+  RemoteTaskVm, SaveLocalDeliveryRequest, ScheduledOccurrenceVm, ScheduledTaskVm,
 } from '@/types';
 import { DEMO_PROJECT_ID, DEMO_RUN_ID, demoTitle } from './fixtures';
 import { missing } from './history-query';
@@ -60,49 +52,25 @@ function demoPage<T>(rows: T[], cursor: string | null, scope: unknown[], id: (ro
   return { items, nextCursor: start + items.length < rows.length ? after(items[items.length - 1]) : null };
 }
 
-const pendingCategories: readonly LocalPendingCategory[] = ['verify', 'revise', 'continue'];
+const pendingCategories: readonly LocalPendingCategory[] = ['verify', 'revise'];
 const pendingPageSize = 1;
-const pendingCursorPattern = /^demo-pending-v1:(verify|revise|continue):([1-9]\d*)$/;
+const pendingCursorPattern = /^demo-pending-v1:(verify|revise):([1-9]\d*)$/;
 
 // 只返回摘要；不读取正文或文件，演示不产生任何写操作。
 function pendingItems(category: LocalPendingCategory): LocalPendingItemVm[] {
   if (category === 'verify') {
     return [
-      { kind: 'submission', remoteTaskId: statementId, operationId: '10000000-0000-4000-8000-000000000001', updatedAt: 1757379600, revision: 2, mode: 'explicit', state: 'unknown', step: 'conclusion' },
-      { kind: 'submission', remoteTaskId: 'demo-reconciliation', operationId: '10000000-0000-4000-8000-000000000002', updatedAt: 1757379500, revision: 2, mode: 'explicit', state: 'intent', step: 'upload', field: 'report' },
-    ];
-  }
-  if (category === 'revise') {
-    return [
-      { kind: 'submission', remoteTaskId: 'demo-classify', operationId: '10000000-0000-4000-8000-000000000003', updatedAt: 1757379400, revision: 2, mode: 'explicit', state: 'not_sent', step: 'upload', field: 'report' },
+      // 停在上传且已建过一条缺陷：抽屉里同时出现“可能产生重复”和“将新建缺陷”。
+      { kind: 'submission', remoteTaskId: statementId, updatedAt: 1757379600, revision: 2, state: 'unknown', step: 'upload', field: 'report', detail: { code: 'delivery.upload_unknown', field: 'report' } },
+      { kind: 'submission', remoteTaskId: 'demo-reconciliation', updatedAt: 1757379500, revision: 2, state: 'unknown', step: 'upload', field: 'report', detail: { code: 'delivery.upload_unknown', field: 'report' } },
     ];
   }
   return [
-    { kind: 'submission', remoteTaskId: 'demo-refund-api', operationId: '10000000-0000-4000-8000-000000000004', updatedAt: 1757379300, revision: 3, mode: 'explicit', state: 'ready', step: 'create_defect', ordinal: 0 },
+    { kind: 'submission', remoteTaskId: 'demo-classify', updatedAt: 1757379400, revision: 2, state: 'failed', step: 'upload', field: 'report', detail: { code: 'delivery.upload_rejected', field: 'report' } },
   ];
 }
 
 type PendingSubmission = Extract<LocalPendingItemVm, { kind: 'submission' }>;
-
-function pendingOperation(item: PendingSubmission): LocalPendingOperationVm {
-  return {
-    operationId: item.operationId,
-    revision: item.revision,
-    mode: item.mode,
-    state: item.state,
-    step: item.step,
-    ...(item.field !== undefined ? { field: item.field } : {}),
-    ...(item.ordinal !== undefined ? { ordinal: item.ordinal } : {}),
-  };
-}
-
-function pendingMatches(item: PendingSubmission, query: LocalPendingDraftQuery) {
-  if (item.remoteTaskId !== query.remoteTaskId || item.operationId !== query.operationId) return false;
-  if (item.revision !== query.revision || item.step !== query.step) return false;
-  if (item.step === 'upload') return item.field === query.field && query.ordinal === undefined;
-  if (item.step === 'create_defect') return item.ordinal === query.ordinal && query.field === undefined;
-  return query.field === undefined && query.ordinal === undefined;
-}
 
 function findPending(remoteTaskId: string): PendingSubmission | undefined {
   for (const category of pendingCategories) {
@@ -113,95 +81,72 @@ function findPending(remoteTaskId: string): PendingSubmission | undefined {
   return undefined;
 }
 
-// 演示只读当前稿：与待处理摘要保持一致的操作身份和静态展示内容，不读写任何文件。
-function pendingDraft(item: PendingSubmission, en: boolean): LocalPendingDraftVm {
-  const operation = pendingOperation(item);
+// 演示只读当前稿：与待处理摘要保持一致的状态和静态展示内容，不读写任何文件。
+function pendingDraft(item: PendingSubmission, en: boolean): LocalDeliveryDraftVm {
+  // 只有待修订行可写，用来在浏览器里检查表单布局；演示的所有写命令仍然拒绝。
+  const base = {
+    remoteTaskId: item.remoteTaskId,
+    revision: item.revision,
+    missingResult: false,
+    submission: { state: item.state, step: item.step, field: item.field, detail: item.detail },
+    bugIds: [],
+    bugIdCount: 0,
+    confirmed: false,
+    writable: item.remoteTaskId === 'demo-classify',
+  };
+  const file = (key: string, current: string): DraftFieldVm =>
+    ({ key, kind: 'file', required: true, options: [], current, frozen: true });
+  const editable = (key: string, kind: 'text' | 'number', current: string | number): DraftFieldVm =>
+    ({ key, kind, required: true, options: [], current, frozen: false });
   if (item.remoteTaskId === statementId) {
+    const created = en ? 'Post-midnight refunds missing from store totals' : '门店汇总漏计零点后入账的退款';
     return {
-      remoteTaskId: item.remoteTaskId,
-      revision: item.revision,
-      editGeneration: 0,
-      manualOnly: false,
-      operation,
+      ...base,
       conclusion: 'fail',
       fields: [
-        { key: 'summary', kind: 'text', value: en ? 'Month-end settlement comparison across stores' : '跨门店月末结算核对结果' },
-        { key: 'discrepancy_count', kind: 'number', value: '3' },
-        { key: 'report', kind: 'file', value: 'statement-summary.html' },
+        editable('summary', 'text', en ? 'Month-end settlement comparison across stores' : '跨门店月末结算核对结果'),
+        editable('discrepancy_count', 'number', 3),
+        file('report', 'statement-summary.html'),
       ],
       reason: en ? 'Three stores reported settlement differences after local midnight.' : '三家门店在当地零点后结算存在差额。',
       note: en ? 'Refunds posted after midnight were not included.' : '零点后入账的退款未计入汇总。',
       attachments: [{ field: 'report', name: 'statement-summary.html', bytes: 4096 }],
       defects: [
-        { ordinal: 0, title: en ? 'Post-midnight refunds missing from store totals' : '门店汇总漏计零点后入账的退款', severity: 'major', foundStage: 'test' },
+        { ordinal: 0, title: created, severity: 'major', foundStage: 'test' },
         { ordinal: 1, title: en ? 'Store timezone label uses UTC instead of local time' : '门店时区标签使用 UTC 而非当地时间', severity: 'minor', foundStage: 'test' },
       ],
-      bugIds: [],
-      bugIdCount: 0,
+      created: [{ kind: 'defect', ordinal: 0, title: created }],
     };
   }
   if (item.remoteTaskId === 'demo-reconciliation') {
     return {
-      remoteTaskId: item.remoteTaskId,
-      revision: item.revision,
-      editGeneration: 0,
-      manualOnly: false,
-      operation,
+      ...base,
       conclusion: 'pass',
       fields: [
-        { key: 'summary', kind: 'text', value: en ? 'Settlement totals reconciled by store and order ID' : '已按门店和订单编号核对结算汇总' },
-        { key: 'matched_store_count', kind: 'number', value: '12' },
-        { key: 'report', kind: 'file', value: 'reconciliation.csv' },
+        editable('summary', 'text', en ? 'Settlement totals reconciled by store and order ID' : '已按门店和订单编号核对结算汇总'),
+        editable('matched_store_count', 'number', 12),
+        file('report', 'reconciliation.csv'),
       ],
       note: en ? 'All stores now close books at local midnight.' : '各门店已按当地零点划分账期。',
       attachments: [{ field: 'report', name: 'reconciliation.csv', bytes: 2048 }],
       defects: [],
-      bugIds: [],
-      bugIdCount: 0,
-    };
-  }
-  if (item.remoteTaskId === 'demo-classify') {
-    return {
-      remoteTaskId: item.remoteTaskId,
-      revision: item.revision,
-      editGeneration: 0,
-      manualOnly: false,
-      operation,
-      conclusion: 'fail',
-      fields: [
-        { key: 'summary', kind: 'text', value: en ? 'Support ticket classification draft' : '客服工单分类初稿' },
-        { key: 'sample_count', kind: 'number', value: '48' },
-        { key: 'report', kind: 'file', value: 'classification.md' },
-      ],
-      reason: en ? 'Ticket samples are missing the resolution field.' : '工单样本缺少处理结果字段。',
-      attachments: [{ field: 'report', name: 'classification.md', bytes: 1024 }],
-      defects: [
-        { ordinal: 0, title: en ? 'Classification report omits resolved tickets' : '分类报告遗漏已解决工单', severity: 'critical', foundStage: 'dev' },
-      ],
-      bugIds: [],
-      bugIdCount: 0,
+      created: [],
     };
   }
   return {
-    remoteTaskId: item.remoteTaskId,
-    revision: item.revision,
-    editGeneration: 0,
-    manualOnly: false,
-    operation,
+    ...base,
     conclusion: 'fail',
     fields: [
-      { key: 'summary', kind: 'text', value: en ? 'Refund retry fix verification' : '退款重试修复验证' },
-      { key: 'defect_count', kind: 'number', value: '2' },
-      { key: 'report', kind: 'file', value: 'refund-retry-report.md' },
+      editable('summary', 'text', en ? 'Support ticket classification draft' : '客服工单分类初稿'),
+      editable('sample_count', 'number', 48),
+      file('report', 'classification.md'),
     ],
-    reason: en ? 'Retried requests can still deduct the balance twice.' : '重试请求仍可能重复扣减余额。',
-    attachments: [{ field: 'report', name: 'refund-retry-report.md', bytes: 3072 }],
+    reason: en ? 'Ticket samples are missing the resolution field.' : '工单样本缺少处理结果字段。',
+    attachments: [{ field: 'report', name: 'classification.md', bytes: 1024 }],
     defects: [
-      { ordinal: 0, title: en ? 'Concurrent retries create duplicate refunds' : '并发重试产生重复退款', severity: 'blocker', foundStage: 'dev' },
-      { ordinal: 1, title: en ? 'Retry response returns a new refund ID' : '重试响应返回了新的退款编号', severity: 'major', foundStage: 'dev' },
+      { ordinal: 0, title: en ? 'Classification report omits resolved tickets' : '分类报告遗漏已解决工单', severity: 'critical', foundStage: 'dev' },
     ],
-    bugIds: ['20000000-0000-4000-8000-000000000001', '20000000-0000-4000-8000-000000000002'],
-    bugIdCount: 2,
+    created: [],
   };
 }
 
@@ -495,56 +440,31 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
         nextCursor: next < rows.length ? `demo-pending-v1:${query.category}:${next}` : null,
       };
     },
-    async getLocalPendingDraft(query) {
-      if (query.workspaceId !== workspace.id || query.bindingGeneration !== bindingGeneration) missing();
-      if (query.registrationId !== undefined && query.registrationId !== boardScope.registrationId) missing();
-      const item = findPending(query.remoteTaskId);
-      if (!item || !pendingMatches(item, query)) throw { code: 'delivery.conflict', params: {} };
+    // 只读：核对作用域与版本后返回当前稿。
+    async reviewLocalDelivery(request: LocalDeliveryReviewRequest): Promise<LocalDeliveryDraftVm> {
+      checkScope(request.locator);
+      const item = findPending(request.locator.remoteTaskId);
+      if (!item || item.revision !== request.revision) throw { code: 'delivery.conflict', params: {} };
       return pendingDraft(item, language() === 'en');
     },
-    async continueLocalPendingSubmission(request: ContinueLocalSubmissionRequest): Promise<ContinuedSubmissionVm> {
+    // 演示不写入：核对作用域后一律拒绝。
+    async saveLocalDelivery(request: SaveLocalDeliveryRequest): Promise<LocalDeliveryDraftVm> {
+      checkScope(request.locator);
+      throw { code: 'delivery.authority_unavailable', params: {} };
+    },
+    async confirmLocalDeliveryDefects(request: LocalDeliveryReviewRequest): Promise<LocalDeliveryDraftVm> {
+      checkScope(request.locator);
+      throw { code: 'delivery.authority_unavailable', params: {} };
+    },
+    async revokeLocalDeliveryDefects(request: LocalDeliveryReviewRequest): Promise<LocalDeliveryDraftVm> {
+      checkScope(request.locator);
+      throw { code: 'delivery.authority_unavailable', params: {} };
+    },
+    async submitLocalDelivery(request: LocalDeliveryReviewRequest): Promise<LocalDeliveryDraftVm> {
       checkScope(request.locator);
       throw { code: 'delivery.authority_unavailable', params: {} };
     },
     async recordLocalManualCheck(request: RecordLocalManualCheckRequest): Promise<LocalManualCheckVm> {
-      checkScope(request.locator);
-      throw { code: 'delivery.authority_unavailable', params: {} };
-    },
-    async reviewLocalDeliveryDefects(request: LocalDeliveryReviewRequest): Promise<LocalDeliveryReviewVm> {
-      checkScope(request.locator);
-      throw { code: 'delivery.authority_unavailable', params: {} };
-    },
-    async confirmLocalDeliveryDefects(_request: LocalDeliveryTicketRequest): Promise<LocalDeliveryTicketVm> {
-      throw { code: 'delivery.authority_unavailable', params: {} };
-    },
-    async revokeLocalDeliveryDefects(_request: LocalDeliveryTicketRequest): Promise<LocalDeliveryTicketVm> {
-      throw { code: 'delivery.authority_unavailable', params: {} };
-    },
-    async submitLocalDelivery(request: SubmitLocalDeliveryRequest): Promise<SubmitLocalDeliveryVm> {
-      checkScope(request.locator);
-      throw { code: 'delivery.authority_unavailable', params: {} };
-    },
-    async reviewLocalDeliverySupplement(request: LocalDeliverySupplementReviewRequest): Promise<LocalDeliverySupplementReviewVm> {
-      checkScope(request.locator);
-      throw { code: 'delivery.authority_unavailable', params: {} };
-    },
-    async saveLocalDeliverySupplement(request: SaveLocalDeliverySupplementRequest): Promise<LocalSupplementSavedVm> {
-      checkScope(request.locator);
-      throw { code: 'delivery.authority_unavailable', params: {} };
-    },
-    async reviewLocalDeliveryRevision(request: LocalDeliveryRevisionRequest): Promise<LocalDeliveryRevisionVm> {
-      checkScope(request.locator);
-      throw { code: 'delivery.authority_unavailable', params: {} };
-    },
-    async saveLocalDeliveryRevision(request: SaveLocalDeliveryRevisionRequest): Promise<LocalRevisionSavedVm> {
-      checkScope(request.locator);
-      throw { code: 'delivery.authority_unavailable', params: {} };
-    },
-    async reviewLocalDeliveryEdit(request: LocalDeliveryEditReviewRequest): Promise<LocalDeliveryEditReviewVm> {
-      checkScope(request.locator);
-      throw { code: 'delivery.authority_unavailable', params: {} };
-    },
-    async saveLocalDeliveryEdit(request: SaveLocalDeliveryEditRequest): Promise<LocalDeliveryEditResultVm> {
       checkScope(request.locator);
       throw { code: 'delivery.authority_unavailable', params: {} };
     },

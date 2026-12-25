@@ -3,7 +3,7 @@ export function resolveRightWorkspaceFileTarget(source: import('./types').Prompt
 export function revealRightWorkspaceFile(source: import('./types').PromptWorkspaceFileRef) { return getRuntimeApi().revealRightWorkspaceFile(source); }
 import { AGENT_MODEL_CONFIG_UPDATED_EVENT } from './lib/agent-diagnostic-update';
 import type { RuntimeApi } from './api/client';
-import type { ConversationRunLocatorVm, ContinueLocalSubmissionRequest, CreateWorkspaceEntryInput, DetachedWindowKind, DetachedWindowVm, FeishuScanMode, LocalDeliveryReviewRequest, LocalDeliverySupplementReviewRequest, LocalDeliveryRevisionRequest, LocalDeliveryEditReviewRequest, LocalDeliveryEditResultVm, LocalDeliveryTicketRequest, LocalPendingQuery, LocalPendingDraftQuery, RecordLocalManualCheckRequest, RecentConnectionVm, RemoteQueueLocator, RemoteSkillPullEventVm, RemoteTaskBoardQuery, RemoteTaskOptionsQuery, ResolvedColorScheme, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, SaveLocalDeliveryEditRequest, SaveLocalDeliveryRevisionRequest, SaveLocalDeliverySupplementRequest, ServerConnectionInput, ServerConnectionVm, StartRemoteTaskRequest, SubmitLocalDeliveryRequest, TerminalEventVm, TerminalHistorySnapshotVm, TerminalSessionVm, WorkspaceRootRef } from './types';
+import type { ConversationRunLocatorVm, CreateWorkspaceEntryInput, DetachedWindowKind, DetachedWindowVm, FeishuScanMode, LocalDeliveryReviewRequest, LocalPendingQuery, RecordLocalManualCheckRequest, RecentConnectionVm, RemoteQueueLocator, RemoteSkillPullEventVm, RemoteTaskBoardQuery, RemoteTaskOptionsQuery, ResolvedColorScheme, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, SaveLocalDeliveryRequest, ServerConnectionInput, ServerConnectionVm, StartRemoteTaskRequest, TerminalEventVm, TerminalHistorySnapshotVm, TerminalSessionVm, WorkspaceRootRef } from './types';
 
 export { isTauriRuntime } from './api/shared';
 export function readProjectMemory(projectId: string) { return getRuntimeApi().readProjectMemory(projectId); }
@@ -829,56 +829,28 @@ export function listLocalPendingSubmissions(query: LocalPendingQuery) {
   return getRuntimeApi().listLocalPendingSubmissions(query);
 }
 
-export function getLocalPendingDraft(query: LocalPendingDraftQuery) {
-  return getRuntimeApi().getLocalPendingDraft(query);
-}
-
-export function continueLocalPendingSubmission(request: ContinueLocalSubmissionRequest) {
-  return getRuntimeApi().continueLocalPendingSubmission(request);
-}
-
 export function recordLocalManualCheck(request: RecordLocalManualCheckRequest) {
   return getRuntimeApi().recordLocalManualCheck(request);
 }
 
-export function reviewLocalDeliveryDefects(request: LocalDeliveryReviewRequest) {
-  return getRuntimeApi().reviewLocalDeliveryDefects(request);
+export function reviewLocalDelivery(request: LocalDeliveryReviewRequest) {
+  return getRuntimeApi().reviewLocalDelivery(request);
 }
 
-export function confirmLocalDeliveryDefects(request: LocalDeliveryTicketRequest) {
+export function saveLocalDelivery(request: SaveLocalDeliveryRequest) {
+  return getRuntimeApi().saveLocalDelivery(request);
+}
+
+export function confirmLocalDeliveryDefects(request: LocalDeliveryReviewRequest) {
   return getRuntimeApi().confirmLocalDeliveryDefects(request);
 }
 
-export function revokeLocalDeliveryDefects(request: LocalDeliveryTicketRequest) {
+export function revokeLocalDeliveryDefects(request: LocalDeliveryReviewRequest) {
   return getRuntimeApi().revokeLocalDeliveryDefects(request);
 }
 
-export function submitLocalDelivery(request: SubmitLocalDeliveryRequest) {
+export function submitLocalDelivery(request: LocalDeliveryReviewRequest) {
   return getRuntimeApi().submitLocalDelivery(request);
-}
-
-export function reviewLocalDeliverySupplement(request: LocalDeliverySupplementReviewRequest) {
-  return getRuntimeApi().reviewLocalDeliverySupplement(request);
-}
-
-export function saveLocalDeliverySupplement(request: SaveLocalDeliverySupplementRequest) {
-  return getRuntimeApi().saveLocalDeliverySupplement(request);
-}
-
-export function reviewLocalDeliveryRevision(request: LocalDeliveryRevisionRequest) {
-  return getRuntimeApi().reviewLocalDeliveryRevision(request);
-}
-
-export function saveLocalDeliveryRevision(request: SaveLocalDeliveryRevisionRequest) {
-  return getRuntimeApi().saveLocalDeliveryRevision(request);
-}
-
-export function reviewLocalDeliveryEdit(request: LocalDeliveryEditReviewRequest) {
-  return getRuntimeApi().reviewLocalDeliveryEdit(request);
-}
-
-export function saveLocalDeliveryEdit(request: SaveLocalDeliveryEditRequest) {
-  return getRuntimeApi().saveLocalDeliveryEdit(request);
 }
 
 

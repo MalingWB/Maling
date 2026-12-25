@@ -1,4 +1,4 @@
-import type { AcpSessionVm, AppBootstrapVm, AppExitRequestVm, AppearancePreference, AutoTemplate, ConnectionRefVm, ConversationAutoConfigVm, ConversationCreateResultVm, ConversationPinnedTaskPageVm, ConversationRecentTaskPageVm, ConversationRunModeVm, ConversationRunSummaryPageVm, ConversationRunVm, ConversationSearchResultVm, ConversationSidebarBootstrapVm, ConversationTaskPageVm, ConversationTaskRowVm, ConversationTerminalResultVm, ConversationValidationResultVm, ConversationWorkspaceVm, CreateTaskInput, DeleteImChannelResultVm, DesktopLanguage, ForgeCompileOutcomeVm, ForgeSessionCreatedVm, ForgeSourceDigestVm, ForgeSourceSummaryVm, ForgeSpecVm, GitOperationVm, GitStateChangedEventVm, ImChannelSnapshotVm, ImSettingsVm, ImportProfilesResult, InstalledPluginVm, LocalPendingPageVm, LocalPendingDraftQuery, LocalPendingDraftVm, ContinueLocalSubmissionRequest, ContinuedSubmissionVm, RecordLocalManualCheckRequest, LocalManualCheckVm, LocalDeliveryReviewRequest, LocalDeliveryReviewVm, LocalDeliverySupplementReviewRequest, LocalDeliverySupplementReviewVm, LocalDeliveryRevisionRequest, LocalDeliveryRevisionVm, LocalDeliveryEditReviewRequest, LocalDeliveryEditReviewVm, LocalDeliveryEditResultVm, LocalDeliveryTicketRequest, LocalDeliveryTicketVm, LocalSupplementSavedVm, LocalRevisionSavedVm, SaveLocalDeliveryEditRequest, SaveLocalDeliveryRevisionRequest, SaveLocalDeliverySupplementRequest, SubmitLocalDeliveryRequest, SubmitLocalDeliveryVm, ManagedAgentInput, MulticaSettingsVm, PersonalAnalyticsSnapshotVm, PersonalizationPreference, PreferencesVm, ProfileInput, RemoteExecutionSummaryVm, RemoteImageTrustVm, RemoteQueuePreviewVm, RemoteTaskBoardPageVm, RemoteTaskOptionsPageVm, RemoteSkillDetailVm, RemoteSkillListItemVm, RemoteSkillPullEventVm, RemoteSkillPullReportVm, ResolveAppExitInput, RoundSelection, RunScheduledTaskResultVm, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, ScheduledNativeNotificationInputVm, ScheduledNotificationEventVm, ScheduledTaskDiagnosticsVm, StartRemoteTaskVm, WorkflowDsl, WorkflowModelBindings, WorkspaceFileChangedEventVm } from '../types';
+import type { AcpSessionVm, AppBootstrapVm, AppExitRequestVm, AppearancePreference, AutoTemplate, ConnectionRefVm, ConversationAutoConfigVm, ConversationCreateResultVm, ConversationPinnedTaskPageVm, ConversationRecentTaskPageVm, ConversationRunModeVm, ConversationRunSummaryPageVm, ConversationRunVm, ConversationSearchResultVm, ConversationSidebarBootstrapVm, ConversationTaskPageVm, ConversationTaskRowVm, ConversationTerminalResultVm, ConversationValidationResultVm, ConversationWorkspaceVm, CreateTaskInput, DeleteImChannelResultVm, DesktopLanguage, ForgeCompileOutcomeVm, ForgeSessionCreatedVm, ForgeSourceDigestVm, ForgeSourceSummaryVm, ForgeSpecVm, GitOperationVm, GitStateChangedEventVm, ImChannelSnapshotVm, ImSettingsVm, ImportProfilesResult, InstalledPluginVm, LocalPendingPageVm, RecordLocalManualCheckRequest, LocalManualCheckVm, LocalDeliveryDraftVm, LocalDeliveryReviewRequest, SaveLocalDeliveryRequest, ManagedAgentInput, MulticaSettingsVm, PersonalAnalyticsSnapshotVm, PersonalizationPreference, PreferencesVm, ProfileInput, RemoteExecutionSummaryVm, RemoteImageTrustVm, RemoteQueuePreviewVm, RemoteTaskBoardPageVm, RemoteTaskOptionsPageVm, RemoteSkillDetailVm, RemoteSkillListItemVm, RemoteSkillPullEventVm, RemoteSkillPullReportVm, ResolveAppExitInput, RoundSelection, RunScheduledTaskResultVm, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, ScheduledNativeNotificationInputVm, ScheduledNotificationEventVm, ScheduledTaskDiagnosticsVm, StartRemoteTaskVm, WorkflowDsl, WorkflowModelBindings, WorkspaceFileChangedEventVm } from '../types';
 import type { AcpSessionUpdatedEventVm, ConversationRunStateUpdatedEventVm, ConversationTerminalResultUpdatedEventVm, ForgeTurnSettledEventVm, RuntimeApi, ScheduledOccurrenceUpdatedEventVm, ScheduledTaskUpdatedEventVm } from './client';
 import type { RetryCurrentNodeRequest } from '../types';
 import { BROWSER_ADDRESS_SUGGESTION_ACTION_EVENT } from './client';
@@ -798,44 +798,23 @@ export const desktopApi: RuntimeApi = {
   listLocalPendingSubmissions(query) {
     return invokeCommand<LocalPendingPageVm>('list_local_pending_submissions', { query });
   },
-  getLocalPendingDraft(query) {
-    return invokeCommand<LocalPendingDraftVm>('get_local_pending_draft', { query });
-  },
-  continueLocalPendingSubmission(request: ContinueLocalSubmissionRequest) {
-    return invokeCommand<ContinuedSubmissionVm>('continue_local_pending_submission', { request });
-  },
   recordLocalManualCheck(request: RecordLocalManualCheckRequest) {
     return invokeCommand<LocalManualCheckVm>('record_local_manual_check', { request });
   },
-  reviewLocalDeliveryDefects(request: LocalDeliveryReviewRequest) {
-    return invokeCommand<LocalDeliveryReviewVm>('review_local_delivery_defects', { request });
+  reviewLocalDelivery(request: LocalDeliveryReviewRequest) {
+    return invokeCommand<LocalDeliveryDraftVm>('review_local_delivery', { request });
   },
-  confirmLocalDeliveryDefects(request: LocalDeliveryTicketRequest) {
-    return invokeCommand<LocalDeliveryTicketVm>('confirm_local_delivery_defects', { request });
+  saveLocalDelivery(request: SaveLocalDeliveryRequest) {
+    return invokeCommand<LocalDeliveryDraftVm>('save_local_delivery', { request });
   },
-  revokeLocalDeliveryDefects(request: LocalDeliveryTicketRequest) {
-    return invokeCommand<LocalDeliveryTicketVm>('revoke_local_delivery_defects', { request });
+  confirmLocalDeliveryDefects(request: LocalDeliveryReviewRequest) {
+    return invokeCommand<LocalDeliveryDraftVm>('confirm_local_delivery_defects', { request });
   },
-  submitLocalDelivery(request: SubmitLocalDeliveryRequest) {
-    return invokeCommand<SubmitLocalDeliveryVm>('submit_local_delivery', { request });
+  revokeLocalDeliveryDefects(request: LocalDeliveryReviewRequest) {
+    return invokeCommand<LocalDeliveryDraftVm>('revoke_local_delivery_defects', { request });
   },
-  reviewLocalDeliverySupplement(request: LocalDeliverySupplementReviewRequest) {
-    return invokeCommand<LocalDeliverySupplementReviewVm>('review_local_delivery_supplement', { request });
-  },
-  saveLocalDeliverySupplement(request: SaveLocalDeliverySupplementRequest) {
-    return invokeCommand<LocalSupplementSavedVm>('save_local_delivery_supplement', { request });
-  },
-  reviewLocalDeliveryRevision(request: LocalDeliveryRevisionRequest) {
-    return invokeCommand<LocalDeliveryRevisionVm>('review_local_delivery_revision', { request });
-  },
-  saveLocalDeliveryRevision(request: SaveLocalDeliveryRevisionRequest) {
-    return invokeCommand<LocalRevisionSavedVm>('save_local_delivery_revision', { request });
-  },
-  reviewLocalDeliveryEdit(request: LocalDeliveryEditReviewRequest) {
-    return invokeCommand<LocalDeliveryEditReviewVm>('review_local_delivery_edit', { request });
-  },
-  saveLocalDeliveryEdit(request: SaveLocalDeliveryEditRequest) {
-    return invokeCommand<LocalDeliveryEditResultVm>('save_local_delivery_edit', { request });
+  submitLocalDelivery(request: LocalDeliveryReviewRequest) {
+    return invokeCommand<LocalDeliveryDraftVm>('submit_local_delivery', { request });
   },
   getRemoteExecutionSummary(workspaceId) {
     return invokeCommand<RemoteExecutionSummaryVm>('get_remote_execution_summary', { workspaceId });

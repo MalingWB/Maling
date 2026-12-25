@@ -15,7 +15,7 @@ const BURST_CLICKS = 20;
 const BURST_UPDATES = 30;
 const BURST_WINDOW_MS = 100;
 const FILTERS = ['queued', 'running', 'finished', 'all'] as const;
-const PENDING_TABS = ['revise', 'continue'] as const;
+const PENDING_TABS = ['revise'] as const;
 const TASK_ROW_PREFIX = 'remote-task-';
 const GROUP_PREFIX = 'remote-group-';
 

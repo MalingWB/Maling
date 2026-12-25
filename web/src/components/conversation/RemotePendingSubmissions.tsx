@@ -1,24 +1,24 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check, ChevronDown, Eye, Loader2, MessageSquare, Pencil, Play } from 'lucide-react';
-import { continueLocalPendingSubmission, listLocalPendingSubmissions } from '@/api';
-import { Badge } from '@/components/ui/badge';
+import { Check, ChevronDown, Eye, Loader2, MessageSquare, Pencil } from 'lucide-react';
+import { listLocalPendingSubmissions, recordLocalManualCheck } from '@/api';
 import { Button } from '@/components/ui/button';
+import { Label } from '@/components/ui/label';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Textarea } from '@/components/ui/textarea';
 import { displayAppError } from '@/i18n';
 import type {
-  ContinueLocalSubmissionRequest, LocalPendingCategory, LocalPendingItemVm, LocalPendingPageVm, LocalPendingQuery,
-  RemoteQueueLocator, RemoteTaskGroupVm, RemoteTaskVm,
+  LocalPendingCategory, LocalPendingItemVm, LocalPendingPageVm, LocalPendingQuery, RemoteBoardTaskVm,
+  RemoteDeliveryOutcomeVm, RemoteQueueLocator, RemoteTaskGroupVm, RemoteTaskVm,
 } from '@/types';
-import { RemoteDeliveryReviewSheet } from './RemoteDeliveryReviewSheet';
-import { RemoteDeliveryRevisionSheet } from './RemoteDeliveryRevisionSheet';
-import { RemotePendingDraftSheet, type SubmissionItem, type TaskIdentity } from './RemotePendingDraftSheet';
-import { RemotePendingManualCheckDialog } from './RemotePendingManualCheckDialog';
+import { RemoteDeliverySheet, SubmissionStatus } from './RemoteDeliverySheet';
 import { readFailure, type AccessLost } from './remoteTaskReads';
 
-const CATEGORIES: readonly LocalPendingCategory[] = ['verify', 'revise', 'continue'];
+const CATEGORIES: readonly LocalPendingCategory[] = ['verify', 'revise'];
 const DEFAULT_CATEGORY: LocalPendingCategory = 'verify';
 const MAX_PAGE_ITEMS = 50;
+const MAX_NOTE_BYTES = 4096;
+const FRESH_TOKENS: Record<LocalPendingCategory, number> = { verify: 0, revise: 0 };
 
 type FailureKind = 'error' | 'unavailable';
 type LoadStatus = 'not-loaded' | 'loading' | 'ready' | 'error' | 'unavailable';
@@ -35,39 +35,24 @@ interface CategoryPage {
   refreshing: boolean;
 }
 
-interface ViewingDraft {
-  item: SubmissionItem;
-  identity?: TaskIdentity;
-  registrationId: string | null;
+type SubmissionItem = Extract<LocalPendingItemVm, { kind: 'submission' }>;
+interface TaskIdentity {
+  group: RemoteTaskGroupVm;
+  task: RemoteBoardTaskVm;
 }
-
-interface ContinueSubmissionTarget {
-  category: LocalPendingCategory;
-  runtimeId: string;
-  registrationId: string;
-  item: SubmissionItem;
-}
-
-interface ContinueFailure {
-  category: LocalPendingCategory;
-  error: unknown;
-}
-
-interface RevisionTarget {
-  runtimeId: string;
-  registrationId: string;
-  item: SubmissionItem;
-}
-
-interface ManualCheckTarget {
-  runtimeId: string;
-  registrationId: string;
-  item: SubmissionItem;
-}
-
-interface SavedRevision {
+type SheetStage = 'review' | 'edit';
+/** The open sheet stays on the page instance that listed its row. */
+interface SheetTarget {
   locator: RemoteQueueLocator;
   revision: number;
+  stage: SheetStage;
+  identity?: TaskIdentity;
+}
+/** A draft saved from this list and not submitted yet; it stays reachable from the section header. */
+interface SavedDraft {
+  locator: RemoteQueueLocator;
+  revision: number;
+  identity?: TaskIdentity;
 }
 
 export interface RemotePendingSubmissionsProps {
@@ -95,16 +80,22 @@ function initialCategoryPage(): CategoryPage {
   };
 }
 
-function submissionContinueKey(category: LocalPendingCategory, item: SubmissionItem) {
-  return JSON.stringify([category, item.remoteTaskId, item.operationId, item.revision, item.step,
-    item.field ?? null, item.ordinal ?? null]);
+function initialPages(): Record<LocalPendingCategory, CategoryPage> {
+  return { verify: initialCategoryPage(), revise: initialCategoryPage() };
 }
 
-function initialPages(): Record<LocalPendingCategory, CategoryPage> {
+/** A first page replaces whatever the tab held, including a failed load-more or refresh. */
+function readyPage(page: LocalPendingPageVm): CategoryPage {
   return {
-    verify: initialCategoryPage(),
-    revise: initialCategoryPage(),
-    continue: initialCategoryPage(),
+    status: 'ready',
+    items: page.items,
+    nextCursor: page.nextCursor,
+    runtimeId: page.runtimeId,
+    registrationId: page.registrationId,
+    loadingMore: false,
+    moreError: null,
+    refreshError: null,
+    refreshing: false,
   };
 }
 
@@ -136,6 +127,7 @@ function validatePendingPage(page: LocalPendingPageVm, expected: {
     || (page.nextCursor !== null && typeof page.nextCursor !== 'string')) {
     throw new Error('Invalid local pending page');
   }
+  // A page of another registration or runtime cannot continue the one on screen.
   if (expected.cursor === null) {
     if (expected.registrationId !== undefined && page.registrationId !== expected.registrationId) {
       throw { code: 'multica.runtime-offline' };
@@ -170,20 +162,13 @@ export const RemotePendingSubmissions = memo(function RemotePendingSubmissions({
   const [pages, setPages] = useState(initialPages);
   const pagesRef = useRef(pages);
   pagesRef.current = pages;
-  const [viewing, setViewing] = useState<ViewingDraft | null>(null);
-  const [revisionTarget, setRevisionTarget] = useState<RevisionTarget | null>(null);
-  const [manualCheckTarget, setManualCheckTarget] = useState<ManualCheckTarget | null>(null);
-  const [savedRevisions, setSavedRevisions] = useState<SavedRevision[]>([]);
-  const [reviewingSaved, setReviewingSaved] = useState<SavedRevision | null>(null);
-  const reviewSettledRef = useRef(false);
-  const [continueFailure, setContinueFailure] = useState<ContinueFailure | null>(null);
-  const [continuingKey, setContinuingKey] = useState<string | null>(null);
-  const continuingRef = useRef<string | null>(null);
-  const continueTokenRef = useRef(0);
+  const [manualCheck, setManualCheck] = useState<string | null>(null);
+  const [sheet, setSheet] = useState<SheetTarget | null>(null);
+  const [savedDrafts, setSavedDrafts] = useState<SavedDraft[]>([]);
   const onAccessLostRef = useRef(onAccessLost);
   useLayoutEffect(() => { onAccessLostRef.current = onAccessLost; });
 
-  const tokensRef = useRef<Record<LocalPendingCategory, number>>({ verify: 0, revise: 0, continue: 0 });
+  const tokensRef = useRef<Record<LocalPendingCategory, number>>({ ...FRESH_TOKENS });
   const generationRef = useRef(0);
   const mountedRef = useRef(true);
   const pendingRef = useRef(new Map<string, Promise<LocalPendingPageVm>>());
@@ -192,23 +177,25 @@ export const RemotePendingSubmissions = memo(function RemotePendingSubmissions({
     return () => {
       mountedRef.current = false;
       generationRef.current += 1;
-      continueTokenRef.current += 1;
-      continuingRef.current = null;
     };
   }, []);
 
   const isCurrent = (category: LocalPendingCategory, token: number, generation: number) =>
     mountedRef.current && generation === generationRef.current && tokensRef.current[category] === token;
 
-  function resetContinueAction() {
-    continueTokenRef.current += 1;
-    continuingRef.current = null;
-    setContinuingKey(null);
-    setContinueFailure(null);
+  // Late answers of the dropped pages no longer count.
+  function retirePages() {
+    generationRef.current += 1;
+    pendingRef.current.clear();
   }
-
-  function clearCategoryFailure(category: LocalPendingCategory) {
-    setContinueFailure(previous => previous?.category === category ? null : previous);
+  // Drops every cached tab but one, which is left in the given status without rows.
+  function onlyPage(category: LocalPendingCategory, status: LoadStatus) {
+    retirePages();
+    setPages(() => {
+      const next = initialPages();
+      next[category] = { ...initialCategoryPage(), status };
+      return next;
+    });
   }
 
   // Continuation pages must stay on the registration that produced the first page.
@@ -239,14 +226,7 @@ export const RemotePendingSubmissions = memo(function RemotePendingSubmissions({
       onAccessLostRef.current(reason);
     });
     if (lost) {
-      generationRef.current += 1;
-      pendingRef.current.clear();
-      resetContinueAction();
-      setPages(() => {
-        const next = initialPages();
-        next[category] = { ...initialCategoryPage(), status };
-        return next;
-      });
+      onlyPage(category, status);
       return;
     }
     if (mode === 'first') {
@@ -262,7 +242,6 @@ export const RemotePendingSubmissions = memo(function RemotePendingSubmissions({
   async function loadFirst(category: LocalPendingCategory) {
     const token = ++tokensRef.current[category];
     const generation = generationRef.current;
-    clearCategoryFailure(category);
     setPages(previous => ({ ...previous, [category]: { ...initialCategoryPage(), status: 'loading' } }));
     try {
       const page = await requestPage(category, null, null);
@@ -271,20 +250,7 @@ export const RemotePendingSubmissions = memo(function RemotePendingSubmissions({
         workspaceId, bindingGeneration, category, cursor: null, registrationId, previousRegistrationId: null,
         previousRuntimeId: null,
       });
-      setPages(previous => ({
-        ...previous,
-        [category]: {
-          status: 'ready',
-          items: page.items,
-          nextCursor: page.nextCursor,
-          runtimeId: page.runtimeId,
-          registrationId: page.registrationId,
-          loadingMore: false,
-          moreError: null,
-          refreshError: null,
-          refreshing: false,
-        },
-      }));
+      setPages(previous => ({ ...previous, [category]: readyPage(page) }));
     } catch (error) {
       if (!isCurrent(category, token, generation)) return;
       fail(category, error, 'first');
@@ -300,7 +266,6 @@ export const RemotePendingSubmissions = memo(function RemotePendingSubmissions({
     for (const other of CATEGORIES) if (other !== category) tokensRef.current[other] += 1;
     const generation = generationRef.current;
     pendingRef.current.clear();
-    clearCategoryFailure(category);
     const previousRuntimeId = current.status === 'ready' ? current.runtimeId : null;
     const readFirst = async () => {
       const page = await requestPage(category, null, null);
@@ -309,20 +274,7 @@ export const RemotePendingSubmissions = memo(function RemotePendingSubmissions({
         workspaceId, bindingGeneration, category, cursor: null, registrationId, previousRegistrationId: null,
         previousRuntimeId,
       });
-      setPages(previous => ({
-        ...previous,
-        [category]: {
-          status: 'ready',
-          items: page.items,
-          nextCursor: page.nextCursor,
-          runtimeId: page.runtimeId,
-          registrationId: page.registrationId,
-          loadingMore: false,
-          moreError: null,
-          refreshError: null,
-          refreshing: false,
-        },
-      }));
+      setPages(previous => ({ ...previous, [category]: readyPage(page) }));
     };
     if (current.status !== 'ready') {
       setPages(previous => {
@@ -356,13 +308,7 @@ export const RemotePendingSubmissions = memo(function RemotePendingSubmissions({
         onAccessLostRef.current(reason);
       });
       if (lost) {
-        generationRef.current += 1;
-        pendingRef.current.clear();
-        setPages(() => {
-          const next = initialPages();
-          next[category] = { ...initialCategoryPage(), status };
-          return next;
-        });
+        onlyPage(category, status);
         return;
       }
       setPages(previous => {
@@ -378,7 +324,6 @@ export const RemotePendingSubmissions = memo(function RemotePendingSubmissions({
   async function loadMore(category: LocalPendingCategory, cursor: string) {
     const state = pagesRef.current[category];
     if (state.status !== 'ready' || state.loadingMore || state.refreshing || state.nextCursor !== cursor) return;
-    clearCategoryFailure(category);
     const token = ++tokensRef.current[category];
     const generation = generationRef.current;
     const previousRegistration = state.registrationId;
@@ -414,61 +359,14 @@ export const RemotePendingSubmissions = memo(function RemotePendingSubmissions({
     }
   }
 
-  async function continueSubmission(target: ContinueSubmissionTarget) {
-    const { category, runtimeId: targetRuntimeId, registrationId: targetRegistrationId, item } = target;
-    if (continuingRef.current !== null) return;
-    const current = pagesRef.current[category];
-    if (current.status !== 'ready' || current.refreshing || current.runtimeId !== targetRuntimeId
-      || current.registrationId !== targetRegistrationId) return;
-    const key = submissionContinueKey(category, item);
-    const token = ++continueTokenRef.current;
-    const generation = generationRef.current;
-    continuingRef.current = key;
-    setContinuingKey(key);
-    setContinueFailure(null);
-    const request: ContinueLocalSubmissionRequest = {
-      locator: {
-        workspaceId,
-        bindingGeneration,
-        runtimeId: targetRuntimeId,
-        registrationId: targetRegistrationId,
-        remoteTaskId: item.remoteTaskId,
-      },
-      operationId: item.operationId,
-      revision: item.revision,
-      step: item.step,
-      ...(item.field !== undefined ? { field: item.field } : {}),
-      ...(item.ordinal !== undefined ? { ordinal: item.ordinal } : {}),
-    };
-    try {
-      try {
-        await continueLocalPendingSubmission(request);
-      } catch (error) {
-        if (!mountedRef.current || generation !== generationRef.current || continueTokenRef.current !== token) return;
-        readFailure(error, reason => onAccessLostRef.current(reason));
-        setContinueFailure({ category, error });
-        return;
-      }
-      if (!mountedRef.current || generation !== generationRef.current || continueTokenRef.current !== token) return;
-      setContinueFailure(null);
-      continuingRef.current = null;
-      setContinuingKey(null);
-      if (activeRef.current !== category) {
-        // The user moved to another tab while the continuation was in flight:
-        // drop the initiating tab so it reloads on return; never refresh an
-        // unrelated active tab or leave a stale row behind.
-        tokensRef.current[category] += 1;
-        pendingRef.current.clear();
-        setPages(previous => ({ ...previous, [category]: initialCategoryPage() }));
-        return;
-      }
-      await refreshActive();
-    } finally {
-      if (mountedRef.current && continueTokenRef.current === token) {
-        continuingRef.current = null;
-        setContinuingKey(null);
-      }
-    }
+  // The registration instance is the identity of every cached page and of what was opened from it.
+  function resetAndReload() {
+    setSheet(null);
+    setManualCheck(null);
+    setSavedDrafts([]);
+    tokensRef.current = { ...FRESH_TOKENS };
+    onlyPage(activeRef.current, 'not-loaded');
+    void loadFirst(activeRef.current);
   }
 
   useEffect(() => {
@@ -483,26 +381,12 @@ export const RemotePendingSubmissions = memo(function RemotePendingSubmissions({
     // A temporary unavailable board prop is not a new instance. Remember the last
     // real id so R1 -> undefined -> R2 still resets while R1 -> undefined -> R1 does not.
     if (registrationId === undefined) {
-      setViewing(null);
-      setManualCheckTarget(null);
+      setManualCheck(null);
       return;
     }
     const previous = lastRegistrationId.current;
     lastRegistrationId.current = registrationId;
-    if (previous !== undefined && previous !== registrationId) {
-      setViewing(null);
-      setRevisionTarget(null);
-      setManualCheckTarget(null);
-      setSavedRevisions([]);
-      setReviewingSaved(null);
-      reviewSettledRef.current = false;
-      resetContinueAction();
-      generationRef.current += 1;
-      pendingRef.current.clear();
-      tokensRef.current = { verify: 0, revise: 0, continue: 0 };
-      setPages(initialPages());
-      void loadFirst(active);
-    }
+    if (previous !== undefined && previous !== registrationId) resetAndReload();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [registrationId]);
 
@@ -510,8 +394,7 @@ export const RemotePendingSubmissions = memo(function RemotePendingSubmissions({
   useEffect(() => {
     if (lastRefreshToken.current === refreshToken) return;
     lastRefreshToken.current = refreshToken;
-    // A new task start/refresh must not discard a saved revision that is still
-    // waiting for its review/submission.
+    // A new task start/refresh must not discard a saved draft that is still waiting for its submission.
     void refreshActive();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshToken]);
@@ -519,9 +402,8 @@ export const RemotePendingSubmissions = memo(function RemotePendingSubmissions({
   const selectCategory = (value: string) => {
     const category = CATEGORIES.find(item => item === value);
     if (!category) return;
-    // Clear only an error that was visible on the tab being left; a failure
-    // recorded for another tab stays until that tab is opened or retried.
-    setContinueFailure(previous => previous?.category === active ? null : previous);
+    // The inline editor belongs to a row of the tab being left.
+    setManualCheck(null);
     setActive(category);
     if (pagesRef.current[category].status === 'not-loaded') void loadFirst(category);
   };
@@ -537,42 +419,41 @@ export const RemotePendingSubmissions = memo(function RemotePendingSubmissions({
   }, [groups]);
 
   const page = pages[active];
-  const openViewing = (item: SubmissionItem, identity?: TaskIdentity) => {
-    setViewing({ item, identity, registrationId: page.registrationId });
+  // Rows act on the page instance that listed them.
+  const locatorFor = ({ remoteTaskId }: { remoteTaskId: string }): RemoteQueueLocator | null => {
+    const current = pagesRef.current[activeRef.current];
+    if (current.status !== 'ready' || current.runtimeId === null || current.registrationId === null) return null;
+    return {
+      workspaceId, bindingGeneration, runtimeId: current.runtimeId, registrationId: current.registrationId, remoteTaskId,
+    };
   };
-  const onDraftStale = () => {
-    setViewing(null);
-    setRevisionTarget(null);
-    setManualCheckTarget(null);
-    setSavedRevisions([]);
-    setReviewingSaved(null);
-    reviewSettledRef.current = false;
-    resetContinueAction();
-    generationRef.current += 1;
-    pendingRef.current.clear();
-    tokensRef.current = { verify: 0, revise: 0, continue: 0 };
-    setPages(initialPages());
-    void loadFirst(activeRef.current);
+  const openSheet = (item: SubmissionItem, stage: SheetStage, identity?: TaskIdentity) => {
+    const locator = locatorFor(item);
+    if (locator) setSheet({ locator, revision: item.revision, stage, identity });
   };
-  const openRevision = (target: RevisionTarget) => {
-    setRevisionTarget(target);
-  };
-  const openManualCheck = (target: ManualCheckTarget) => {
-    setManualCheckTarget(target);
+  const dropSaved = (remoteTaskId: string) => setSavedDrafts(previous =>
+    previous.filter(item => item.locator.remoteTaskId !== remoteTaskId));
+  const toggleManualCheck = (remoteTaskId: string) =>
+    setManualCheck(current => current === remoteTaskId ? null : remoteTaskId);
+  // A recorded manual check already hides the row on the desktop side: drop it here, no reread.
+  const handleRow = (category: LocalPendingCategory, remoteTaskId: string) => {
+    setManualCheck(null);
+    setPages(previous => {
+      const target = previous[category];
+      return { ...previous, [category]: { ...target, items: target.items.filter(item => item.remoteTaskId !== remoteTaskId) } };
+    });
   };
   return <>
     <section data-testid="local-pending" className="min-w-0 border-b border-border/60 py-3">
       <h2 className="mb-2 text-xs font-medium text-muted-foreground">{t('remote.pending.title')}</h2>
-      {savedRevisions.length > 0 && !reviewingSaved && <div className="mb-2 flex flex-wrap gap-2">
-        {savedRevisions.map((saved, index) => <Button key={JSON.stringify([saved.locator, saved.revision])}
-          type="button" variant="outline" size="sm"
-          data-testid={index === 0 ? 'local-pending-revision-review' : `local-pending-revision-review-${saved.locator.remoteTaskId}`}
-          onClick={() => {
-            reviewSettledRef.current = false;
-            setReviewingSaved(saved);
-          }}>
-          {t('remote.revision.pendingReviewAction')}
-        </Button>)}
+      {savedDrafts.length > 0 && <div className="mb-2 flex flex-wrap gap-2">
+        {savedDrafts.map((saved, index) => (
+          <Button key={JSON.stringify([saved.locator, saved.revision])} type="button" variant="outline" size="sm"
+            data-testid={index === 0 ? 'local-pending-saved-review' : `local-pending-saved-review-${saved.locator.remoteTaskId}`}
+            onClick={() => setSheet({ locator: saved.locator, revision: saved.revision, stage: 'review', identity: saved.identity })}>
+            {t('remote.result.reviewAction')}
+          </Button>
+        ))}
       </div>}
       <Tabs value={active} onValueChange={selectCategory} className="min-w-0 gap-2">
         <TabsList variant="line" className="max-w-full flex-wrap group-data-[orientation=horizontal]/tabs:h-auto">
@@ -582,123 +463,48 @@ export const RemotePendingSubmissions = memo(function RemotePendingSubmissions({
         </TabsList>
         <TabsContent value={active} className="min-w-0 outline-none">
           <PendingPageView page={page} category={active} taskIndex={taskIndex} runs={runs} onSelectRun={onSelectRun}
-            continueError={continueFailure?.category === active ? continueFailure.error : null}
-            continuingKey={continuingKey} onContinue={target => void continueSubmission(target)}
-            onRevise={openRevision} onManualCheck={openManualCheck}
-            onView={openViewing} onRetryFirst={() => void loadFirst(active)} onRefresh={() => void refreshActive()}
+            manualCheck={manualCheck} locatorFor={locatorFor} accessLost={reason => onAccessLostRef.current(reason)}
+            onOpen={openSheet} onToggleCheck={toggleManualCheck} onHandled={handleRow}
+            onRetryFirst={() => void loadFirst(active)} onRefresh={() => void refreshActive()}
             onMore={cursor => void loadMore(active, cursor)} />
         </TabsContent>
       </Tabs>
     </section>
-    {viewing && <RemotePendingDraftSheet
-      key={JSON.stringify([workspaceId, bindingGeneration, viewing.registrationId, viewing.item.remoteTaskId,
-        viewing.item.operationId, viewing.item.revision, viewing.item.step, viewing.item.field ?? null, viewing.item.ordinal ?? null])}
-      workspaceId={workspaceId}
-      bindingGeneration={bindingGeneration}
-      registrationId={viewing.registrationId ?? undefined}
-      item={viewing.item}
-      identity={viewing.identity}
-      onClose={() => setViewing(null)}
-      onStale={onDraftStale}
-      onAccessLost={reason => onAccessLostRef.current(reason)}
-    />}
-    {revisionTarget && (() => {
-      const locator: RemoteQueueLocator = {
-        workspaceId,
-        bindingGeneration,
-        runtimeId: revisionTarget.runtimeId,
-        registrationId: revisionTarget.registrationId,
-        remoteTaskId: revisionTarget.item.remoteTaskId,
-      };
-      return <RemoteDeliveryRevisionSheet
-        key={JSON.stringify([workspaceId, bindingGeneration, revisionTarget.runtimeId,
-          revisionTarget.registrationId, revisionTarget.item.remoteTaskId, revisionTarget.item.operationId,
-          revisionTarget.item.revision])}
-        locator={locator}
-        revision={revisionTarget.item.revision}
-        operationId={revisionTarget.item.operationId}
-        onClose={() => setRevisionTarget(null)}
-        onStale={() => {
-          setRevisionTarget(null);
-          void refreshActive();
-        }}
-        onSaved={delivery => {
-          const saved = { locator, revision: delivery.revision };
-          setRevisionTarget(null);
-          setSavedRevisions(previous => [
-            ...previous.filter(item => !(item.locator.remoteTaskId === locator.remoteTaskId
-              && item.revision === saved.revision)),
-            saved,
-          ]);
-          reviewSettledRef.current = false;
-          setReviewingSaved(saved);
-        }}
-        onAccessLost={reason => onAccessLostRef.current(reason)}
-      />;
-    })()}
-    {manualCheckTarget && (() => {
-      const locator: RemoteQueueLocator = {
-        workspaceId,
-        bindingGeneration,
-        runtimeId: manualCheckTarget.runtimeId,
-        registrationId: manualCheckTarget.registrationId,
-        remoteTaskId: manualCheckTarget.item.remoteTaskId,
-      };
-      return <RemotePendingManualCheckDialog
-        key={JSON.stringify([workspaceId, bindingGeneration, locator.runtimeId, locator.registrationId,
-          locator.remoteTaskId, manualCheckTarget.item.operationId, manualCheckTarget.item.revision])}
-        locator={locator}
-        operationId={manualCheckTarget.item.operationId}
-        revision={manualCheckTarget.item.revision}
-        onClose={() => setManualCheckTarget(null)}
-        onRecorded={() => {
-          const target = manualCheckTarget;
-          setManualCheckTarget(null);
-          if (!target || target.registrationId !== registrationId) return;
-          void refreshActive();
-        }}
-        onAccessLost={reason => onAccessLostRef.current(reason)}
-      />;
-    })()}
-    {reviewingSaved && <RemoteDeliveryReviewSheet
-      key={JSON.stringify([reviewingSaved.locator, reviewingSaved.revision])}
-      locator={reviewingSaved.locator}
-      revision={reviewingSaved.revision}
+    {sheet && <RemoteDeliverySheet
+      key={JSON.stringify([sheet.locator, sheet.revision, sheet.stage])}
+      locator={sheet.locator}
+      revision={sheet.revision}
+      stage={sheet.stage}
+      identity={sheet.identity}
       onClose={() => {
-        setReviewingSaved(null);
-        if (!reviewSettledRef.current) void refreshActive();
-        reviewSettledRef.current = false;
-      }}
-      onStale={() => {
-        reviewSettledRef.current = true;
-        setReviewingSaved(null);
-        setSavedRevisions(previous => previous.filter(item => item !== reviewingSaved));
+        setSheet(null);
         void refreshActive();
       }}
-      onSubmitted={() => {
-        reviewSettledRef.current = true;
-        setReviewingSaved(null);
-        setSavedRevisions(previous => previous.filter(item => item !== reviewingSaved));
-        void refreshActive();
-      }}
+      onStale={resetAndReload}
+      onSaved={delivery => setSavedDrafts(previous => [
+        ...previous.filter(item => item.locator.remoteTaskId !== sheet.locator.remoteTaskId),
+        { locator: sheet.locator, revision: delivery.revision, identity: sheet.identity },
+      ])}
+      // A submit that only failed its checks leaves the draft unsubmitted, so its way back stays.
+      onSubmitted={delivery => { if (delivery.submission.state !== 'none') dropSaved(sheet.locator.remoteTaskId); }}
       onAccessLost={reason => onAccessLostRef.current(reason)}
     />}
   </>;
 });
 
-function PendingPageView({ page, category, taskIndex, runs, onSelectRun, onView, onContinue, onRevise, onManualCheck,
-  continuingKey, continueError, onRetryFirst, onRefresh, onMore }: {
+function PendingPageView({ page, category, taskIndex, runs, onSelectRun, manualCheck, locatorFor, accessLost, onOpen,
+  onToggleCheck, onHandled, onRetryFirst, onRefresh, onMore }: {
   page: CategoryPage;
   category: LocalPendingCategory;
   taskIndex: Map<string, TaskIdentity>;
   runs?: ReadonlyMap<string, RemoteTaskVm>;
   onSelectRun?: (projectId: string, taskId: string, runId: string) => void;
-  onView: (item: SubmissionItem, identity?: TaskIdentity) => void;
-  onContinue: (target: ContinueSubmissionTarget) => void;
-  onRevise: (target: RevisionTarget) => void;
-  onManualCheck: (target: ManualCheckTarget) => void;
-  continuingKey: string | null;
-  continueError: unknown;
+  manualCheck: string | null;
+  locatorFor: (item: { remoteTaskId: string }) => RemoteQueueLocator | null;
+  accessLost: AccessLost;
+  onOpen: (item: SubmissionItem, stage: SheetStage, identity?: TaskIdentity) => void;
+  onToggleCheck: (remoteTaskId: string) => void;
+  onHandled: (category: LocalPendingCategory, remoteTaskId: string) => void;
   onRetryFirst: () => void;
   onRefresh: () => void;
   onMore: (cursor: string) => void;
@@ -721,33 +527,20 @@ function PendingPageView({ page, category, taskIndex, runs, onSelectRun, onView,
       <Button size="sm" variant="outline" data-testid="local-pending-retry" onClick={onRetryFirst}>{t('common.retry')}</Button>
     </div>;
   }
-  const continueItem = (item: SubmissionItem) => {
-    if (page.runtimeId === null || page.registrationId === null) return;
-    onContinue({ category, runtimeId: page.runtimeId, registrationId: page.registrationId, item });
-  };
-  const reviseItem = (item: SubmissionItem) => {
-    if (page.runtimeId === null || page.registrationId === null) return;
-    onRevise({ runtimeId: page.runtimeId, registrationId: page.registrationId, item });
-  };
-  const manualCheckItem = (item: SubmissionItem) => {
-    if (page.runtimeId === null || page.registrationId === null) return;
-    onManualCheck({ runtimeId: page.runtimeId, registrationId: page.registrationId, item });
-  };
   return <div className="min-w-0">
-    {continueError !== null && <p role="alert" data-testid="local-pending-continue-error"
-      className="min-w-0 break-words py-2 text-sm text-destructive [overflow-wrap:anywhere]">
-      {displayAppError(t, continueError)}
-    </p>}
     {page.refreshError && <div className="flex flex-wrap items-center justify-center gap-2 py-2 text-sm">
       <p role="alert" className={page.refreshError === 'unavailable' ? 'text-muted-foreground' : 'text-destructive'}>
         {t(page.refreshError === 'unavailable' ? 'remote.pending.unavailable' : 'remote.pending.loadFailed')}
       </p>
       <Button size="sm" variant="outline" data-testid="local-pending-refresh-retry" onClick={onRefresh}>{t('common.retry')}</Button>
     </div>}
-    {page.items.length > 0 && <PendingItems items={page.items} category={category}
-      runtimeId={page.runtimeId} registrationId={page.registrationId} taskIndex={taskIndex} runs={runs}
-      onSelectRun={onSelectRun} onView={onView} onContinue={continueItem} onRevise={reviseItem}
-      onManualCheck={manualCheckItem} continuingKey={continuingKey} refreshing={page.refreshing} />}
+    {page.items.length > 0 && <ul className="divide-y divide-border/60">
+      {page.items.map(item => <PendingItem key={item.remoteTaskId} item={item} category={category}
+        identity={taskIndex.get(item.remoteTaskId)} runs={runs} onSelectRun={onSelectRun}
+        manualCheck={manualCheck && item.remoteTaskId === manualCheck ? locatorFor(item) : null}
+        refreshing={page.refreshing} onOpen={onOpen} onToggleCheck={onToggleCheck}
+        onHandled={onHandled} accessLost={accessLost} />)}
+    </ul>}
     {page.items.length === 0 && !page.nextCursor && !page.moreError && !page.refreshError && <p role="status"
       className="py-6 text-center text-sm text-muted-foreground">{t('remote.pending.empty')}</p>}
     {page.moreError && <div className="flex flex-wrap items-center justify-center gap-2 py-3 text-sm">
@@ -768,101 +561,62 @@ function PendingPageView({ page, category, taskIndex, runs, onSelectRun, onView,
   </div>;
 }
 
-function PendingItems({ items, category, runtimeId, registrationId, taskIndex, runs, onSelectRun, onView,
-  onContinue, onRevise, onManualCheck, continuingKey, refreshing }: {
-  items: LocalPendingItemVm[];
-  category: LocalPendingCategory;
-  runtimeId: string | null;
-  registrationId: string | null;
-  taskIndex: Map<string, TaskIdentity>;
-  runs?: ReadonlyMap<string, RemoteTaskVm>;
-  onSelectRun?: (projectId: string, taskId: string, runId: string) => void;
-  onView: (item: SubmissionItem, identity?: TaskIdentity) => void;
-  onContinue: (item: SubmissionItem) => void;
-  onRevise: (item: SubmissionItem) => void;
-  onManualCheck: (item: SubmissionItem) => void;
-  continuingKey: string | null;
-  refreshing: boolean;
-}) {
-  return <ul className="divide-y divide-border/60">
-    {items.map(item => <PendingItem key={item.remoteTaskId} item={item} category={category}
-      runtimeId={runtimeId} registrationId={registrationId} identity={taskIndex.get(item.remoteTaskId)}
-      runs={runs} onSelectRun={onSelectRun} onView={onView} onContinue={onContinue} onRevise={onRevise}
-      onManualCheck={onManualCheck} continuingKey={continuingKey} refreshing={refreshing} />)}
-  </ul>;
-}
-
-function PendingItem({ item, category, runtimeId, registrationId, identity, runs, onSelectRun, onView,
-  onContinue, onRevise, onManualCheck, continuingKey, refreshing }: {
+function PendingItem({ item, category, identity, runs, onSelectRun, manualCheck, refreshing, onOpen, onToggleCheck,
+  onHandled, accessLost }: {
   item: LocalPendingItemVm;
   category: LocalPendingCategory;
-  runtimeId: string | null;
-  registrationId: string | null;
   identity?: TaskIdentity;
   runs?: ReadonlyMap<string, RemoteTaskVm>;
   onSelectRun?: (projectId: string, taskId: string, runId: string) => void;
-  onView: (item: SubmissionItem, identity?: TaskIdentity) => void;
-  onContinue: (item: SubmissionItem) => void;
-  onRevise: (item: SubmissionItem) => void;
-  onManualCheck: (item: SubmissionItem) => void;
-  continuingKey: string | null;
+  /** The locator of the row whose inline manual check is open. */
+  manualCheck: RemoteQueueLocator | null;
   refreshing: boolean;
+  onOpen: (item: SubmissionItem, stage: SheetStage, identity?: TaskIdentity) => void;
+  onToggleCheck: (remoteTaskId: string) => void;
+  onHandled: (category: LocalPendingCategory, remoteTaskId: string) => void;
+  accessLost: AccessLost;
 }) {
   const { t } = useTranslation();
+  const { remoteTaskId } = item;
   if (item.kind === 'corrupt') {
-    return <li data-testid={`local-pending-item-${item.remoteTaskId}`}
+    return <li data-testid={`local-pending-item-${remoteTaskId}`}
       className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1.5 py-2">
-      <PendingTaskLabel remoteTaskId={item.remoteTaskId} identity={identity} />
+      <PendingTaskLabel remoteTaskId={remoteTaskId} identity={identity} />
       <span className="text-xs text-muted-foreground">{t('remote.pending.corrupt')}</span>
     </li>;
   }
-  const field = item.step === 'upload' && item.field ? ` (${item.field})` : '';
-  const ordinal = item.step === 'create_defect' && item.ordinal !== undefined ? ` #${item.ordinal}` : '';
-  const run = runs?.get(item.remoteTaskId);
+  const run = runs?.get(remoteTaskId);
   const runTarget = run?.projectId?.trim() && run.localTaskId?.trim() && run.runId?.trim() ? run : undefined;
-  const continuing = continuingKey === submissionContinueKey(category, item);
-  return <li data-testid={`local-pending-item-${item.remoteTaskId}`}
-    className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1.5 py-2">
-    <PendingTaskLabel remoteTaskId={item.remoteTaskId} identity={identity} />
-    <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-      <Badge variant="secondary" className="text-xs font-normal">{t(`remote.pending.state.${item.state}`)}</Badge>
-      <span className="min-w-0 break-words">{t(`remote.pending.step.${item.step}`)}{field}{ordinal}</span>
-      <span className="tabular-nums">{t('remote.pending.revision', { revision: item.revision })}</span>
-    </div>
-    <div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1">
-      {category === 'continue' && item.state === 'ready' && runtimeId !== null && registrationId !== null
-        && <Button type="button" variant="outline" size="sm"
-          data-testid={`local-pending-continue-${item.remoteTaskId}`}
-          disabled={continuingKey !== null || refreshing}
-          onClick={() => onContinue(item)}>
-          {continuing ? <><Loader2 className="animate-spin" />{t('remote.pending.continuing')}</>
-            : <><Play />{t('remote.pending.continueAction')}</>}
+  return <li data-testid={`local-pending-item-${remoteTaskId}`} className="min-w-0 py-2">
+    <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1.5">
+      <PendingTaskLabel remoteTaskId={remoteTaskId} identity={identity} />
+      <SubmissionStatus submission={item} />
+      <span className="text-xs tabular-nums text-muted-foreground">{t('remote.pending.revision', { revision: item.revision })}</span>
+      <div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1">
+        {/* Only a failed row has a draft to change; an unknown one is resubmitted from the sheet. */}
+        {item.state === 'failed' && <Button type="button" variant="outline" size="sm"
+          data-testid={`local-pending-edit-${remoteTaskId}`} disabled={refreshing}
+          onClick={() => onOpen(item, 'edit', identity)}>
+          <Pencil />{t('remote.delivery.edit')}
         </Button>}
-      {category === 'revise' && item.step !== 'upload' && runtimeId !== null && registrationId !== null
-        && <Button type="button" variant="outline" size="sm"
-          data-testid={`local-pending-revise-${item.remoteTaskId}`}
-          disabled={refreshing}
-          onClick={() => onRevise(item)}>
-          <Pencil />{t('remote.pending.reviseAction')}
-        </Button>}
-      {category === 'verify' && runtimeId !== null && registrationId !== null
-        && <Button type="button" variant="outline" size="sm"
-          data-testid={`local-pending-manual-check-${item.remoteTaskId}`}
-          disabled={refreshing}
-          onClick={() => onManualCheck(item)}>
+        <Button type="button" variant="outline" size="sm"
+          data-testid={`local-pending-manual-check-${remoteTaskId}`} disabled={refreshing}
+          aria-expanded={manualCheck !== null} onClick={() => onToggleCheck(remoteTaskId)}>
           <Check />{t('remote.pending.manualCheckAction')}
+        </Button>
+        {runTarget && onSelectRun && <Button type="button" variant="ghost" size="sm"
+          data-testid={`local-pending-open-${remoteTaskId}`}
+          onClick={() => onSelectRun(runTarget.projectId!, runTarget.localTaskId!, runTarget.runId!)}>
+          <MessageSquare />{t('remote.board.openRun')}
         </Button>}
-      {runTarget && onSelectRun && <Button type="button" variant="ghost" size="sm"
-        data-testid={`local-pending-open-${item.remoteTaskId}`}
-        onClick={() => onSelectRun(runTarget.projectId!, runTarget.localTaskId!, runTarget.runId!)}>
-        <MessageSquare />{t('remote.board.openRun')}
-      </Button>}
-      <Button type="button" variant="ghost" size="sm"
-        data-testid={`local-pending-view-${item.remoteTaskId}`}
-        onClick={() => onView(item, identity)}>
-        <Eye />{t('remote.pending.view')}
-      </Button>
+        <Button type="button" variant="ghost" size="sm"
+          data-testid={`local-pending-view-${remoteTaskId}`} onClick={() => onOpen(item, 'review', identity)}>
+          <Eye />{t('remote.pending.view')}
+        </Button>
+      </div>
     </div>
+    {manualCheck && <ManualCheckEditor locator={manualCheck} revision={item.revision} accessLost={accessLost}
+      onCancel={() => onToggleCheck(remoteTaskId)} onRecorded={() => onHandled(category, remoteTaskId)} />}
   </li>;
 }
 
@@ -880,5 +634,71 @@ function PendingTaskLabel({ remoteTaskId, identity }: { remoteTaskId: string; id
       {task.round > 0 && <span className="shrink-0 tabular-nums">{t('remote.queue.round', { round: task.round })}</span>}
       {task.agentName && <span className="min-w-0 break-words">{task.agentName}</span>}
     </p>
+  </div>;
+}
+
+/** The manual note of one row; it owns its text, progress and failure. */
+function ManualCheckEditor({ locator, revision, accessLost, onRecorded, onCancel }: {
+  locator: RemoteQueueLocator;
+  revision: number;
+  accessLost: AccessLost;
+  onRecorded: () => void;
+  onCancel: () => void;
+}) {
+  const { t } = useTranslation();
+  const [note, setNote] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const mountedRef = useRef(true);
+  const submittingRef = useRef(false);
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+  const trimmed = note.trim();
+  const tooLong = new TextEncoder().encode(trimmed).length > MAX_NOTE_BYTES;
+  const cancel = () => { if (!submittingRef.current) onCancel(); };
+  async function submit() {
+    if (!trimmed || tooLong || submittingRef.current) return;
+    submittingRef.current = true;
+    setSubmitting(true);
+    setError(null);
+    try {
+      await recordLocalManualCheck({ locator, revision, note: trimmed });
+      if (!mountedRef.current) return;
+      onRecorded();
+    } catch (failure) {
+      if (!mountedRef.current) return;
+      readFailure(failure, accessLost);
+      if (!mountedRef.current) return;
+      submittingRef.current = false;
+      setSubmitting(false);
+      setError(failure);
+    }
+  }
+  const testId = (part: string) => `local-pending-manual-${part}-${locator.remoteTaskId}`;
+  return <div className="mb-2 ml-4 space-y-2 border-l-2 border-border/60 py-2 pl-4">
+    <Label htmlFor={testId('note')}>{t('remote.pending.manualLabel')}</Label>
+    <Textarea id={testId('note')} data-testid={testId('note')} value={note} rows={5} disabled={submitting}
+      placeholder={t('remote.pending.manualPlaceholder')} className="min-h-24 resize-y [overflow-wrap:anywhere]"
+      onChange={event => setNote(event.target.value)} />
+    <p className="text-xs text-muted-foreground">{t('remote.pending.manualHint')}</p>
+    {tooLong && <p role="alert" data-testid={`local-pending-manual-limit-${locator.remoteTaskId}`} className="text-xs text-destructive">
+      {t('remote.pending.manualTooLong')}
+    </p>}
+    {error !== null && <p role="alert" data-testid={testId('error')}
+      className="min-w-0 text-sm text-destructive [overflow-wrap:anywhere]">
+      {displayAppError(t, error)}
+    </p>}
+    <div className="flex flex-wrap items-center gap-2">
+      <Button type="button" variant="outline" size="sm" data-testid={testId('cancel')} disabled={submitting} onClick={cancel}>
+        {t('common.cancel')}
+      </Button>
+      <Button type="button" size="sm" data-testid={testId('submit')} disabled={!trimmed || tooLong || submitting}
+        onClick={() => void submit()}>
+        {submitting && <Loader2 className="animate-spin" />}
+        {submitting ? t('remote.pending.manualRecording') : t('common.confirm')}
+      </Button>
+    </div>
   </div>;
 }

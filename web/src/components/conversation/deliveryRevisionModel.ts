@@ -1,56 +1,35 @@
 import type {
-  LocalDeliveryEditFieldVm, LocalPendingAttachmentVm, LocalPendingBlockCategory, LocalPendingConclusion,
-  LocalPendingDefectSeverity, LocalPendingDefectVm, LocalPendingFoundStage, LocalRevisionFieldVm,
-  RevisionChangesInput, RevisionDefectInput, RevisionProposalEditInput,
+  AppErrorVm, DeliveryStopDetail, DefectInput, DraftFieldVm, DraftInput, LocalDeliveryDraftVm, LocalPendingBlockCategory,
+  LocalPendingConclusion, LocalPendingDefectSeverity, LocalPendingFoundStage, RemoteDeliveryOutcomeVm,
+  RemoteSubmissionOutcomeVm,
 } from '@/types';
 
-export type DeliveryRevisionFieldVm = LocalRevisionFieldVm | LocalDeliveryEditFieldVm;
-
-export interface DeliveryRevisionReview {
-  conclusion: LocalPendingConclusion;
-  blockCategory?: LocalPendingBlockCategory;
-  blockIssueId?: string;
-  fields: DeliveryRevisionFieldVm[];
-  reason?: string;
-  note?: string;
-  attachments: LocalPendingAttachmentVm[];
-  bugIds: string[];
-  lockedBugIds: string[];
-  remaining: LocalPendingDefectVm[];
-}
-
-export interface RemainingDraft {
-  ordinal: number;
-  title: string;
-  severity: LocalPendingDefectSeverity;
-  foundStage: LocalPendingFoundStage;
-  removed: boolean;
-}
-
-export interface AppendedDraft {
+export interface DefectDraft {
+  key: number;
   title: string;
   severity: LocalPendingDefectSeverity;
   foundStage: LocalPendingFoundStage;
 }
 
-export interface RevisionFormState {
-  conclusion: LocalPendingConclusion;
+/** What the editor holds; it is dropped when the edit layer unmounts. */
+export interface DraftFormState {
+  conclusion: LocalPendingConclusion | '';
   blockCategory: LocalPendingBlockCategory | '';
   blockIssueId: string;
+  /** Editable fields only, keyed by field key; the value is the raw input. */
   fieldValues: Map<string, string>;
-  note: string;
   reason: string;
+  note: string;
   bugIdsText: string;
-  remaining: RemainingDraft[];
-  appended: AppendedDraft[];
+  /** Keys only increase, so removing a row keeps the focus of the others. */
+  defects: DefectDraft[];
 }
 
-export interface RevisionEvaluation {
-  formatValid: boolean;
-  hasFormatIssue: boolean;
+export interface DraftEvaluation {
   valid: boolean;
-  changes: RevisionChangesInput;
+  hasFormatIssue: boolean;
   changed: boolean;
+  input: DraftInput | null;
 }
 
 export const MAX_DEFECTS = 20;
@@ -59,22 +38,25 @@ export const SEVERITIES: readonly LocalPendingDefectSeverity[] = ['blocker', 'cr
 export const FOUND_STAGES: readonly LocalPendingFoundStage[] = ['dev', 'test', 'regression', 'production'];
 export const BLOCK_CATEGORIES: readonly LocalPendingBlockCategory[] = ['upstream', 'issue', 'other'];
 const UUID_PATTERN = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const NIL_UUID = /^0{8}-0{4}-0{4}-0{4}-0{12}$/;
+const FILE_STOP_CODE = 'delivery_file';
+let defectKeys = 0;
 
 export function errorCode(error: unknown): string | null {
   return error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
     ? error.code : null;
 }
 
-export function parseBugIds(text: string): string[] {
+function parseBugIds(text: string): string[] {
   return text.split(/[\s,]+/).map(token => token.trim()).filter(Boolean);
 }
 
-export function validUuid(raw: string) {
+function validUuid(raw: string) {
   const text = raw.trim();
-  return UUID_PATTERN.test(text) && !/^0{8}-0{4}-0{4}-0{4}-0{12}$/.test(text);
+  return UUID_PATTERN.test(text) && !NIL_UUID.test(text);
 }
 
-export function validLink(raw: string) {
+function validLink(raw: string) {
   const text = raw.trim();
   if (!/^https?:\/\//i.test(text) || /[\s\\]/.test(text)) return false;
   const rest = text.slice(text.indexOf('://') + 3);
@@ -87,7 +69,7 @@ export function validLink(raw: string) {
   }
 }
 
-export function validDate(raw: string) {
+function validDate(raw: string) {
   const text = raw.trim();
   if (/^\d{4}-\d{2}-\d{2}$/.test(text)) {
     const time = Date.parse(`${text}T00:00:00Z`);
@@ -97,215 +79,155 @@ export function validDate(raw: string) {
     && Number.isFinite(Date.parse(text));
 }
 
-export function fieldValueValid(field: DeliveryRevisionFieldVm, raw: string) {
-  if (field.kind === 'enum') {
-    if (!raw) return !field.required;
-    return field.options.includes(raw);
-  }
+function fieldValueValid(field: DraftFieldVm, raw: string) {
+  if (field.frozen) return true;
+  if (field.kind === 'enum') return raw ? field.options.includes(raw) : !field.required;
   const trimmed = raw.trim();
-  if (field.kind === 'number') {
-    if (!trimmed) return !field.required;
-    return Number.isFinite(Number(trimmed));
-  }
   if (!trimmed) return !field.required;
+  if (field.kind === 'number') return Number.isFinite(Number(trimmed));
   if (field.kind === 'date') return validDate(raw);
   if (field.kind === 'link') return validLink(raw);
   if (field.kind === 'file') return validUuid(raw) || validLink(raw);
   return true;
 }
 
-export function bugIdsHaveProblem(parsed: string[], lockedBugIds: string[]) {
-  const normalized = parsed.map(id => id.toLowerCase());
-  const locked = new Set(lockedBugIds.map(id => id.toLowerCase()));
-  return parsed.some(id => !validUuid(id))
-    || new Set(normalized).size !== normalized.length
-    || normalized.some(id => locked.has(id));
+/** Defects an earlier submission already created remotely fix the conclusion to fail. */
+export function lockedConclusion(draft: LocalDeliveryDraftVm) {
+  return draft.created.some(fact => fact.kind === 'defect');
 }
 
-function arraysEqual(left: string[], right: string[]) {
-  return left.length === right.length && left.every((value, index) => value === right[index]);
+/** A block carries no attachment, so a draft with one cannot become blocked. */
+export function lockedBlocked(draft: LocalDeliveryDraftVm) {
+  return draft.attachments.length > 0;
 }
 
-export function createFormState(review: DeliveryRevisionReview): RevisionFormState {
+/** What a pending row and a draft both know about a submission. */
+export type SubmissionState = Pick<RemoteSubmissionOutcomeVm, 'state' | 'step' | 'field' | 'ordinal' | 'detail'>;
+
+/** A retry after these stops may upload or create the same thing twice. */
+export function mayDuplicate(submission: SubmissionState) {
+  return submission.state === 'unknown'
+    && (submission.step === 'upload' || submission.step === 'create_defect');
+}
+
+export function willCreateDefect(draft: LocalDeliveryDraftVm, defect: { ordinal: number; title: string }) {
+  return lockedConclusion(draft) && !draft.created.some(fact =>
+    fact.kind === 'defect' && fact.ordinal === defect.ordinal && fact.title === defect.title);
+}
+
+export function canEdit(draft: LocalDeliveryDraftVm) {
+  return draft.writable && draft.submission.state !== 'sending' && draft.submission.state !== 'accepted';
+}
+
+export function canSubmit(draft: LocalDeliveryDraftVm) {
+  return canEdit(draft) && !draft.missingResult && (draft.defects.length === 0 || draft.confirmed);
+}
+
+/** A stop as the shared error display reads it; file stops share one message. */
+export function stopError(detail: DeliveryStopDetail | undefined): AppErrorVm | null {
+  if (!detail) return null;
+  const { code, ...params } = detail;
+  return { code: code.startsWith(FILE_STOP_CODE) ? 'delivery.file' : code, params };
+}
+
+/** The execution-result projection of a draft; the write commands return the same draft. */
+export function deliveryOutcome(draft: LocalDeliveryDraftVm): RemoteDeliveryOutcomeVm {
+  const { revision, conclusion, missingResult, confirmed, submission } = draft;
+  return { revision, conclusion, missingResult, confirmed, submission };
+}
+
+export function newDefect(): DefectDraft {
+  return { key: ++defectKeys, title: '', severity: 'major', foundStage: 'test' };
+}
+
+export function createFormState(draft: LocalDeliveryDraftVm): DraftFormState {
   return {
-    conclusion: review.conclusion,
-    blockCategory: review.conclusion === 'blocked' ? (review.blockCategory ?? '') : '',
-    blockIssueId: review.conclusion === 'blocked' ? (review.blockIssueId ?? '') : '',
-    fieldValues: new Map(review.fields.map(field => [
-      field.key,
-      field.current === undefined ? '' : String(field.current),
-    ])),
-    note: review.note ?? '',
-    reason: review.reason ?? '',
-    bugIdsText: review.bugIds.join('\n'),
-    remaining: review.remaining.map(defect => ({ ...defect, removed: false })),
-    appended: [],
+    conclusion: draft.conclusion ?? '',
+    blockCategory: draft.blockCategory ?? '',
+    blockIssueId: draft.blockIssueId ?? '',
+    fieldValues: new Map(draft.fields.filter(field => !field.frozen)
+      .map(field => [field.key, field.current === undefined ? '' : String(field.current)])),
+    reason: draft.reason ?? '',
+    note: draft.note ?? '',
+    bugIdsText: draft.bugIds.join('\n'),
+    defects: draft.defects.map(defect => ({
+      key: ++defectKeys, title: defect.title, severity: defect.severity, foundStage: defect.foundStage,
+    })),
   };
 }
 
-export function buildFieldEntries(
-  fields: DeliveryRevisionFieldVm[],
-  values: Map<string, string>,
-): [string, string | number | null][] {
-  const entries: [string, string | number | null][] = [];
-  for (const field of fields) {
-    if (field.locked) continue;
-    const raw = values.get(field.key) ?? '';
-    const current = field.current;
-    if (field.kind === 'enum') {
-      if (raw === '') {
-        if (current !== undefined && !field.required) entries.push([field.key, null]);
-        continue;
-      }
-      if (current !== undefined && String(current) === raw) continue;
-      entries.push([field.key, raw]);
-      continue;
-    }
-    const trimmed = raw.trim();
-    if (!trimmed) {
-      if (current !== undefined && !field.required) entries.push([field.key, null]);
-      continue;
-    }
-    if (field.kind === 'number') {
-      const numeric = Number(trimmed);
-      if (current !== undefined && Number.isFinite(Number(current)) && Number(current) === numeric) continue;
-      if (current !== undefined && String(current) === trimmed) continue;
-      entries.push([field.key, numeric]);
-      continue;
-    }
-    if (field.kind === 'date' || field.kind === 'link' || field.kind === 'file') {
-      if (current !== undefined && String(current) === trimmed) continue;
-      entries.push([field.key, trimmed]);
-      continue;
-    }
-    if (current !== undefined && String(current) === raw) continue;
-    entries.push([field.key, raw]);
-  }
-  return entries;
-}
-
-export function buildRevisionChanges(review: DeliveryRevisionReview, form: RevisionFormState) {
-  const changes: RevisionChangesInput = { conclusion: form.conclusion };
-  let changed = form.conclusion !== review.conclusion;
-
-  if (form.conclusion !== 'blocked') {
-    const fieldEntries = buildFieldEntries(review.fields, form.fieldValues);
-    if (fieldEntries.length > 0) {
-      changes.fields = Object.fromEntries(fieldEntries) as Record<string, string | number | null>;
-      changed = true;
-    }
-  }
-
+/** The whole draft a save replaces the stored one with; null until a conclusion is chosen. */
+export function buildDraftInput(draft: LocalDeliveryDraftVm, form: DraftFormState): DraftInput | null {
+  const reason = form.reason.trim();
   if (form.conclusion === 'blocked') {
-    if (form.blockCategory !== '') {
-      changes.blockCategory = form.blockCategory;
-      if (form.blockCategory !== review.blockCategory) changed = true;
-    }
-    if (form.blockCategory === 'issue') {
-      const issueId = form.blockIssueId.trim();
-      if (issueId) {
-        changes.blockIssueId = issueId;
-        if (issueId !== (review.blockIssueId ?? '')) changed = true;
-      }
-    }
-    const reason = form.reason;
-    if (reason.trim()) {
-      changes.reason = reason;
-      if (reason !== (review.reason ?? '')) changed = true;
-    }
-  } else if (form.conclusion === 'fail') {
-    const reason = form.reason;
-    if (reason.trim()) {
-      changes.reason = reason;
-      if (reason !== (review.reason ?? '')) changed = true;
-    }
-    const parsedBugIds = parseBugIds(form.bugIdsText);
-    if (!arraysEqual(parsedBugIds, review.bugIds)) {
-      changes.bugIds = parsedBugIds;
-      changed = true;
-    }
-    const originalById = new Map(review.remaining.map(item => [item.ordinal, item]));
-    const proposals: RevisionProposalEditInput[] = [];
-    for (const draft of form.remaining) {
-      if (draft.removed) {
-        proposals.push({ ordinal: draft.ordinal, defect: null });
-        continue;
-      }
-      const original = originalById.get(draft.ordinal);
-      const title = draft.title;
-      if (!original || title !== original.title || draft.severity !== original.severity
-        || draft.foundStage !== original.foundStage) {
-        proposals.push({
-          ordinal: draft.ordinal,
-          defect: { title, severity: draft.severity, foundStage: draft.foundStage },
-        });
-      }
-    }
-    if (proposals.length > 0) {
-      changes.proposals = proposals;
-      changed = true;
-    }
-    if (form.appended.length > 0) {
-      changes.appendProposals = form.appended.map((defect): RevisionDefectInput => ({
-        title: defect.title,
-        severity: defect.severity,
-        foundStage: defect.foundStage,
-      }));
-      changed = true;
-    }
+    return {
+      conclusion: 'blocked',
+      ...(form.blockCategory ? { blockCategory: form.blockCategory } : {}),
+      ...(form.blockCategory === 'issue' && form.blockIssueId.trim()
+        ? { blockIssueId: form.blockIssueId.trim() } : {}),
+      ...(reason ? { reason } : {}),
+    };
   }
-
-  if (form.conclusion !== 'blocked') {
-    const previousNote = review.note ?? '';
-    if (form.note !== previousNote) {
-      if (form.note.trim() === '') {
-        if (previousNote) {
-          changes.note = { action: 'clear' };
-          changed = true;
-        }
-      } else {
-        changes.note = { action: 'set', value: form.note };
-        changed = true;
-      }
-    }
-  }
-
-  return { changes, changed };
+  if (form.conclusion === '') return null;
+  const fields = Object.fromEntries(draft.fields.flatMap((field): [string, string | number][] => {
+    if (field.frozen) return field.current === undefined ? [] : [[field.key, field.current]];
+    const raw = form.fieldValues.get(field.key) ?? '';
+    if (!raw.trim()) return [];
+    return [[field.key, field.kind === 'number' ? Number(raw.trim())
+      : field.kind === 'date' || field.kind === 'link' || field.kind === 'file' ? raw.trim() : raw]];
+  }));
+  const note = form.note.trim();
+  const base = { conclusion: form.conclusion, fields, ...(note ? { note } : {}) };
+  if (form.conclusion === 'pass') return base;
+  const bugIds = parseBugIds(form.bugIdsText);
+  return {
+    ...base,
+    ...(reason ? { reason } : {}),
+    ...(bugIds.length > 0 ? { bugIds } : {}),
+    ...(form.defects.length > 0 ? { defects: form.defects.map((defect): DefectInput => ({
+      title: defect.title.trim(), severity: defect.severity, foundStage: defect.foundStage,
+    })) } : {}),
+  };
 }
 
-export function evaluateRevision(review: DeliveryRevisionReview, form: RevisionFormState): RevisionEvaluation {
-  const parsedBugIds = parseBugIds(form.bugIdsText);
-  const bugIdsValid = !bugIdsHaveProblem(parsedBugIds, review.lockedBugIds);
-  const fieldsValid = form.conclusion === 'blocked'
-    || review.fields.every(field => field.locked
-      || fieldValueValid(field, form.fieldValues.get(field.key) ?? ''));
-  const activeDefects = [
-    ...form.remaining.filter(defect => !defect.removed),
-    ...form.appended,
-  ];
-  const defectCount = review.lockedBugIds.length + activeDefects.length;
-  const defectsValid = defectCount <= MAX_DEFECTS
-    && activeDefects.every(defect => defect.title.trim().length > 0);
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record).sort()
+      .map(key => `${JSON.stringify(key)}:${canonical(record[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+export function evaluateDraft(draft: LocalDeliveryDraftVm, form: DraftFormState): DraftEvaluation {
+  const { conclusion } = form;
+  const withFields = conclusion === 'pass' || conclusion === 'fail';
+  const fields = withFields
+    ? draft.fields.filter(field => !field.frozen).map(field => [field, form.fieldValues.get(field.key) ?? ''] as const)
+    : [];
+  const bugIds = parseBugIds(form.bugIdsText);
+  const bugIdsValid = bugIds.every(validUuid)
+    && new Set(bugIds.map(id => id.toLowerCase())).size === bugIds.length;
+  const defectsValid = form.defects.length <= MAX_DEFECTS
+    && form.defects.every(defect => defect.title.trim().length > 0);
   const blockIssueValid = form.blockCategory !== 'issue' || validUuid(form.blockIssueId);
-  const lockedConclusionValid = review.lockedBugIds.length === 0 || form.conclusion === 'fail';
-  const blockedAttachmentsValid = !(form.conclusion === 'blocked' && review.attachments.length > 0);
-  const formatValid = fieldsValid && lockedConclusionValid && blockedAttachmentsValid && (
-    form.conclusion === 'pass'
-      ? true
-      : form.conclusion === 'fail'
-        ? form.reason.trim().length > 0 && bugIdsValid && defectsValid
-        : form.blockCategory !== '' && blockIssueValid && form.reason.trim().length > 0
-  );
-  const fieldFormatIssue = form.conclusion !== 'blocked' && review.fields.some(field => {
-    if (field.locked) return false;
-    const raw = form.fieldValues.get(field.key) ?? '';
-    return Boolean(raw.trim()) && !fieldValueValid(field, raw);
-  });
-  const hasFormatIssue = fieldFormatIssue
-    || (form.conclusion === 'fail' && parsedBugIds.length > 0 && !bugIdsValid)
-    || (form.conclusion === 'fail' && !defectsValid)
-    || (form.conclusion === 'blocked' && form.blockCategory === 'issue'
-      && Boolean(form.blockIssueId.trim()) && !blockIssueValid);
-  const { changes, changed } = buildRevisionChanges(review, form);
-  return { formatValid, hasFormatIssue, valid: formatValid && changed, changes, changed };
+  const reasonValid = form.reason.trim().length > 0;
+  const partValid = conclusion === 'fail' ? reasonValid && bugIdsValid && defectsValid
+    : conclusion === 'blocked' ? form.blockCategory !== '' && blockIssueValid && reasonValid
+    : conclusion === 'pass';
+  const locksValid = !(lockedConclusion(draft) && conclusion !== 'fail')
+    && !(lockedBlocked(draft) && conclusion === 'blocked');
+  // Entered content that does not parse, as opposed to a part still missing.
+  const hasFormatIssue = fields.some(([field, raw]) => raw.trim() !== '' && !fieldValueValid(field, raw))
+    || (conclusion === 'fail' && ((bugIds.length > 0 && !bugIdsValid) || !defectsValid))
+    || (conclusion === 'blocked' && form.blockCategory === 'issue'
+      && form.blockIssueId.trim() !== '' && !blockIssueValid);
+  const input = buildDraftInput(draft, form);
+  return {
+    valid: partValid && locksValid && fields.every(([field, raw]) => fieldValueValid(field, raw)),
+    hasFormatIssue,
+    changed: canonical(input) !== canonical(buildDraftInput(draft, createFormState(draft))),
+    input,
+  };
 }

@@ -238,8 +238,8 @@ export interface RemoteTaskOptionsPageVm {
   nextCursor: string | null;
 }
 
-/// 本机待处理（未决交付）分类：待核验、待修改、待继续。
-export type LocalPendingCategory = 'verify' | 'revise' | 'continue';
+/// 本机待处理（未决交付）分类：待核实、待修订。
+export type LocalPendingCategory = 'verify' | 'revise';
 
 export interface LocalPendingQuery {
   workspaceId: string;
@@ -250,22 +250,23 @@ export interface LocalPendingQuery {
   registrationId?: string;
 }
 
-export type LocalPendingMode = 'automatic' | 'explicit';
-export type LocalPendingState = 'intent' | 'ready' | 'not_sent' | 'accepted' | 'rejected' | 'unknown';
-export type LocalPendingStep = 'upload' | 'create_defect' | 'conclusion';
+export type LocalPendingState = 'none' | 'sending' | 'accepted' | 'failed' | 'unknown';
+export type LocalPendingStep = 'verify' | 'upload' | 'create_defect' | 'conclusion';
+
+/// 提交未完成时记录的停因：code 是停因码，其余字段是它的参数。
+export interface DeliveryStopDetail { code: string; [key: string]: unknown }
 
 export type LocalPendingItemVm =
   | {
       kind: 'submission';
       remoteTaskId: string;
-      operationId: string;
       updatedAt: number;
       revision: number;
-      mode: LocalPendingMode;
-      state: LocalPendingState;
-      step: LocalPendingStep;
+      state: 'unknown' | 'failed';
+      step?: LocalPendingStep;
       field?: string;
       ordinal?: number;
+      detail?: DeliveryStopDetail;
     }
   | {
       kind: 'corrupt';
@@ -287,12 +288,6 @@ export type LocalPendingConclusion = 'pass' | 'fail' | 'blocked';
 export type LocalPendingDefectSeverity = 'blocker' | 'critical' | 'major' | 'minor' | 'trivial';
 export type LocalPendingFoundStage = 'dev' | 'test' | 'regression' | 'production';
 
-export interface LocalPendingFieldVm {
-  key: string;
-  kind: 'number' | 'text' | 'file' | 'material';
-  value: string;
-}
-
 export interface LocalPendingAttachmentVm {
   field: string;
   name: string;
@@ -306,66 +301,7 @@ export interface LocalPendingDefectVm {
   foundStage: LocalPendingFoundStage;
 }
 
-export interface LocalPendingOperationVm {
-  operationId: string;
-  revision: number;
-  mode: LocalPendingMode;
-  state: LocalPendingState;
-  step: LocalPendingStep;
-  field?: string;
-  ordinal?: number;
-}
-
-export interface LocalPendingDraftQuery {
-  workspaceId: string;
-  bindingGeneration: number;
-  registrationId?: string;
-  remoteTaskId: string;
-  operationId: string;
-  revision: number;
-  step: LocalPendingStep;
-  field?: string;
-  ordinal?: number;
-}
-
-export interface LocalPendingDraftVm {
-  remoteTaskId: string;
-  revision: number;
-  editGeneration: number;
-  manualOnly: boolean;
-  operation: LocalPendingOperationVm;
-  conclusion: LocalPendingConclusion;
-  fields: LocalPendingFieldVm[];
-  reason?: string;
-  note?: string;
-  blockCategory?: 'upstream' | 'issue' | 'other';
-  blockIssueId?: string;
-  attachments: LocalPendingAttachmentVm[];
-  defects: LocalPendingDefectVm[];
-  bugIds: string[];
-  bugIdCount: number;
-}
-
 export type LocalPendingBlockCategory = 'upstream' | 'issue' | 'other';
-
-export interface ContinueLocalSubmissionRequest {
-  locator: RemoteQueueLocator;
-  operationId: string;
-  revision: number;
-  step: LocalPendingStep;
-  field?: string;
-  ordinal?: number;
-}
-
-export interface ContinuedSubmissionVm {
-  remoteTaskId: string;
-  revision: number;
-  mode: LocalPendingMode;
-  state: LocalPendingState;
-  step: LocalPendingStep;
-  field?: string;
-  ordinal?: number;
-}
 
 export interface RemoteQueueLocator {
   workspaceId: string;
@@ -377,16 +313,13 @@ export interface RemoteQueueLocator {
 
 export interface RecordLocalManualCheckRequest {
   locator: RemoteQueueLocator;
-  operationId: string;
   revision: number;
   note: string;
 }
 
 export interface LocalManualCheckVm {
   remoteTaskId: string;
-  operationId: string;
   revision: number;
-  recorded: boolean;
 }
 
 export interface RemoteQueuePreviewVm extends RemoteQueueLocator {
@@ -413,236 +346,85 @@ export interface StartRemoteTaskRequest {
 }
 
 export interface RemoteSubmissionOutcomeVm {
-  revision: number;
-  mode: 'automatic' | 'explicit';
-  state: 'intent' | 'ready' | 'not_sent' | 'accepted' | 'rejected' | 'unknown';
-  step: 'upload' | 'create_defect' | 'conclusion';
+  state: LocalPendingState;
+  step?: LocalPendingStep;
   field?: string;
   ordinal?: number;
+  detail?: DeliveryStopDetail;
 }
 
+/// 执行结果里的交付投影，与核对和写命令返回的稿件同源。
 export interface RemoteDeliveryOutcomeVm {
   revision: number;
-  conclusion: 'pass' | 'fail' | 'blocked' | null;
+  conclusion: LocalPendingConclusion | null;
   missingResult: boolean;
-  manualOnly: boolean;
-  editGeneration: number;
-  submission: RemoteSubmissionOutcomeVm | null;
+  confirmed: boolean;
+  submission: RemoteSubmissionOutcomeVm;
 }
 
-export interface LocalDeliveryReviewRequest {
-  locator: RemoteQueueLocator;
-  revision: number;
+export interface DraftFieldVm {
+  key: string;
+  name?: string;
+  kind: 'number' | 'text' | 'long' | 'enum' | 'date' | 'link' | 'file';
+  required: boolean;
+  options: string[];
+  current?: string | number;
+  /// 值是已冻结的本机附件引用，保存时原样回传。
+  frozen: boolean;
 }
 
-export interface LocalDeliveryReviewVm {
-  handle: string;
+/// 较早一次提交已在远端创建的东西。
+export type DeliveryCreatedFact = { kind: 'upload'; field: string } | { kind: 'defect'; ordinal: number; title: string };
+
+export interface LocalDeliveryDraftVm {
   remoteTaskId: string;
   revision: number;
-  editGeneration: number;
-  conclusion: LocalPendingConclusion;
-  fields: LocalPendingFieldVm[];
+  missingResult: boolean;
+  conclusion: LocalPendingConclusion | null;
+  fields: DraftFieldVm[];
   reason?: string;
   note?: string;
-  blockCategory?: 'upstream' | 'issue' | 'other';
+  blockCategory?: LocalPendingBlockCategory;
   blockIssueId?: string;
   attachments: LocalPendingAttachmentVm[];
   defects: LocalPendingDefectVm[];
   bugIds: string[];
   bugIdCount: number;
   confirmed: boolean;
+  submission: RemoteSubmissionOutcomeVm;
+  created: DeliveryCreatedFact[];
+  /// 当前可以保存、确认和提交。
+  writable: boolean;
 }
 
-export interface LocalDeliveryTicketRequest {
-  handle: string;
-}
-
-export interface LocalDeliveryTicketVm {
-  handle: string;
-  confirmed: boolean;
-  revision: number;
-  editGeneration: number;
-}
-
-export interface SubmitLocalDeliveryRequest {
-  locator: RemoteQueueLocator;
-  revision: number;
-  editGeneration: number;
-  confirmationHandle?: string;
-}
-
-export interface SubmitLocalDeliveryVm {
-  remoteTaskId: string;
-  delivery: RemoteDeliveryOutcomeVm;
-}
-
-export interface LocalDeliverySupplementReviewRequest {
+/// 核对、确认、撤销、提交共用的请求。
+export interface LocalDeliveryReviewRequest {
   locator: RemoteQueueLocator;
   revision: number;
 }
 
-export interface LocalSupplementFieldSpecVm {
-  key: string;
-  name?: string;
-  kind: 'number' | 'text' | 'long' | 'enum' | 'date' | 'link' | 'file';
-  required: boolean;
-  options: string[];
-}
-
-export interface LocalDeliverySupplementReviewVm {
-  handle: string;
-  remoteTaskId: string;
-  revision: number;
-  editGeneration: number;
-  fields: LocalSupplementFieldSpecVm[];
-}
-
-export interface SupplementDefectInput {
+export interface DefectInput {
   title: string;
   severity: LocalPendingDefectSeverity;
   foundStage: LocalPendingFoundStage;
 }
 
-export interface SupplementDeliveryInput {
+/// 整份交付稿；保存是整稿替换。
+export interface DraftInput {
   conclusion: LocalPendingConclusion;
   fields?: Record<string, string | number>;
-  note?: string;
   reason?: string;
-  defects?: SupplementDefectInput[];
+  note?: string;
   bugIds?: string[];
-  category?: LocalPendingBlockCategory;
-  blockIssueId?: string;
-}
-
-export interface SaveLocalDeliverySupplementRequest {
-  locator: RemoteQueueLocator;
-  handle: string;
-  delivery: SupplementDeliveryInput;
-}
-
-export interface LocalSupplementSavedVm {
-  remoteTaskId: string;
-  delivery: RemoteDeliveryOutcomeVm;
-}
-
-export interface LocalDeliveryRevisionRequest {
-  locator: RemoteQueueLocator;
-  revision: number;
-  operationId: string;
-}
-
-export interface LocalRevisionFieldVm {
-  key: string;
-  name?: string;
-  kind: 'number' | 'text' | 'long' | 'enum' | 'date' | 'link' | 'file';
-  required: boolean;
-  options: string[];
-  current?: string | number;
-  locked: boolean;
-}
-
-export interface LocalDeliveryRevisionVm {
-  handle: string;
-  remoteTaskId: string;
-  revision: number;
-  editGeneration: number;
-  conclusion: LocalPendingConclusion;
+  defects?: DefectInput[];
   blockCategory?: LocalPendingBlockCategory;
   blockIssueId?: string;
-  fields: LocalRevisionFieldVm[];
-  reason?: string;
-  note?: string;
-  attachments: LocalPendingAttachmentVm[];
-  bugIds: string[];
-  lockedBugIds: string[];
-  remaining: LocalPendingDefectVm[];
 }
 
-export type LocalDeliveryRevisionFieldVm = LocalRevisionFieldVm;
-export type LocalDeliveryRevisionReviewVm = LocalDeliveryRevisionVm;
-
-export interface RevisionDefectInput {
-  title: string;
-  severity: LocalPendingDefectSeverity;
-  foundStage: LocalPendingFoundStage;
-}
-
-export interface RevisionNoteInput {
-  action: 'keep' | 'clear' | 'set';
-  value?: string;
-}
-
-export interface RevisionProposalEditInput {
-  ordinal: number;
-  defect: RevisionDefectInput | null;
-}
-
-export interface RevisionChangesInput {
-  conclusion?: LocalPendingConclusion;
-  blockCategory?: LocalPendingBlockCategory;
-  blockIssueId?: string;
-  fields?: Record<string, string | number | null>;
-  reason?: string;
-  note?: RevisionNoteInput;
-  bugIds?: string[];
-  proposals?: RevisionProposalEditInput[];
-  appendProposals?: RevisionDefectInput[];
-}
-
-export interface SaveLocalDeliveryRevisionRequest {
-  locator: RemoteQueueLocator;
-  handle: string;
-  changes: RevisionChangesInput;
-}
-
-export interface LocalRevisionSavedVm {
-  remoteTaskId: string;
-  delivery: RemoteDeliveryOutcomeVm;
-}
-
-export interface LocalDeliveryEditReviewRequest {
+export interface SaveLocalDeliveryRequest {
   locator: RemoteQueueLocator;
   revision: number;
-  editGeneration: number;
-}
-
-export interface LocalDeliveryEditFieldVm {
-  key: string;
-  name?: string;
-  kind: 'number' | 'text' | 'long' | 'enum' | 'date' | 'link' | 'file';
-  required: boolean;
-  options: string[];
-  current?: string | number;
-  locked: boolean;
-}
-
-
-export interface LocalDeliveryEditReviewVm {
-  remoteTaskId: string;
-  revision: number;
-  editGeneration: number;
-  conclusion: LocalPendingConclusion;
-  blockCategory?: LocalPendingBlockCategory;
-  blockIssueId?: string;
-  fields: LocalDeliveryEditFieldVm[];
-  reason?: string;
-  note?: string;
-  attachments: LocalPendingAttachmentVm[];
-  bugIds: string[];
-  lockedBugIds: string[];
-  remaining: LocalPendingDefectVm[];
-}
-
-export interface SaveLocalDeliveryEditRequest {
-  locator: RemoteQueueLocator;
-  revision: number;
-  editGeneration: number;
-  changes: RevisionChangesInput;
-}
-
-export interface LocalDeliveryEditResultVm {
-  remoteTaskId: string;
-  delivery: RemoteDeliveryOutcomeVm;
+  draft: DraftInput;
 }
 
 export interface StartRemoteTaskVm {

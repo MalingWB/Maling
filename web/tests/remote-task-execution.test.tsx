@@ -2,77 +2,33 @@
 import { act } from 'react';
 import { beforeEach, describe, expect, it } from 'vitest';
 import i18n from '@/i18n';
-import type {
-  ConversationWorkspaceVm, LocalPendingPageVm, LocalPendingQuery, RemoteQueuePreviewVm, StartRemoteTaskVm,
-} from '@/types';
+import type { LocalPendingItemVm, LocalPendingPageVm, LocalPendingQuery, StartRemoteTaskVm } from '@/types';
 import {
-  byId, click, deferred, group, page, press, reads, renderPage, scope, select, typeInto,
+  byId, click, contains, deferred, fillDirect, group, locator, outcome, page, press, project, reads, readyPreview, renderPage,
+  respond, scope, select, started, startTask, submission, typeInto,
 } from './remote-task-board-fixture';
 
 const preview = reads.previewRemoteQueuedTask;
 const start = reads.startRemoteQueuedTask;
-const projects = reads.getConversationWorkspaces;
 const pending = reads.listLocalPendingSubmissions;
-
-type SubmissionItem = Extract<LocalPendingPageVm['items'][number], { kind: 'submission' }>;
-
-function pendingPage(query: LocalPendingQuery, items: SubmissionItem[], nextCursor: string | null = null): LocalPendingPageVm {
-  return {
-    workspaceId: query.workspaceId, bindingGeneration: query.bindingGeneration, runtimeId: page.runtimeId,
-    registrationId: query.registrationId ?? page.registrationId, category: query.category,
-    items, nextCursor,
-  };
-}
-
-function pendingItem(remoteTaskId: string): SubmissionItem {
-  return {
-    kind: 'submission', remoteTaskId, operationId: '00000000-0000-4000-8000-000000000002', updatedAt: 1, revision: 2,
-    mode: 'automatic', state: 'accepted', step: 'conclusion',
-  };
-}
-const locator = { ...scope, runtimeId: page.runtimeId, registrationId: page.registrationId, remoteTaskId: 'two' };
-const project: ConversationWorkspaceVm = { projectId: 'local-project', name: 'Repo', workspacePath: '' };
-const readyPreview: RemoteQueuePreviewVm = {
-  ...locator, goal: 'Check refunds', materials: ['API notes'], requirements: ['Cover retries'], feedback: null,
-  content: 'task prompt body', canExecute: true,
-};
 const sheet = () => byId('remote-queue-sheet');
-const open = () => click(byId('remote-prepare-two'));
-
-function started(overrides: Partial<StartRemoteTaskVm> = {}): StartRemoteTaskVm {
-  return {
-    remoteTaskId: 'two', runId: 'run-1', runStatus: 'running', runOutcome: null,
-    delivery: { revision: 1, conclusion: null, missingResult: false, manualOnly: false, editGeneration: 0, submission: null },
-    ...overrides,
-  };
-}
-
-const accepted = started({
-  runStatus: 'completed', runOutcome: 'success',
-  delivery: {
-    revision: 1, conclusion: 'pass', missingResult: false, manualOnly: false, editGeneration: 0,
-    submission: { revision: 1, mode: 'automatic', state: 'accepted', step: 'conclusion' },
-  },
-});
-
-async function fillDirect(supplement = '') {
-  await open();
-  await act(async () => {});
-  await select('remote-queue-project', project.name);
-  await select('remote-queue-agent', 'Agent A');
-  if (supplement) await typeInto(byId('remote-queue-supplement'), supplement);
-}
+/** The delivery entries the result area offers, in order. */
+const entries = () => [...byId('remote-queue-result').querySelectorAll('button')].map(button => button.dataset.testid);
+const accepted = started({ runStatus: 'completed', runOutcome: 'success', delivery: outcome({ conclusion: 'pass', submission: { state: 'accepted' } }) });
+const pendingPage = (query: LocalPendingQuery, items: LocalPendingItemVm[], nextCursor: string | null = null): LocalPendingPageVm =>
+  respond(query, items, { nextCursor });
+const pendingItem = (remoteTaskId: string): LocalPendingItemVm => submission(remoteTaskId);
 
 describe('queued task execution preparation', () => {
   beforeEach(() => {
-    projects.mockResolvedValue([project]);
+    reads.getConversationWorkspaces.mockResolvedValue([project]);
     preview.mockResolvedValue(readyPreview);
   });
 
   it('shows the task content and keeps start disabled when the local gateway is unavailable', async () => {
     preview.mockResolvedValue({ ...readyPreview, canExecute: false });
     await renderPage();
-    await open();
+    await fillDirect();
     expect(byId('remote-queue-content').textContent).toContain('task prompt body');
     expect(sheet().textContent).toContain(i18n.t('remote.queue.executionUnavailable'));
     expect(byId('remote-queue-start').matches(':disabled')).toBe(true);
@@ -83,7 +39,7 @@ describe('queued task execution preparation', () => {
   it('starts a direct task from the drawer and refreshes the board and local pending', async () => {
     start.mockResolvedValue(accepted);
     await renderPage();
-    await open();
+    await click(byId('remote-prepare-two'));
     await act(async () => {});
     expect(byId('remote-queue-content').textContent).toContain('task prompt body');
     expect(byId('remote-queue-start').matches(':disabled')).toBe(true);
@@ -93,29 +49,29 @@ describe('queued task execution preparation', () => {
     expect(byId('remote-queue-start').matches(':disabled')).toBe(false);
     await typeInto(byId('remote-queue-supplement'), 'Local supplement');
     const boardCalls = reads.getRemoteTaskBoard.mock.calls.length;
-    const pendingCalls = reads.listLocalPendingSubmissions.mock.calls.length;
+    const pendingCalls = pending.mock.calls.length;
     await click(byId('remote-queue-start'));
     expect(start).toHaveBeenCalledTimes(1);
     expect(start.mock.calls[0][0]).toEqual({
       locator, projectId: 'local-project', mode: 'direct', content: 'task prompt body',
       supplement: 'Local supplement', agentType: 'agent-a',
     });
-    const result = byId('remote-queue-result');
-    expect(result.textContent).toContain(i18n.t('remote.queue.resultAccepted'));
-    expect(result.textContent).toContain(i18n.t('remote.queue.resultSuccess'));
+    // An accepted delivery has nothing left to open from the result.
+    contains(byId('remote-queue-result').textContent, [i18n.t('remote.queue.resultAccepted'), i18n.t('remote.queue.resultSuccess')]);
+    expect(entries()).toEqual([]);
     expect(reads.getRemoteTaskBoard).toHaveBeenCalledTimes(boardCalls + 1);
-    expect(reads.listLocalPendingSubmissions).toHaveBeenCalledTimes(pendingCalls + 1);
+    expect(pending).toHaveBeenCalledTimes(pendingCalls + 1);
   });
 
-  it('loads templates only after switching to Workflow mode and reports an unknown submission', async () => {
+  it('loads templates only after switching to Workflow mode and reports an unknown submission with its stop', async () => {
     start.mockResolvedValue(started({
-      delivery: {
-        revision: 1, conclusion: null, missingResult: false, manualOnly: false, editGeneration: 0,
-        submission: { revision: 1, mode: 'automatic', state: 'unknown', step: 'upload' },
-      },
+      runStatus: 'completed', runOutcome: 'success',
+      delivery: outcome({ conclusion: 'fail', submission: {
+        state: 'unknown', step: 'upload', field: 'report', detail: { code: 'delivery.upload_unknown', field: 'report' },
+      } }),
     }));
     await renderPage();
-    await open();
+    await click(byId('remote-prepare-two'));
     await act(async () => {});
     expect(reads.getWorkflowTemplates).not.toHaveBeenCalled();
     await select('remote-queue-mode', 'Workflow');
@@ -130,46 +86,42 @@ describe('queued task execution preparation', () => {
       locator, projectId: 'local-project', mode: 'workflow', content: 'task prompt body', workflowTemplateId: 'tpl-1',
     });
     expect(request).not.toHaveProperty('agentType');
-    expect(byId('remote-queue-result').textContent).toContain(i18n.t('remote.queue.resultUnknown'));
+    contains(byId('remote-queue-result').textContent, [i18n.t('remote.queue.resultUnknown'),
+      i18n.t('errors.delivery.upload_unknown', { field: 'report' })]);
+    // Both entries stay: the draft can still be changed or reviewed before a retry.
+    expect(entries()).toEqual(['remote-result-edit', 'remote-result-review-submit']);
   });
 
   it('shows a localized conflict, re-enables start and shows the draft after retrying', async () => {
-    start.mockRejectedValueOnce({ code: 'delivery.conflict', params: {} }).mockResolvedValueOnce(started({
-      runStatus: 'completed', runOutcome: 'success',
-      delivery: { revision: 2, conclusion: 'pass', missingResult: false, manualOnly: false, editGeneration: 1, submission: null },
-    }));
-    await renderPage();
-    await fillDirect('Retry me');
-    await click(byId('remote-queue-start'));
+    const retried = started({ runStatus: 'completed', runOutcome: 'success', delivery: outcome({ conclusion: 'pass' }) });
+    start.mockRejectedValueOnce({ code: 'delivery.conflict', params: {} }).mockResolvedValueOnce(retried);
+    await startTask(retried, 'Retry me');
     expect(start).toHaveBeenCalledTimes(1);
-    const failure = byId('remote-queue-error').textContent ?? '';
-    expect(failure).toContain(i18n.t('remote.queue.startFailed'));
-    expect(failure).toContain(i18n.t('errors.delivery.conflict'));
+    contains(byId('remote-queue-error').textContent, [i18n.t('remote.queue.startFailed'), i18n.t('errors.delivery.conflict')]);
     expect(byId('remote-queue-start').matches(':disabled')).toBe(false);
     expect(document.querySelector('[data-testid="remote-queue-result"]')).toBeNull();
     await click(byId('remote-queue-start'));
     expect(start).toHaveBeenCalledTimes(2);
     expect(byId('remote-queue-result').textContent).toContain(i18n.t('remote.queue.resultDraft'));
+    expect(entries()).toEqual(['remote-result-edit', 'remote-result-review-submit']);
     expect(document.querySelector('[data-testid="remote-queue-error"]')).toBeNull();
   });
 
-  it.each<[string, StartRemoteTaskVm, string]>([
-    ['missing result', started({ runStatus: 'completed', runOutcome: 'success', delivery: {
-      revision: 1, conclusion: null, missingResult: true, manualOnly: false, editGeneration: 0, submission: null,
-    } }), 'remote.queue.resultMissing'],
-    ['no draft', started({ runStatus: 'completed', runOutcome: 'success', delivery: null }), 'remote.queue.resultNoDraft'],
-    ['failed outcome', started({ runStatus: 'completed', runOutcome: 'failure' }), 'remote.queue.resultFailure'],
-  ])('maps %s to its result status', async (_name, result, key) => {
-    start.mockResolvedValue(result);
-    await renderPage();
-    await fillDirect();
-    await click(byId('remote-queue-start'));
+  it.each<[string, StartRemoteTaskVm, string, string[]]>([
+    // A missing draft has nothing to review: the editor takes the old supplement entry's place.
+    ['missing result', started({ runStatus: 'completed', runOutcome: 'success', delivery: outcome({ missingResult: true }) }),
+      'remote.queue.resultMissing', ['remote-result-edit']],
+    ['no draft', started({ runStatus: 'completed', runOutcome: 'success', delivery: null }), 'remote.queue.resultNoDraft', []],
+    ['failed outcome', started({ runStatus: 'completed', runOutcome: 'failure', delivery: outcome({ conclusion: null }) }), 'remote.queue.resultFailure', []],
+  ])('maps %s to its result status and entries', async (_name, result, key, expected) => {
+    await startTask(result);
     expect(byId('remote-queue-result').textContent).toContain(i18n.t(key));
+    expect(entries()).toEqual(expected);
   });
 
   it('disables repeated starts while a start is in flight and shows the result after it resolves', async () => {
-    const pending = deferred<StartRemoteTaskVm>();
-    start.mockReturnValueOnce(pending.promise);
+    const inFlight = deferred<StartRemoteTaskVm>();
+    start.mockReturnValueOnce(inFlight.promise);
     await renderPage();
     await fillDirect('Wait');
     await click(byId('remote-queue-start'));
@@ -179,14 +131,14 @@ describe('queued task execution preparation', () => {
     expect(button.textContent).toContain(i18n.t('remote.queue.starting'));
     await click(button);
     expect(start).toHaveBeenCalledTimes(1);
-    await act(async () => pending.resolve(accepted));
+    await act(async () => inFlight.resolve(accepted));
     expect(byId('remote-queue-result').textContent).toContain(i18n.t('remote.queue.resultAccepted'));
     expect(byId('remote-queue-start').textContent).not.toContain(i18n.t('remote.queue.starting'));
   });
 
   it('keeps the sheet in flight and shows the result after a board refresh removes the queued row', async () => {
-    const pending = deferred<StartRemoteTaskVm>();
-    start.mockReturnValueOnce(pending.promise);
+    const inFlight = deferred<StartRemoteTaskVm>();
+    start.mockReturnValueOnce(inFlight.promise);
     const refreshed = { ...page, groups: [{ ...group, tasks: group.tasks.filter(task => task.remoteTaskId !== 'two') }] };
     let boardRefreshed = false;
     reads.getRemoteTaskBoard.mockImplementation(async () => (boardRefreshed ? refreshed : page));
@@ -202,7 +154,7 @@ describe('queued task execution preparation', () => {
     });
     expect(document.querySelector('[data-testid="remote-task-two"]')).toBeNull();
     expect(byId('remote-queue-start').textContent).toContain(i18n.t('remote.queue.starting'));
-    await act(async () => pending.resolve(accepted));
+    await act(async () => inFlight.resolve(accepted));
     expect(byId('remote-queue-result').textContent).toContain(i18n.t('remote.queue.resultAccepted'));
   });
 
@@ -267,8 +219,7 @@ describe('queued task execution preparation', () => {
     expect(verifyCalls).toBe(2);
     expect(byId('local-pending-item-fresh')).toBeTruthy();
     await act(async () => {
-      stale.resolve(pendingPage({ ...scope, category: 'verify', cursor: null, workspaceId: scope.workspaceId,
-        bindingGeneration: scope.bindingGeneration }, [pendingItem('stale')]));
+      stale.resolve(pendingPage({ ...scope, category: 'verify', cursor: null }, [pendingItem('stale')]));
       await Promise.resolve();
     });
     expect(document.querySelector('[data-testid="local-pending-item-stale"]')).toBeNull();

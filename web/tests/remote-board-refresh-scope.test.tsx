@@ -1,11 +1,11 @@
 /** @vitest-environment jsdom */
 import { act, StrictMode, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import i18n from '@/i18n';
 // The fixture registers the API mock; import it before anything that reads it.
 import {
-  byId, localTask, page as fixturePage, reads, renderPage, scope, unmountPage,
+  byId, countRenders, localTask, page as fixturePage, reads, renderPage, scope, unmountPage,
 } from './remote-task-board-fixture';
 import { mergeBoardPage } from '@/components/conversation/remoteTaskBoardWindow';
 import { TooltipProvider } from '@/components/ui/tooltip';
@@ -26,25 +26,6 @@ const firstPage = (): RemoteTaskBoardPageVm => ({
 const query = (filter: RemoteBoardFilter = 'all') => ({
   ...scope, filter, projectId: null, search: '', cursor: null as string | null, issueId: null as string | null,
 });
-
-/** Task rows are the only place that translates `remote.board.status.*`; group
- * headers are the only one that translates `remote.taskManagement.issueStatus.*`;
- * the local pending section is the only one that translates its tab labels. */
-function countRenders() {
-  const counter = { rows: 0, headers: 0, pending: 0 };
-  const fixed = i18n.getFixedT.bind(i18n);
-  vi.spyOn(i18n, 'getFixedT').mockImplementation(((...args: Parameters<typeof i18n.getFixedT>) => {
-    const translate = fixed(...args);
-    return (...tArgs: unknown[]) => {
-      const key = String(tArgs[0]);
-      if (key.startsWith('remote.board.status.')) counter.rows += 1;
-      if (key.startsWith('remote.taskManagement.issueStatus.')) counter.headers += 1;
-      if (key.startsWith('remote.pending.tab.')) counter.pending += 1;
-      return (translate as (...values: unknown[]) => unknown)(...tArgs);
-    };
-  }) as typeof i18n.getFixedT);
-  return counter;
-}
 
 const settle = () => new Promise<void>(resolve => { setTimeout(resolve, 60); });
 async function backgroundUpdate() {

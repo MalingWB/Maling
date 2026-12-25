@@ -1,0 +1,422 @@
+/** @vitest-environment jsdom */
+import { act } from 'react';
+import { describe, expect, it } from 'vitest';
+import i18n from '@/i18n';
+import { formatSize } from '@/lib/attachment-service';
+import type { LocalDeliveryDraftVm, RemoteDeliveryOutcomeVm, StartRemoteTaskVm } from '@/types';
+import {
+  absent, byId, click, contains, countRenders, deferred, draft, locator, outcome, press, reads, renderPage, respond,
+  select, settle, started, startTask, submission, typeInto,
+} from './remote-task-board-fixture';
+
+const review = reads.reviewLocalDelivery;
+const save = reads.saveLocalDelivery;
+const confirm = reads.confirmLocalDeliveryDefects;
+const revoke = reads.revokeLocalDeliveryDefects;
+const submit = reads.submitLocalDelivery;
+const pending = reads.listLocalPendingSubmissions;
+
+const BUG_A = '11111111-1111-4111-8111-111111111111';
+const BUG_B = '22222222-2222-4222-8222-222222222222';
+const defect = { ordinal: 0, title: 'Retry not handled', severity: 'critical' as const, foundStage: 'test' as const };
+const stoppedAtUpload = {
+  state: 'unknown' as const, step: 'upload' as const, field: 'report', detail: { code: 'delivery.upload_unknown', field: 'report' },
+};
+const runtimeOffline = { code: 'multica.runtime-offline', params: {} };
+const done = (delivery: RemoteDeliveryOutcomeVm | null): StartRemoteTaskVm =>
+  started({ runStatus: 'completed', runOutcome: 'success', delivery });
+const failedResult = () => done(outcome({ conclusion: 'fail' }));
+/** A draft of task "two" at the revision its result area opens. */
+const sheetDraft = (overrides: Partial<LocalDeliveryDraftVm> = {}): LocalDeliveryDraftVm => draft('two', { revision: 3, ...overrides });
+const text = () => byId('remote-delivery-sheet').textContent ?? '';
+const disabled = (id: string) => byId(id).matches(':disabled');
+const value = (id: string) => (byId(id) as HTMLInputElement | HTMLTextAreaElement).value;
+const defectInputs = (part: string) =>
+  [...document.querySelectorAll<HTMLElement>(`[data-testid^="remote-delivery-defect-${part}-"]`)];
+/** Starts task "two" with `result` and opens its delivery sheet the way `entry` does. */
+async function openSheet(entry: 'review' | 'edit', result: StartRemoteTaskVm = failedResult()) {
+  await startTask(result);
+  await click(byId(entry === 'edit' ? 'remote-result-edit' : 'remote-result-review-submit'));
+}
+
+describe('remote delivery sheet', () => {
+  it('opens at review from the result area, renders the draft and submits without confirmation when no defect is proposed', async () => {
+    review.mockResolvedValue(sheetDraft({
+      conclusion: 'fail', reason: 'Retry path fails', note: 'Please cover timeout',
+      fields: [{ key: 'summary', name: 'Summary', kind: 'text', required: true, options: [], current: 'Refund retry missing' }],
+      attachments: [{ field: 'report', name: 'evidence.png', bytes: 2048 }], bugIds: [BUG_A], bugIdCount: 1,
+    }));
+    submit.mockResolvedValue(sheetDraft({ conclusion: 'fail', submission: { state: 'accepted' } }));
+    await startTask(failedResult());
+    expect(byId('remote-result-review-submit').textContent).toContain(i18n.t('remote.result.reviewAction'));
+
+    await click(byId('remote-result-review-submit'));
+    expect(review).toHaveBeenCalledExactlyOnceWith({ locator, revision: 3 });
+    contains(text(), [i18n.t('remote.delivery.reviewTitle'), i18n.t('remote.pending.conclusionLabel'),
+      i18n.t('remote.pending.conclusion.fail'), 'Summary', 'Refund retry missing', 'Retry path fails', 'Please cover timeout',
+      'report', 'evidence.png', formatSize(2048), i18n.t('remote.pending.referencesLabel'), BUG_A]);
+    expect(absent('remote-delivery-confirm')).toBe(true);
+    expect(byId('remote-delivery-submit').textContent).toContain(i18n.t('remote.delivery.submit'));
+    expect(disabled('remote-delivery-submit')).toBe(false);
+
+    const pendingReads = pending.mock.calls.length;
+    await click(byId('remote-delivery-submit'));
+    expect(submit).toHaveBeenCalledExactlyOnceWith({ locator, revision: 3 });
+    expect(absent('remote-delivery-sheet')).toBe(true);
+    expect(byId('remote-queue-result').textContent).toContain(i18n.t('remote.queue.resultAccepted'));
+    expect(pending.mock.calls.length).toBeGreaterThan(pendingReads);
+    expect(absent('remote-result-review-submit')).toBe(true);
+  });
+
+  it('requires whole-batch confirmation before submit and disables submit again after revoking', async () => {
+    const proposing = { conclusion: 'fail' as const, reason: 'Why', defects: [defect] };
+    review.mockResolvedValue(sheetDraft(proposing));
+    confirm.mockResolvedValue(sheetDraft({ ...proposing, confirmed: true }));
+    revoke.mockResolvedValue(sheetDraft(proposing));
+    await openSheet('review');
+    const confirmButton = () => byId('remote-delivery-confirm').textContent;
+    contains(text(), [i18n.t('remote.delivery.confirmRequired'), i18n.t('remote.delivery.confirmDefects')]);
+    expect(disabled('remote-delivery-submit')).toBe(true);
+    await click(byId('remote-delivery-submit'));
+    expect(submit).not.toHaveBeenCalled();
+
+    await click(byId('remote-delivery-confirm'));
+    expect(confirm).toHaveBeenCalledExactlyOnceWith({ locator, revision: 3 });
+    // The returned draft is the new review: nothing is read again.
+    expect(review).toHaveBeenCalledTimes(1);
+    expect(confirmButton()).toContain(i18n.t('remote.delivery.revokeDefects'));
+    expect(text()).not.toContain(i18n.t('remote.delivery.confirmRequired'));
+    expect(disabled('remote-delivery-submit')).toBe(false);
+
+    await click(byId('remote-delivery-confirm'));
+    expect(revoke).toHaveBeenCalledExactlyOnceWith({ locator, revision: 3 });
+    expect(confirmButton()).toContain(i18n.t('remote.delivery.confirmDefects'));
+    expect(disabled('remote-delivery-submit')).toBe(true);
+    // Closing the review never submits.
+    await press(byId('remote-delivery-sheet'), 'Escape');
+    expect(absent('remote-delivery-sheet')).toBe(true);
+    expect(submit).not.toHaveBeenCalled();
+    expect(byId('remote-queue-result')).toBeTruthy();
+  });
+
+  it('edits from the result area, sends the full draft, returns to review with the saved revision and submits it', async () => {
+    review.mockResolvedValue(sheetDraft({
+      conclusion: 'fail', reason: 'Old reason', note: 'Old note', bugIds: [BUG_A], defects: [defect],
+      fields: [
+        { key: 'summary', name: 'Summary', kind: 'text', required: true, options: [], current: 'Old summary' },
+        { key: 'score', name: 'Score', kind: 'number', required: true, options: [], current: 3.5 },
+        { key: 'status', kind: 'enum', required: true, options: ['ok', 'risky'], current: 'ok' },
+        { key: 'material', name: 'Material', kind: 'file', required: false, options: [], current: 'local-material.bin', frozen: true },
+      ],
+    }));
+    const saving = deferred<LocalDeliveryDraftVm>();
+    save.mockReturnValueOnce(saving.promise);
+    submit.mockResolvedValue(sheetDraft({ revision: 4, conclusion: 'fail', submission: { state: 'accepted' } }));
+    await openSheet('edit');
+    expect(review).toHaveBeenCalledExactlyOnceWith({ locator, revision: 3 });
+    expect(text()).toContain(i18n.t('remote.delivery.editTitle'));
+    expect(byId('remote-delivery-conclusion-fail').getAttribute('aria-pressed')).toBe('true');
+    expect([value('remote-delivery-field-summary'), value('remote-delivery-field-score'), value('remote-delivery-reason'),
+      value('remote-delivery-note'), value('remote-delivery-bug-ids'), value(defectInputs('title')[0].dataset.testid!)])
+      .toEqual(['Old summary', '3.5', 'Old reason', 'Old note', BUG_A, 'Retry not handled']);
+    expect(byId('remote-delivery-field-status').textContent).toContain('ok');
+    const locked = byId('remote-delivery-field-material');
+    contains(locked.textContent, ['local-material.bin', i18n.t('remote.delivery.lockedField')]);
+    expect(locked.querySelector('input, textarea')).toBeNull();
+    // An unchanged draft cannot be saved.
+    expect(byId('remote-delivery-no-changes').textContent).toContain(i18n.t('remote.delivery.noChanges'));
+    expect(disabled('remote-delivery-save')).toBe(true);
+
+    await typeInto(byId('remote-delivery-field-summary'), 'New summary');
+    await typeInto(byId('remote-delivery-field-score'), '4.5');
+    await select('remote-delivery-field-status', 'risky');
+    await typeInto(byId('remote-delivery-note'), 'New note');
+    await typeInto(byId('remote-delivery-reason'), 'New reason');
+    await typeInto(defectInputs('title')[0], 'Edited bug');
+    await select(defectInputs('severity')[0].dataset.testid!, i18n.t('remote.pending.defectSeverity.blocker'));
+    await click(byId('remote-delivery-add-defect'));
+    await typeInto(defectInputs('title')[1], 'Wrong bug');
+    // Removing a row keeps the others: the first defect is still the edited one.
+    await click(defectInputs('remove')[1]);
+    expect(defectInputs('title').map(input => value(input.dataset.testid!))).toEqual(['Edited bug']);
+    await click(byId('remote-delivery-add-defect'));
+    await typeInto(defectInputs('title')[1], 'Timeout bug');
+    await select(defectInputs('stage')[1].dataset.testid!, i18n.t('remote.pending.foundStage.production'));
+    await typeInto(byId('remote-delivery-bug-ids'), `${BUG_A}\n${BUG_B},`);
+    expect(absent('remote-delivery-no-changes')).toBe(true);
+    expect(disabled('remote-delivery-save')).toBe(false);
+
+    await click(byId('remote-delivery-save'));
+    expect(save).toHaveBeenCalledExactlyOnceWith({ locator, revision: 3, draft: {
+      conclusion: 'fail',
+      fields: { summary: 'New summary', score: 4.5, status: 'risky', material: 'local-material.bin' },
+      reason: 'New reason', note: 'New note', bugIds: [BUG_A, BUG_B],
+      defects: [
+        { title: 'Edited bug', severity: 'blocker', foundStage: 'test' },
+        { title: 'Timeout bug', severity: 'major', foundStage: 'production' },
+      ],
+    } });
+    expect(disabled('remote-delivery-save')).toBe(true);
+    expect(disabled('remote-delivery-back')).toBe(true);
+    expect(byId('remote-delivery-save').textContent).toContain(i18n.t('remote.delivery.saving'));
+    await click(byId('remote-delivery-save'));
+    expect(save).toHaveBeenCalledTimes(1);
+
+    await act(async () => saving.resolve(sheetDraft({ revision: 4, conclusion: 'fail', reason: 'New reason' })));
+    expect(review).toHaveBeenCalledTimes(1);
+    contains(text(), [i18n.t('remote.delivery.reviewTitle'), 'New reason']);
+    await click(byId('remote-delivery-submit'));
+    expect(submit).toHaveBeenCalledExactlyOnceWith({ locator, revision: 4 });
+    expect(absent('remote-delivery-sheet')).toBe(true);
+    expect(byId('remote-queue-result').textContent).toContain(i18n.t('remote.queue.resultAccepted'));
+  });
+
+  it('fills a missing draft with the same editor and submits after saving', async () => {
+    review.mockResolvedValue(sheetDraft({
+      revision: 1, conclusion: null, missingResult: true,
+      fields: [{ key: 'summary', name: 'Summary', kind: 'text', required: true, options: [] }],
+    }));
+    save.mockResolvedValue(sheetDraft({ revision: 2, conclusion: 'pass' }));
+    submit.mockResolvedValue(sheetDraft({ revision: 2, conclusion: 'pass', submission: { state: 'accepted' } }));
+    await startTask(done(outcome({ revision: 1, conclusion: null, missingResult: true })));
+    // The editor takes the place of the old supplement entry; there is nothing to review yet.
+    expect(byId('remote-queue-result').textContent).toContain(i18n.t('remote.queue.resultMissing'));
+    expect(absent('remote-result-review-submit')).toBe(true);
+
+    await click(byId('remote-result-edit'));
+    expect(review).toHaveBeenCalledExactlyOnceWith({ locator, revision: 1 });
+    expect(byId('remote-delivery-conclusion-pass').getAttribute('aria-pressed')).toBe('false');
+    expect(text()).toContain(i18n.t('remote.delivery.conclusionRequired'));
+    await click(byId('remote-delivery-conclusion-pass'));
+    expect(disabled('remote-delivery-save')).toBe(true);
+    await typeInto(byId('remote-delivery-field-summary'), 'Refund retry verified');
+    expect(disabled('remote-delivery-save')).toBe(false);
+    await click(byId('remote-delivery-save'));
+    expect(save.mock.calls[0][0]).toEqual({
+      locator, revision: 1, draft: { conclusion: 'pass', fields: { summary: 'Refund retry verified' } },
+    });
+    await act(async () => {});
+    expect(text()).toContain(i18n.t('remote.pending.conclusion.pass'));
+    await click(byId('remote-delivery-submit'));
+    expect(submit).toHaveBeenCalledExactlyOnceWith({ locator, revision: 2 });
+    const result = byId('remote-queue-result').textContent ?? '';
+    expect(result).toContain(i18n.t('remote.queue.resultAccepted'));
+    expect(result).not.toContain(i18n.t('remote.queue.resultMissing'));
+  });
+
+  it('shows the stop step, recorded facts and duplicate warning for an unknown draft and resubmits only on request', async () => {
+    const proposals = [defect, { ...defect, ordinal: 1, title: 'Timeout bug' }];
+    const stopped: Partial<LocalDeliveryDraftVm> = {
+      conclusion: 'fail', reason: 'Why', defects: proposals, submission: stoppedAtUpload,
+      created: [{ kind: 'defect', ordinal: 0, title: 'Retry not handled' }, { kind: 'upload', field: 'log' }],
+    };
+    review.mockResolvedValue(sheetDraft(stopped));
+    confirm.mockResolvedValue(sheetDraft({ ...stopped, confirmed: true }));
+    submit.mockResolvedValue(sheetDraft({ ...stopped, confirmed: true, submission: { state: 'accepted' } }));
+    await startTask(done(outcome({ conclusion: 'fail', submission: stoppedAtUpload })));
+    contains(byId('remote-queue-result').textContent, [i18n.t('remote.queue.resultUnknown'),
+      i18n.t('errors.delivery.upload_unknown', { field: 'report' })]);
+
+    await click(byId('remote-result-review-submit'));
+    contains(text(), [i18n.t('remote.pending.state.unknown'), `${i18n.t('remote.pending.step.upload')} (report)`,
+      i18n.t('remote.delivery.factUploaded', { field: 'log' }),
+      i18n.t('remote.delivery.factCreated', { ordinal: 1, title: 'Retry not handled' })]);
+    expect(byId('remote-delivery-may-duplicate').textContent).toContain(i18n.t('remote.delivery.mayDuplicate'));
+    // Only the proposal that nothing matches is announced as a new defect.
+    expect(absent('remote-delivery-defect-create-0')).toBe(true);
+    expect(byId('remote-delivery-defect-create-1').textContent).toContain(i18n.t('remote.delivery.willCreate'));
+    // An unknown outcome is never sent again on its own.
+    expect(byId('remote-delivery-submit').textContent).toContain(i18n.t('remote.delivery.resubmit'));
+    expect(submit).not.toHaveBeenCalled();
+    expect(disabled('remote-delivery-submit')).toBe(true);
+
+    await click(byId('remote-delivery-confirm'));
+    await click(byId('remote-delivery-submit'));
+    expect(submit).toHaveBeenCalledExactlyOnceWith({ locator, revision: 3 });
+    expect(absent('remote-delivery-sheet')).toBe(true);
+    expect(byId('remote-queue-result').textContent).toContain(i18n.t('remote.queue.resultAccepted'));
+  });
+
+  it('disables every write entry and explains why when the draft is not writable', async () => {
+    review.mockResolvedValue(sheetDraft({ conclusion: 'fail', reason: 'Why', defects: [defect], writable: false }));
+    await openSheet('edit');
+    // An edit entry lands on the review of a draft that cannot be written.
+    expect(text()).toContain(i18n.t('remote.delivery.reviewTitle'));
+    for (const id of ['remote-delivery-edit', 'remote-delivery-confirm', 'remote-delivery-submit']) {
+      expect(disabled(id), id).toBe(true);
+      await click(byId(id));
+    }
+    expect(submit).not.toHaveBeenCalled();
+    expect(confirm).not.toHaveBeenCalled();
+    expect(byId('remote-delivery-read-only').textContent).toContain(i18n.t('remote.delivery.readOnly'));
+    // Nothing can be confirmed either, so the draft is not waiting for a confirmation.
+    expect(text()).not.toContain(i18n.t('remote.delivery.confirmRequired'));
+    expect(absent('remote-delivery-save')).toBe(true);
+  });
+
+  it('submits once under repeated clicks and keeps the entries for a failed result', async () => {
+    const sending = deferred<LocalDeliveryDraftVm>();
+    review.mockResolvedValue(sheetDraft());
+    submit.mockReturnValueOnce(sending.promise);
+    await openSheet('review', done(outcome()));
+    await click(byId('remote-delivery-submit'));
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(disabled('remote-delivery-submit')).toBe(true);
+    expect(disabled('remote-delivery-edit')).toBe(true);
+    expect(byId('remote-delivery-submit').textContent).toContain(i18n.t('remote.delivery.submitting'));
+    await click(byId('remote-delivery-submit'));
+    // A write in flight keeps the sheet open.
+    await press(byId('remote-delivery-sheet'), 'Escape');
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(absent('remote-delivery-sheet')).toBe(false);
+
+    await act(async () => sending.resolve(sheetDraft({
+      submission: { state: 'failed', step: 'verify', detail: { code: 'delivery.verification.unverified' } },
+    })));
+    expect(absent('remote-delivery-sheet')).toBe(true);
+    contains(byId('remote-queue-result').textContent, [i18n.t('remote.queue.resultFailed'),
+      i18n.t('errors.delivery.verification.unverified')]);
+    expect(absent('remote-result-edit')).toBe(false);
+    expect(absent('remote-result-review-submit')).toBe(false);
+  });
+
+  it.each<[string, boolean]>([
+    ['delivery.verification.unverified', true],
+    ['delivery.confirmation_required', false],
+  ])('hands the reread draft back to the entry after a submit fails with %s', async (code, reported) => {
+    const saved = sheetDraft({ revision: 4, conclusion: 'fail', reason: 'Edited' });
+    const stopped: LocalDeliveryDraftVm = { ...saved, submission: {
+      state: 'failed', step: 'verify', detail: { code: 'delivery.verification.unverified' },
+    } };
+    review.mockResolvedValueOnce(sheetDraft({ conclusion: 'fail', reason: 'Old' })).mockResolvedValue(stopped);
+    save.mockResolvedValue(saved);
+    submit.mockRejectedValue({ code, params: {} });
+    await openSheet('edit');
+    await typeInto(byId('remote-delivery-reason'), 'Edited');
+    await click(byId('remote-delivery-save'));
+    const boardReads = reads.getRemoteTaskBoard.mock.calls.length;
+    await click(byId('remote-delivery-submit'));
+    // The reread names the saved revision, not the one the sheet was opened with.
+    expect(review.mock.calls[1][0]).toEqual({ locator, revision: 4 });
+    expect(text()).toContain(i18n.t('remote.pending.state.failed'));
+    expect(absent('remote-delivery-error')).toBe(!reported);
+    await press(byId('remote-delivery-sheet'), 'Escape');
+    // The entry shows the settled submission once the sheet is gone, and the board has caught up.
+    contains(byId('remote-queue-result').textContent, [i18n.t('remote.queue.resultFailed'),
+      i18n.t('errors.delivery.verification.unverified')]);
+    expect(reads.getRemoteTaskBoard.mock.calls.length).toBeGreaterThan(boardReads);
+  });
+
+  it('settles and shows the reason when the runtime is lost, and offers a retry for a failed first read', async () => {
+    // The sheet stays on screen under the pending list while the board reports the runtime.
+    pending.mockImplementation(async query => respond(query, [submission('row', { state: 'failed', step: 'upload', field: 'report' })]));
+    review.mockRejectedValueOnce(runtimeOffline).mockResolvedValue(draft('row', { conclusion: 'fail', reason: 'Why' }));
+    const offlineText = i18n.t('errors.multica.runtime-offline');
+    await renderPage();
+    await click(byId('local-pending-view-row'));
+    contains(text(), [i18n.t('remote.delivery.reviewFailed'), offlineText]);
+    expect(text()).not.toContain(i18n.t('remote.delivery.loading'));
+    await click(byId('remote-delivery-retry'));
+    expect(review.mock.calls[1][0]).toEqual(review.mock.calls[0][0]);
+
+    submit.mockRejectedValueOnce(runtimeOffline);
+    save.mockRejectedValueOnce(runtimeOffline);
+    await click(byId('remote-delivery-submit'));
+    contains(byId('remote-delivery-error').textContent, [offlineText]);
+    expect(byId('remote-delivery-submit').textContent).not.toContain(i18n.t('remote.delivery.submitting'));
+    await press(byId('remote-delivery-sheet'), 'Escape');
+    expect(absent('remote-delivery-sheet')).toBe(true);
+
+    await act(async () => {});
+    await click(byId('local-pending-edit-row'));
+    await typeInto(byId('remote-delivery-reason'), 'Changed');
+    await click(byId('remote-delivery-save'));
+    contains(byId('remote-delivery-error').textContent, [offlineText]);
+    expect(byId('remote-delivery-save').textContent).not.toContain(i18n.t('remote.delivery.saving'));
+    expect(disabled('remote-delivery-back')).toBe(false);
+    await press(byId('remote-delivery-sheet'), 'Escape');
+    expect(absent('remote-delivery-sheet')).toBe(true);
+  });
+
+  it('keeps the review draft and scroll position when returning from the editor without saving', async () => {
+    review.mockResolvedValue(sheetDraft({ conclusion: 'fail', reason: 'Keep me' }));
+    await openSheet('review');
+    const readsBefore = review.mock.calls.length;
+    byId('remote-delivery-scroll').scrollTop = 160;
+    await click(byId('remote-delivery-edit'));
+    await typeInto(byId('remote-delivery-reason'), 'Discarded');
+    expect(disabled('remote-delivery-save')).toBe(false);
+    await click(byId('remote-delivery-back'));
+    // The review layer is the same draft, kept by the sheet and not read again.
+    contains(text(), [i18n.t('remote.delivery.reviewTitle'), 'Keep me']);
+    expect(text()).not.toContain('Discarded');
+    expect(review.mock.calls.length).toBe(readsBefore);
+    expect(byId('remote-delivery-scroll').scrollTop).toBe(160);
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it('reloads on conflict, reports a replaced draft as stale and shows localized failures with retry', async () => {
+    const server = sheetDraft({ conclusion: 'fail', reason: 'Server reason' });
+    const conflict = { code: 'delivery.conflict', params: {} };
+    review.mockRejectedValueOnce({ code: 'multica.network-failed', params: { message: 'offline' } }).mockResolvedValue(server);
+    save.mockRejectedValue(conflict);
+    await openSheet('edit');
+    contains(text(), [i18n.t('remote.delivery.reviewFailed'), i18n.t('errors.multica.network-failed', { message: 'offline' })]);
+    expect(absent('remote-delivery-save')).toBe(true);
+    await click(byId('remote-delivery-retry'));
+    expect(review.mock.calls[1][0]).toEqual(review.mock.calls[0][0]);
+    expect(value('remote-delivery-reason')).toBe('Server reason');
+
+    // A conflicting save rereads the draft: the stale editor gives way while the read is out...
+    const reread = deferred<LocalDeliveryDraftVm>();
+    review.mockReturnValueOnce(reread.promise);
+    await typeInto(byId('remote-delivery-reason'), 'Local change');
+    await click(byId('remote-delivery-save'));
+    expect(save.mock.calls[0][0]).toMatchObject({ locator, revision: 3, draft: { reason: 'Local change' } });
+    expect(review.mock.calls[2][0]).toEqual(review.mock.calls[0][0]);
+    expect(text()).toContain(i18n.t('remote.delivery.loading'));
+    expect(absent('remote-delivery-save')).toBe(true);
+    // ...and comes back with the server's draft, not the discarded input and without an error.
+    await act(async () => reread.resolve(server));
+    expect(value('remote-delivery-reason')).toBe('Server reason');
+    expect(absent('remote-delivery-error')).toBe(true);
+
+    // A draft replaced once more meanwhile is stale: the result loses its entries.
+    review.mockRejectedValueOnce(conflict);
+    await typeInto(byId('remote-delivery-reason'), 'Second change');
+    await click(byId('remote-delivery-save'));
+    expect(review.mock.calls.length).toBe(4);
+    expect(absent('remote-delivery-sheet')).toBe(true);
+    expect(byId('remote-result-stale').textContent).toContain(i18n.t('remote.delivery.staleResult'));
+    expect(absent('remote-result-edit')).toBe(true);
+    expect(absent('remote-result-review-submit')).toBe(true);
+  });
+
+  it('typing in the editor renders no board row, group header or pending section', async () => {
+    const renders = countRenders();
+    review.mockResolvedValue(sheetDraft({ conclusion: 'fail', reason: 'Why', defects: [defect] }));
+    await openSheet('edit');
+    await settle();
+    const before = { ...renders };
+    await typeInto(byId('remote-delivery-reason'), 'Typed');
+    await typeInto(byId('remote-delivery-reason'), 'Typed reason');
+    await typeInto(defectInputs('title')[0], 'x');
+    expect(value('remote-delivery-reason')).toBe('Typed reason');
+    expect(renders).toEqual(before);
+  });
+
+  it('ignores a late read after the sheet closed', async () => {
+    const late = deferred<LocalDeliveryDraftVm>();
+    review.mockReturnValueOnce(late.promise).mockResolvedValue(sheetDraft({ conclusion: 'fail', reason: 'Fresh draft' }));
+    await openSheet('review');
+    expect(text()).toContain(i18n.t('remote.delivery.loading'));
+    await press(byId('remote-delivery-sheet'), 'Escape');
+    expect(absent('remote-delivery-sheet')).toBe(true);
+    // Reopening reads again; the answer to the closed sheet never shows.
+    await click(byId('remote-result-review-submit'));
+    expect(text()).toContain('Fresh draft');
+    await act(async () => late.resolve(sheetDraft({ conclusion: 'fail', reason: 'Late secret' })));
+    expect(text()).toContain('Fresh draft');
+    expect(document.body.textContent).not.toContain('Late secret');
+  });
+});

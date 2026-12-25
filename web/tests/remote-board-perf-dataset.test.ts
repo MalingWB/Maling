@@ -174,18 +174,21 @@ describe('remote board perf dataset', () => {
     expect(failure(() => data.options({ ...scope, projectId: null, cursor: plans[0].nextCursor, registrationId: 'demo-registration' }))).toMatchObject({ code: 'demo.invalid-cursor' });
     expect(failure(() => data.options({ ...scope, projectId: 'perf-project-2', cursor: plans[0].nextCursor, registrationId: 'demo-registration' }))).toMatchObject({ code: 'demo.invalid-cursor' });
     expect(failure(() => data.options({ ...scope, projectId, cursor: plans[0].nextCursor, registrationId: 'stale' }))).toMatchObject({ code: 'demo.resource-not-found' });
-    const expected = { verify: [50, 50, 20], revise: [50, 30], continue: [50, 10] } as const;
-    for (const category of ['verify', 'revise', 'continue'] as const) {
+    // Verify holds the unknown outcomes, revise the failed ones.
+    const expected = { verify: [50, 50, 20], revise: [50, 30] } as const;
+    for (const category of ['verify', 'revise'] as const) {
       const pages = [data.pending(pendingQuery(category, null))];
       while (pages.at(-1)!.nextCursor) pages.push(data.pending(pendingQuery(category, pages.at(-1)!.nextCursor)));
       expect(pages.map(page => page.items.length)).toEqual(expected[category]);
       expect(pages.every(page => page.category === category && page.items.length <= PERF_PAGE_SIZE.pending)).toBe(true);
-      const ids = pages.flatMap(page => page.items.map(item => item.remoteTaskId));
-      expect(new Set(ids).size).toBe(expected[category].reduce((sum, size) => sum + size, 0));
+      expect(new Set(pages.flatMap(page => page.items.map(item => item.remoteTaskId))).size).toBe(expected[category].reduce((sum, size) => sum + size, 0));
     }
-    expect(data.pending(pendingQuery('verify', null)).items[0]).toMatchObject({ kind: 'submission', remoteTaskId: 'perf-task-1' });
-    const reviseCursor = data.pending(pendingQuery('revise', null)).nextCursor!;
-    expect(failure(() => data.pending(pendingQuery('continue', reviseCursor)))).toMatchObject({ code: 'demo.invalid-cursor' });
+    const [first, revise] = [data.pending(pendingQuery('verify', null)), data.pending(pendingQuery('revise', null))];
+    expect(first.items[0]).toMatchObject({ kind: 'submission', remoteTaskId: 'perf-task-1', revision: 1, state: 'unknown', step: 'upload',
+      detail: { code: 'delivery.upload_unknown', field: 'report' } });
+    expect(first.items[0]).not.toHaveProperty('operationId');
+    expect(revise.items[0]).toMatchObject({ state: 'failed', detail: { code: 'delivery.upload_rejected' } });
+    expect(failure(() => data.pending(pendingQuery('verify', revise.nextCursor!)))).toMatchObject({ code: 'demo.invalid-cursor' });
     expect(failure(() => data.pending({ ...pendingQuery('verify', null), registrationId: 'stale' }))).toMatchObject({ code: 'demo.resource-not-found' });
   });
 

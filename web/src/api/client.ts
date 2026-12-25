@@ -107,30 +107,11 @@ import type {
   RemoteTaskOptionsPageVm,
   LocalPendingQuery,
   LocalPendingPageVm,
-  LocalPendingDraftQuery,
-  LocalPendingDraftVm,
-  ContinueLocalSubmissionRequest,
-  ContinuedSubmissionVm,
   RecordLocalManualCheckRequest,
   LocalManualCheckVm,
+  LocalDeliveryDraftVm,
   LocalDeliveryReviewRequest,
-  LocalDeliveryReviewVm,
-  LocalDeliverySupplementReviewRequest,
-  LocalDeliverySupplementReviewVm,
-  LocalDeliveryRevisionRequest,
-  LocalDeliveryRevisionVm,
-  LocalDeliveryEditReviewRequest,
-  LocalDeliveryEditReviewVm,
-  LocalDeliveryEditResultVm,
-  LocalDeliveryTicketRequest,
-  LocalDeliveryTicketVm,
-  LocalSupplementSavedVm,
-  LocalRevisionSavedVm,
-  SaveLocalDeliveryEditRequest,
-  SaveLocalDeliveryRevisionRequest,
-  SaveLocalDeliverySupplementRequest,
-  SubmitLocalDeliveryRequest,
-  SubmitLocalDeliveryVm,
+  SaveLocalDeliveryRequest,
   RemoteQueueLocator,
   RemoteQueuePreviewVm,
   StartRemoteTaskRequest,
@@ -706,19 +687,12 @@ export interface RuntimeApi {
   previewRemoteQueuedTask(locator: RemoteQueueLocator): Promise<RemoteQueuePreviewVm>;
   startRemoteQueuedTask(request: StartRemoteTaskRequest): Promise<StartRemoteTaskVm>;
   listLocalPendingSubmissions(query: LocalPendingQuery): Promise<LocalPendingPageVm>;
-  getLocalPendingDraft(query: LocalPendingDraftQuery): Promise<LocalPendingDraftVm>;
-  continueLocalPendingSubmission(request: ContinueLocalSubmissionRequest): Promise<ContinuedSubmissionVm>;
   recordLocalManualCheck(request: RecordLocalManualCheckRequest): Promise<LocalManualCheckVm>;
-  reviewLocalDeliveryDefects(request: LocalDeliveryReviewRequest): Promise<LocalDeliveryReviewVm>;
-  confirmLocalDeliveryDefects(request: LocalDeliveryTicketRequest): Promise<LocalDeliveryTicketVm>;
-  revokeLocalDeliveryDefects(request: LocalDeliveryTicketRequest): Promise<LocalDeliveryTicketVm>;
-  submitLocalDelivery(request: SubmitLocalDeliveryRequest): Promise<SubmitLocalDeliveryVm>;
-  reviewLocalDeliverySupplement(request: LocalDeliverySupplementReviewRequest): Promise<LocalDeliverySupplementReviewVm>;
-  saveLocalDeliverySupplement(request: SaveLocalDeliverySupplementRequest): Promise<LocalSupplementSavedVm>;
-  reviewLocalDeliveryRevision(request: LocalDeliveryRevisionRequest): Promise<LocalDeliveryRevisionVm>;
-  saveLocalDeliveryRevision(request: SaveLocalDeliveryRevisionRequest): Promise<LocalRevisionSavedVm>;
-  reviewLocalDeliveryEdit(request: LocalDeliveryEditReviewRequest): Promise<LocalDeliveryEditReviewVm>;
-  saveLocalDeliveryEdit(request: SaveLocalDeliveryEditRequest): Promise<LocalDeliveryEditResultVm>;
+  reviewLocalDelivery(request: LocalDeliveryReviewRequest): Promise<LocalDeliveryDraftVm>;
+  saveLocalDelivery(request: SaveLocalDeliveryRequest): Promise<LocalDeliveryDraftVm>;
+  confirmLocalDeliveryDefects(request: LocalDeliveryReviewRequest): Promise<LocalDeliveryDraftVm>;
+  revokeLocalDeliveryDefects(request: LocalDeliveryReviewRequest): Promise<LocalDeliveryDraftVm>;
+  submitLocalDelivery(request: LocalDeliveryReviewRequest): Promise<LocalDeliveryDraftVm>;
   getRemoteExecutionSummary(workspaceId: string): Promise<RemoteExecutionSummaryVm>;
   getRemoteExecutionHistory(workspaceId: string): Promise<RemoteExecutionSummaryVm>;
   /// 移出终态行的「最近完成」本地历史条目（真删除，刷新不复活）；不存在时幂等成功。

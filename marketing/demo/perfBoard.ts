@@ -2,9 +2,9 @@
 // Pure: no DOM, no timers. The demo hands it to the production board through
 // the RuntimeApi wrapper in perfProbe.tsx, so paging follows the daemon contract.
 import type {
-  DesktopLanguage, LocalPendingCategory, LocalPendingItemVm, LocalPendingPageVm, LocalPendingQuery, LocalPendingState, LocalPendingStep,
-  RemoteBoardFilter, RemoteBoardTaskVm, RemoteExecutionSummaryVm, RemoteQueueLocator, RemoteQueuePreviewVm, RemoteTaskBoardPageVm,
-  RemoteTaskBoardQuery, RemoteTaskGroupVm, RemoteTaskOptionsPageVm, RemoteTaskOptionsQuery, RemoteTaskVm,
+  DesktopLanguage, LocalPendingCategory, LocalPendingItemVm, LocalPendingPageVm, LocalPendingQuery, LocalPendingStep,
+  RemoteBoardFilter, RemoteBoardTaskVm, RemoteExecutionSummaryVm, RemoteQueueLocator, RemoteQueuePreviewVm,
+  RemoteTaskBoardPageVm, RemoteTaskBoardQuery, RemoteTaskGroupVm, RemoteTaskOptionsPageVm, RemoteTaskOptionsQuery, RemoteTaskVm,
 } from '@/types';
 import { missing } from './history-query';
 import { boardScope, boardStatuses, checkScope, optionsScope, workspace } from './management';
@@ -16,7 +16,7 @@ export const PERF_SCALE = {
   // The real summary projects in-flight runs only and the history is bounded
   // to 50 records, so the first screen never carries the local run history.
   summaryRows: 12, historyRows: 50,
-  pending: { verify: 120, revise: 80, continue: 60 } as Record<LocalPendingCategory, number>,
+  pending: { verify: 120, revise: 80 } as Record<LocalPendingCategory, number>,
 } as const;
 
 export interface PerfConfig { tasks: number; latencyMs: number; coldMs: number }
@@ -38,20 +38,19 @@ export function perfConfigFromHash(hash: string): PerfConfig | null {
 // read that precedes every manual refresh.
 export const PERF_METHODS = [
   'getMulticaSettings', 'getRemoteTaskBoard', 'getRemoteTaskOptions', 'previewRemoteQueuedTask', 'startRemoteQueuedTask',
-  'listLocalPendingSubmissions', 'getLocalPendingDraft', 'continueLocalPendingSubmission', 'recordLocalManualCheck',
-  'reviewLocalDeliveryDefects', 'confirmLocalDeliveryDefects', 'revokeLocalDeliveryDefects', 'submitLocalDelivery',
-  'reviewLocalDeliverySupplement', 'saveLocalDeliverySupplement', 'reviewLocalDeliveryRevision', 'saveLocalDeliveryRevision',
-  'reviewLocalDeliveryEdit', 'saveLocalDeliveryEdit', 'getRemoteExecutionSummary', 'getRemoteExecutionHistory',
-  'removeRemoteCompletedTask',
+  'listLocalPendingSubmissions', 'recordLocalManualCheck', 'reviewLocalDelivery', 'saveLocalDelivery',
+  'confirmLocalDeliveryDefects', 'revokeLocalDeliveryDefects', 'submitLocalDelivery', 'getRemoteExecutionSummary',
+  'getRemoteExecutionHistory', 'removeRemoteCompletedTask',
 ] as const satisfies readonly (keyof import('@/api/client').RuntimeApi)[];
 export type PerfMethod = typeof PERF_METHODS[number];
 
 const TASK_STATUSES = ['queued', 'dispatched', 'running', 'waiting_local_directory', 'deferred', 'completed', 'failed', 'cancelled'];
 const STATUS_CYCLE = [...TASK_STATUSES, 'queued', 'running', 'completed', 'completed'];
 const ISSUE_STATES = ['backlog', 'todo', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled'];
-const PENDING_CATEGORIES: readonly LocalPendingCategory[] = ['verify', 'revise', 'continue'];
-const PENDING_STATES: Record<LocalPendingCategory, [LocalPendingState, LocalPendingStep]> = {
-  verify: ['unknown', 'conclusion'], revise: ['not_sent', 'upload'], continue: ['ready', 'create_defect'],
+const PENDING_CATEGORIES: readonly LocalPendingCategory[] = ['verify', 'revise'];
+/** verify holds the unknown outcomes, revise the failed ones; both stop inside their first upload. */
+const PENDING_STATES: Record<LocalPendingCategory, ['unknown' | 'failed', LocalPendingStep, string]> = {
+  verify: ['unknown', 'upload', 'delivery.upload_unknown'], revise: ['failed', 'upload', 'delivery.upload_rejected'],
 };
 const STAMP = '2026-09-09T01:00:00Z';
 const CURSOR_PREFIX = 'perf-c1:';
@@ -305,14 +304,15 @@ export function createPerfDataset(tasks: number, language: () => DesktopLanguage
 
   // Every third row points at a task on the first board page.
   function pendingRows(category: LocalPendingCategory): LocalPendingItemVm[] {
-    const [state, step] = PENDING_STATES[category];
+    const [state, step, code] = PENDING_STATES[category];
     return Array.from({ length: PERF_SCALE.pending[category] }, (_, index): LocalPendingItemVm => {
       const remoteTaskId = index % 3 === 0 ? `perf-task-${Math.floor(index / 3) + 1}` : `perf-pending-${category}-${index}`;
       if (index % 25 === 24) return { kind: 'corrupt', remoteTaskId, updatedAt: 1757379600 - index * 60 };
       return {
-        kind: 'submission', remoteTaskId, operationId: `10000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
-        updatedAt: 1757379600 - index * 60, revision: (index % 4) + 1, mode: index % 2 ? 'automatic' : 'explicit', state, step,
+        kind: 'submission', remoteTaskId,
+        updatedAt: 1757379600 - index * 60, revision: (index % 4) + 1, state, step,
         ...(step === 'upload' ? { field: 'report' } : step === 'create_defect' ? { ordinal: index % 3 } : {}),
+        detail: { code, ...(step === 'upload' ? { field: 'report' } : step === 'create_defect' ? { ordinal: index % 3 } : {}) },
       };
     });
   }
