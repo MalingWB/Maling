@@ -3427,5 +3427,14 @@ The final desktop regression audit also fixed a V7 index contract gap: canonical
 
 - [x] [挂载故障隔离](acp接入/ACP会话创建时的MCP故障隔离技术方案.md)与[历史同步](acp接入/ACP会话长连接与历史同步技术方案.md)。修复前公共 run_prompt 对可选服务仅发一次 resume 并报 -32603。修复后无通知时同连接原 ID 两次 resume、一次 prompt。正常三种方法各一次请求。同步外部历史或无法排除部分重放时拒绝重试。连接按本次恢复和 sessionId 记录是否收到通知，即使正文未入缓冲区或已被淘汰、过期也能阻止重试。成功 resume 后在发送 prompt 前消费至路由水位，隔离旧流。
 - [x] [首次初始化与日志重入](异常处理机制/ACP日志尾部损坏与中断回合恢复技术方案.md)。原命令处理入口对合法的首次动态执行返回 acp.log-invalid-scope，修复后返回 notReady，目录仍不存在。Direct、固定 Workflow 与 AUTO 复用生命周期和就绪快照。DOM 测试修复前观测到多一次启动检查，以及快照先于 notReady 或晚于初始错误时漏掉复查。重入不触发业务重发。
+- 现场只读核对。task-023 首个 new 17.303 秒，排除后 3.944 秒，重挂载 resume 10.484 秒后失败。首个 prompt 已有结束和连接保留记录，不能由此证明强退发生在输出中。task-027 三次选中领先叶目录创建分别约 4.07、4.85、5.17 秒。隔离 Windows DSH 验证同连接重试与新进程重新获得工具目录。真实 WB 内网及安装包强退流程待人工验收。
+- 过度设计评审通过。复用原配置指纹、挂载记录、缓冲与执行版本，无持久黑名单、新依赖或平行状态机。性能评审通过。正常路径无额外探活或 RPC，归因线性遍历当前 MCP，失败重试只重建当前载荷。重入只读当前任务与目标动态图，未引入历史扫描、定时等待或全局订阅。
+- Windows 定向验收。核心两组 26 与 94 项，去重后 119 项通过。桌面维护 26 项通过（含无特权 Windows 目录联接），默认忽略的跨进程恢复用例用隔离目录和已有 CLI 单独通过。前端 3 个文件 235 项通过，含模拟 45 秒初始化、快照双向竞态和切换后迟到响应。生产类型检查与 Vite 构建通过。内置浏览器隔离挂载 ACPChatDialog，中文加载状态及窄屏、拉宽、维护重试通过。未覆盖真实安装包或外部历史同步 Adapter 的真机重放。
 - 本次重放边界复验。7 项新增回归通过，覆盖普通和 Direct 会话迟到续片、部分重放、超大帧、容量淘汰、跨会话隔离及过期与清理。Rust 核心库 `acp::` 单线程运行 933 项通过、20 项按配置忽略。此前三线程运行中 Doctor 在初始化时超时，双线程运行中无响应连接未在 250 毫秒内确认退出。两例各自单独复跑和整组串行复跑均按原预算通过，并发失败原因未确认。本次使用本地模拟 Adapter，未验证真实外部服务。
 - [x] 挂载响应校验。修复前通过 `run_prompt` 连续两次复现首次 resume、降级后第二次 load 收到缺少 `result` 和 `error` 的响应仍各发送 1 次 prompt。修复后 new、resume、load 在首次请求和降级重试中遇到该响应均发送 0 次 prompt。冲突响应保留结构化失败原因，显式空结果仍可恢复。Windows 本地模拟 Adapter 定向测试 18 项通过，另跑 `acp::client::` 单线程回归 257 项通过、6 项按配置忽略，两个范围有重叠。复用现有错误码和计时诊断，校验只读取当前响应的两个字段，无新增状态、依赖、等待或 RPC。
+
+## 2026-12-24 Linux CI 进程组扫描与租约释放
+
+- [x] `/proc` 进程组扫描容忍已消失进程的两种错误。`verify-rust` 中 `git::github::tests::fake_gh_pull_request_comparison_covers_modified_added_and_deleted_files` 在并行压测下读 `/proc/<pid>/stat` 报 `No such process (os error 3)`：内核对已回收但 dentry 仍在目录列表中的进程返回 ESRCH 而非 ENOENT，原实现只把 NotFound 视为消失。修复后 `process_vanished` 将两者同等视为不存在，其它错误仍上抛以保持"扫描不完整不得证明已退出"。Linux 单测固定 ENOENT/ESRCH 为真、EACCES 与通用错误为假；Windows 本地编译、`process::tests` 12 项与 `git::github::tests` 15 项通过。
+- [x] 尝试租约释放不再依赖最后一个描述符关闭。`acp::client::tests::direct_turn_end_settles_foreground_tools_without_terminal_updates` 在新建目录取写租约报 `acp.attempt-busy`：Linux `fork()` 复制 fd 表而 `O_CLOEXEC` 只在 `exec()` 时关闭，并行用例 spawn 子进程的 fork→exec 窗口内子进程仍持有锁文件的 open file description，`flock` 随之延续。`HeldLock` 析构显式 `LOCK_UN`，同一 open file description 的全部副本同时释放；不新增等待、不改准入语义。Unix 回归用 `F_DUPFD_CLOEXEC` 复制描述符模拟继承副本，修复前重新取租约失败、修复后立即成功。Windows 本地 `prompt_queue::tests` 60 项、timeline 维护 47 项与 Direct 6 项通过。
+- `acp::connection::lifecycle_tests::batch5_provider_shutdown_submits_all_targets_before_first_poll` 的 `isolated` 断言失败一次：旁观连接 `/bin/sh -c "read fixture"` 在 21 ms 内退出，而 `trace.requests == expected` 已通过。逐条核对 `close_matching`、`killpg`、`/proc` 扫描与 stdin 归还路径，未发现触碰非匹配连接的代码路径；本地无 Linux 环境无法复现。断言消息补充退出状态与信号码，再现时可直接区分自行退出与外部信号；测试语义未变。

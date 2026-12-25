@@ -196,6 +196,7 @@ Agent Cards
 - doctor 与正式 ACP 连接共用 adapter stderr 字节流诊断：Windows 本地代码页或任意非法 UTF-8 输出不得中止 stderr 消费，详细日志必须保留 lossy 可读文本与有界原始字节前缀，并携带具体 Agent id、adapter command 和可获得的进程退出状态。常规日志不得直接展开 stderr 正文。对客诊断结果不依赖“记录详细日志”开关即可拿到已分类的有界故障 stderr；详细日志仍按原规则保留完整诊断字节。稳定噪声（`npm warn Unknown user config`、adapter `[session/query]`）即使详细日志也不逐行写入，只在连接关闭时保留有界摘要；`npm error` / `ENOSPC` 等故障行仍进入详细日志。doctor standalone 连接的关闭因果链与退出状态默认不写 `INFO`。
 - 诊断受理、执行、合并、耗时和失败原因码记录在 DEBUG。日志禁止输出凭证、启动参数、环境或会话正文。
 - 当前目录固定参考 Claude、CodeBuddy Code、Codex、Pi、DeepSeek Harness、ZCode、Qoder、Kimi Code、Cursor、Gemini、Goose、Qwen Code、OpenCode、Amp 十四类精选 Agent，同时允许任意合法自定义 ACP Agent；CodeBuddy Code CLI 保留 `codebuddy-code` 的稳定 ID、启动配置与图标，WorkBuddy 仅作为有归属证据的素材来源显示；Qoder 在 Windows aarch64 不进入新增入口；ZCode 来源标识为社区适配，全局目录 `.zcode`、项目目录 `.agents`
+- Agent Doctor 不使用业务会话的可选 MCP 排除结果。业务会话在创建或恢复时排除故障服务并成功继续，不改变该服务的启用配置，也不能作为环境诊断成功的依据。
 - 单个 Agent 每轮诊断从取得执行资格起共享 3 分钟截止时间，覆盖 adapter 启动后的初始化、会话创建、命令发现和诊断会话清理；单次失败后结束本次请求。超时以 `acp.doctor-timeout` 和当前阶段记录原因，回收进程树并保留有界失败日志；进程回收复用既有平台机制，Unix 的 2 秒终止宽限不计入协议等待预算。正常业务会话的请求期限不随 Doctor 改变
 - 所有诊断入口和命令目录刷新按稳定 Agent ID 互斥，不再持有跨 Agent 的全局运行锁；同一 Agent 在全局与 workspace 命令目录刷新之间仍不能重叠，因为它们共享该 Agent 的 doctor 目录。全应用最多同时运行 4 个诊断 adapter，批量诊断最多使用 4 个 worker；等待同一 Agent 的请求不提前占用 adapter 名额，运行集合随 guard 释放删除，不持久化
 - 菜单补查可以合并到相同启动版本和工作位置的健康检查。最后一个健康消费者撤销后，仍有菜单等待时按命令目录的观测状态决定是否执行，原健康信息保持不变。此后新发起的健康检查独立受理。
