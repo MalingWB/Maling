@@ -25,15 +25,27 @@ mod platform {
     const MAX_EDGE: u32 = 32;
 
     /// The shell serializes its first icon lookup per process; concurrent first reads from the
-    /// blocking pool fail (only one wins), so reads take turns on an apartment-initialized thread.
+    /// blocking pool fail (only one wins), so every read takes a turn on an apartment-initialized
+    /// thread.
     static ICON_READS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     pub fn executable_icon_base64(path: &Path) -> Option<String> {
+        with_shell_read(|| icon_png(path))
+            .flatten()
+            .map(|png| base64::engine::general_purpose::STANDARD.encode(png))
+    }
+
+    #[cfg(test)]
+    pub fn executable_icon_png(path: &Path) -> Option<Vec<u8>> {
+        with_shell_read(|| icon_png(path)).flatten()
+    }
+
+    fn with_shell_read<T>(read: impl FnOnce() -> T) -> Option<T> {
         let _turns = ICON_READS.lock().ok()?;
         let apartment = ComApartment::enter();
-        let png = executable_icon_png(path);
+        let value = read();
         drop(apartment);
-        png.map(|png| base64::engine::general_purpose::STANDARD.encode(png))
+        Some(value)
     }
 
     struct ComApartment(bool);
@@ -54,7 +66,7 @@ mod platform {
         }
     }
 
-    pub fn executable_icon_png(path: &Path) -> Option<Vec<u8>> {
+    fn icon_png(path: &Path) -> Option<Vec<u8>> {
         // SAFETY: the icon handle comes from the shell, is used on this thread and is released here.
         let icon = unsafe { shell_icon(path)? };
         let rgba = unsafe { icon_rgba(icon) };
