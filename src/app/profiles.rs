@@ -975,7 +975,7 @@ fn dynamic_template_body_renders(content: &str) -> bool {
         .all(|context| render(content, context).is_ok())
 }
 
-// ===== multica 角色共享交换（daemon 通道 B 工单；格式转换唯一真源，见 Multica接入方案「角色共享」）=====
+// ===== multica 角色共享交换（daemon 通道 B 工单；格式转换唯一真源，见《云端工作流与任务交付》附"multica 角色共享的交换格式与转换真源"）=====
 
 /// multica 角色共享的交换文档载荷（wire 字段名即字段名：`name` 恒为 slug、`is_builtin` 保持 snake）。
 ///
