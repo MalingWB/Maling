@@ -358,7 +358,6 @@ export function WorkspaceShell(props: WorkspaceShellProps) {
         store={props.conversationWorkspaceStore}
       >
         <WorkspaceFileLinkProvider browserPreferences={props.browserPreferences}>
-          <TerminalAuthAutoOpen />
           <WorkspaceShellLayout {...props} />
         </WorkspaceFileLinkProvider>
       </RightWorkspaceProvider>
@@ -912,6 +911,7 @@ function WorkspaceShellLayout({
   return (
     <MarkdownLocalImageConfigProvider config={appConfig.workspaceFiles}>
     <WorkspaceFileReferencePresentationProvider value={workspaceFileReferencePresentation}>
+      {!terminalPending && <TerminalAuthAutoOpen terminalScope={terminalScope} />}
     <DesktopWindowFrame frameStyle={windowFrameStyle}>
     <div
       ref={shellRef}

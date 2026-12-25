@@ -1058,8 +1058,8 @@ export function openLocalTerminal(cwd?: string | null, scopeKey?: string | null)
   return getRuntimeApi().openLocalTerminal(cwd, scopeKey);
 }
 
-export function openRemoteTerminal(connectionId: string): Promise<TerminalSessionVm> {
-  return getRuntimeApi().openRemoteTerminal(connectionId);
+export function openRemoteTerminal(connectionId: string, scopeKey: string | null = null): Promise<TerminalSessionVm> {
+  return getRuntimeApi().openRemoteTerminal(connectionId, scopeKey);
 }
 
 export function provideTerminalAuth(sessionId: string, answers: string[]): Promise<void> {

@@ -14,6 +14,7 @@ pub struct DesktopChannelConfig {
     pub updater_public_key: &'static str,
     pub allow_http_updater: bool,
     pub release_notes_url: &'static str,
+    pub onboarding_guide_url: Option<&'static str>,
     pub metrics_enabled: bool,
     pub feedback_enabled: bool,
     pub metrics_toggle_locked: bool,
@@ -43,6 +44,7 @@ pub fn current_channel_config() -> DesktopChannelConfig {
         allow_http_updater: option_env!("GOLD_BAND_ALLOW_HTTP_UPDATER") == Some("true"),
         release_notes_url: option_env!("GOLD_BAND_RELEASE_NOTES_URL")
             .unwrap_or("https://github.com/diodeme/Gold-Band/releases"),
+        onboarding_guide_url: option_env!("GOLD_BAND_ONBOARDING_GUIDE_URL").filter(|url| !url.is_empty()),
         metrics_enabled: option_env!("GOLD_BAND_METRICS_ENABLED") == Some("true"),
         feedback_enabled: option_env!("GOLD_BAND_FEEDBACK_ENABLED") == Some("true"),
         metrics_toggle_locked: option_env!("GOLD_BAND_METRICS_TOGGLE_LOCKED") == Some("true"),
@@ -78,6 +80,18 @@ mod tests {
             option_env!("GOLD_BAND_RELEASE_CHANNEL").unwrap_or("default"),
             gold_band::channel::RELEASE_CHANNEL
         );
+    }
+
+    #[test]
+    fn onboarding_document_is_only_in_wb_builds() {
+        let config = super::current_channel_config();
+        assert_eq!(
+            config.onboarding_guide_url.is_some(),
+            config.channel == "wb"
+        );
+        if let Some(url) = config.onboarding_guide_url {
+            assert!(Some(url) == option_env!("GOLD_BAND_WB_ONBOARDING_GUIDE_URL"));
+        }
     }
 
     /// 「帮助 → 更新日志 → 更多」只打开渠道配置声明的页面，不从更新地址推导。

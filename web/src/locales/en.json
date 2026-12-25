@@ -3829,6 +3829,7 @@
     "checking": "Checking environment…",
     "runtimeVersion": "Recommended Node.js {{version}}; verified ranges {{ranges}}",
     "recheck": "Check again",
+    "documentGuide": "Documentation",
     "installGuide": "Official installation guide",
     "discovering": "Checking local Agents…",
     "discovered": "{{count}} available Agents detected",

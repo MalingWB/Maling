@@ -51,8 +51,8 @@ type TerminalPanelProps = {
 };
 
 // Only tab IDs survive a dock remount. PTYs and bounded history belong to Rust.
-const lastLocalTab = new Map<string, string>();
-const localOpened = new EventTarget();
+const lastTerminalTab = new Map<string, string>();
+const terminalOpened = new EventTarget();
 
 function SessionIcon({ session, className }: { session: TerminalSessionVm; className: string }) {
   const Icon = session.kind === 'remote' ? Plug : SquareTerminal;
@@ -66,9 +66,9 @@ export function TerminalPanel({ scopeKey = null, detached, onTransferBlocked, wi
   const [sessionsLoaded, setSessionsLoaded] = useState(false);
   const connections = useConnectionCandidates(remoteConnectionsEnabled);
   const otpRequests = useTerminalOtpRequests();
-  const localGeneration = useRef(0);
+  const scopeGeneration = useRef(0);
   const currentScope = useRef(scopeKey);
-  const [activeSessionId, setActiveSessionId] = useState<string | null>(() => initialSessionId ?? (scopeKey ? lastLocalTab.get(scopeKey) ?? null : null));
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(() => initialSessionId ?? (scopeKey ? lastTerminalTab.get(scopeKey) ?? null : null));
   const listVersion = useRef(0);
   const mounted = useRef(false);
   useLayoutEffect(() => {
@@ -99,18 +99,36 @@ export function TerminalPanel({ scopeKey = null, detached, onTransferBlocked, wi
   sessionsRef.current = sessions;
   const unknownSessionRefreshInflightRef = useRef(false);
 
-  const loadSessions = useCallback(() => {
+  const authRevision = useRef(0);
+  const loadSessions = useCallback((): Promise<void> => {
     const version = ++listVersion.current;
+    const revision = authRevision.current;
     return listTerminalSessions()
       .then((next) => {
         if (version !== listVersion.current) return;
+        if (revision !== authRevision.current) {
+          // The challenge changed during IPC. Do not restore an older round.
+          void loadSessions();
+          return;
+        }
         setSessions(next);
+        // A different window may have answered while this workspace was hidden.
+        setAuthPrompts(previous => {
+          const retained = Object.entries(previous).filter(([id, prompt]) => {
+            const session = next.find(item => item.sessionId === id);
+            if (session?.status !== 'AwaitingAuth') return false;
+            const pending = session.pendingAuth;
+            return !pending || (pending.message === prompt.instructions
+              && JSON.stringify(pending.prompts) === JSON.stringify(prompt.prompts));
+          });
+          return retained.length === Object.keys(previous).length ? previous : Object.fromEntries(retained);
+        });
         setSessionsLoaded(true);
-        setActiveSessionId(current => current && next.some(item => item.sessionId === current) ? current
-          : next.find(item => item.kind === 'local' && (item.scopeKey ?? null) === scopeKey && item.status !== 'Closed')?.sessionId
-            ?? next.find(item => item.kind === 'remote' && item.status !== 'Closed')?.sessionId ?? null);
-        for (const [key, id] of lastLocalTab) {
-          if (!next.some(item => item.sessionId === id && item.scopeKey === key)) lastLocalTab.delete(key);
+        const scoped = next.filter(item => scopeKey === null || item.scopeKey === scopeKey);
+        setActiveSessionId(current => current && scoped.some(item => item.sessionId === current) ? current
+          : scoped.find(item => item.status !== 'Closed')?.sessionId ?? null);
+        for (const [key, id] of lastTerminalTab) {
+          if (!next.some(item => item.sessionId === id && item.scopeKey === key)) lastTerminalTab.delete(key);
         }
       })
       .catch(() => { if (version === listVersion.current) setTerminalErrorCode('terminal.io'); });
@@ -119,8 +137,8 @@ export function TerminalPanel({ scopeKey = null, detached, onTransferBlocked, wi
   // A previous panel may finish opening a PTY after a rapid A → B → A.
   useEffect(() => {
     const refresh = () => { void loadSessions(); };
-    localOpened.addEventListener('opened', refresh);
-    return () => localOpened.removeEventListener('opened', refresh);
+    terminalOpened.addEventListener('opened', refresh);
+    return () => terminalOpened.removeEventListener('opened', refresh);
   }, [loadSessions]);
 
   const refreshIfUnknownSession = useCallback((sessionId: string) => {
@@ -135,12 +153,13 @@ export function TerminalPanel({ scopeKey = null, detached, onTransferBlocked, wi
   useLayoutEffect(() => {
     if (currentScope.current === scopeKey) return;
     currentScope.current = scopeKey;
-    localGeneration.current++;
+    scopeGeneration.current++;
+    listVersion.current++;
+    setRemoteLoading(false);
     setLocalLoading(false);
     setInvalidPath(null);
     setTerminalErrorCode(null);
-    setActiveSessionId(id => sessionsRef.current.some(s => s.sessionId === id && s.kind === 'remote')
-      ? id : (scopeKey && lastLocalTab.get(scopeKey)) || null);
+    setActiveSessionId((scopeKey && lastTerminalTab.get(scopeKey)) || null);
   }, [scopeKey]);
 
   useEffect(() => {
@@ -148,6 +167,7 @@ export function TerminalPanel({ scopeKey = null, detached, onTransferBlocked, wi
     let unlisten: (() => void) | null = null;
     void subscribeTerminalEvents((event: TerminalEventVm) => {
       if (disposed) return;
+      if (event.event === 'authPrompt') authRevision.current++;
       if (authSubmittingRef.current[event.sessionId]) superseded.current.add(event.sessionId);
       if (event.event === 'failed' || event.event === 'exited') {
         if (sessionsRef.current.length) listVersion.current++;
@@ -155,7 +175,7 @@ export function TerminalPanel({ scopeKey = null, detached, onTransferBlocked, wi
         refreshIfUnknownSession(event.sessionId);
       }
       if (event.event === 'output') {
-        if (sessionsRef.current.some(item => item.sessionId === event.sessionId && item.kind === 'local' && item.status === 'Connected')) return;
+        if (sessionsRef.current.some(item => item.sessionId === event.sessionId && item.status === 'Connected')) return;
         setSessions((current) => current.map((session) => session.sessionId === event.sessionId
           ? { ...session, status: session.status === 'Connected' || session.status === 'Closed' ? session.status : 'Connected' }
           : session));
@@ -187,10 +207,11 @@ export function TerminalPanel({ scopeKey = null, detached, onTransferBlocked, wi
             answers: prompts.map(() => ''),
           },
         }));
-        setActiveSessionId(event.sessionId);
+        const source = sessionsRef.current.find(item => item.sessionId === event.sessionId);
+        if ((source?.scopeKey ?? event.scopeKey ?? null) === scopeKey) setActiveSessionId(event.sessionId);
       } else if (event.event === 'failed') {
         const failed = sessionsRef.current.find(item => item.sessionId === event.sessionId);
-        if (failed?.kind !== 'local' || (failed.scopeKey ?? null) === scopeKey) setTerminalErrorCode(event.code);
+        if ((failed?.scopeKey ?? event.scopeKey ?? null) === scopeKey) setTerminalErrorCode(event.code);
         setSessions((current) => current.filter((session) => session.sessionId !== event.sessionId));
         setActiveSessionId((current) => current === event.sessionId ? null : current);
         setAuthPrompts((current) => {
@@ -225,10 +246,10 @@ export function TerminalPanel({ scopeKey = null, detached, onTransferBlocked, wi
 
   // A quiet remote shell may connect without emitting any output.
   useEffect(() => {
-    if (!sessions.some(item => item.kind === 'remote' && item.status === 'Connecting')) return;
+    if (!sessions.some(item => (scopeKey === null || item.scopeKey === scopeKey) && item.kind === 'remote' && item.status === 'Connecting')) return;
     const timer = window.setTimeout(() => void loadSessions(), 2000);
     return () => window.clearTimeout(timer);
-  }, [sessions, loadSessions]);
+  }, [sessions, scopeKey, loadSessions]);
 
   const [invalidPath, setInvalidPath] = useState<string | null>(null);
   // One local session per requested directory; a failed open surfaces the normal error state and
@@ -243,8 +264,8 @@ export function TerminalPanel({ scopeKey = null, detached, onTransferBlocked, wi
   }, [initialCwd]);
   const openLocalSession = async (requestedCwd?: string | null) => {
     if (terminalLoading || isTerminalSessionLimitReached(sessions.length, MAX_TERMINAL_SESSIONS)) return;
-    const generation = localGeneration.current;
-    const current = () => mounted.current && generation === localGeneration.current;
+    const generation = scopeGeneration.current;
+    const current = () => mounted.current && generation === scopeGeneration.current;
     setLocalLoading(true);
     setTerminalErrorCode(null);
     try {
@@ -252,7 +273,7 @@ export function TerminalPanel({ scopeKey = null, detached, onTransferBlocked, wi
         // "在此目录打开终端": the requested directory is authoritative for this one session.
         const session = await openLocalTerminal(requestedCwd, scopeKey);
         if (!current()) {
-          localOpened.dispatchEvent(new Event('opened'));
+          terminalOpened.dispatchEvent(new Event('opened'));
           return;
         }
         setSessions(current => current.some(item => item.sessionId === session.sessionId) ? current : [...current, session]);
@@ -271,7 +292,7 @@ export function TerminalPanel({ scopeKey = null, detached, onTransferBlocked, wi
       if (!cwd || !current()) return;
       const session = await openLocalTerminal(cwd, scopeKey);
       if (!current()) {
-        localOpened.dispatchEvent(new Event('opened'));
+        terminalOpened.dispatchEvent(new Event('opened'));
         return;
       }
       setSessions(current => current.some(item => item.sessionId === session.sessionId) ? current : [...current, session]);
@@ -289,17 +310,24 @@ export function TerminalPanel({ scopeKey = null, detached, onTransferBlocked, wi
 
   const openRemote = async (connection: ServerConnectionVm) => {
     if (terminalLoading || isTerminalSessionLimitReached(sessions.length, MAX_TERMINAL_SESSIONS)) return;
+    const generation = scopeGeneration.current;
+    const current = () => mounted.current && generation === scopeGeneration.current;
     setRemoteLoading(true);
     setTerminalErrorCode(null);
     try {
-      const session = await openRemoteTerminal(connection.id);
+      const session = await openRemoteTerminal(connection.id, scopeKey);
+      if (!current()) {
+        terminalOpened.dispatchEvent(new Event('opened'));
+        return;
+      }
+      void loadSessions();
       setSessions(current => current.some(item => item.sessionId === session.sessionId) ? current : [...current, session]);
       setActiveSessionId(session.sessionId);
     } catch (error) {
       const code = (error as { code?: string } | null)?.code ?? 'terminal.connection-lost';
-      setTerminalErrorCode(code);
+      if (current()) setTerminalErrorCode(code);
     } finally {
-      setRemoteLoading(false);
+      if (current()) setRemoteLoading(false);
     }
   };
 
@@ -326,11 +354,17 @@ export function TerminalPanel({ scopeKey = null, detached, onTransferBlocked, wi
   };
 
   const closeSession = async (sessionId: string) => {
+    const generation = scopeGeneration.current;
     try {
       await closeTerminalSession(sessionId);
     } catch {
+      if (!mounted.current || generation !== scopeGeneration.current) return;
       setTerminalErrorCode('terminal.io');
       void loadSessions();
+      return;
+    }
+    if (!mounted.current || generation !== scopeGeneration.current) {
+      terminalOpened.dispatchEvent(new Event('opened'));
       return;
     }
     listVersion.current++;
@@ -375,6 +409,7 @@ export function TerminalPanel({ scopeKey = null, detached, onTransferBlocked, wi
       await provideTerminalAuth(sessionId, scoped.answers);
       // Delivery is not authentication success; a new prompt may already have arrived.
       if (superseded.current.has(sessionId)) return;
+      authRevision.current++;
       setSessions((current) => current.map((session) => session.sessionId === sessionId
         ? { ...session, status: 'Connecting', pendingAuth: undefined }
         : session));
@@ -413,6 +448,7 @@ export function TerminalPanel({ scopeKey = null, detached, onTransferBlocked, wi
     try {
       await provideTerminalAuth(sessionId, [fallbackAuthAnswer]);
       if (superseded.current.has(sessionId)) return;
+      authRevision.current++;
       setSessions((current) => current.map((session) => session.sessionId === sessionId
         ? { ...session, status: 'Connecting', pendingAuth: undefined }
         : session));
@@ -430,7 +466,8 @@ export function TerminalPanel({ scopeKey = null, detached, onTransferBlocked, wi
     }
   };
 
-  const visibleSessions = sessions.filter(session => scopeKey === null || session.kind === 'remote' || session.scopeKey === scopeKey);
+  // The global terminal remains the recovery surface for removed workspaces.
+  const visibleSessions = sessions.filter(session => scopeKey === null || session.scopeKey === scopeKey);
   const otherLocals = sessions.filter(s => scopeKey !== null && s.kind === 'local' && s.scopeKey !== scopeKey);
   const [closeTarget, setCloseTarget] = useState<string | null>(null);
   const closing = otherLocals.find(session => session.sessionId === closeTarget);
@@ -439,11 +476,11 @@ export function TerminalPanel({ scopeKey = null, detached, onTransferBlocked, wi
   useEffect(() => { if (!closing) setCloseTarget(null); }, [closing]);
   const visibleSessionIds = new Set(visibleSessions.map((session) => session.sessionId));
   const effectiveActiveSessionId = activeSessionId && visibleSessionIds.has(activeSessionId) ? activeSessionId
-    : (scopeKey && visibleSessionIds.has(lastLocalTab.get(scopeKey) ?? '') ? lastLocalTab.get(scopeKey)! : null)
+    : (scopeKey && visibleSessionIds.has(lastTerminalTab.get(scopeKey) ?? '') ? lastTerminalTab.get(scopeKey)! : null)
       ?? visibleSessions.find(item => item.kind === 'local' && item.status !== 'Closed')?.sessionId ?? null;
   const activeSession = visibleSessions.find((session) => session.sessionId === effectiveActiveSessionId) ?? null;
   useLayoutEffect(() => {
-    if (scopeKey && activeSession?.kind === 'local') lastLocalTab.set(scopeKey, activeSession.sessionId);
+    if (scopeKey && activeSession) lastTerminalTab.set(scopeKey, activeSession.sessionId);
   }, [scopeKey, activeSession?.kind, activeSession?.sessionId]);
   const limitReached = isTerminalSessionLimitReached(sessions.length, MAX_TERMINAL_SESSIONS);
 

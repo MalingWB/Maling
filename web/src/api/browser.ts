@@ -2562,13 +2562,13 @@ export const browserApi: RuntimeApi = {
     });
     return Promise.resolve(session);
   },
-  openRemoteTerminal(connectionId: string) {
+  openRemoteTerminal(connectionId: string, scopeKey: string | null = null) {
     const sessionId = `sess-${crypto.randomUUID().replaceAll('-', '')}`;
     const connection = browserServerConnections.find((entry) => entry.id === connectionId);
     const label = connection
       ? `${connection.name} (${connection.host}:${connection.port})`
       : `connection ${connectionId}`;
-    const session: TerminalSessionVm = { sessionId, kind: 'remote', label, status: 'Connected' };
+    const session: TerminalSessionVm = { sessionId, scopeKey, kind: 'remote', label, status: 'Connected' };
     browserTerminalSessions.push(session);
     browserTerminalSessionMap.set(sessionId, session);
     const banner = `${label}\r\nConnected (browser preview)\r\n$ `;

@@ -6,11 +6,14 @@ import { provideTerminalAuth, subscribeTerminalEvents, listTerminalSessions } fr
 import { TerminalOtpDialog } from '@/components/terminal/TerminalOtpDialog';
 import {
   dismissTerminalOtpRequest,
+  getTerminalOtpRequests,
   reconcileTerminalOtpRequests,
   resolveTerminalOtpRequest,
   upsertTerminalOtpRequest,
   useTerminalOtpRequests,
 } from '@/lib/terminal-otp-bus';
+import { terminalWorkspace } from '@/lib/workspace-root';
+import { conversationPageHasDraftWorkspaceScope } from '@/components/workspace/workspace-layout';
 import { normalizeAuthPromptEvent } from '@/lib/terminal-auth-prompt';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { workspaceWindowOwner, focusWorkspaceWindow } from '@/lib/workspace-detached';
@@ -1343,16 +1346,22 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | null = null;
+    const pendingLabels = new Map<string, symbol>();
     void subscribeTerminalEvents(async (event) => {
+      if (disposed) return;
       if (event.event === 'authPrompt') {
-        let label: string | null = null;
+        const round = Symbol();
+        pendingLabels.set(event.sessionId, round);
+        let session: Awaited<ReturnType<typeof listTerminalSessions>>[number] | undefined;
         try {
           const sessions = await listTerminalSessions();
-          label = sessions.find((session) => session.sessionId === event.sessionId)?.label ?? null;
+          session = sessions.find(item => item.sessionId === event.sessionId);
         } catch {
           // 标签解析失败不阻塞输入框
         }
-        if (disposed) return;
+        if (disposed || pendingLabels.get(event.sessionId) !== round) return;
+        pendingLabels.delete(event.sessionId);
+        if (session && session.status !== 'AwaitingAuth') return;
         // C-2：负载归一与 TerminalPanel 共用（terminal-auth-prompt.ts）。旧负载
         // {message} 与 prompts 缺失在此处归一——壳层此前无条件访问
         // event.prompts.map，旧负载/契约违反会抛 TypeError 使口令弹窗不出现。
@@ -1360,18 +1369,19 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
         if (!normalized.prompts.length) return;
         upsertTerminalOtpRequest({
           sessionId: event.sessionId,
-          // 修复11前端：多提示按序拼接为首条提示文本；桥按单提示简化展示，
-          // 多提示完整渲染仍在终端面板的作用域状态里。
+          // 保留完整提示顺序；没有说明时用提示文本作为摘要。
           message: normalized.instructions || normalized.prompts.map((prompt) => prompt.text).join(' ')
             || '',
           prompts: normalized.prompts,
-          label: normalized.name ?? label,
-          origin: normalized.origin ?? null,
+          label: normalized.name ?? session?.label ?? null,
+          origin: normalized.origin ?? session?.origin ?? null,
+          scopeKey: event.scopeKey ?? session?.scopeKey ?? null,
         });
         return;
       }
       if (event.event === 'failed' || event.event === 'exited') {
         // 会话已终结（认证超时 / 连接失败 / 用户关闭）：输入请求随之消失。
+        pendingLabels.delete(event.sessionId);
         resolveTerminalOtpRequest(event.sessionId);
       }
     }).then((fn) => {
@@ -1397,10 +1407,15 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     ? `${presentedOtpRun.projectId}:${presentedOtpRun.taskId}:${presentedOtpRun.runId}`
     : null;
   useEffect(() => {
+    let disposed = false;
+    const before = getTerminalOtpRequests();
     void listTerminalSessions()
-      .then((sessions) => reconcileTerminalOtpRequests(sessions))
+      .then(sessions => {
+        if (!disposed && before === getTerminalOtpRequests()) reconcileTerminalOtpRequests(sessions);
+      })
       .catch(() => {});
-  }, [presentedConversationPage.kind, presentedOtpRunKey]);
+    return () => { disposed = true; };
+  }, [presentedConversationPage.kind, presentedOtpRunKey, conversationWorkspaceContextId]);
 
   const handleConversationAutoFollowChange = useCallback((enabled: boolean) => {
     if (conversationPage.kind !== 'conversation-run') return;
@@ -1441,11 +1456,15 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
   // 会话驱动的连接：口令输入卡片由该对话的 ACPChatDialog 承接；壳层弹窗只兜底
   // 手动连接（无 origin）和发起对话不在屏幕上的请求。
   const terminalOtpRequests = useTerminalOtpRequests();
-  const shellTerminalOtp = terminalOtpRequests.find((request) => !request.origin
+  const otpLocation = presentedSessionWorkLocation(presentedConversationPage, conversationRun);
+  const otpScope = presentedOtpRun ? (otpLocation ? terminalWorkspace([], presentedOtpRun.projectId, otpLocation).scopeKey : undefined)
+    : conversationPageHasDraftWorkspaceScope(presentedConversationPage)
+      ? terminalWorkspace([], conversationWorkspaceContextId, otpLocation).scopeKey : null;
+  const shellTerminalOtp = terminalOtpRequests.find((request) => (request.scopeKey ?? null) === otpScope && (!request.origin
     || !presentedOtpRun
     || request.origin.projectId !== presentedOtpRun.projectId
     || request.origin.taskId !== presentedOtpRun.taskId
-    || request.origin.runId !== presentedOtpRun.runId) ?? null;
+    || request.origin.runId !== presentedOtpRun.runId)) ?? null;
   const appConfig = bootstrap?.appConfig ?? defaultAppConfig;
   useEffect(() => {
     setChannelAppName(appInfo.appName);
@@ -3597,10 +3616,11 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
         />
         {shellTerminalOtp ? (
           <TerminalOtpDialog
+            key={shellTerminalOtp.sessionId}
             otp={shellTerminalOtp}
             onSubmit={async (sessionId, answers) => {
               await provideTerminalAuth(sessionId, answers);
-              resolveTerminalOtpRequest(sessionId);
+              resolveTerminalOtpRequest(sessionId, shellTerminalOtp);
             }}
             onClose={() => dismissTerminalOtpRequest(shellTerminalOtp.sessionId)}
           />
