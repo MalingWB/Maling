@@ -112,6 +112,23 @@ describe('completed Agent message Markdown copy action', () => {
     }
   });
 
+  it('shows the origin warning only beside the affected user message without changing its text', async () => {
+    const { container, root } = await renderTimeline([
+      event({ id: 'original', kind: 'userTextDelta', content: '/review', raw: { commitOriginWarning: 'acp.commit-origin-slash-unmarked' } }),
+      event({ id: 'normal', seq: 2, kind: 'userTextDelta', content: '继续' }),
+    ]);
+    try {
+      const [original, normal] = container.querySelectorAll('[data-acp-message-row="user"]');
+      const visibleBubble = original.querySelector('.bg-message-user')!.cloneNode(true) as Element;
+      visibleBubble.querySelectorAll('[aria-hidden="true"]').forEach(node => node.remove());
+      expect(visibleBubble.textContent).toBe('/review');
+      expect(original.querySelector('[role="status"]')?.textContent).toContain('未附加提交来源规则');
+      expect(normal.querySelector('[role="status"]')).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
   it('does not expose the action for user, failed, empty, or non-message timeline items', async () => {
     const { container, root } = await renderTimeline([
       event({ id: 'user', seq: 1, kind: 'userTextDelta' }),

@@ -82,12 +82,20 @@ pub struct AuthPromptField {
     pub echo: bool,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PendingAuth {
+    pub message: String,
+    pub prompts: Vec<AuthPromptField>,
+}
+
 /// A read model of a live session for the frontend tab bar.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalSessionView {
     pub session_id: String,
     pub kind: TerminalSessionKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_auth: Option<PendingAuth>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     /// Immutable local workspace identity, independent of the shell's live cwd.
@@ -135,6 +143,8 @@ pub enum TerminalEvent {
     /// replies once per round; the answers never persist.
     AuthPrompt {
         session_id: String,
+        #[serde(default, rename = "scopeKey")]
+        scope_key: Option<String>,
         message: String,
         /// 该轮服务端要求的全部提示，按服务端顺序。零提示轮（纯说明的
         /// InfoRequest）同样产生本事件（`prompts: []`）——由前端立即回空数组放行
@@ -150,6 +160,8 @@ pub enum TerminalEvent {
     /// A remote session failed before reaching a shell (connect / auth / channel).
     /// `code` + `params` are structured and never carry user-facing copy.
     Failed {
+        #[serde(default, rename = "scopeKey")]
+        scope_key: Option<String>,
         session_id: String,
         code: String,
         params: serde_json::Value,
@@ -260,6 +272,7 @@ impl TerminalSessionManager {
                     .map(|entry| TerminalSessionView {
                         session_id: entry.session_id.clone(),
                         kind: TerminalSessionKind::Local,
+                        pending_auth: None,
                         cwd: entry.cwd.clone(),
                         scope_key: entry.scope_key.clone(),
                         label: None,
@@ -457,6 +470,7 @@ impl TerminalSessionManager {
         Ok(TerminalSessionView {
             session_id,
             kind: TerminalSessionKind::Local,
+            pending_auth: None,
             cwd,
             scope_key,
             label: None,
@@ -621,7 +635,7 @@ impl TerminalSessionManager {
     /// The failure code that ended `session_id`, if it already terminated.
     /// Lets a consumer that saw the session disappear (the agent's `read_output`
     /// tool) still report *why* it failed.
-    pub fn recent_failure_code(&self, session_id: &str) -> Option<String> {
+    pub fn recent_failure_code(&self, session_id: &str) -> Option<&'static str> {
         self.remote.recent_failure_code(session_id)
     }
 
@@ -629,7 +643,7 @@ impl TerminalSessionManager {
     /// connect flow's failure path (`fail_session`); exposed within the crate so
     /// a consumer's failure-reporting can be exercised without a live SSH target.
     #[cfg(test)]
-    pub(crate) fn record_terminal_failure(&self, session_id: &str, code: &str) {
+    pub(crate) fn record_terminal_failure(&self, session_id: &str, code: &'static str) {
         self.remote.record_terminal_failure(session_id, code);
     }
 
@@ -838,6 +852,7 @@ mod tests {
         let view = TerminalSessionView {
             session_id: "sess-x".to_string(),
             kind: TerminalSessionKind::Remote,
+            pending_auth: None,
             scope_key: None,
             cwd: None,
             label: None,

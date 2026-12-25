@@ -26,24 +26,24 @@ export class RefreshSingleFlight {
     this.flights.set(key, flight);
     const drain = async () => {
       let next = request;
-      for (;;) {
-        let result: T;
-        try {
-          result = await next();
-        } catch (error) {
-          if (this.flights.get(key) !== flight || !flight.refresh) throw error;
+      try {
+        for (;;) {
+          try {
+            const result = await next();
+            if (this.flights.get(key) !== flight || !flight.refresh) return result;
+          } catch (error) {
+            if (this.flights.get(key) !== flight || !flight.refresh) throw error;
+          }
           next = flight.refresh as () => Promise<T>;
           flight.refresh = undefined;
-          continue;
         }
-        if (this.flights.get(key) !== flight || !flight.refresh) return result;
-        next = flight.refresh as () => Promise<T>;
-        flight.refresh = undefined;
+      } finally {
+        // Retire in the same turn as the final refresh check. A Promise.finally
+        // callback leaves a window where a refresh can join an already closed drain.
+        if (this.flights.get(key) === flight) this.flights.delete(key);
       }
     };
-    flight.promise = drain().finally(() => {
-      if (this.flights.get(key) === flight) this.flights.delete(key);
-    });
+    flight.promise = drain();
     return flight.promise as Promise<T>;
   }
 

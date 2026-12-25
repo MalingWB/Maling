@@ -208,6 +208,38 @@ export function subscribeForgeTurnSettled(listener: Parameters<NonNullable<Runti
   return getRuntimeApi().subscribeForgeTurnSettled?.(listener) ?? Promise.resolve(() => {});
 }
 
+export function forgeConfirmGeneration(...args: Parameters<RuntimeApi['forgeConfirmGeneration']>) {
+  return getRuntimeApi().forgeConfirmGeneration(...args);
+}
+
+export function forgeReviewDependencies(...args: Parameters<RuntimeApi['forgeReviewDependencies']>) {
+  return getRuntimeApi().forgeReviewDependencies(...args);
+}
+
+export function pickWorkflowDependency(...args: Parameters<RuntimeApi['pickWorkflowDependency']>) {
+  return getRuntimeApi().pickWorkflowDependency(...args);
+}
+
+export function listWorkflowDependencyServers(...args: Parameters<RuntimeApi['listWorkflowDependencyServers']>) {
+  return getRuntimeApi().listWorkflowDependencyServers(...args);
+}
+
+export function checkWorkflowDependency(...args: Parameters<RuntimeApi['checkWorkflowDependency']>) {
+  return getRuntimeApi().checkWorkflowDependency(...args);
+}
+
+export function grantWorkflowDependency(...args: Parameters<RuntimeApi['grantWorkflowDependency']>) {
+  return getRuntimeApi().grantWorkflowDependency(...args);
+}
+
+export function revokeWorkflowDependency(...args: Parameters<RuntimeApi['revokeWorkflowDependency']>) {
+  return getRuntimeApi().revokeWorkflowDependency(...args);
+}
+
+export function forgeGetSpecSummary(...args: Parameters<RuntimeApi['forgeGetSpecSummary']>) {
+  return getRuntimeApi().forgeGetSpecSummary(...args);
+}
+
 export function forgeGetSpec(projectId: string, taskId: string, taskUuid: string) {
   return getRuntimeApi().forgeGetSpec(projectId, taskId, taskUuid);
 }
@@ -234,6 +266,10 @@ export function forgeStartTrial(projectId: string, templateId: string, revision:
 
 export function forgeSetStageFailure(projectId: string, taskId: string, stageId: string, onFailure: Parameters<RuntimeApi['forgeSetStageFailure']>[3], taskUuid: string, expected: Parameters<RuntimeApi['forgeSetStageFailure']>[5]) {
   return getRuntimeApi().forgeSetStageFailure(projectId, taskId, stageId, onFailure, taskUuid, expected);
+}
+
+export function forgeSetGroupFailure(...args: Parameters<RuntimeApi['forgeSetGroupFailure']>) {
+  return getRuntimeApi().forgeSetGroupFailure(...args);
 }
 
 export function saveWorkflowTemplate(name: string, workflow: Parameters<ReturnType<typeof getRuntimeApi>['saveWorkflowTemplate']>[1], modelBindings?: Parameters<ReturnType<typeof getRuntimeApi>['saveWorkflowTemplate']>[2]) {
@@ -374,6 +410,18 @@ export function getGitCommitReviewStatistics(projectId: string, workspacePath: s
 
 export function getGitCommitReachability(projectId: string, workspacePath: string | null | undefined, query: Parameters<ReturnType<typeof getRuntimeApi>['getGitCommitReachability']>[2]) {
   return getRuntimeApi().getGitCommitReachability(projectId, workspacePath, query);
+}
+
+export function getCommitSourceMarkerSettings() {
+  return getRuntimeApi().getCommitSourceMarkerSettings();
+}
+
+export function saveCommitSourceMarkerSettings(commitSourceMarkerEnabled: boolean) {
+  return getRuntimeApi().saveCommitSourceMarkerSettings(commitSourceMarkerEnabled);
+}
+
+export function previewGitCommitMessage(projectId: string, workspacePath: string, subject: string, body: string | null) {
+  return getRuntimeApi().previewGitCommitMessage(projectId, workspacePath, subject, body);
 }
 
 export function executeGitMutation(projectId: string, workspacePath: string | null | undefined, input: Parameters<ReturnType<typeof getRuntimeApi>['executeGitMutation']>[2]) {
@@ -1021,8 +1069,8 @@ export function openLocalTerminal(cwd?: string | null, scopeKey?: string | null)
   return getRuntimeApi().openLocalTerminal(cwd, scopeKey);
 }
 
-export function openRemoteTerminal(connectionId: string): Promise<TerminalSessionVm> {
-  return getRuntimeApi().openRemoteTerminal(connectionId);
+export function openRemoteTerminal(connectionId: string, scopeKey: string | null = null): Promise<TerminalSessionVm> {
+  return getRuntimeApi().openRemoteTerminal(connectionId, scopeKey);
 }
 
 export function provideTerminalAuth(sessionId: string, answers: string[]): Promise<void> {

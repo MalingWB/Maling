@@ -214,7 +214,7 @@ fn session_create_edit_save_as_reopen_and_run_parallel_trial() {
         branch_id: "root".into(),
         outer_node_id: None,
         outer_attempt_id: None,
-        after: None,
+        selected: None,
     };
     let mut create = direct("按确认的方案铸造「交付前并行检查」。");
     create.forge_source_task_id = Some(source.clone());
@@ -231,11 +231,22 @@ fn session_create_edit_save_as_reopen_and_run_parallel_trial() {
         material.find(REQUEST).unwrap() < material.find(PLAN).unwrap()
             && material.find(PLAN).unwrap() < material.find(APPROVAL).unwrap()
     );
+    let plan = settle(
+        &app,
+        &forge,
+        "review",
+        &create.content,
+        json!({"name": NAME,"intent": REQUEST,"openQuestions":[],"consensus":PLAN}),
+    );
+    assert!(plan.workflows.is_empty());
+    let uuid = app.task_show(&forge).unwrap().uuid.unwrap();
+    app.forge_confirm_generation(&forge, &uuid, plan.revision, "anchor")
+        .unwrap();
     let draft = settle(
         &app,
         &forge,
         "anchor",
-        &create.content,
+        APPROVAL,
         json!({"name":NAME,"intent":REQUEST,"openQuestions":[],"stages":[stage("api-check","test","接口状态正确"),stage("ui-check","test","页面可用"),stage("report","accept","汇总两份结果")],"parallelGroups":[group(2)]}),
     );
     let created = saved(app.forge_compile(&draft, Some(&forge), 1));

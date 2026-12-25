@@ -11,6 +11,8 @@ const MAIN_BINARY_NAME_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
 
 const WB_BASE_URL_ENV = 'GOLD_BAND_WB_BASE_URL';
 const WB_MULTICA_URL_ENV = 'GOLD_BAND_WB_MULTICA_URL';
+const WB_GUIDE_URL_ENV = 'GOLD_BAND_WB_ONBOARDING_GUIDE_URL';
+const GUIDE_TOKEN = '${GOLD_BAND_WB_ONBOARDING_GUIDE_URL}';
 const BASE_TOKEN = '${GOLD_BAND_WB_BASE_URL}';
 const MULTICA_TOKEN = '${GOLD_BAND_WB_MULTICA_URL}';
 
@@ -27,10 +29,24 @@ function readOrigin(env, name) {
   }
 }
 
+function readGuideUrl(raw) {
+  try {
+    if (typeof raw !== 'string' || !/^https?:\/\/[^/?#@]+(?:[/?#]|$)/i.test(raw) ||
+        /[\\\s\p{Cc}]/u.test(raw)) throw new Error();
+    const url = new URL(raw);
+    if (!url.hostname || url.username || url.password) throw new Error();
+    return raw;
+  } catch {
+    throw new Error('Missing or invalid ' + WB_GUIDE_URL_ENV + ': expected an HTTP(S) URL without credentials.');
+  }
+}
+
 function resolveWbConfig(config, env) {
   const origin = readOrigin(env, WB_BASE_URL_ENV);
   const multicaOrigin = readOrigin(env, WB_MULTICA_URL_ENV);
+  const guideUrl = readGuideUrl(env[WB_GUIDE_URL_ENV]);
   const replace = (value) => {
+    if (value === GUIDE_TOKEN) return guideUrl;
     if (typeof value === 'string') return value.replaceAll(BASE_TOKEN, origin).replaceAll(MULTICA_TOKEN, multicaOrigin);
     if (Array.isArray(value)) return value.map(replace);
     if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, replace(item)]));

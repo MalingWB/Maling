@@ -14,6 +14,7 @@ fn base_goal() -> String {
 
 fn stage(role: StageRole) -> ForgeStage {
     ForgeStage {
+        dependencies: Vec::new(),
         id: None,
         role,
         role_definition: None,
@@ -399,6 +400,7 @@ fn natural_prefix_goal_elements_pass_validation() {
     // 真机验收回归:模型常以「输入：…；产出：…」自然段落表达四要素
     // (无尖括号标记),语义等价不应被拒(2026-11-19 真机发现)。
     let spec = spec_with_stages(vec![ForgeStage {
+        dependencies: Vec::new(),
         id: None,
         role: StageRole::Dev,
         role_definition: None,
@@ -438,6 +440,7 @@ fn projection_uses_display_name_for_custom_role() {
         entry: "s1".to_string(),
         control: Default::default(),
         nodes: vec![NodeDsl::Worker(WorkerNode {
+            dependencies: Vec::new(),
             id: "s1".to_string(),
             execution_slot_id: None,
             provider: None,

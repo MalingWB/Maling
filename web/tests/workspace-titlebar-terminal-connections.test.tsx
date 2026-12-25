@@ -49,7 +49,9 @@ vi.mock('@/components/ui/sheet', () => ({
 
 import { WorkspaceShell } from '@/components/workspace/WorkspaceShell';
 import { FALLBACK_WORKSPACE_LAYOUT } from '@/components/workspace/workspace-layout';
-import { ConversationWorkspaceStore } from '@/components/workspace/right-workspace-context';
+import { ConversationWorkspaceStore, useRightWorkspace } from '@/components/workspace/right-workspace-context';
+let workspace: ReturnType<typeof useRightWorkspace>;
+function Probe() { workspace = useRightWorkspace(); return null; }
 
 
 declare global {
@@ -169,7 +171,7 @@ describe('WorkspaceShell terminal entry on the connections management page', () 
       preferences: null,
     }}
           >
-            <div />
+            <Probe />
           </WorkspaceShell>,
         );
       });
@@ -179,6 +181,12 @@ describe('WorkspaceShell terminal entry on the connections management page', () 
       });
       await act(async () => { await Promise.resolve(); });
       expect(container.querySelector('[data-testid="right-workspace-dock"]')).not.toBeNull();
+      const terminal = () => workspace.tabs.find(tab => tab.kind === 'terminal')!;
+      await act(async () => workspace.rememberTerminalSelection(terminal(), null, 'ssh'));
+      expect(terminal().selection?.sessionId).toBe('ssh');
+      await act(async () => workspace.closeWorkspace());
+      await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 't', ctrlKey: true })); });
+      expect(terminal().selection?.sessionId).toBe('ssh');
     } finally {
       await act(async () => root.unmount());
     }

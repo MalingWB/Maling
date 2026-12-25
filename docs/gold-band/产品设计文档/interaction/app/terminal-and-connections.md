@@ -1,5 +1,10 @@
 # 连接与终端（Connections & Terminal）
 
+## 终端控制与认证交接（2026-12-22，优先于旧约定）
+
+- 一个 sessionId 只允许一个窗口挂载终端、输入和改变 PTY 尺寸。其他窗口可聚焦控制窗口；原视图卸载或窗口销毁后释放控制权，不结束进程。快捷键复用当前对话的终端选择。
+- 连接中或等待认证时暂停弹出和主动收回。系统关闭不阻止退出；再次打开时从后端恢复当前轮的提示顺序、说明及回显属性，答案不跨窗口传递。数量错误不消耗本轮应答通道。
+
 ## 右侧本地终端工作区归属（2026-12-16，优先于下文旧的全局会话约定）
 
 - 本地终端按项目和工作位置隔离。同一项目的普通对话共享主仓库终端，独立 Worktree 使用规范化路径区分。创建时绑定归属，手动 `cd` 不改变归属。
@@ -59,6 +64,8 @@ Gold Band 是 EXE 桌面产品，主路径保持任务编排 / 会话心智，�
 ### 一级入口
 
 - 会话侧栏「更多 → 连接」打开全局连接管理，不需要先选工作空间。
+- 认证恢复使用后端当前轮次的完整提示、顺序和回显标志；切回已连接会话时清除过期输入框。旧轮次的提交完成不得清除下一轮提示，旧工作根的关闭失败不得覆盖当前面板。
+- 服务器配置和最近连接仍为用户级。工作空间终端只挂载本工作根的本地和 SSH 会话；手动连接使用打开时的工作根，Agent 使用 Run 所属项目及其 Worktree。切换工作根保留连接，分别恢复选中标签，不跨工作根抢焦点、弹口令或显示失败。全局终端保留跨空间资源回收能力，活动配额仍全局共享。
 - 深度链接：`/chat/connections`（与 `personal-analytics`、`scheduled-tasks` 同一路径层级）。会话模式内从其它页面 push/replace 到该页遵循既有 `pushRoute` / `replaceRoute` 机制。
 - 该页面不提供页内返回 / 面包屑；与同级页面之间通过侧栏导航切换。
 
@@ -220,14 +227,14 @@ Gold Band 是 EXE 桌面产品，主路径保持任务编排 / 会话心智，�
 - 动态 / 一次性口令（含跳板机策略轮换的密码）：新建连接时口令可留空不保存，连接时由 SSH 层键盘交互实时弹窗询问，不落盘（`AuthPrompt`/`provide_terminal_auth`，已修复前置校验误挡该路径的 bug）。
 - 跳板机内部（SSH 认证已成功后）菜单/脚本再次要求密码：视为普通终端文本 I/O，直接在终端窗口输入，不做识别/接管引擎；表单内提供辅助说明引导这一习惯。
 - 连接管理保存/删除失败的错误提示必须在触发它的弹窗内部展示、常驻直到用户手动关闭，不允许被弹窗遮挡或自动清除；错误文案统一走结构化错误码 `errors.<code>` 渲染，后端只返回 code + params。
-- 拖出独立窗口（终端会话 / 连接管理页）：范围限定这两处，不泛化到其他 dock 面板；通过菜单动作（非真实拖拽手势）触发 Tauri 独立 `WebviewWindow`；终端拖出后主窗口对应标签消失，独立窗口关闭即等同于关闭该终端标签（结束会话、释放上限额度），与现有"关闭=终止"心智一致；连接管理页拖出是"搬走"（主窗口视图清空，避免双写竞态），关闭后自动归位。
+- 拖出独立窗口（终端会话 / 连接管理页）：范围限定这两处，不泛化到其他 dock 面板；通过菜单动作（非真实拖拽手势）触发 Tauri 独立 `WebviewWindow`；终端拖出后主窗口对应标签消失，独立窗口关闭只收回会话，不结束进程或释放配额；连接管理页拖出是"搬走"（主窗口视图清空，避免双写竞态），关闭后自动归位。
 
 ## 独立窗口实现细节（2026-09-03）
 
 - 新增后端命令：`open_detached_window(kind, session_id?)` / `close_detached_window(label)` / `list_detached_windows()`（`src-tauri/src/detached_window/terminal.rs`）。窗口标签形态 `detached-<kind>[-<sessionId>]`，`WebviewWindowBuilder` 运行时创建，加载 `index.html?window=<kind>[&session=<id>]`。`DetachedWindowRegistry` 跟踪已开窗口；`spawn_cleanup` 关闭所有 detached 窗口；`emit_to("main", gold-band://detached-window-closed)` 通知主窗口重新吸附。
 - capability：新增 `src-tauri/capabilities/detached.json`，`"windows": ["detached-*"]`（glob 匹配），含 `core:default` + 窗口创建/关闭权限。主窗口的 `default.json` 仍限 `["main"]`，互不影响。
 - 前端隔离入口：`web/src/main.tsx` 依据 `window.location.search`（`parse_detached_route`）分流：detached 则渲染 `<DetachedApp>`（Terminal 或 Connections 的独立 UI，不含完整 Shell/`WindowCloseCoordinator`）。会话/事件均复用全局后端状态与 `app.emit` 广播，无需额外同步。
-- 交互：终端会话标签栏每个标签新增「在新窗口打开」（ExternalLink 图标）；连接管理页标题栏「在新窗口打开」。拖出后该会话从主窗口面板过滤隐藏（`detachedIds`），detached 窗口关闭（事件）后重新吸附出现。detached 窗口内提供「收回到主窗口」（`close_detached_window`，会话不结束）与原生关闭（=结束会话）。
+- 当前交互：右侧「终端&远程连接」通过工作区面板窗口协议整体弹出，不再使用上述单会话入口。保留可见会话、新建及切换操作，传递工作位置和选中会话 ID，不迁移 PTY。会话列表尚未加载、创建中、连接编辑中或等待认证时暂停弹出。收回后继续记住用户最新选择，标题悬停或聚焦可查看工作路径。独立窗口只显示一行功能标题；收回或关闭窗口均不终止会话。本地用命令行图标，远程用插头图标，溢出菜单保持一致。连接管理页仍使用原独立窗口。
 
 ## 跨窗口会话历史持久化（2026-09-03）
 
@@ -250,7 +257,7 @@ Gold Band 是 EXE 桌面产品，主路径保持任务编排 / 会话心智，�
 
 「新建连接」只保存到连接列表；成功后回到候选，新项不自动选中。保存回执显示在输入框引用区，关闭菜单后仍可见；仅手动选中的连接显示为可移除的具名标签，移除标签不删除连接配置。管理页和对话内表单共享同一个保存动作，短窗口仅滚动字段区，保存与取消始终留在弹窗内。
 - **核心**：只给 agent 一个**非密钥连接 spec**（标识 + 目标），由**应用暴露的工具（MCP）**驱动 agent 连接操控；密钥永不出应用，agent 不重造 SSH。
-- **工具承载**：作为附加 MCP server 注入该 run（复用 `WorkerInvocation.mcp_servers` 槽）：`list_connections`/`open_connection`/`send_input`/`read_output`/`close_connection`。
+- **工具承载**：作为附加 MCP server 注入该 run（复用 `WorkerInvocation.mcp_servers` 槽）：`list_connections`/`open_connection`/`send_input`/`read_output`。
 - **会话级默认上下文**：连接绑定为该对话的持久上下文，每轮经 `WorkerInvocation.extra_hidden_sections` 注入隐藏上下文；会话顶部显示常驻「连接参考」卡（Popover 悬浮看完整 spec），可移除（移除=从上下文剔除）。
 - **新/已有对话**：新=创建时绑定；已有=立即绑定为该对话默认。
 - **agent 打开的会话与应用共享**（同一 `TerminalSessionManager`，用户可审阅/接管）。
@@ -262,12 +269,12 @@ Gold Band 是 EXE 桌面产品，主路径保持任务编排 / 会话心智，�
 
 - 应用内的 streamable-HTTP MCP server 复用 `WorkerInvocation.mcp_servers` 槽位向 ACP 注入 `gold-band-connections`。工具回调在桌面进程内访问 `ServerConnectionStore`、`TerminalSessionManager`、`SshSessionManager` 和 OTP 事件总线。
 - **协议**：MCP JSON-RPC 2.0（`initialize` → `notifications/initialized` → `tools/list` → `tools/call`），复用 `mcp/mod.rs` 既有请求/响应结构（`build_initialize_request`/`build_tools_list_request`/`parse_tools_list_response` 等）与 `McpTransportConfig::Http` 传输面。客户端为 ACP 适配器（claude-code），须对齐其 streamable-HTTP 握手（`MCP-Protocol-Version` 头、`mcp-session-id`）。
-- **工具 schema（5）**：
+- **工具 schema（4）**：
   - `list_connections` → 返回非密钥 `ConnectionSpec[]`（复用 `describe()`）。
-  - `open_connection`：入参 `{ connectionId, cols?, rows? }` → `ServerConnectionStore::resolve_ssh_request(id)` → `SshSessionManager::open_remote(request)` → 返回 `sessionId` + `view`。
-  - `send_input`：入参 `{ sessionId, input }` → `write(sessionId, base64)`。
+  - `open_connection`：按 project/task/run、connectionId 和绑定快照校验，复用 Connected、Connecting、AwaitingAuth 的原会话。未命中才解析凭据，原子复查并登记新会话。手动终端、其他 Run、已结束会话不复用。
+  - `send_input`：入参 `{ sessionId, input }`。校验会话归属、绑定和当前目标配置后才写入；目标配置与绑定快照不符时，打开和发送均返回 `connection.config-changed`。读取输出只校验归属及绑定，不在轮询时重复加载连接配置。
   - `read_output`：入参 `{ sessionId, fromOffset? }` → 返回自 `fromOffset` 起的有界输出块（复用 `TerminalHistoryStore` 视角，不无界）；未实现缓冲时返回最近 `Output` 分块。
-  - `close_connection`：入参 `{ sessionId }` → `close(sessionId)`。
+- **断开权**：不注册或分派 `close_connection`。Agent 暂时不用或完成一轮排查时保留连接，不发送退出命令。用户在终端主动断开、远端断开或应用退出后才能重新建连；不延长服务端口令有效期，不保存或重放 OTP。Run 工具授权无固定 TTL，原有撤权边界不变。
 - **握手/生命周期**：工具打开的会话进入全局 `SshSessionManager`/`TerminalSessionManager`，与用户 UI 共享同一会话上限（4–8）与事件 sink；应用侧「会话参考」卡实时反映。关标签/会话结束释放。
 - **OTP/动态口令**：`open_connection` 驱动需口令时应用向主窗口弹 `AuthPrompt` 事件；`open_connection` 挂起 + 超时（`AUTH_PROMPT_TIMEOUT`，常量 120s）；超时未响应 → 结构化 `terminal.auth-required`。用户输入经 `provide_auth(session_id, answer)` 一次性回传，不落盘。**已落地（2026-09-09）**：`ssh_sessions.rs::keyboard_interactive` 的 `rx.await` 包上 `tokio::time::timeout(manager.auth_prompt_timeout, rx)`，超时返回新增的 `SshSessionCommandError::AuthRequired`（code `terminal.auth-required`），经既有 `fail_session` 路径清理会话（释放 slot + 移除 entry + 发 `Failed`/`Exited`）。超时值默认 `AUTH_PROMPT_TIMEOUT`（120s），`SshSessionManager::with_auth_prompt_timeout` 供测试注入短超时。回归 `ssh_sessions::tests::keyboard_interactive_prompt_times_out_as_auth_required`（内置 russh 服务器只提供 keyboard-interactive 且从不接受 → 客户端发出 `AuthPrompt` → 短超时触发 → 断言 `terminal.auth-required` 且会话已清理）。**失败码透出给 agent（已落地，2026-09-09）**：会话失败后 entry 被移除、history 被清空，agent 只见 `eof` 无法分辨失败原因。修复：`SshSessionManager` 新增有界 `recent_failures`（`VecDeque`，容量 64）保留已终止会话的失败码，`fail_session` 记录；`TerminalSessionManager::recent_failure_code`（含 `pub(crate) record_terminal_failure` 供测试注入）透出；`ConnectionOutputChunk` 新增可选 `errorCode` 字段（`skip_serializing_if=None`），`read_output` 在会话已终止时带上该码。回归 `connection_mcp::tests`（失败会话带 `terminal.auth-required` / 活跃会话无 `errorCode`）。**工具语义保持非阻塞**：`open_connection` 仍立即返回会话视图（`Connecting`/`AwaitingAuth`），由 agent 轮询 `read_output` 取终态与失败码——不引入长时阻塞的 tool call。
 - **错误码**：复用 `connection.*`/`terminal.*` 语义（`terminal.session-limit`、`terminal.otp-required`、`terminal.ssh-auth-failed`、`terminal.host-key-mismatch`、`terminal.jump-not-supported`），MCP `tools/call` 返回 JSON-RPC error 且 `code` 映射到确定性错误码，不在后端拼对客文案。
@@ -365,14 +372,15 @@ Gold Band 是 EXE 桌面产品，主路径保持任务编排 / 会话心智，�
 - **T01 编译修复**：`tests/new_round_retry_context.rs` 的 `RunState` 初始化器补 `connection_specs: Vec::new()`（字段在阶段5 加入后该测试从未同步）。
 - **T02 URL Token 授权（P1）**。回环监听限制了网络范围，端点仍须在读取 Run 数据前校验 Token 与 `projectId + taskId + runId` 的对应关系。最初每次构建 invocation 都签发 Token，使续聊的 MCP URL 变化并触发 ACP 会话重载。首次追问可在重载时被取消。授权生命周期的修订见本节末尾。
 - **T03 会话归属校验（P1）**：工具会话只能被**发起它的 run** 操作——`AppConnectionMcpRuntime.ensure_session_owned` 校验会话视图 `origin` 与请求 locator 一致；跨 run 访问、接管用户手动会话（origin=None）、未知会话 id 一律 `terminal.session-not-owned`（同一错误不泄漏 id 存在性）。**死会话归属保留**：close/fail 移除 entry 后 run 仍需读终态输出与失败码，新增 `SshSessionManager::ended_origins`（有界 `VecDeque`，三条移除路径 close/fail/on_shell_exit 挂 `record_ended_origin`）+ `ended_session_origin_matches` 回退校验。回归：`tool_sessions_reject_sessions_opened_by_another_run` / `..._reject_user_manual_terminals` / `..._allow_the_owning_run_to_read_and_close` / eof 读路径（顺带覆盖 ended-origin 保留）。
-- **T04 绑定快照一致性（P1）**：`open_connection` 现读 run 的 `connection_specs` 与构建 runtime 时的快照比对，连接已从 run 解绑时报 `connection.config-changed`（结构化错误，agent 据此重新 list）。
+- **终端结束与错误**：Shell 退出后释放目标与跳板机的 SSH 句柄，保留可审阅的最终输出。`read_output` 的状态与 EOF 取自同一份会话状态。工具错误在 `error.data.code` 保留终端领域码；不可访问与未知会话统一返回 `terminal.session-not-owned`，已结束会话写入失败优先返回已记录的结束原因。
+- **T04 绑定快照一致性（P1）**：每次请求读取 Run 绑定。复用、读取和写入均校验项目、任务与 Run 编号、任务与 Run 实例 UUID 及授权代次。撤权立即使该代登记失效，不关闭用户终端。打开和发送比对目标及一级跳板机的非敏感快照；旧绑定仅有跳板机 ID 时也须重新绑定（`connection.config-changed`）。目标删除返回 `connection.not-found`。拨号使用同一版本的目标与跳板机，凭据只在建连时解析。每个端点只保留一份连接索引，按文件身份、修改时间和长度失效，不依赖 TTL。
 - **T05 公共渠道隔离（P1）**。`main.rs` 启动端点和 `DesktopState::install_connection_mcp_endpoint` 发布端点时均校验 `connection_mcp_enabled_for_channel()`。连接管理命令使用 `ensure_remote_connections_enabled`。
 - **T06 HTTP 资源上限（P1）**：`connection_mcp_http.rs` 新增 header 行 16KiB、header 数 64、body 1MiB、并发 16、读超时 10s 五项上限；`read_bounded_line` 有界行读取（超限 413/400）；`serve()` 加 `live_handlers` 计数 + `HandlerGuard`（Drop 递减）超并发立即 503。**macOS/BSD accepted socket 继承 listener 的 O_NONBLOCK**（并发测试现场抓到：handlers 全部 EAGAIN 立即退出）——accept 后 `stream.set_nonblocking(false)` 修复。回归：oversized body/header/header-count/concurrency-cap/normal request 5 项 + socket 级 `socket_server_sheds_load_beyond_the_concurrency_cap`。
 - **T07 async command（P1）**：`open_detached_window` 改 async（`spawn_blocking_command` 分离），避免 Windows 上窗口构建阻塞主线程死锁。
 - **T08 wire format 修正（P2）**：`TerminalSessionView` 加 `#[serde(rename_all = "PascalCase")]`——状态枚举序列化为 `Connecting/AwaitingAuth/Connected/Closed`，与前端 `types.ts` 契约拼写一致（此前全小写，前端状态匹配静默失败）。回归：`session_status_serializes_with_the_frontend_contract_spellings`（钉死真实 serde 输出）。
 - **T09 名额释放一致性（P2）**：随 T03 死会话路径统一（close/fail/on_shell_exit 三路径均释放 slot + 记录归属），测试覆盖 eof 读路径。
 - **T10 独立窗口 bootstrap（P2）**：`DetachedApp` 增加 `useDetachedBootstrap`——独立加载 i18n 语言 + 包裹 `FeatureAvailabilityProvider`，pop-out 窗口不再缺上下文。
-- **T11 Destroyed 生命周期（P2）**：`DetachedWindowRegistry` 改 `Arc<Mutex<HashSet>>` 共享；`WindowEvent::Destroyed` 时 `remove(label)` 返回值判别「原生关闭」（仍注册 → 结束会话，fire-and-forget 线程）与「返回主窗口」路径（`close_detached_window` 先注销 → 不重复结束）。修复原生关闭后注册表泄漏 + 会话泄漏。
+- **Destroyed 生命周期**：原生关闭与收回均在 `WindowEvent::Destroyed` 时从共享注册表移除标签，成功移除后通知主窗口刷新。窗口不持有终端进程的关闭权限；终止走显式会话命令。
 - **T13 有界历史 + 绝对游标（P2，输出超 512KiB 后游标失效）**：新建 `src/app/terminal_history.rs`——`BoundedTerminalHistory{base, buffer}`（`MAX_TERMINAL_HISTORY_BYTES=512KiB`，前裁剪 + base 前移，`slice_from` 绝对游标切片）；下沉到 gold-band crate 供 desktop 与 MCP 两侧共享。桌面命令 `get_terminal_history` 返回 `TerminalHistorySnapshot{base64, base, end, trimmed}`（新增可选 `from` 游标参数）；MCP `read_output` 的 `fromOffset` 语义改为**绝对流游标**（缓冲下标会漂移，绝对游标跨会话全生命周期稳定），`ConnectionOutputChunk` 新增 `nextOffset`（接续点）与 `trimmed`（请求游标早于保留窗口 → 有缺口）。回归：terminal_history 4 项（append/cursor/trim/slice）+ `runtime_read_output_tracks_the_absolute_cursor_across_trimming`（链式轮询不重读不跳读、超窗空帧）。
 - **T14 前端游标交接（P2）**：`TerminalEvent::Output` 增加 `endOffset`（绝对游标，reader 线程本地计数——单生产者天然精确；本地 pty 与 SSH channel 双路径同改）；前端 `getTerminalHistory` 签名更新为 Snapshot；`TerminalView` 重写交接逻辑——快照与实时流共用绝对游标，快照在途时 live 分块缓冲、落地后按游标去重刷入（`writtenTo` 判重，快照已覆盖的分块丢弃），`trimmed` 快照回放保留窗口并在 scrollback 标注 `[older output trimmed]`。修复历史回放与实时流的重复/缺口竞态。回归：`terminal-view-lifecycle.test.tsx` 扩到 4 项（新增 T14 游标交接：快照覆盖分块只渲染一次、`writtenTo` 之下去重、新分块照写）。
 - **T15 resize 顺序（P2）**：`terminal_sessions.rs::resize` 先 SSH `window-change` 再本地 pty，顺序与语义一致。

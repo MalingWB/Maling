@@ -1038,7 +1038,7 @@ pub struct ConversationCreateInputVm {
     /// 前端不搬运会话内容。
     #[serde(default)]
     pub forge_source_task_id: Option<String>,
-    /// 入口 A 的可见会话分支及可选消息截断点。
+    /// 入口 A 的可见会话分支及可选的助手回复定位。
     #[serde(default)]
     pub forge_source_session: Option<gold_band::app::forge_service::ForgeSourceSession>,
     /// 工作流铸造（入口 B/C）：素材清单（skill、plugin command、plugin agent；
@@ -3326,7 +3326,14 @@ fn attach_runtime_resume(
     graph: Option<&gold_band::dynamic::DynamicGraphState>,
     lifecycle: &mut ConversationAttemptLifecycleVm,
 ) {
-    if lifecycle.continue_kind.is_none() {
+    // Status strings cannot tell a submitted review from a provider failure,
+    // or a partially published review from one still waiting for the user.
+    // Consult the canonical offer for the current fixed completion only.
+    let current_completion = graph.is_none()
+        && run.status == RunStatus::Paused
+        && lifecycle.runtime.current
+        && lifecycle.runtime.status == "completed";
+    if lifecycle.continue_kind.is_none() && !current_completion {
         return;
     }
     let locator = gold_band::app::intervention::InterventionLocator {
@@ -3354,6 +3361,9 @@ fn attach_runtime_resume(
             }
         });
     lifecycle.runtime.continuable = lifecycle.runtime_resume.is_some();
+    if current_completion {
+        lifecycle.runtime.resumable = lifecycle.runtime.continuable;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5065,13 +5075,29 @@ pub fn validate_conversation_create_vm(
                     None,
                 ) {
                     missing.push(workflow_binding_missing_item(&error, tid));
-                } else if let Err(error) = validate_and_inject(
-                    &authoring.workflow,
-                    &authoring.model_bindings,
-                    &app.config.agents,
-                    &app.provider_diagnostics(),
-                ) {
-                    missing.push(workflow_binding_missing_item(&error, tid));
+                } else {
+                    match validate_and_inject(
+                        &authoring.workflow,
+                        &authoring.model_bindings,
+                        &app.config.agents,
+                        &app.provider_diagnostics(),
+                    ) {
+                        Err(error) => missing.push(workflow_binding_missing_item(&error, tid)),
+                        Ok(workflow) => {
+                            if let Err(error) = app.check_workflow_dependencies(&workflow) {
+                                let info =
+                                    gold_band::runtime_error::normalize_runtime_error(&error);
+                                let mut item = missing_item(
+                                    info.code_str(),
+                                    info.code_str(),
+                                    "/chat/run-modes",
+                                );
+                                item.params = info.params;
+                                item.params["workflowTemplateId"] = serde_json::json!(tid);
+                                missing.push(item);
+                            }
+                        }
+                    }
                 }
             } else {
                 missing.push(missing_item(
@@ -6726,6 +6752,53 @@ mod tests {
         let offer = &current.runtime_resume.unwrap().offer;
         assert_eq!(offer.source_identity.task_uuid, "task-current-uuid");
         assert_eq!(offer.source_identity.run_uuid, "run-current-uuid");
+
+        // A provider failure is not a review decision, even with review enabled.
+        let path = app
+            .paths
+            .node_file(task_id, run_id, round_id, current_node_id, attempt_id);
+        let mut node: gold_band::runtime::NodeState = gold_band::storage::read_json(&path).unwrap();
+        node.status = gold_band::domain::RunStatus::Completed;
+        node.outcome = Some(gold_band::domain::NodeOutcome::Failure);
+        node.resolved_config
+            .insert("manualCheck".into(), true.into());
+        gold_band::storage::write_json(&path, &node).unwrap();
+        let inspect = || {
+            conversation_attempt_lifecycle_vm(
+                &app,
+                task_id,
+                run_id,
+                round_id,
+                current_node_id,
+                attempt_id,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        assert!(inspect().runtime_resume.is_none());
+        node.resolved_config
+            .insert("outcomeSource".into(), json!("manualCheck"));
+        gold_band::storage::write_json(&path, &node).unwrap();
+        let rejected = inspect();
+        assert_eq!(
+            rejected.continue_kind.as_deref(),
+            Some("recover-completed-attempt")
+        );
+        assert!(rejected.runtime.continuable);
+
+        // node.json was committed but the Run still has its pre-decision phase.
+        let mut run = app.run_status(task_id, run_id).unwrap();
+        run.pause_reason = Some(gold_band::domain::PauseReason::WaitingForUserInput);
+        run.execution.phase = RuntimeExecutionPhase::AwaitingManualCheck;
+        gold_band::storage::write_json(&app.paths.run_file(task_id, run_id), &run).unwrap();
+        let partial = inspect();
+        assert_eq!(
+            partial.continue_kind.as_deref(),
+            Some("recover-completed-attempt")
+        );
+        assert!(partial.runtime.continuable && partial.runtime.resumable);
+        assert!(partial.runtime_resume.is_some());
     }
 
     #[test]
@@ -7720,14 +7793,16 @@ mod tests {
             quotes: Vec::new(),
         };
         assert_eq!(conversation_create_origin_label(&input), "");
-        // 入口 A：源会话（截断点只是 A 的附加参数，自身不代表来源）。
+        // 入口 A：源会话（所选回复只是 A 的附加参数，自身不代表来源）。
         input.forge_source_task_id = Some("task-source".to_string());
-        input.forge_source_session = Some(serde_json::from_value(serde_json::json!({"runId":"r","roundId":"round","nodeId":"n","attemptId":"a","branchId":"root","after":{"eventId":"m","eventSeq":3}})).unwrap());
+        input.forge_source_session = Some(serde_json::from_value(serde_json::json!({"runId":"r","roundId":"round","nodeId":"n","attemptId":"a","branchId":"root","selected":{"eventId":"m","eventSeq":3}})).unwrap());
         assert_eq!(conversation_create_origin_label(&input), "forge");
         let command = conversation_create_command(&input).unwrap();
         assert_eq!(command.connection_ids, ["conn-1"]);
         assert_eq!(command.forge_source_task_id.as_deref(), Some("task-source"));
         assert_eq!(command.forge_source_session, input.forge_source_session);
+        let reply = command.forge_source_session.unwrap().selected.unwrap();
+        assert_eq!((reply.event_id.as_str(), reply.event_seq), ("m", 3));
         input.forge_source_task_id = None;
         input.forge_source_session = None;
         // 入口 B/C：素材清单。
@@ -8085,7 +8160,21 @@ mod tests {
 
     #[test]
     fn scheduled_task_materialization_creates_task_without_starting_run() {
-        let app = App::new(temp_repo_root());
+        let temp = tempfile::tempdir().unwrap();
+        let state = crate::state::DesktopState::new(crate::state::DesktopContext {
+            repo_root: Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap(),
+            config: Default::default(),
+            recent_workspaces: Vec::new(),
+            needs_workspace: false,
+            connection_mcp_endpoint: None,
+        });
+        let app = state.app().unwrap();
+        assert!(
+            app.paths
+                .user_settings_file()
+                .starts_with(&app.paths.repo_root)
+        );
+        app.set_commit_source_marker_enabled(true).unwrap();
         let input = ConversationCreateInputVm {
             connection_id: None,
             forge_source_task_id: None,
@@ -8119,7 +8208,11 @@ mod tests {
         };
 
         let (task_id, _, _) = create_conversation_task_vm(&app, &input).unwrap();
-        assert!(app.paths.task_file(&task_id).exists());
+        assert!(
+            app.task_show(&task_id)
+                .unwrap()
+                .commit_source_marker_enabled
+        );
         assert!(!app.paths.runs_dir(&task_id).exists());
     }
 
@@ -8388,11 +8481,12 @@ mod tests {
         let app = App::new(repo.clone());
         write_sidebar_task_fixture(&app, "task-001", "Normal", "run-a", "2026-06-15T00:00:00Z");
         // 生成会话与试运行会话：和其他会话是同一条任务记录，列在同一批列表里，靠 origin 区分。
-        write_sidebar_task_fixture(
+        write_sidebar_task_and_run(
             &app,
             "task-002",
             "从素材生成工作流",
             "run-b",
+            "2026-06-15T00:01:00Z",
             "2026-06-15T00:01:00Z",
         );
         write_sidebar_task_fixture(&app, "task-003", "Trial", "run-c", "2026-06-15T00:02:00Z");
@@ -8403,23 +8497,14 @@ mod tests {
             with_origin["origin"] = json!(origin);
             // These are current task instances, not UUID-less legacy sidebar rows.
             with_origin["uuid"] = json!(format!("fixture-{task_id}"));
+            if origin == "forge" {
+                with_origin["forge_naming"] = json!(gold_band::runtime::ForgeNaming::Automatic {
+                    fallback: Some("从素材生成工作流".into()),
+                });
+            }
             gold_band::storage::write_json(&task_file, &with_origin).unwrap();
         }
-        // Saving a Forge draft reads the typed metadata, not just the sidebar projection.
-        write_sidebar_conversation_metadata_fixture(
-            &app,
-            "task-002",
-            "direct",
-            "2026-06-15T00:01:00Z",
-        );
-        let metadata_file = app
-            .paths
-            .task_dir("task-002")
-            .join("authoring/conversation.json");
-        let mut metadata: serde_json::Value =
-            gold_band::storage::read_json(&metadata_file).unwrap();
-        metadata["titleAutoGenerated"] = json!(true);
-        gold_band::storage::write_json(&metadata_file, &metadata).unwrap();
+        // As in conversation creation, checkpoint the draft before publishing conversation.json.
         // 生成会话已经有草稿：列表里的标题是工作流名，而不是创建会话时带入的标题。
         app.save_forge_spec(
             "task-002",
@@ -8434,6 +8519,7 @@ mod tests {
                     parallel_groups: vec![],
                     name: "发布闸门".to_string(),
                     stages: vec![gold_band::forge::ForgeStage {
+                        dependencies: Vec::new(),
                         id: Some("s1".to_string()),
                         role: gold_band::forge::StageRole::Dev,
                         goal: "<输入>需求\n<产出>代码\n<边界>不做部署\n<验收>测试通过".into(),
@@ -8451,6 +8537,12 @@ mod tests {
             },
         )
         .unwrap();
+        write_sidebar_conversation_metadata_fixture(
+            &app,
+            "task-002",
+            "direct",
+            "2026-06-15T00:01:00Z",
+        );
 
         let mut state = gold_band::config::StateConfig::default();
         state
@@ -10013,6 +10105,24 @@ mod tests {
         started_at: &str,
         updated_at: &str,
     ) {
+        write_sidebar_task_and_run(app, task_id, title, run_id, started_at, updated_at);
+        gold_band::storage::write_json(
+            &app.paths
+                .task_dir(task_id)
+                .join("authoring/conversation.json"),
+            &json!({"version": "1", "source": "conversation-ui", "runMode": "auto"}),
+        )
+        .unwrap();
+    }
+
+    fn write_sidebar_task_and_run(
+        app: &App,
+        task_id: &str,
+        title: &str,
+        run_id: &str,
+        started_at: &str,
+        updated_at: &str,
+    ) {
         std::fs::create_dir_all(app.paths.task_dir(task_id).as_std_path()).unwrap();
         gold_band::storage::write_json(
             &app.paths.task_file(task_id),
@@ -10040,17 +10150,6 @@ mod tests {
                 "current_attempt": null,
                 "new_rounds_opened": 0,
                 "pause_reason": null
-            }),
-        )
-        .unwrap();
-        let authoring_dir = app.paths.task_dir(task_id).join("authoring");
-        std::fs::create_dir_all(authoring_dir.as_std_path()).unwrap();
-        gold_band::storage::write_json(
-            &authoring_dir.join("conversation.json"),
-            &json!({
-                "version": "1",
-                "source": "conversation-ui",
-                "runMode": "auto"
             }),
         )
         .unwrap();

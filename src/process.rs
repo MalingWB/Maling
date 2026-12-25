@@ -1,3 +1,6 @@
+mod deadline_group;
+pub(crate) use deadline_group::DeadlineGroup;
+
 use anyhow::{Result, bail};
 use command_group::{CommandGroup, GroupChild};
 use std::ffi::{OsStr, OsString};

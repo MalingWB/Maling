@@ -758,7 +758,7 @@ pub(super) fn build_new_round_trigger_context(
 pub(crate) fn build_worker_invocation(
     app: &App,
     task_id: &str,
-    run_id: &str,
+    run: &crate::runtime::RunState,
     round: &RoundState,
     attempt_id: &str,
     workflow: &ValidatedWorkflow,
@@ -775,6 +775,7 @@ pub(crate) fn build_worker_invocation(
     permission_mode_override: Option<String>,
 ) -> Result<WorkerInvocation> {
     let invocation_started_at = Instant::now();
+    let run_id = run.id.as_str();
     let round_id = round.id.as_str();
     let node_dsl = workflow.get_node(node_id).expect("validated node exists");
     let (
@@ -841,7 +842,15 @@ pub(crate) fn build_worker_invocation(
     let mut extra_hidden_sections = first_prompt_hidden_sections(app, task_id, session_mode);
     // Forge 铸造会话（RawAgent worker 节点）：当前基线 Spec 随**每条**消息注入。角色是会话内
     // 不变的 system prompt，只承载协议规则；逐轮变化的基线属 user prompt 区，不内联进角色。
-    extra_hidden_sections.extend(super::forge_service::forge_baseline_section(app, task_id)?);
+    extra_hidden_sections.extend(super::forge_service::forge_invocation_baseline(
+        app,
+        task_id,
+        resume_prompt_id.as_deref(),
+        run_id,
+        round_id,
+        node_id,
+        attempt_id,
+    )?);
 
     let diagnostics = app.provider_diagnostics();
     let capabilities = configured_provider
@@ -865,11 +874,9 @@ pub(crate) fn build_worker_invocation(
         capabilities,
     );
     // Validate child-to-graph ownership before following its cross-run input locator.
-    let run = app.run_status(task_id, run_id)?;
     let workspace_dir =
         super::orchestrator::workspace_dir_for_run(app, task_id, run_id, run.worktree.as_ref())?;
-    let local =
-        build_predecessor_contexts(app, task_id, &run, round, node_id, attempt_id, workflow);
+    let local = build_predecessor_contexts(app, task_id, run, round, node_id, attempt_id, workflow);
     let owner = run
         .worktree
         .as_ref()
@@ -906,14 +913,30 @@ pub(crate) fn build_worker_invocation(
             ),
         };
 
-    let run: crate::runtime::RunState = read_json(&app.paths.run_file(task_id, run_id))?;
+    // Connections are mutable across turns; resolve them on the current durable run.
+    // Task policy, by contrast, must be bound to the generation admitted by the caller.
+    let current_run = app.run_status(task_id, run_id)?;
+    let commit_origin_enabled =
+        app.task_commit_origin_enabled(task_id, run.task_uuid.as_deref())?;
 
     let mcp_resolution_started_at = Instant::now();
     let mcp_mgr = crate::mcp::McpManager::new(app.paths.user_settings_file());
-    let mut mcp_servers = mcp_mgr.configured_acp_mcp_servers().unwrap_or_else(|e| {
-        warn!(%e, "failed to load MCP servers for ACP session, falling back to empty list");
-        Vec::new()
-    });
+    // A tool the host itself calls must not also reach the model as an ambient
+    // server, including a replacement granted during launch. Withhold exactly the
+    // servers the host took over, matched by stable id; every other enabled server
+    // stays available.
+    let host_managed_mcp = match node_dsl {
+        NodeDsl::Worker(worker) => {
+            crate::workflow_dependency::runner::host_managed_mcp_server_ids(app, worker)
+        }
+        _ => Default::default(),
+    };
+    let mut mcp_servers = mcp_mgr
+        .configured_acp_mcp_servers_except(&host_managed_mcp)
+        .unwrap_or_else(|e| {
+            warn!(%e, "failed to load MCP servers for ACP session, falling back to empty list");
+            Vec::new()
+        });
     mcp_servers.extend(app.connection_mcp_server_for_run(task_id, run_id));
     info!(
         target: "gold_band::perf",
@@ -959,6 +982,7 @@ pub(crate) fn build_worker_invocation(
     Ok(WorkerInvocation {
         delivery,
         acp_execution: None,
+        commit_origin_enabled,
         invocation_kind,
         turn_control_mode: if prompt_envelope == crate::dsl::PromptEnvelopeMode::RawAgent {
             TurnControlMode::NonRuntimeControlled
@@ -986,7 +1010,7 @@ pub(crate) fn build_worker_invocation(
         extra_hidden_sections: {
             let mut sections = extra_hidden_sections;
             sections.extend(crate::provider::connection_hidden_sections(
-                &run.connection_specs,
+                &current_run.connection_specs,
                 app.config.desktop_language,
             ));
             sections
@@ -1069,7 +1093,8 @@ fn load_first_prompt_hidden_sections(
 pub(crate) fn execute_ai_node(
     app: &App,
     task_id: &str,
-    run_id: &str,
+    run: &crate::runtime::RunState,
+    dispatch: &mut crate::workflow_dependency::execution::Dispatch,
     round: &RoundState,
     attempt_id: &str,
     workflow: &ValidatedWorkflow,
@@ -1089,10 +1114,11 @@ pub(crate) fn execute_ai_node(
     acp_execution: std::sync::Arc<crate::provider::AcpScheduledExecution>,
 ) -> Result<NodeState> {
     let round_id = round.id.as_str();
+    let run_id = run.id.as_str();
     let mut invocation = build_worker_invocation(
         app,
         task_id,
-        run_id,
+        run,
         round,
         attempt_id,
         workflow,
@@ -1128,10 +1154,7 @@ pub(crate) fn execute_ai_node(
     tracing::debug!(task_id, run_id, round_id, node_id, attempt_id, provider_id, stage = ?ProgressStage::CallingProvider, "calling provider");
     let live_update_context = AcpLiveEventContext {
         task_id: task_id.to_string(),
-        task_uuid: app
-            .run_status(task_id, run_id)
-            .ok()
-            .and_then(|run| run.task_uuid),
+        task_uuid: run.task_uuid.clone(),
         run_id: run_id.to_string(),
         round_id: round_id.to_string(),
         node_id: node_id.to_string(),
@@ -1182,15 +1205,15 @@ pub(crate) fn execute_ai_node(
         crate::runtime::validate_run_state(&durable_run)?;
         write_json(&run_path, &durable_run)
     };
-    let result = app
-        .provider_for_id(provider_id)?
-        .run_worker_with_runtime_callbacks(
-            invocation,
-            live_update.as_ref().map(|callback| callback as _),
-            session_update.as_ref().map(|callback| callback as _),
-            Some(&runtime_prompt_accepted),
-            Some(&runtime_phase_update),
-        )?;
+    let provider = app.provider_for_id(provider_id)?;
+    dispatch.attach(app, workflow, run, round, &node, &mut invocation)?;
+    let result = provider.run_worker_with_runtime_callbacks(
+        invocation,
+        live_update.as_ref().map(|callback| callback as _),
+        session_update.as_ref().map(|callback| callback as _),
+        Some(&runtime_prompt_accepted),
+        Some(&runtime_phase_update),
+    )?;
 
     if !attempt_is_still_current_running(app, task_id, run_id, round_id, node_id, attempt_id)? {
         return Ok(read_json(
@@ -1219,9 +1242,13 @@ pub(crate) fn execute_ai_node(
         round_id, node_id, attempt_id
     ));
     tracing::debug!(task_id, run_id, round_id, node_id, attempt_id, stage = ?ProgressStage::NormalizingArtifact, "normalizing provider result");
-    finalize_ai_attempt(
+    let node = finalize_ai_attempt(
         app, task_id, run_id, round_id, attempt_id, node_id, node, result,
-    )
+    )?;
+    if node.outcome == Some(NodeOutcome::Success) {
+        crate::workflow_dependency::execution::verify(app, workflow, run, round, &node)?;
+    }
+    Ok(node)
 }
 
 fn evaluate_json_success_condition(
@@ -1558,11 +1585,15 @@ fn annotate_runtime_control_output_best_effort(
 
 pub(crate) fn re_evaluate_attempt(
     app: &App,
-    task_id: &str,
-    run_id: &str,
-    round_id: &str,
+    workflow: &ValidatedWorkflow,
+    run: &crate::runtime::RunState,
+    round: &RoundState,
     mut node: NodeState,
 ) -> Result<NodeState> {
+    crate::workflow_dependency::execution::verify(app, workflow, run, round, &node)?;
+    let task_id = run.task_id.as_str();
+    let run_id = run.id.as_str();
+    let round_id = round.id.as_str();
     let artifact_name = node
         .resolved_config
         .get("outputArtifact")
@@ -1617,6 +1648,7 @@ mod tests {
     #[test]
     fn workflow_output_contract_uses_post_turn_projection() {
         let mut worker = WorkerNode {
+            dependencies: Vec::new(),
             id: "review".to_string(),
             execution_slot_id: None,
             provider: Some("claude-acp".to_string()),
@@ -1868,6 +1900,7 @@ mod tests {
             entry: "dev".to_string(),
             control: Default::default(),
             nodes: vec![NodeDsl::Worker(WorkerNode {
+                dependencies: Vec::new(),
                 id: "dev".to_string(),
                 execution_slot_id: None,
                 provider: Some("claude-acp".to_string()),
@@ -2176,7 +2209,7 @@ mod tests {
         let invocation = build_worker_invocation(
             &app,
             task_id,
-            "run-001",
+            &app.run_status(task_id, "run-001").unwrap(),
             &attachment_test_round(),
             "attempt-001",
             &attachment_test_workflow(),
@@ -2235,7 +2268,7 @@ mod tests {
             build_worker_invocation(
                 &app,
                 "task-001",
-                "run-001",
+                &app.run_status("task-001", "run-001").unwrap(),
                 &attachment_test_round(),
                 "attempt-001",
                 &workflow,
@@ -2288,7 +2321,7 @@ mod tests {
         let invocation = build_worker_invocation(
             &app,
             task_id,
-            "run-001",
+            &app.run_status(task_id, "run-001").unwrap(),
             &attachment_test_round(),
             "attempt-001",
             &attachment_test_workflow(),
@@ -2339,7 +2372,7 @@ mod tests {
         let invocation = build_worker_invocation(
             &app,
             "task-001",
-            "run-001",
+            &app.run_status("task-001", "run-001").unwrap(),
             &attachment_test_round(),
             "attempt-001",
             &workflow,
@@ -2382,7 +2415,7 @@ mod tests {
         let invocation_new = build_worker_invocation(
             &app,
             task_id,
-            "run-001",
+            &app.run_status(task_id, "run-001").unwrap(),
             &attachment_test_round(),
             "attempt-001",
             &attachment_test_workflow(),
@@ -2414,7 +2447,7 @@ mod tests {
         let invocation_continue = build_worker_invocation(
             &app,
             task_id,
-            "run-001",
+            &app.run_status(task_id, "run-001").unwrap(),
             &attachment_test_round(),
             "attempt-001",
             &attachment_test_workflow(),
@@ -2469,6 +2502,7 @@ mod tests {
                 parallel_groups: vec![],
                 name: "接口开发".to_string(),
                 stages: vec![ForgeStage {
+                    dependencies: Vec::new(),
                     id: Some("s1".to_string()),
                     role: StageRole::Dev,
                     role_definition: None,
@@ -2516,7 +2550,7 @@ mod tests {
             build_worker_invocation(
                 &app,
                 task_id,
-                "run-001",
+                &app.run_status(task_id, "run-001").unwrap(),
                 &attachment_test_round(),
                 "attempt-001",
                 &attachment_test_workflow(),
@@ -2639,6 +2673,7 @@ mod tests {
                 parallel_groups: vec![],
                 name: "接口开发".to_string(),
                 stages: vec![ForgeStage {
+                    dependencies: Vec::new(),
                     id: Some("s1".to_string()),
                     role: StageRole::Dev,
                     role_definition: None,

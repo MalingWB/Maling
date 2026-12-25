@@ -41,11 +41,16 @@ async function renderMenu(loadInlineDownloads: LoadInlineDownloads) {
 }
 async function openMenu() {
   const button = container.querySelector('button')!;
+  // Radix restores focus to the trigger asynchronously after a close. Opening right after
+  // a close can race that restore, which swallows the keydown; wait for the open instead
+  // of asserting it synchronously.
   await act(async () => {
-    button.focus();
-    button.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    await vi.waitFor(() => {
+      button.focus();
+      button.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      expect(button.getAttribute('aria-expanded')).toBe('true');
+    });
   });
-  expect(button.getAttribute('aria-expanded')).toBe('true');
 }
 async function closeMenu() {
   const menu = document.querySelector('[role="menu"]')!;

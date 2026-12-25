@@ -52,6 +52,24 @@ afterEach(() => {
 });
 
 describe('hidden prompt workspace panel', () => {
+  it('offers a read-only route back from historical instructions only for the matching Forge instance', async () => {
+    const back = vi.fn();
+    const locator = { ...attemptLocator, taskUuid: 'forge-instance' };
+    const run = { ...locator, origin: 'forge' } as unknown as ConversationRunVm;
+    const resource = createHiddenPromptSectionWorkspaceResource({scopeKey: 's', title: 'Forge Spec 修正', locator, eventId: 'e', eventSeq: 2, partIndex: 0});
+    vi.mocked(getAcpSession).mockResolvedValue({events:[{id:'e',seq:2,content:'<hidden data-gold-band-hidden="true">original</hidden>'}]} as unknown as AcpSessionVm);
+    const host = document.createElement('div'); document.body.append(host); const root = createRoot(host);
+    try {
+      await act(async () => root.render(<ConversationRunWorkspaceResourcePanel resource={resource} run={run} onReturnToForgePreview={back} agentRegistry={null} />));
+      const button = host.querySelector<HTMLButtonElement>('[data-return-to-forge]');
+      expect(button).not.toBeNull();
+      await act(async () => button!.click()); expect(back).toHaveBeenCalledTimes(1);
+      expect(host.querySelector('output')?.textContent).toBe('original');
+      await act(async () => root.render(<ConversationRunWorkspaceResourcePanel resource={resource} run={{...run,taskUuid:'replacement'}} onReturnToForgePreview={back} agentRegistry={null} />));
+      expect(host.querySelector('[data-return-to-forge]')).toBeNull();
+    } finally { await act(async () => root.unmount()); }
+  });
+
   it('loads one authoritative semantic block and forwards only the located section to the shared read-only panel', async () => {
     vi.mocked(getAcpSession).mockResolvedValue({
       events: [{

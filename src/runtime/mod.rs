@@ -207,6 +207,9 @@ pub struct LastExecutedNode {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskState {
+    /// Frozen by the creating host. All runs of this task (including children) inherit it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub commit_source_marker_enabled: bool,
     pub version: String,
     pub id: String,
     pub title: Option<String>,
@@ -757,6 +760,7 @@ impl TaskState {
             description: None,
             uuid: Some(Uuid::new_v4().simple().to_string()),
             origin: None,
+            commit_source_marker_enabled: false,
             forge_naming: None,
         }
     }

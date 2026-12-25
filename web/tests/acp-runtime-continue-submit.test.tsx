@@ -3,6 +3,7 @@
 import React, { act, useLayoutEffect } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { MAX_COMPOSER_CONTEXT_ITEMS } from '@/lib/composer-context';
 
 const apiMocks = vi.hoisted(() => ({
   continueConversationRuntime: vi.fn(),
@@ -33,6 +34,7 @@ import { ACPChatDialog, createAcpEventWindowCacheKey, type AcpChatDialogHandle }
 import { useAcpComposerDraft, type AcpComposerDraft } from '@/lib/acp-composer-draft';
 import { getRuntimeApi } from '@/api/client';
 import i18n from '@/i18n';
+import { focusComposerEnd } from '@/components/workspace/workspace-composer-focus';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { RightWorkspaceProvider, useRightWorkspace } from '@/components/workspace/right-workspace-context';
 import { RightWorkspaceDock, RightWorkspaceIconRail } from '@/components/workspace/RightWorkspaceDock';
@@ -436,13 +438,14 @@ async function renderCancelledDirectAttemptDialog() {
   return { container, id, root };
 }
 
-async function setTextareaValue(textarea: HTMLTextAreaElement, value: string) {
+async function setTextareaValue(textarea: HTMLTextAreaElement, value: string, caret = value.length) {
   const valueSetter = Object.getOwnPropertyDescriptor(
     HTMLTextAreaElement.prototype,
     'value',
   )?.set;
   await act(async () => {
     valueSetter?.call(textarea, value);
+    textarea.setSelectionRange(caret, caret);
     textarea.dispatchEvent(new Event('input', { bubbles: true }));
   });
 }
@@ -680,6 +683,39 @@ describe('ACP runtime continue submission', () => {
     quotes: [{ id: 'quote', source: { kind: 'agentMessage', messageKey: 'original-message' }, text: 'quoted message' }],
     workspaceFiles: [],
   });
+  it('hands the existing draft and chosen question to the real editor exactly once without sending', async () => {
+    const dialogRef = React.createRef<AcpChatDialogHandle>();
+    const draft = contextDraft();
+    const { container, root } = await renderPausedDialog({ dialogRef, initialDraft: draft });
+    const question = 'Question: Is HTML from review required?\nMy answer: ';
+    try {
+      for (let click = 0; click < 2; click++) {
+        await act(async () => { expect(dialogRef.current!.prefillPrompt(question.replace('review', '〔✦review〕'), focusComposerEnd)).toBe('prefilled'); });
+      }
+      const textarea = container.querySelector('textarea')!;
+      expect(document.activeElement).toBe(textarea);
+      expect(textarea.value).toBe(`${draft.content}\n\n${question}`);
+      expect(textarea.selectionStart).toBe(textarea.value.length);
+      expect(textarea.selectionEnd).toBe(textarea.value.length);
+      expectContext(container, true);
+      expect(apiMocks.submitConversationPrompt).not.toHaveBeenCalled();
+      expect(apiMocks.continueConversationRuntime).not.toHaveBeenCalled();
+    } finally { await unmount(root); }
+  });
+
+  it('does not append an answer to a slash-command draft', async () => {
+    const dialogRef = React.createRef<AcpChatDialogHandle>();
+    const { container, root } = await renderPausedDialog({ dialogRef, initialDraft: { ...contextDraft(), content: '/help' } });
+    try {
+      const focus = vi.fn();
+      expect(dialogRef.current!.prefillPrompt('My answer: ', focus)).toBe('command-draft');
+      expect(container.querySelector('textarea')!.value).toBe('/help');
+      expect(focus).not.toHaveBeenCalled();
+      expectContext(container, true);
+      expect(apiMocks.submitConversationPrompt).not.toHaveBeenCalled();
+    } finally { await unmount(root); }
+  });
+
   function mockHistory(text = 'history text') {
     const cursor = { generation: 1, position: 1, messageId: 'history' };
     vi.spyOn(getRuntimeApi(), 'listComposerHistory').mockImplementation(async (_, query) => ({
@@ -786,6 +822,53 @@ describe('ACP runtime continue submission', () => {
         displayText: 'history text', quotes: [], workspaceFiles: [],
       });
     } finally {
+      await unmount(root);
+    }
+  });
+
+  it.each([false, true])('adds an inline file only when the follow-up has room (full: %s)', async full => {
+    vi.spyOn(getRuntimeApi(), 'listWorkspaceDirectory').mockResolvedValue([{
+      name: 'README.md', relativePath: 'README.md', canonicalPath: '/project/README.md',
+      kind: 'file', hasChildren: false, byteLength: 12, modifiedAtNs: null,
+    }]);
+    const initialDraft: AcpComposerDraft | undefined = full ? {
+      content: '', quotes: [], attachments: [],
+      workspaceFiles: Array.from({ length: MAX_COMPOSER_CONTEXT_ITEMS }, (_, index) => ({
+        id: String(index), name: String(index), projectId: 'other', relativePath: String(index),
+        source: { kind: 'workspace', projectId: 'other', relativePath: String(index) },
+        canonicalPath: '/other/' + index, byteLength: 5, mimeType: 'text/plain',
+      })),
+    } : undefined;
+    const { container, root, id } = await renderPausedDialog({ session: { cwd: '/project' }, initialDraft });
+    // cmdk scrolls the active option into view, which jsdom does not implement.
+    const scrollIntoView = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = vi.fn();
+    try {
+      const textarea = container.querySelector('textarea')!;
+      textarea.focus();
+      await setTextareaValue(textarea, '参考@再回答', 3);
+      expect(document.querySelector('[data-slash-item-kind="mention-category"]')).not.toBeNull();
+      await press(textarea, 'Enter');
+      expect(document.querySelector('[data-slash-item-kind="workspace-file"]')?.textContent).toContain('README.md');
+      await press(textarea, 'Enter');
+      expect(apiMocks.submitConversationPrompt).not.toHaveBeenCalled();
+      if (full) {
+        expect(textarea.value).toBe('参考@再回答');
+        expect(textarea.selectionStart).toBe(3);
+        expect(container.querySelectorAll('[data-composer-workspace-file-chip]')).toHaveLength(MAX_COMPOSER_CONTEXT_ITEMS);
+        expect(container.textContent).toContain(i18n.t('errors.composer.context-limit-exceeded', { max: MAX_COMPOSER_CONTEXT_ITEMS }));
+        return;
+      }
+      expect(container.querySelector('[data-composer-workspace-file-chip]')?.textContent).toBe('README.md');
+      expect(textarea.value).toBe('参考再回答');
+      expect(textarea.selectionStart).toBe(2);
+      await press(textarea, 'Enter');
+      expect(apiMocks.submitConversationPrompt.mock.calls[0][6]).toEqual({
+        displayText: '参考再回答', quotes: [],
+        workspaceFiles: [{ kind: 'workspace', projectId: `project-${id}`, relativePath: 'README.md' }],
+      });
+    } finally {
+      HTMLElement.prototype.scrollIntoView = scrollIntoView;
       await unmount(root);
     }
   });
@@ -933,7 +1016,7 @@ describe('ACP runtime continue submission', () => {
         expect(container.querySelector('[data-attachment-workspace-path]')?.getAttribute('data-attachment-workspace-path')).toBe(paths[index]);
         expect(container.querySelector('[data-workspace-image-canvas] img')?.getAttribute('src')).toBe(images[index]);
         expect(container.querySelector('[data-attachment-workspace-count]')?.getAttribute('data-attachment-workspace-count')).toBe(String(index + 1));
-        expect(container.querySelectorAll('[data-right-workspace-rail-dynamic]')).toHaveLength(index + 1);
+        expect(container.querySelectorAll('[data-right-workspace-rail-option="file-browser"][aria-pressed="true"]')).toHaveLength(1);
         expect(apiMocks.showConversationMessageAttachment).toHaveBeenLastCalledWith(
           `project-${id}`, `task-${id}`, `run-${id}`, session.roundId, session.nodeId, session.attemptId,
           'image.png', paths[index], undefined, undefined,
@@ -944,9 +1027,13 @@ describe('ACP runtime continue submission', () => {
       expect(container.querySelector('[data-attachment-workspace-count]')?.getAttribute('data-attachment-workspace-count')).toBe('3');
       expect(container.querySelector('[data-workspace-image-canvas] img')?.getAttribute('src')).toBe(images[0]);
       expect(apiMocks.showConversationMessageAttachment).toHaveBeenCalledTimes(4);
-      const dynamicIcons = Array.from(container.querySelectorAll<HTMLElement>('[data-right-workspace-rail-dynamic]'));
       for (const index of [2, 1, 0]) {
-        await flushInteraction(() => dynamicIcons[index]!.click());
+        await flushInteraction(() => {
+          container.querySelector('[data-right-workspace-rail-preview]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2 }));
+        });
+        const items = document.querySelectorAll<HTMLElement>('[data-preview-select]');
+        expect(items).toHaveLength(3);
+        await flushInteraction(() => items[index]!.click());
         expect(container.querySelector('[data-workspace-image-canvas] img')?.getAttribute('src')).toBe(images[index]);
         expect(container.querySelector('[data-attachment-workspace-count]')?.getAttribute('data-attachment-workspace-count')).toBe('3');
       }
@@ -965,8 +1052,8 @@ describe('ACP runtime continue submission', () => {
       await render(pausedLifecycle(), otherBranch);
       await flushInteraction(() => container.querySelector<HTMLButtonElement>('[data-acp-attachment-row="images"] button')!.click());
       expect(container.querySelector('[data-attachment-workspace-count]')?.getAttribute('data-attachment-workspace-count')).toBe('5');
-      const activeIcon = container.querySelector<HTMLElement>('[data-right-workspace-rail-dynamic][aria-pressed="true"]');
-      expect(activeIcon?.getAttribute('data-right-workspace-rail-dynamic')).toContain(':branch-other:');
+      const activeIcon = container.querySelector<HTMLElement>('[data-file-key][aria-pressed="true"]');
+      expect(activeIcon?.dataset.fileKey).toContain(':branch-other:');
       expect(container.querySelector('[data-workspace-image-canvas] img')?.getAttribute('src')).toBe(images[0]);
       await render(pausedLifecycle(), session);
       await flushInteraction(() => container.querySelector<HTMLButtonElement>('[data-acp-attachment-row="images"] button')!.click());

@@ -17,7 +17,7 @@ import {
   type ReactFlowInstance,
   type Viewport,
 } from '@xyflow/react';
-import type { GraphNodeVm, GraphVm } from '../types';
+import type { GraphEdgeVm, GraphNodeVm, GraphVm } from '../types';
 import { agentIconClass, agentIconSrc } from '@/lib/agent-icons';
 import {
   calculateCenteredViewport,
@@ -75,6 +75,7 @@ type WorkflowNodeData = {
   direction: WorkflowLayoutDirection;
   compact: boolean;
   layoutNode: WorkflowLayoutNodeSpec;
+  stageTitle?: string;
   currentLabel: string;
   runningLabel: string;
   retryPendingLabel: string;
@@ -95,6 +96,7 @@ interface GraphViewProps {
   highlightedNodeIds?: ReadonlySet<string>;
   activeNodeId?: string | null;
   onNodeSelect?: (node: GraphNodeVm) => void;
+  onEdgeSelect?: (edge: GraphEdgeVm) => void;
   onNodeOpenDetail?: (node: GraphNodeVm) => void;
   onNodeOpenSession?: (node: GraphNodeVm) => void;
   onNodeOpenLog?: (node: GraphNodeVm) => void;
@@ -122,7 +124,7 @@ const edgeTypes = {
   runtimeEdge: memo(RuntimeEdge),
 };
 
-export function GraphView({ graph, selectedNodeId, highlightedNodeIds, activeNodeId, onNodeSelect, onNodeOpenDetail, onNodeOpenSession, onNodeOpenLog, onNodeRetry, onNodeContextMenuStart, variant = 'grid', allowFullscreen = true, density = 'runtime', fitPadding }: GraphViewProps) {
+export function GraphView({ graph, selectedNodeId, highlightedNodeIds, activeNodeId, onNodeSelect, onEdgeSelect, onNodeOpenDetail, onNodeOpenSession, onNodeOpenLog, onNodeRetry, onNodeContextMenuStart, variant = 'grid', allowFullscreen = true, density = 'runtime', fitPadding }: GraphViewProps) {
   const { t } = useTranslation();
   const mode: GraphMode = variant === 'actual' ? 'interactive' : 'readonly';
   const { preference: directionPreference, setPreference: setDirectionPreference } = useWorkflowGraphDirectionPreference();
@@ -298,6 +300,10 @@ export function GraphView({ graph, selectedNodeId, highlightedNodeIds, activeNod
           zoomOnPinch
           preventScrolling
           proOptions={{ hideAttribution: true }}
+          onEdgeClick={onEdgeSelect ? (_, edge) => {
+            const route = edge.data?.definition as GraphEdgeVm | undefined;
+            if (route) onEdgeSelect(route);
+          } : undefined}
           onNodeClick={handleNodeClick}
           onNodeDoubleClick={handleNodeDoubleClick}
           onNodeContextMenu={handleNodeContextMenu}
@@ -323,6 +329,7 @@ export function GraphView({ graph, selectedNodeId, highlightedNodeIds, activeNod
             selectedNodeId={selectedNodeId}
             activeNodeId={activeNodeId}
             onNodeSelect={onNodeSelect}
+            onEdgeSelect={onEdgeSelect ? edge => { setFullscreen(false); onEdgeSelect(edge); } : undefined}
             onNodeOpenDetail={(node) => { setFullscreen(false); onNodeOpenDetail?.(node); }}
             onNodeOpenSession={(node) => { setFullscreen(false); onNodeOpenSession?.(node); }}
             onNodeOpenLog={(node) => { setFullscreen(false); onNodeOpenLog?.(node); }}
@@ -383,7 +390,8 @@ type WorkflowGroupData = { label: string; width: number; height: number };
 
 function createLayoutedGraph(graph: GraphVm, spec: WorkflowLayoutSpec, layout: WorkflowLayout | null, selectedNodeId: string | null | undefined, highlightedNodeIds: ReadonlySet<string> | undefined, activeNodeId: string | null | undefined, mode: GraphMode, direction: WorkflowLayoutDirection, t: TFunction, retryPendingKeys: ReadonlySet<string>, compact = false) {
   const layoutNodes = new Map(spec.nodes.map(node => [node.id, node]));
-  const badgeEdges = compact ? new Set(spec.edges.filter(edge => edge.labelSize).map(edge => edge.id)) : null;
+  const fixedParallel = !compact && graph.nodes.some(n => n.nodeType === 'parallel-group');
+  const badgeEdges = compact || fixedParallel ? new Set(spec.edges.filter(edge => edge.labelSize).map(edge => edge.id)) : null;
   const runningNodes = new Set(graph.nodes.filter((node) =>
     (node.current || matchesNodeId(node, activeNodeId)) && node.runtimeDisplay?.tone === 'running',
   ).map((node) => node.id));
@@ -411,8 +419,9 @@ function createLayoutedGraph(graph: GraphVm, spec: WorkflowLayoutSpec, layout: W
       // A node added after the last finished layout appears once its position is known.
       hidden: !rect,
       data: {
-        node: node.id === '$start' ? { ...node, label: t('workflowEditor.nodeLabels.start') }
+        node: node.nodeType === 'start' ? { ...node, label: t('workflowEditor.nodeLabels.start') }
           : node.id === '$end' ? { ...node, label: t('workflowEditor.nodeLabels.end') }
+          : node.id === '$new-round' ? { ...node, label: t('status.new-round') }
           : node.nodeType === 'parallel-join' ? { ...node, label: t('forge.preview.parallelJoin', { id: node.label }) }
           : node,
         selected: selectedNodeId === node.id || selectedNodeId === node.nodeId,
@@ -423,6 +432,7 @@ function createLayoutedGraph(graph: GraphVm, spec: WorkflowLayoutSpec, layout: W
         direction,
         compact,
         layoutNode: layoutNodes.get(node.id)!,
+        stageTitle: fixedParallel && node.nodeType === 'worker' && !node.outerNodeId ? node.nodeId ?? node.id : undefined,
         currentLabel: t('graph.current'),
         runningLabel: displayStatus(t, 'running'),
         retryPendingLabel: t(node.status === 'completed' || node.attempts?.some((attempt) => (
@@ -450,7 +460,8 @@ function createLayoutedGraph(graph: GraphVm, spec: WorkflowLayoutSpec, layout: W
     const activeEdge = runningNodes.has(edge.to);
     const color = runtimeEdgeColor(edge, activeEdge);
     const branch = (edge.label?.toLowerCase() ?? '') !== 'success';
-    const label = !badgeEdges || badgeEdges.has(id) ? runtimeGraphEdgeDisplayLabel(edge, (value) => displayStatus(t, value)) : undefined;
+    const showLabel = !badgeEdges || badgeEdges.has(id) || (fixedParallel && (edge.blockedReason || (edge.traversalCount ?? 0) > 1));
+    const label = showLabel ? runtimeGraphEdgeDisplayLabel(edge, (value) => displayStatus(t, value)) : undefined;
     const edgeClassName = runtimeGraphEdgeClassName(activeEdge, branch);
     return {
       id,
@@ -463,6 +474,7 @@ function createLayoutedGraph(graph: GraphVm, spec: WorkflowLayoutSpec, layout: W
       style: { stroke: color, strokeWidth: activeEdge ? 2.4 : 1.8 },
       className: edgeClassName,
       data: {
+        definition: edge.definitionSource ? edge : undefined,
         color,
         label,
         route: layout?.edges.get(id),
@@ -524,19 +536,21 @@ function graphNodeRetryPendingKey(node: Pick<GraphNodeVm, 'roundId' | 'nodeId' |
 function WorkflowNode({ data }: NodeProps<Node<WorkflowNodeData>>) {
   const { node, selected, highlighted, active, running, mode, direction, compact, currentLabel, runningLabel, retryPendingLabel, retryPending, displayStatusValue, displayTone, displayIcon, statusLabel, artifactLabel, attachmentLabel, iconKey } = data;
   const handlePositions = workflowHandlePositions(direction);
-  if (compact) {
-    const terminal = isRuntimeTerminalNode(node);
+  const terminal = isRuntimeTerminalNode(node);
+  if (compact || terminal) {
     const handles = <CompactHandles spec={data.layoutNode} direction={direction} terminal={terminal} />;
     return terminal
-      ? <CompactTerminalNode label={node.label} width={data.layoutNode.width}>{handles}</CompactTerminalNode>
+      ? <TerminalMarker label={node.label} spec={data.layoutNode} compact={compact}>{handles}</TerminalMarker>
       : <CompactWorkflowNode node={node} selected={selected} highlighted={highlighted}>{handles}</CompactWorkflowNode>;
   }
+  const title = data.stageTitle ?? node.label;
+  const subtitle = data.stageTitle ? node.label : `${node.nodeId ?? node.id} · ${node.nodeType}`;
   const hasStatus = Boolean(displayStatusValue);
   const isDynamicNode = (node.nodeType ?? '').startsWith('dynamic-');
   return (
     <div
       className={cn(
-        'relative flex h-[138px] w-[226px] flex-col overflow-hidden rounded-xl border border-border/65 bg-card text-card-foreground shadow-sm transition-shadow',
+        'relative flex flex-col overflow-hidden rounded-xl border border-border/65 bg-card text-card-foreground shadow-sm transition-shadow',
         isDynamicNode && 'border-accent/35 bg-accent/5',
         selected && 'border-primary/80 bg-primary/5 ring-2 ring-primary/25 shadow-[0_0_0_1px_rgba(245,158,11,0.26),0_10px_28px_rgba(245,158,11,0.12)]',
         highlighted && !selected && 'border-primary/50 bg-primary/5 ring-1 ring-primary/15',
@@ -544,6 +558,7 @@ function WorkflowNode({ data }: NodeProps<Node<WorkflowNodeData>>) {
         running && 'workflow-node-running border-gold-running/70 bg-gold-running/10 shadow-[0_0_0_1px_color-mix(in_srgb,var(--gold-running)_24%,transparent),0_14px_34px_color-mix(in_srgb,var(--gold-running)_16%,transparent)]',
         mode === 'interactive' && 'cursor-pointer hover:border-primary/45 hover:shadow-md',
       )}
+      style={{ width: data.layoutNode.width, height: data.layoutNode.height }}
     >
       {/* Handle dots ride the success lane (the same fraction as the ELK
           ports, workflowTargetHandleRatio): mixed split/single chains keep
@@ -570,15 +585,15 @@ function WorkflowNode({ data }: NodeProps<Node<WorkflowNodeData>>) {
         <div className="min-w-0">
           <Tooltip>
             <TooltipTrigger asChild>
-              <p className="line-clamp-2 text-sm font-medium leading-5 text-foreground">{node.label}</p>
+              <p className="line-clamp-2 text-sm font-medium leading-5 text-foreground">{title}</p>
             </TooltipTrigger>
-            <TooltipContent className="max-w-[360px] whitespace-pre-wrap break-words" sideOffset={6}>{node.label}</TooltipContent>
+            <TooltipContent className="max-w-[360px] whitespace-pre-wrap break-words" sideOffset={6}>{title}</TooltipContent>
           </Tooltip>
           <Tooltip>
             <TooltipTrigger asChild>
-              <p className="mt-1 truncate font-mono text-[10px] uppercase tracking-[0.16em] text-muted-foreground">{node.nodeId ?? node.id} · {node.nodeType}</p>
+              <p className={cn("mt-1 truncate text-[10px] text-muted-foreground", !data.stageTitle && "font-mono uppercase tracking-[0.16em]")}>{subtitle}</p>
             </TooltipTrigger>
-            <TooltipContent className="max-w-[360px] whitespace-pre-wrap break-words" sideOffset={6}>{node.nodeId ?? node.id} · {node.nodeType}</TooltipContent>
+            <TooltipContent className="max-w-[360px] whitespace-pre-wrap break-words" sideOffset={6}>{subtitle}</TooltipContent>
           </Tooltip>
         </div>
       </div>
@@ -630,12 +645,12 @@ function CompactHandles({ spec, direction, terminal }: { spec: WorkflowLayoutNod
 }
 
 /** Start/end markers and fork/join controls share a compact marker shape. */
-function CompactTerminalNode({ label, width, children }: { label: string; width: number; children: React.ReactNode }) {
+function TerminalMarker({ label, spec, compact, children }: { label: string; spec: WorkflowLayoutNodeSpec; compact: boolean; children: React.ReactNode }) {
   return (
     <div
-      data-graph-density="compact"
-      className="relative flex h-[44px] items-center justify-center overflow-hidden rounded-full border border-border/65 bg-muted/40 px-4 shadow-sm"
-      style={{ width }}
+      data-graph-density={compact ? 'compact' : undefined}
+      className="relative flex items-center justify-center overflow-hidden rounded-full border border-border/65 bg-muted/40 px-4 shadow-sm"
+      style={{ width: spec.width, height: spec.height }}
     >
       {children}
       <Tooltip>

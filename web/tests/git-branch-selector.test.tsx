@@ -429,7 +429,9 @@ describe('GitBranchSelector', () => {
       });
 
       expect(document.body.querySelector('[data-git-branch-popover-align="start"]')).toBeNull();
-      expect(document.activeElement).toBe(trigger);
+      await act(async () => {
+        await vi.waitFor(() => expect(document.activeElement).toBe(trigger));
+      });
     } finally {
       await act(async () => root.unmount());
     }

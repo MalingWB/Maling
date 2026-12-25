@@ -300,7 +300,7 @@ fn run_with_child(
                     None,
                     Default::default(),
                     None,
-                    RunSnapshotScope::Branch(None),
+                    RunSnapshotScope::Task(None),
                 )
                 .and_then(|prepared| {
                     run_prepared_run_foreground(&branch, &task_id, prepared.accept())

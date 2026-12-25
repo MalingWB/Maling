@@ -18,6 +18,7 @@ mod output_contract;
 #[test]
 fn explicitly_validated_cicd_uses_inline_control_in_the_single_execution_turn() {
     let worker = WorkerNode {
+        dependencies: Vec::new(),
         id: "cicd".into(),
         execution_slot_id: None,
         provider: None,

@@ -57,6 +57,15 @@ impl MulticaWorkflowExchange {
     }
 
     pub(super) fn validate_bundle_limits(&self) -> Result<()> {
+        // The current exchange cannot carry immutable resources or negotiate dependency support.
+        ensure!(
+            !self
+                .workflow
+                .nodes
+                .iter()
+                .any(|node| matches!(node, NodeDsl::Worker(w) if !w.dependencies.is_empty())),
+            crate::workflow_dependency::DependencyError::ShareUnsupported
+        );
         ensure!(
             self.roles.len() <= Self::MAX_ROLES,
             "workflow role count exceeds limit"
@@ -182,6 +191,7 @@ mod tests {
             entry: "dev".to_string(),
             control: Default::default(),
             nodes: vec![NodeDsl::Worker(WorkerNode {
+                dependencies: Vec::new(),
                 id: "dev".to_string(),
                 execution_slot_id: None,
                 provider: Some("claude-acp".to_string()),

@@ -1486,6 +1486,16 @@ impl App {
         )?;
         let validated = validate_workflow_snapshot(workflow.clone())?;
         self.validate_workflow_agents(&validated)?;
+        crate::workflow_dependency::execution::preflight_snapshot(
+            self,
+            task_id,
+            None,
+            source
+                .worktree
+                .as_ref()
+                .and_then(|ws| ws.graph_owner.as_ref()),
+            &validated.raw,
+        )?;
         resolve_workflow_profiles(&self.paths, &validated.raw, self.config.desktop_language)?;
         let target = validated
             .get_node(node_id)

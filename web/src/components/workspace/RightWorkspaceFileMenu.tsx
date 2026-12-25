@@ -14,20 +14,31 @@ import { WorkspaceFileActionItems } from './files/WorkspaceFileActionItems';
 
 type TargetState = { kind: 'idle' | 'loading' } | { kind: 'ready'; value: RightWorkspaceFileTargetVm } | { kind: 'error'; message: string };
 
-export function RightWorkspaceFileMenu({ tab, children }: { tab: RightWorkspaceResource; children: ReactElement }) {
+export function RightWorkspaceFileMenu({ tab, children, switchItems }: { tab: RightWorkspaceResource; children: ReactElement; switchItems?: ReactNode }) {
   const source = rightWorkspaceFileSource(tab);
   const commands = useRightWorkspaceCommands();
-  if (!source) return children;
+  const { t } = useTranslation();
+  const closeItem = <>
+    {tab.kind !== 'file-browser' && <ContextMenuItem data-resource-close={tab.key} onSelect={() => void commands.closeTab(tab.key)}>
+      {t('common.close')} <span className="max-w-48 truncate">{tab.title}</span>
+    </ContextMenuItem>}
+    {switchItems}
+  </>;
+  if (!source) return <ContextMenu>
+    <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
+    <ContextMenuContent>{closeItem}</ContextMenuContent>
+  </ContextMenu>;
   const identity = fileReferenceIdentity(source);
   const isCurrent = () => {
     const tabNow = commands.getResource(tab.key);
     const sourceNow = tabNow && rightWorkspaceFileSource(tabNow);
     return !!sourceNow && fileReferenceIdentity(sourceNow) === identity;
   };
-  return <WorkspaceSourceFileMenu key={identity} menuKey={tab.key} source={source} isCurrent={isCurrent}>{children}</WorkspaceSourceFileMenu>;
+  return <WorkspaceSourceFileMenu key={identity} menuKey={tab.key} source={source} isCurrent={isCurrent} closeItem={closeItem}>{children}</WorkspaceSourceFileMenu>;
 }
 
-export function WorkspaceSourceFileMenu({ menuKey, source, children, isCurrent, historyItems, onOpenChange }: {
+export function WorkspaceSourceFileMenu({ menuKey, source, children, isCurrent, historyItems, closeItem, onOpenChange }: {
+  closeItem?: ReactNode;
   menuKey: string;
   source: PromptWorkspaceFileRef;
   children: ReactElement;
@@ -108,6 +119,7 @@ export function WorkspaceSourceFileMenu({ menuKey, source, children, isCurrent, 
           onCopyFailed={() => { if (stillCurrent()) setFailure(t('workspace.filesPanel.pathCopyFailed')); }}
           reveal={{ disabled: readOnly || busy || target?.availability.kind !== 'available', run: () => run('reveal') }}
           reference={{ disabled: readOnly || busy || !composer?.available || target?.availability.kind !== 'available', run: () => run('reference') }} />
+        {closeItem}
         {state.kind === 'loading' || state.kind === 'error' || unavailable ? <p role="status" className="max-w-64 px-2 py-1 text-xs text-muted-foreground">
           {state.kind === 'loading' ? t('workspace.filesPanel.loadingFile') : state.kind === 'error' ? state.message : unavailable}
         </p> : null}

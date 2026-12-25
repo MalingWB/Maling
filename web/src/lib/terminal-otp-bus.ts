@@ -18,13 +18,13 @@ import type { ConnectionRunLocatorVm, TerminalAuthPromptVm, TerminalSessionVm } 
 export interface TerminalOtpRequest {
   sessionId: string;
   message: string;
-  /** 修复11前端：多提示负载（RFC 4256）。reconcile 兜底恢复时不可知，缺省为
-   *  单条通用提示；事件路径始终携带完整 prompts。 */
+  /** RFC 4256：事件和会话快照均保留提示的顺序及回显标志。 */
   prompts?: TerminalAuthPromptVm[];
   /** 连接名（标题展示），来自会话视图解析，缺失时回退通用标题。 */
   label?: string | null;
   /** 发起会话的对话 run；手动从终端面板打开的连接没有它。 */
   origin?: ConnectionRunLocatorVm | null;
+  scopeKey?: string | null;
 }
 
 type Listener = () => void;
@@ -56,8 +56,8 @@ export function upsertTerminalOtpRequest(request: TerminalOtpRequest): void {
   ]);
 }
 
-export function resolveTerminalOtpRequest(sessionId: string): void {
-  if (!requests.some((existing) => existing.sessionId === sessionId)) return;
+export function resolveTerminalOtpRequest(sessionId: string, submitted?: TerminalOtpRequest): void {
+  if (!requests.some(existing => existing.sessionId === sessionId && (!submitted || existing === submitted))) return;
   setRequests(requests.filter((existing) => existing.sessionId !== sessionId));
 }
 
@@ -82,24 +82,23 @@ export function reconcileTerminalOtpRequests(
     .filter((session) => !dismissed.has(session.sessionId))
     .map((session) => {
       const known = requests.find((existing) => existing.sessionId === session.sessionId);
-      return {
+      const restored = {
         sessionId: session.sessionId,
-        message: known?.message ?? '',
-        // reconcile 恢复拿不到事件负载里的多提示；已知请求保留，否则单条通用提示。
-        prompts: known?.prompts ?? [{ text: '', echo: false }],
+        message: session.pendingAuth?.message ?? known?.message ?? '',
+        prompts: session.pendingAuth?.prompts ?? known?.prompts ?? [{ text: '', echo: false }],
         label: known?.label ?? labelFor?.(session) ?? session.label ?? null,
         origin: session.origin ?? known?.origin ?? null,
+        scopeKey: session.scopeKey ?? known?.scopeKey ?? null,
       };
+      // Preserve the round identity when another session changes or the list reorders.
+      return known && known.message === restored.message
+        && JSON.stringify(known.prompts) === JSON.stringify(restored.prompts)
+        && (known.label ?? null) === restored.label
+        && (known.scopeKey ?? null) === restored.scopeKey
+        && JSON.stringify(known.origin ?? null) === JSON.stringify(restored.origin ?? null)
+        ? known : restored;
     });
-  const changed = next.length !== requests.length
-    || next.some((request, index) => {
-      const known = requests[index];
-      return !known
-        || known.sessionId !== request.sessionId
-        || known.message !== request.message
-        || (known.label ?? null) !== (request.label ?? null)
-        || JSON.stringify(known.origin ?? null) !== JSON.stringify(request.origin ?? null);
-    });
+  const changed = next.length !== requests.length || next.some((request, index) => request !== requests[index]);
   if (changed) setRequests(next);
 }
 

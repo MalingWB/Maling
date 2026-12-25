@@ -1,7 +1,7 @@
-儲存未通過，正在修正 {{ attempt }}/{{ max_attempts }}
+{% if draft_only %}修正草稿，不發布。{% else %}儲存未通過，正在修正 {{ attempt }}/{{ max_attempts }}{% endif %}
 
 <hidden data-gold-band-hidden="true" title="Forge Spec 修正">
-你上一輪輸出的 Forge Spec 增量合併後沒有通過儲存前的校驗。請修復後重新輸出增量，不要改變使用者已經確認的結論。
+{% if draft_only %}請修正目前草稿的下列問題，保留已確認的方案並傳回 Spec 增量。{% else %}你上一輪輸出的 Forge Spec 增量合併後沒有通過儲存前的校驗。請修復後重新輸出增量，不要改變使用者已經確認的結論。{% endif %}
 
 結構化錯誤（錯誤碼 → 明細，已一次列全）：
 

@@ -5,11 +5,14 @@ import { provideTerminalAuth, subscribeTerminalEvents, listTerminalSessions } fr
 import { TerminalOtpDialog } from '@/components/terminal/TerminalOtpDialog';
 import {
   dismissTerminalOtpRequest,
+  getTerminalOtpRequests,
   reconcileTerminalOtpRequests,
   resolveTerminalOtpRequest,
   upsertTerminalOtpRequest,
   useTerminalOtpRequests,
 } from '@/lib/terminal-otp-bus';
+import { terminalWorkspace } from '@/lib/workspace-root';
+import { conversationPageHasDraftWorkspaceScope } from '@/components/workspace/workspace-layout';
 import { normalizeAuthPromptEvent } from '@/lib/terminal-auth-prompt';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { workspaceWindowOwner, focusWorkspaceWindow } from '@/lib/workspace-detached';
@@ -350,13 +353,17 @@ import type {
 
 export function workflowRepairTargetFromMissingItems(
   missingItems: Array<{ params: Record<string, unknown> }>,
+  projectId?: string,
 ): WorkflowRepairTarget | null {
   for (const item of missingItems) {
     const workflowTemplateId = item.params.workflowTemplateId;
     const nodeId = item.params.nodeId;
     if (typeof workflowTemplateId === 'string' && workflowTemplateId.trim()
       && typeof nodeId === 'string' && nodeId.trim()) {
-      return { workflowTemplateId, nodeId };
+      const dependencyId = item.params.dependencyId;
+      return typeof dependencyId === 'string' && dependencyId && projectId
+        ? { workflowTemplateId, nodeId, projectId, dependencyId }
+        : { workflowTemplateId, nodeId };
     }
   }
   return null;
@@ -1183,8 +1190,7 @@ export function App() {
     composerDraftRef.current?.changeWorkspace(projectId);
     setDraftConversationWorkspaceId(projectId);
   }, []);
-  // Roles, Skills and Plugin assets are materials, never execution authority. Only an
-  // explicit Direct configuration from the anchor project may take the automatic run path.
+  // A saved Direct Agent selects the provider, never authorizes a send.
   const forgeItemsPending = useRef(false);
   const forgeSourcePendingNavigation = useRef<number | null>(null);
   async function handleForgeItems(items: ForgeSourceItemVm[], anchorProjectId: string) {
@@ -1201,19 +1207,12 @@ export function App() {
       const content = `${t('forge.itemsPrefill.intro')}
 
 ${forgeItemsPrefillMarkdown(t, summary)}`;
-      // Without an explicit Direct agent selection, let the person choose one rather than spending a different provider's quota.
-      if (!mode.directConfig?.agentType) {
-        const draft = composerDraftRef.current;
-        if (!draft) return false;
-        if (draft.occupied) { setError(t('acp.promptQueue.editDraftOccupied')); return false; }
-        selectDraftConversationWorkspace(anchorProjectId);
-        draft.prefillForge(content, { sourceItems: items, sourceProjectId: anchorProjectId, title: t('forge.itemsPrefill.title', { count: items.length }) });
-        onSelectConversation({ kind: 'conversation-home' });
-        return true;
-      }
-      const error = await submitConversationInput({ projectId: anchorProjectId, runMode: 'direct', directConfig: mode.directConfig,
-        content, forgeSourceItems: items, workLocation: 'main' }, [], true);
-      if (error !== null) { setError(error); return false; }
+      const draft = composerDraftRef.current;
+      if (!draft) return false;
+      if (draft.occupied) { setError(t('acp.promptQueue.editDraftOccupied')); return false; }
+      selectDraftConversationWorkspace(anchorProjectId);
+      draft.prefillForge(content, { sourceItems: items, sourceProjectId: anchorProjectId, title: t('forge.itemsPrefill.title', { count: items.length }) });
+      onSelectConversation({ kind: 'conversation-home' });
       return true;
     } catch (err) { if (stillAtSource()) setError(displayAppError(t, err)); return false; }
     finally { forgeItemsPending.current = false; setBusy(false); }
@@ -1342,16 +1341,22 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | null = null;
+    const pendingLabels = new Map<string, symbol>();
     void subscribeTerminalEvents(async (event) => {
+      if (disposed) return;
       if (event.event === 'authPrompt') {
-        let label: string | null = null;
+        const round = Symbol();
+        pendingLabels.set(event.sessionId, round);
+        let session: Awaited<ReturnType<typeof listTerminalSessions>>[number] | undefined;
         try {
           const sessions = await listTerminalSessions();
-          label = sessions.find((session) => session.sessionId === event.sessionId)?.label ?? null;
+          session = sessions.find(item => item.sessionId === event.sessionId);
         } catch {
           // 标签解析失败不阻塞输入框
         }
-        if (disposed) return;
+        if (disposed || pendingLabels.get(event.sessionId) !== round) return;
+        pendingLabels.delete(event.sessionId);
+        if (session && session.status !== 'AwaitingAuth') return;
         // C-2：负载归一与 TerminalPanel 共用（terminal-auth-prompt.ts）。旧负载
         // {message} 与 prompts 缺失在此处归一——壳层此前无条件访问
         // event.prompts.map，旧负载/契约违反会抛 TypeError 使口令弹窗不出现。
@@ -1359,18 +1364,19 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
         if (!normalized.prompts.length) return;
         upsertTerminalOtpRequest({
           sessionId: event.sessionId,
-          // 修复11前端：多提示按序拼接为首条提示文本；桥按单提示简化展示，
-          // 多提示完整渲染仍在终端面板的作用域状态里。
+          // 保留完整提示顺序；没有说明时用提示文本作为摘要。
           message: normalized.instructions || normalized.prompts.map((prompt) => prompt.text).join(' ')
             || '',
           prompts: normalized.prompts,
-          label: normalized.name ?? label,
-          origin: normalized.origin ?? null,
+          label: normalized.name ?? session?.label ?? null,
+          origin: normalized.origin ?? session?.origin ?? null,
+          scopeKey: event.scopeKey ?? session?.scopeKey ?? null,
         });
         return;
       }
       if (event.event === 'failed' || event.event === 'exited') {
         // 会话已终结（认证超时 / 连接失败 / 用户关闭）：输入请求随之消失。
+        pendingLabels.delete(event.sessionId);
         resolveTerminalOtpRequest(event.sessionId);
       }
     }).then((fn) => {
@@ -1396,10 +1402,15 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     ? `${presentedOtpRun.projectId}:${presentedOtpRun.taskId}:${presentedOtpRun.runId}`
     : null;
   useEffect(() => {
+    let disposed = false;
+    const before = getTerminalOtpRequests();
     void listTerminalSessions()
-      .then((sessions) => reconcileTerminalOtpRequests(sessions))
+      .then(sessions => {
+        if (!disposed && before === getTerminalOtpRequests()) reconcileTerminalOtpRequests(sessions);
+      })
       .catch(() => {});
-  }, [presentedConversationPage.kind, presentedOtpRunKey]);
+    return () => { disposed = true; };
+  }, [presentedConversationPage.kind, presentedOtpRunKey, conversationWorkspaceContextId]);
 
   const handleConversationAutoFollowChange = useCallback((enabled: boolean) => {
     if (conversationPage.kind !== 'conversation-run') return;
@@ -1440,11 +1451,15 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
   // 会话驱动的连接：口令输入卡片由该对话的 ACPChatDialog 承接；壳层弹窗只兜底
   // 手动连接（无 origin）和发起对话不在屏幕上的请求。
   const terminalOtpRequests = useTerminalOtpRequests();
-  const shellTerminalOtp = terminalOtpRequests.find((request) => !request.origin
+  const otpLocation = presentedSessionWorkLocation(presentedConversationPage, conversationRun);
+  const otpScope = presentedOtpRun ? (otpLocation ? terminalWorkspace([], presentedOtpRun.projectId, otpLocation).scopeKey : undefined)
+    : conversationPageHasDraftWorkspaceScope(presentedConversationPage)
+      ? terminalWorkspace([], conversationWorkspaceContextId, otpLocation).scopeKey : null;
+  const shellTerminalOtp = terminalOtpRequests.find((request) => (request.scopeKey ?? null) === otpScope && (!request.origin
     || !presentedOtpRun
     || request.origin.projectId !== presentedOtpRun.projectId
     || request.origin.taskId !== presentedOtpRun.taskId
-    || request.origin.runId !== presentedOtpRun.runId) ?? null;
+    || request.origin.runId !== presentedOtpRun.runId)) ?? null;
   const appConfig = bootstrap?.appConfig ?? defaultAppConfig;
   useEffect(() => {
     setChannelAppName(appInfo.appName);
@@ -3351,7 +3366,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     </WorkflowGraphDirectionProvider>
   );
 
-  async function submitConversationInput(input: ConversationCreateInput, sentAttachments?: readonly { id: string; name: string }[], assetEntry = false) {
+  async function submitConversationInput(input: ConversationCreateInput, sentAttachments?: readonly { id: string; name: string }[]) {
     const nextMode: ConversationRunModeVm = input.runMode === 'direct'
       ? { mode: 'direct' }
       : input.runMode === 'auto'
@@ -3362,15 +3377,18 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
           optionalEntryPreferences: conversationRunMode.optionalEntryPreferences,
         };
     setBusy(true);
-    if (!assetEntry) void updateConversationRunMode(nextMode, input.projectId);
+    const forge = input.forgeSourceTaskId || input.forgeSourceTemplateId || input.forgeSourceItems?.length;
+    if (!forge) void updateConversationRunMode(nextMode, input.projectId);
     try {
       const validation = await validateConversationCreate(input);
       if (!validation.valid) {
-        setWorkflowRepairTarget(workflowRepairTargetFromMissingItems(validation.missingItems));
-        return validation.missingItems.map((m) => t(`conversation.validation.${m.code}`, { defaultValue: m.label || m.code })).join('\n');
+        setWorkflowRepairTarget(workflowRepairTargetFromMissingItems(validation.missingItems, input.projectId));
+        return validation.missingItems.map((m) => m.code.startsWith('workflow-dependency.')
+          ? displayAppError(t, m)
+          : t(`conversation.validation.${m.code}`, { defaultValue: m.label || m.code })).join('\n');
       }
       setWorkflowRepairTarget(null);
-      const { task, run } = await createConversationRun(!assetEntry && homeConnection
+      const { task, run } = await createConversationRun(!forge && homeConnection
         ? { ...input, connectionId: homeConnection.id }
         : input);
       applyConversationTask(task);
@@ -3378,7 +3396,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
       applyConversationRunSnapshot(run, 'create');
       const { projectId, taskId, taskUuid, runId } = run;
       const conversationScope = createConversationWorkspaceScope({ projectId, taskId, taskUuid, runId });
-      if (!assetEntry) conversationWorkspaceStore.promoteDraft(
+      conversationWorkspaceStore.promoteDraft(
         createDraftConversationWorkspaceScope(input.projectId),
         conversationScope,
       );
@@ -3400,10 +3418,8 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
         );
       }
       rememberConversationWorkspace(projectId);
-      if (!assetEntry) {
-        resetConversationComposerDraft(composerDraftRef.current);
-        setHomeConnection(null);
-      }
+      resetConversationComposerDraft(composerDraftRef.current);
+      setHomeConnection(null);
       const page = { kind: 'conversation-run', projectId, taskId, taskUuid, runId } as const;
       setConversationPage(page);
       pushRoute('task-orchestration', taskListPage, page);
@@ -3547,10 +3563,11 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
         />
         {shellTerminalOtp ? (
           <TerminalOtpDialog
+            key={shellTerminalOtp.sessionId}
             otp={shellTerminalOtp}
             onSubmit={async (sessionId, answers) => {
               await provideTerminalAuth(sessionId, answers);
-              resolveTerminalOtpRequest(sessionId);
+              resolveTerminalOtpRequest(sessionId, shellTerminalOtp);
             }}
             onClose={() => dismissTerminalOtpRequest(shellTerminalOtp.sessionId)}
           />
@@ -3713,7 +3730,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
                 `${t('forge.prefill.intro')}\n\n${digest.markdown || digest.title}`,
                 {
                   sourceTaskId: sourceRun.taskId,
-                  // 截断点随绑定一起走：隐藏材料与用户看到的预填摘要范围一致。
+                  // 随绑定传递同一分支和所选回复，使预填摘要与隐藏材料同源。
                   sourceSession,
                   sourceProjectId: sourceRun.projectId,
                   title: digest.title || taskTitle,
@@ -3858,6 +3875,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     if (taskPage.kind === 'task-list') {
       return (
         <TaskListPage
+          dependencyProjects={conversationSidebar.workspaces}
           vm={taskList}
           loading={loading}
           breadcrumbs={pageBreadcrumbs}
@@ -3873,6 +3891,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     return (
         <>
         <WorkflowPage
+          dependencyProjects={conversationSidebar.workspaces}
           vm={workflow}
           busy={busy}
           refreshing={loading === 'manual'}

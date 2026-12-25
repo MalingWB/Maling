@@ -24,8 +24,9 @@ pub(crate) use lock::{
     try_acquire_plan_write, with_dispatch_read,
 };
 pub(crate) use store::{
-    ai_dynamic_node_for_dispatch_under_lock, current_guard, lock_key, outcome_label, payload_eq,
-    publish_initial_workflow_at_revision, publish_revision_checked, read_authoring_revision,
+    acquire_dispatch_read_at_revision, ai_dynamic_node_for_dispatch_under_lock, current_guard,
+    lock_key, outcome_label, payload_eq, publish_initial_workflow_at_revision,
+    publish_revision_checked, read_authoring_revision, read_manifest_snapshot,
     read_operation_commit, read_run_state, status_label, validate_operation_id,
     workflow_from_snapshot, write_operation_commit,
 };

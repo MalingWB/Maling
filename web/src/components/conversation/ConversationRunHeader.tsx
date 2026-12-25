@@ -22,6 +22,8 @@ interface ConversationRunHeaderProps {
   onForgeWorkflow?: () => void;
   /// 打开铸造预览 Tab（仅 Forge 会话;入口 A 按钮在 Forge 会话内切换为预览入口）。
   onOpenForgePreview?: () => void;
+  /// 头部摘要投影的待决定数量；null 表示未加载，不显示为 0。
+  forgePendingCount?: number | null;
   readOnly?: boolean;
   onSessionSwitcherOpenChange: (open: boolean) => void;
   sessionSwitcherOpen: boolean;
@@ -41,6 +43,7 @@ export function ConversationRunHeader({
   onConfigureAuto,
   onForgeWorkflow,
   onOpenForgePreview,
+  forgePendingCount,
   readOnly = false,
   onSessionSwitcherOpenChange,
   sessionSwitcherOpen,
@@ -114,7 +117,7 @@ export function ConversationRunHeader({
         {/* Actions */}
         <div className="flex shrink-0 items-center gap-1">
           {isDirect && !run.origin && onForgeWorkflow && <ForgeConversationAction disabled={readOnly} onClick={onForgeWorkflow} />}
-          {run.origin === 'forge' && onOpenForgePreview && <ForgeConversationAction preview onClick={onOpenForgePreview} />}
+          {run.origin === 'forge' && onOpenForgePreview && <ForgeConversationAction preview count={forgePendingCount} onClick={onOpenForgePreview} />}
 
           {canViewWorkflow ? (
             <Tooltip>

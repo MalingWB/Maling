@@ -62,6 +62,41 @@ fn live_rename_cannot_checkpoint_two_role_ids_under_one_persona() {
 }
 
 #[test]
+fn copying_does_not_coalesce_distinct_generated_roles_that_would_lose_their_ids() {
+    let (app, _temp) = fixture();
+    let task = task(&app);
+    let id = saved(app.forge_compile(&paired_roles(), Some(&task), 1));
+    let before = app.forge_spec(&task).unwrap().unwrap();
+    let alpha = before.workflows[0].stages[0].profile_id.as_ref().unwrap();
+    edit_live(&app, alpha, "First · Beta", "Alpha charter");
+    let (source, projected) = source_task(&app, &id);
+    assert_eq!(
+        projected.workflows[0].stages[0].custom_role_name(),
+        projected.workflows[0].stages[1].custom_role_name()
+    );
+    let templates = json!(app.workflow_templates().unwrap());
+    let roles = json!(app.profiles().unwrap().profiles);
+    let outcome = app
+        .forge_compile_as_copy(
+            &projected,
+            &source,
+            &projected.workflows[0].id,
+            "Independent",
+            1,
+        )
+        .unwrap();
+    assert!(
+        matches!(outcome, gold_band::app::forge_service::ForgeCompileOutcome::Repairable { errors, .. } if errors.iter().any(|e| e.code == "forge/role-id-conflict"))
+    );
+    assert_eq!(
+        json!(app.forge_spec(&source).unwrap().unwrap()),
+        json!(projected)
+    );
+    assert_eq!(json!(app.workflow_templates().unwrap()), templates);
+    assert_eq!(json!(app.profiles().unwrap().profiles), roles);
+}
+
+#[test]
 fn oversized_live_charter_is_rejected_before_any_role_template_or_draft_write() {
     let (app, _temp) = fixture();
     let task = task(&app);

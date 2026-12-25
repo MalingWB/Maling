@@ -364,6 +364,8 @@ impl NodeDsl {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerNode {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<crate::workflow_dependency::WorkflowDependency>,
     #[serde(
         default,
         rename = "executionSlotId",
@@ -419,6 +421,8 @@ pub struct AiDynamicNode {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AiDynamicNodeCompat {
+    #[serde(default)]
+    dependencies: Option<serde::de::IgnoredAny>,
     pub id: String,
     #[serde(default)]
     pub agent_strategy: Option<AiDynamicAgentStrategy>,
@@ -444,6 +448,11 @@ impl<'de> Deserialize<'de> for AiDynamicNode {
         D: Deserializer<'de>,
     {
         let raw = AiDynamicNodeCompat::deserialize(deserializer)?;
+        if raw.dependencies.is_some() {
+            return Err(serde::de::Error::custom(
+                crate::workflow_dependency::DependencyError::Unsupported,
+            ));
+        }
         let agent_strategy = match raw.agent_strategy {
             Some(strategy) => strategy,
             None => {
@@ -693,6 +702,7 @@ enum WorkflowValidationMode {
 }
 
 fn validate_worker_node(worker: &WorkerNode, id: &str, mode: WorkflowValidationMode) -> Result<()> {
+    crate::workflow_dependency::validate_dependencies(&worker.dependencies)?;
     if mode == WorkflowValidationMode::Executable {
         let provider = worker
             .provider

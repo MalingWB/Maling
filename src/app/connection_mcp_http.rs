@@ -496,6 +496,7 @@ mod tests {
             Ok(TerminalSessionView {
                 session_id: format!("sess-{connection_id}"),
                 kind: TerminalSessionKind::Remote,
+                pending_auth: None,
                 scope_key: None,
                 cwd: None,
                 label: Some(connection_id.to_string()),
@@ -519,9 +520,6 @@ mod tests {
                 status: None,
                 error_code: None,
             })
-        }
-        fn close_connection(&self, _session_id: &str) -> Result<()> {
-            Ok(())
         }
     }
 
@@ -719,7 +717,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_returns_five_connection_tools() {
+    fn tools_list_returns_four_connection_tools() {
         let mut rt = FakeRuntime::default();
         let resp = respond(
             &mut rt,
@@ -731,7 +729,7 @@ mod tests {
         );
         assert_eq!(resp.status, 200);
         assert!(resp.body.contains("\"list_connections\""));
-        assert!(resp.body.contains("\"close_connection\""));
+        assert!(!resp.body.contains("\"close_connection\""));
     }
 
     #[test]
@@ -746,6 +744,7 @@ mod tests {
             auth_method: ConnectionAuthMethod::PublicKey,
             env: ConnectionEnvironment::Prod,
             jump_ref: None,
+            gateway: None,
         }];
         let resp = respond(&mut rt, &request(
             "POST",
@@ -1189,6 +1188,7 @@ mod tests {
                 auth_method: AppConnectionAuthMethod::PublicKey,
                 env: AppConnectionEnvironment::Prod,
                 jump_ref: None,
+                gateway: None,
             }],
         };
         crate::storage::write_json(&app.paths.run_file("task-001", "run-001"), &run).unwrap();
@@ -1284,7 +1284,6 @@ mod tests {
                 "open_connection",
                 "send_input",
                 "read_output",
-                "close_connection"
             ]
         );
 

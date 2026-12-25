@@ -23,7 +23,7 @@ import type { UserPromptRole } from '@/types';
 export interface ConversationComposerForgeBinding {
   /// 源会话 task id（后端据此组装隐藏材料；入口 B/C 为空）。
   sourceTaskId?: string;
-  /// 入口 A 的可见分支及可选消息截断点。
+  /// 入口 A 的可见分支及可选的助手回复定位。
   sourceSession?: import('../types').ForgeSourceSessionVm;
   /// 入口 B/C 的素材清单（与 sourceTaskId 互斥）。
   sourceItems?: ForgeSourceItemVm[];

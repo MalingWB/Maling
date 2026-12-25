@@ -43,6 +43,7 @@ fn runtime_context() -> PromptRuntimeContext {
 
 fn invocation() -> WorkerInvocation {
     WorkerInvocation {
+        commit_origin_enabled: false,
         invocation_kind: InvocationKind::WorkerGeneric,
         turn_control_mode: TurnControlMode::RuntimeControlled,
         runtime_control_intent: RuntimeControlIntent::Unchanged,
@@ -134,6 +135,66 @@ fn invocation() -> WorkerInvocation {
         mcp_servers: Vec::new(),
         scheduled_context: None,
         workspace_file_roots: Vec::new(),
+    }
+}
+
+#[test]
+fn commit_origin_is_opt_in_per_invocation_without_modifying_user_or_role_text() {
+    use gold_band::dsl::PromptEnvelopeMode::{RawAgent, RuntimeManaged};
+    use gold_band::git::MALING_COMMIT_TRAILER;
+    let user_skill = "#AI COMMIT#\nSigned-off-by: Example";
+    for language in gold_band::config::DesktopLanguage::ALL {
+        for (envelope, surface) in [
+            (RawAgent, PromptExecutionSurface::Workflow),
+            (RuntimeManaged, PromptExecutionSurface::Workflow),
+            (RuntimeManaged, PromptExecutionSurface::AiDynamic),
+        ] {
+            for mode in [
+                UserPromptRenderMode::RequirementTask,
+                UserPromptRenderMode::UserMessage,
+                UserPromptRenderMode::WorkflowResume,
+                UserPromptRenderMode::RuntimeResume,
+                UserPromptRenderMode::RuntimeFinalize,
+                UserPromptRenderMode::RuntimeRepair,
+            ] {
+                let mut req = invocation();
+                req.runtime_context.language = language;
+                req.execution_surface = surface;
+                req.prompt_envelope = envelope;
+                req.user_prompt_render_mode = mode;
+                req.session_mode = if mode == UserPromptRenderMode::RequirementTask {
+                    SessionMode::New
+                } else {
+                    SessionMode::Continue
+                };
+                req.requirement_text = Some(user_skill.into());
+                req.resume_prompt = Some(user_skill.into());
+                let off = render_prompt_bundle(&req).unwrap();
+                assert!(off.commit_origin_prompt.is_none());
+                assert!(!off.system_prompt.contains(MALING_COMMIT_TRAILER));
+                req.commit_origin_enabled = true;
+                let on = render_prompt_bundle(&req).unwrap();
+                let rule = on.commit_origin_prompt.as_deref().unwrap();
+                assert_eq!(rule.matches(MALING_COMMIT_TRAILER).count(), 1);
+                for marker in [
+                    "#AI COMMIT#",
+                    "commit",
+                    "push",
+                    "amend",
+                    "hook",
+                    "OID",
+                    "`#`",
+                ] {
+                    assert!(rule.contains(marker), "{language:?}: {marker}");
+                }
+                assert_eq!(on.user_prompt, off.user_prompt);
+                assert_eq!(on.system_prompt, off.system_prompt);
+                assert_eq!(on.display_text, off.display_text);
+                if envelope == RawAgent {
+                    assert_eq!(on.user_prompt, user_skill);
+                }
+            }
+        }
     }
 }
 

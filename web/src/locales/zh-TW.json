@@ -603,6 +603,7 @@
     },
     "rightWorkspace": "右側工作區",
     "openWorkspace": "展開右側工作區",
+    "switchPreview": "按滑鼠右鍵切換已開啟的檔案",
     "closeWorkspace": "收起右側工作區",
     "openNewTab": "開啟新分頁",
     "panelFailed": "此分頁無法顯示",
@@ -863,6 +864,8 @@
       "push-branch-not-current": "目前分支已變更，請重新開啟推送確認。",
       "push-remote-required": "請選擇要發布到哪個遠端儲存庫。",
       "push-confirmation-required": "請先確認推送的來源分支與目標。",
+      "invalid-commit-subject": "請輸入單行提交主旨。",
+      "commit-message-changed": "提交來源設定或訊息已變更，尚未提交。請重新檢視提交訊息。",
       "push-target-changed": "推送的來源分支或目標已變更，請重新確認。",
       "repository-locked": "儲存庫正在執行其他寫操作。",
       "workspace-locked": "目前工作區正在執行其他寫操作。",
@@ -970,6 +973,8 @@
       "composer-history-stale": "輸入歷史已更新，請清空輸入後重試。",
       "composer-history-not-found": "該條輸入歷史已不可用。",
       "composer-history-query-failed": "輸入歷史載入失敗，請重試。",
+      "commit-origin-slash-unmarked": "訊息已原樣送出。這次未附加提交來源規則。",
+      "commit-origin-command-unavailable": "此 Agent 無法在保留指令原文的同時附加提交來源規則，因此未送出指令。請改用一般文字描述操作，或選擇支援獨立上下文的 Agent。",
       "turn-execution-failed": "本次訊息處理失敗，請重試。",
       "session-request-failed": "工作階段準備失敗，請重試。",
       "session-restore-reference-missing": "目前 ACP 工作階段缺少 Provider 工作階段引用，無法還原原工作階段。請建立新工作階段後重新傳送訊息。",
@@ -1130,6 +1135,20 @@
       },
       "session-restore-reference-missing": "目前工作階段缺少可還原的 Provider 工作階段引用。"
     },
+    "workflow-dependency": {
+      "invalid": "執行依賴定義無效，請檢查依賴及使用該依賴的節點。",
+      "unavailable": "依賴無法使用，請檢查資源或目標環境。",
+      "unsupported": "暫不支援這種使用方式，請改為選用或替換依賴。",
+      "unauthorized": "缺少本機授權，請在工作流的對應節點中授權。",
+      "changed": "依賴或工作流已變更，請重新核對後再試。",
+      "excluded": "此資源已排除，請重新選擇來源或變更處理方式。",
+      "limit": "依賴超出限制，請減少數量或縮小檔案。",
+      "unverified": "無法驗證依賴的使用結果，請手動檢查。",
+      "execution-failed": "呼叫依賴失敗，請檢查工具及參數。",
+      "unknown-result": "依賴的呼叫結果不明，請查證後再決定是否重試。",
+      "review-required": "請先核對並確認執行依賴。",
+      "share-unsupported": "目前的共用通訊協定無法保留執行依賴，因此未共用或安裝此工作流。"
+    },
     "workflow": {
       "retry": {
         "run-active": "工作流正在執行，無法重試目前節點。",
@@ -1265,11 +1284,14 @@
       "missing-goal": "階段「{{stage}}」還沒有目標",
       "missing-goal-element": "階段「{{stage}}」的目標缺少「{{element}}」",
       "missing-success-condition": "階段「{{stage}}」的 JSON 產物還沒有成功條件",
+      "invalid-success-expression": "階段「{{stage}}」的成功條件不是有效的比較運算式",
+      "unknown-success-path": "階段「{{stage}}」的成功條件引用了產物結構中未宣告的路徑",
       "empty-stages": "工作流「{{workflow}}」還沒有階段",
       "too-many-stages": "工作流「{{workflow}}」有 {{count}} 個階段，超過上限 {{limit}}",
       "missing-name": "工作流還沒有名稱",
       "compile-failed": "工作流結構未通過檢查：{{detail}}",
       "unresolved-questions": "還有問題待對話確認",
+      "draft-missing": "此對話的產生草稿已遺失。請還原存檔，或從原始素材重新開始產生。",
       "invalid-spec": "產生草稿格式有誤：{{detail}}",
       "unknown-failure-target": "階段「{{stage}}」的失敗目標「{{target}}」不存在",
       "role-id-conflict": "階段 {{stages}} 為「{{role}}」參照了不同角色",
@@ -1289,7 +1311,8 @@
     "plugin": {
       "asset-unavailable": "素材已變更或無法讀取，請重新整理後再試。",
       "bundle-unreadable": "無法完整匯入此 Skill，請檢查檔案編碼、數量與大小。",
-      "role-exists": "角色「{{name}}」已存在，未覆寫。"
+      "role-exists": "角色「{{name}}」已存在，未覆寫。",
+      "package-limit": "外掛的功能數量、目錄長度或素材總大小超出限制，請縮小選取範圍。"
     }
   },
   "status": {
@@ -1651,12 +1674,12 @@
       "forgeSelect": "選擇 {{name}}",
       "forgeAnchorTitle": "選擇掛靠專案",
       "forgeAnchorInfo": "產生會話與試執行將掛靠所選專案；生成的工作流範本全專案通用。",
-      "forgeAnchorConfirm": "開始產生",
+      "forgeAnchorConfirm": "下一步",
       "plugins": {
-        "tab": "Plugin",
+        "tab": "外掛",
         "loading": "正在讀取外掛來源…",
         "empty": "此範圍內沒有外掛或手動來源。",
-        "noAssets": "沒有可作為素材的 skill、command 或 agent"
+        "noAssets": "沒有可作為素材的 Skill、指令或 Agent"
       }
     },
     "importProfile": "匯入角色",
@@ -1761,6 +1784,80 @@
       "failed": "失敗",
       "invalid": "設定異常"
     }
+  },
+  "workflowDependency": {
+    "title": "執行依賴",
+    "kind": {
+      "skill": "Skill",
+      "command": "命令",
+      "agent": "Agent",
+      "document": "文件",
+      "template": "範本",
+      "script": "指令碼",
+      "cli": "CLI",
+      "mcp": "MCP",
+      "hook": "掛鉤"
+    },
+    "status": {
+      "available": "已找到資源",
+      "external": "需由外部提供",
+      "excluded": "已排除",
+      "unavailable": "無法使用",
+      "ambiguous": "參照不明確",
+      "unsupported": "暫不支援"
+    },
+    "action": {
+      "internalize": "整合至節點邏輯",
+      "retain": "保留資源",
+      "external": "由外部提供",
+      "omit": "不使用"
+    },
+    "usage": {
+      "optional": "選用",
+      "required": "必須使用"
+    },
+    "reviewHint": "請逐項確認處理方式。產生工作流並不會授予執行權限。",
+    "internalizeHint": "產生工作流時會將此資源的內容傳送給模型。",
+    "deliveryOnly": "僅提供給模型作為參考資料，不保證模型能理解或執行。",
+    "problems": "來源待處理",
+    "unplanned": "尚無建議",
+    "pending": "待確認 {{count}} 項",
+    "approve": "確認此項",
+    "approved": "已確認",
+    "edit": "修改",
+    "apply": "套用依賴變更",
+    "noSource": "若要保留，請重新選擇明確的來源。也可以選擇不使用。",
+    "type": "依賴類型",
+    "method": "處理方式",
+    "purpose": "用途或原因",
+    "stage": "使用此依賴的節點",
+    "stageHint": "節點識別碼只能使用英文字母、數字、底線和連字號，最多 64 個字元。",
+    "limits": "請檢查使用此依賴的節點數量，以及是否有重複的節點。",
+    "addStage": "新增使用此依賴的節點",
+    "name": "依賴名稱",
+    "add": "新增依賴",
+    "replace": "取代",
+    "pick": "選擇檔案",
+    "invalid": "節點「{{node}}」的執行依賴無效，請檢查類型、名稱、用途及重複項目。",
+    "saveFirst": "儲存工作流後，即可在此檢查依賴及管理本機授權。",
+    "check": "檢查可用性",
+    "verified": "檢查通過",
+    "grant": "本次工作階段授權",
+    "grantScope": "授權僅在應用程式的本次工作階段內有效，工作目錄可包含此專案的受管 worktree。",
+    "invalidGrant": "請檢查參數格式和大小。工具名稱只能使用英文字母、數字、句點、連字號和底線。",
+    "granted": "已授權",
+    "nativeTitle": "確認執行授權",
+    "nativeWarning": "請核對下列節點、程式及參數。此節點每次執行時，都可能在本專案及其受管 worktree 內執行這項操作。請只授權你信任的內容，授權會在結束應用程式時失效。",
+    "authorize": "確認授權",
+    "revoke": "撤銷授權",
+    "revoked": "已撤銷授權",
+    "executable": "選擇要執行的程式。每行輸入一個固定參數，請勿填入認證資訊。",
+    "interpreter": "選擇指令碼直譯器。每行輸入一個固定參數，請勿填入認證資訊。",
+    "args": "固定參數",
+    "server": "MCP 服務",
+    "tool": "工具名稱",
+    "arguments": "工具參數（JSON 物件，請勿填入認證資訊）",
+    "noServers": "此工作區沒有可用的 MCP 服務。"
   },
   "workflow": {
     "moduleTitle": "任務編排 / 工作流",
@@ -1886,6 +1983,9 @@
     "syncOverwriteCount": "覆蓋",
     "syncSkipCount": "略過",
     "syncConfirm": "套用同步",
+    "inspectRoute": "查看分支走向",
+    "routeExecutionResult": "依節點執行結果判定",
+    "routeGroupResult": "依各分支的彙整結果判定",
     "edgeConfig": "邊設定",
     "nodeId": "節點 ID",
     "agent": "Agent",
@@ -2223,6 +2323,7 @@
     "stageAll": "全部暫存",
     "unstageAll": "全部取消暫存",
     "clean": "工作區沒有變更",
+    "commitMessagePreview": "確認提交訊息",
     "commitSubject": "提交主題",
     "commitBody": "提交正文（可選）",
     "stagedCount": "已暫存 {{count}} 個檔案",
@@ -2573,10 +2674,10 @@
     "manageSkills": "管理技能",
     "connectionSaved": "已儲存連線：{{name}}",
     "searchSkills": "搜尋技能",
-    "shortcutsWithRole": "{{lead}} 開頭用 @ 選檔案或角色、/ 選技能",
-    "mentionFilesOnly": "{{lead}} 開頭用 @ 引用工作空間檔案",
-    "mentionFilesAndRoles": "{{lead}} 開頭用 @ 引用工作空間檔案或選擇角色",
-    "shortcuts": "{{lead}} 開頭用 @ 選檔案、/ 選技能",
+    "shortcutsWithRole": "{{lead}} 隨處用 @ 引用檔案，開頭用 @ 選角色、/ 選技能",
+    "mentionFilesOnly": "{{lead}} 在任意位置輸入 @ 引用工作空間檔案",
+    "mentionFilesAndRoles": "{{lead}} 隨處用 @ 引用工作空間檔案，開頭用 @ 選角色",
+    "shortcuts": "{{lead}} 隨處用 @ 引用檔案，開頭用 / 選技能",
     "mentionRoles": "角色",
     "mentionWorkspaceRoot": "工作區",
     "mentionLoading": "正在載入…",
@@ -3196,6 +3297,10 @@
         "goToSettings": "前往設定更新"
       }
     },
+    "commitSourceMarker": {
+      "label": "標記來自碼靈的 Git 提交",
+      "description": "在新建桌面任務及原始碼管理面板的提交訊息末尾加上 Submitted-via: Maling。既有任務不受影響。"
+    },
     "remoteImages": {
       "title": "受信任的圖片網域",
       "description": "Markdown 中來自這些網域的網路圖片會直接載入。其他網路圖片需要先點選「載入」。",
@@ -3793,6 +3898,7 @@
     "checking": "正在檢查環境…",
     "runtimeVersion": "建議 Node.js {{version}}；已驗證範圍 {{ranges}}",
     "recheck": "重新偵測",
+    "documentGuide": "文件指引",
     "installGuide": "官方安裝指引",
     "discovering": "正在偵測本機 Agent…",
     "discovered": "偵測到 {{count}} 個可用 Agent",
@@ -3995,7 +4101,8 @@
     }
   },
   "terminal": {
-    "panelTitle": "終端機工作階段",
+    "panelTitle": "終端機與遠端連線",
+    "focusController": "切換到正在使用此終端機的視窗",
     "panelDescription": "開啟本地或遠端終端機",
     "newLocal": "新增本地終端機",
     "close": "關閉工作階段",
@@ -4051,14 +4158,16 @@
   "forge": {
     "entry": {
       "action": "產生工作流",
-      "fromHere": "從這裡產生工作流"
+      "fromHere": "根據此回覆產生工作流"
     },
     "prefill": {
       "intro": "基於以下源會話產生工作流，可補充要求後傳送："
     },
     "preview": {
       "title": "工作流預覽",
+      "syncUnavailable": "目前無法同步草稿",
       "open": "開啟工作流預覽",
+      "openPending": "開啟工作流預覽（待決定：{{count}} 項）",
       "loading": "正在讀取產生草稿…",
       "empty": "對話開始梳理流程後，這裡會同步顯示各個階段。",
       "openQuestions": "待釐清",
@@ -4121,8 +4230,13 @@
       "turnCancelled": "這一輪已取消，草稿未更新。可在對話中繼續。",
       "deltaInvalid": "上一輪回覆裡的 Spec 增量格式有誤，沒有應用。可以讓它重新輸出。",
       "untitled": "未命名工作流",
+      "customAnswer": "自訂回答",
+      "customAnswerFor": "自訂回答，在對話中回答：{{question}}",
+      "customAnswerDraft": "關於「{{question}}」\n我的回答：",
+      "composerUnavailable": "目前的對話輸入框無法編輯。請返回可輸入的對話後再試。",
+      "commandDraftPending": "輸入框中已有斜線指令。請先儲存或移走指令草稿，再自訂回答。",
       "adoptRecommendation": "採用建議",
-      "adoptAll": "全部採用",
+      "adoptAll": "採用這 {{count}} 項建議",
       "adoptSent": "已傳送",
       "adoptUnavailable": "未能傳送，請在對話中回覆。",
       "recommendationLabel": "建議",
@@ -4142,11 +4256,40 @@
       "roleDefinition": "角色職責",
       "failureTargetLabel": "返回階段",
       "restartTargetLabel": "新一輪起點",
-      "failureTargetPlaceholder": "選擇階段",
+      "historyInstruction": "歷史指令",
+      "returnToPreview": "返回工作流程預覽",
+      "failureTargetPlaceholder": "選擇目標",
+      "retryOnly": "僅重試：{{stage}}",
+      "groupTarget": "平行群組 {{group}}（{{steps}}）",
+      "repeatGroup": "重新執行整組：{{target}}",
+      "endBranch": "結束此分支，由平行群組彙整結果",
       "continueSessionLabel": "沿用上次對話",
       "conversationActiveHint": "本輪回覆結束後可修改。",
       "trialSampleLabel": "試執行樣例需求",
-      "trialSamplePlaceholder": "輸入本次執行要核對的樣例需求"
+      "trialSamplePlaceholder": "輸入本次執行要核對的樣例需求",
+      "consensus": "工作流方案",
+      "decisions": "待你決定",
+      "materials": "資料與工具",
+      "decisionsPending": "待決定：{{count}} 項",
+      "materialsPending": "待確認資料：{{count}} 項",
+      "sourceDetails": "來源與版本",
+      "sourceLabel": "來源",
+      "referencedBy": "引用者",
+      "contentDigest": "內容摘要",
+      "clarifying": "請在對話中補充需求，核對方案後再確認產生。",
+      "repairDraft": "修正草稿",
+      "draftRepairUnavailable": "無法送出修正要求，請再試一次。",
+      "draftUnchanged": "這一輪未修改草稿。",
+      "confirmGeneration": "確認並產生",
+      "confirmMessage": "我確認此方案，請依此產生工作流。",
+      "confirmFailed": "本次未產生工作流，請核對方案後再試一次。",
+      "publication": {
+        "published": "本版已存為工作流模板",
+        "modified": "本版在儲存後又有修改，尚未重新儲存",
+        "pending": "儲存結果待確認",
+        "unverified": "無法確認此版本是否已儲存",
+        "unpublished": "本版尚未儲存"
+      }
     },
     "modifyPrefill": {
       "intro": "已載入工作流「{{name}}」（{{count}} 個階段）。請描述要做的修改，傳送後進入引導式調整：",
@@ -4166,6 +4309,7 @@
       "turnFailed": "自動修正這一輪執行失敗，可重新編譯。",
       "noChange": "這一輪修正沒有產生可用的調整，請在對話裡說明要改什麼。",
       "compileFailed": "重新編譯失敗，可重試。",
+      "superseded": "草稿已被更新，本次修正已停止。請查看最新草稿後再儲存。",
       "aborted": "已停止自動修正。",
       "invalidDelta": "模型這一輪輸出的 Spec 增量格式有誤，沒有應用。請重新編譯再試。"
     },
@@ -4185,13 +4329,14 @@
       "lastActivity": "最近活動：{{time}}"
     },
     "itemsPrefill": {
-      "intro": "請根據以下素材產生工作流：",
+      "intro": "請先與我確認以下素材的使用方式與工作流邏輯：",
       "title": "從 {{count}} 項素材產生工作流",
       "kind": {
         "role": "角色",
-        "skill": "skill",
-        "command": "command",
-        "agent": "agent"
+        "skill": "Skill",
+        "command": "指令",
+        "agent": "Agent",
+        "pluginPackage": "完整外掛"
       },
       "scope": {
         "built-in": "內建",
@@ -4246,9 +4391,24 @@
     "replaceDirectory": "更換資料夾",
     "directoryHint": "可選擇 WorkBuddy 安裝資料夾、含有 SKILL.md 的資料夾，或已解壓縮的專家套件。只加入素材清單，不會安裝外掛。",
     "assetCount": "{{count}} 項功能",
-    "showRemaining": "展開其餘 {{count}} 項",
-    "collapse": "收合",
     "workBuddyCompatible": "WorkBuddy 程式開發模式可讀取",
-    "roleImported": "已加入使用者角色庫。"
+    "roleImported": "已加入使用者角色庫。",
+    "selectPackage": "選取整個外掛：{{name}}",
+    "packageSelection": "已選取 {{selected}} / {{total}} 項功能",
+    "packageUnavailable": "所選外掛或排除項目已失效，已取消選取整個外掛。請重新確認素材。",
+    "showNext": "再顯示 {{count}} 項",
+    "details": "查看詳細資料",
+    "openDetails": "查看外掛詳細資料：{{name}}",
+    "search": "搜尋功能名稱或說明",
+    "all": "全部",
+    "noMatches": "沒有符合條件的功能",
+    "selectAll": "選取整個外掛",
+    "done": "完成",
+    "summaryTotal": "共 {{count}} 項功能",
+    "type": {
+      "skill": "Skill",
+      "agent": "Agent",
+      "command": "指令"
+    }
   }
 }

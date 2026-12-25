@@ -11,6 +11,7 @@ export interface SetupStatus {
   platform: DesktopPlatform;
   state: { status: 'pending'; gitDecision: SetupGitDecision } | { status: 'deferred'; gitDecision: SetupGitDecision } | { status: 'completed' | 'existing-install' };
   gitMinimumVersion: string;
+  onboardingGuideUrl: string | null;
   environmentPolicy: { node: { ranges: string[]; recommendedVersion: string; helpUrl: string }; npm: { ranges: string[] }; gitHelpUrl: string };
   defaultExecutionProfile: DefaultExecutionProfile | null;
   language: DesktopLanguage;

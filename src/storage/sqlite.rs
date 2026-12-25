@@ -2711,6 +2711,8 @@ mod tests {
         crate::storage::write_json(
             &task_dir.join("task.json"),
             &TaskState {
+                commit_source_marker_enabled: false,
+
                 forge_naming: None,
                 version: crate::domain::VERSION.to_string(),
                 id: "t1".to_string(),
@@ -2762,6 +2764,8 @@ mod tests {
             crate::storage::write_json(
                 &task_dir.join("task.json"),
                 &TaskState {
+                    commit_source_marker_enabled: false,
+
                     forge_naming: None,
                     version: crate::domain::VERSION.to_string(),
                     id: "task-001".to_string(),
@@ -3223,6 +3227,8 @@ mod tests {
             crate::storage::write_json(
                 &task_dir.join("task.json"),
                 &TaskState {
+                    commit_source_marker_enabled: false,
+
                     forge_naming: None,
                     version: crate::domain::VERSION.to_string(),
                     id: format!("task-{number:03}"),
@@ -3243,6 +3249,8 @@ mod tests {
         crate::storage::write_json(
             &included_task.join("task.json"),
             &TaskState {
+                commit_source_marker_enabled: false,
+
                 forge_naming: None,
                 version: crate::domain::VERSION.to_string(),
                 id: "task-001".to_string(),
@@ -3282,6 +3290,8 @@ mod tests {
             crate::storage::write_json(
                 &task_dir.join("task.json"),
                 &TaskState {
+                    commit_source_marker_enabled: false,
+
                     forge_naming: None,
                     version: crate::domain::VERSION.to_string(),
                     id: task_id.to_string(),
@@ -3356,6 +3366,8 @@ mod tests {
         crate::storage::write_json(
             &task_dir.join("task.json"),
             &TaskState {
+                commit_source_marker_enabled: false,
+
                 forge_naming: None,
                 version: crate::domain::VERSION.to_string(),
                 id: "task-001".to_string(),
@@ -3418,6 +3430,8 @@ mod tests {
         crate::storage::write_json(
             &mixed_task.join("task.json"),
             &TaskState {
+                commit_source_marker_enabled: false,
+
                 forge_naming: None,
                 version: crate::domain::VERSION.to_string(),
                 id: "task-001".to_string(),
@@ -3443,6 +3457,8 @@ mod tests {
         crate::storage::write_json(
             &hello_task.join("task.json"),
             &TaskState {
+                commit_source_marker_enabled: false,
+
                 forge_naming: None,
                 version: crate::domain::VERSION.to_string(),
                 id: "task-002".to_string(),

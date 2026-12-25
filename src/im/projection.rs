@@ -1423,6 +1423,8 @@ mod tests {
                     title: None,
                     description: None,
                     uuid: run.task_uuid.clone(),
+                    commit_source_marker_enabled: false,
+
                     forge_naming: None,
                     origin: None,
                 },
@@ -1540,6 +1542,8 @@ mod tests {
                 title: None,
                 description: None,
                 uuid: run.task_uuid.clone(),
+                commit_source_marker_enabled: false,
+
                 forge_naming: None,
                 origin: None,
             },

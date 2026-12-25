@@ -113,14 +113,14 @@ describe('ConversationComposer draft cross-page retention', () => {
     expect(next.forge?.sourceProjectId).toBe('project-a');
   });
 
-  it('prefillForge carries the truncation point of entry A next to the source task', () => {
+  it('prefillForge carries the selected reply of entry A next to the source task', () => {
     const next = conversationComposerDraftReducer(createInitialConversationComposerDraft(), {
       type: 'prefillForge',
       content: '基于以下源会话铸造工作流',
-      forge: { sourceTaskId: 'task-001', sourceSession: { runId: 'r', roundId: 'round', nodeId: 'n', attemptId: 'a', branchId: 'root', after: { eventId: 'item', eventSeq: 9 } }, sourceProjectId: 'project-a', title: '源会话' },
+      forge: { sourceTaskId: 'task-001', sourceSession: { runId: 'r', roundId: 'round', nodeId: 'n', attemptId: 'a', branchId: 'root', selected: { eventId: 'item', eventSeq: 9 } }, sourceProjectId: 'project-a', title: '源会话' },
     });
-    // 截断点与来源会话同生命周期：解除铸造绑定即一并丢弃。
-    expect(next.forge?.sourceSession?.after).toEqual({ eventId: 'item', eventSeq: 9 });
+    // 所选回复与来源会话同生命周期：解除铸造绑定即一并丢弃。
+    expect(next.forge?.sourceSession?.selected).toEqual({ eventId: 'item', eventSeq: 9 });
     expect(conversationComposerDraftReducer(next, { type: 'clearForge' }).forge).toBeNull();
   });
 

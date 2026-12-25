@@ -63,6 +63,25 @@ describe('terminal otp bus', () => {
     expect(getTerminalOtpRequests()).toHaveLength(1);
   });
 
+  it('recovers every challenge field and detects prompt-only changes', () => {
+    const session = { ...awaitingAuthSession('ssh'), scopeKey: 'A', pendingAuth: {
+      message: 'Login', prompts: [{ text: 'User', echo: true }, { text: 'Code', echo: false }],
+    } };
+    reconcileTerminalOtpRequests([session]);
+    expect.soft(getTerminalOtpRequests()[0]).toMatchObject({ ...session.pendingAuth, scopeKey: 'A' });
+    const next = { message: 'Login', prompts: [{ text: 'Second code', echo: false }] };
+    reconcileTerminalOtpRequests([{ ...session, pendingAuth: next }]);
+    expect(getTerminalOtpRequests()[0]).toMatchObject(next);
+  });
+
+  it('does not clear the next round when an earlier submission finishes late', () => {
+    const first = { sessionId: 'ssh', message: 'First' };
+    upsertTerminalOtpRequest(first);
+    upsertTerminalOtpRequest({ sessionId: 'ssh', message: 'Next' });
+    resolveTerminalOtpRequest('ssh', first);
+    expect(getTerminalOtpRequests()[0]?.message).toBe('Next');
+  });
+
   it('resolve clears the request', () => {
     upsertTerminalOtpRequest({ sessionId: 'sess-2', message: '', origin: null });
     resolveTerminalOtpRequest('sess-2');

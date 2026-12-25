@@ -68,7 +68,7 @@ pub(super) fn is_link(meta: &fs::Metadata) -> bool {
         meta.is_symlink()
     }
 }
-pub(super) fn plain_dir(base: &Dir, name: &Path) -> io::Result<Dir> {
+pub(crate) fn plain_dir(base: &Dir, name: &Path) -> io::Result<Dir> {
     let file = cap_primitives::fs::open_dir_nofollow(&base.try_clone()?.into_std_file(), name)?;
     let m = file.metadata()?;
     if !m.is_dir() || is_link(&m) {
@@ -79,7 +79,7 @@ pub(super) fn plain_dir(base: &Dir, name: &Path) -> io::Result<Dir> {
     }
     Ok(Dir::from_std_file(file))
 }
-fn child(base: &Dir, name: &str, create: bool) -> io::Result<Option<Dir>> {
+pub(crate) fn child(base: &Dir, name: &str, create: bool) -> io::Result<Option<Dir>> {
     if create {
         match base.create_dir(name) {
             Ok(()) => {}
@@ -97,7 +97,7 @@ pub(super) const REMOVED: &str = "removed";
 // Unlike ordinary rename, these primitives cannot replace even an empty destination directory.
 // Both names are library-generated single components under the same bound parent.
 #[cfg(windows)]
-fn publish_space(parent: &Dir, stage: &str, dest: &str) -> io::Result<()> {
+pub(crate) fn publish_space(parent: &Dir, stage: &str, dest: &str) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     // cap-std opens this directory without FILE_SHARE_DELETE, pinning its path during MoveFileW.
     let base = winx::file::get_file_path(&parent.try_clone()?.into_std_file())?;
@@ -118,7 +118,7 @@ fn publish_space(parent: &Dir, stage: &str, dest: &str) -> io::Result<()> {
     Ok(())
 }
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-fn publish_space(parent: &Dir, stage: &str, dest: &str) -> io::Result<()> {
+pub(crate) fn publish_space(parent: &Dir, stage: &str, dest: &str) -> io::Result<()> {
     rustix::fs::renameat_with(
         parent,
         stage,
@@ -134,7 +134,7 @@ fn publish_space(parent: &Dir, stage: &str, dest: &str) -> io::Result<()> {
     target_os = "android",
     target_vendor = "apple"
 )))]
-fn publish_space(_: &Dir, _: &str, _: &str) -> io::Result<()> {
+pub(crate) fn publish_space(_: &Dir, _: &str, _: &str) -> io::Result<()> {
     Err(io::Error::new(
         ErrorKind::Unsupported,
         "atomic no-replace directory rename unavailable",

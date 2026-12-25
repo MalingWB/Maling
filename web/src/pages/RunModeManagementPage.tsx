@@ -38,6 +38,7 @@ interface RunModeManagementPageProps {
   agentRegistry: AgentRegistryVm | null;
   workflowTemplates: WorkflowTemplateStore | null;
   repairTarget?: WorkflowRepairTarget | null;
+  dependencyProjects?: import('@/types').ConversationWorkspaceVm[];
   /** 从外部请求在编辑器里打开某个模板（工作流预览的「查看工作流」）；同一个请求只处理一次。 */
   openTemplateId?: string;
   /**
@@ -317,6 +318,7 @@ export function RunModeManagementPage({
   agentRegistry,
   workflowTemplates,
   repairTarget = null,
+  dependencyProjects,
   openTemplateId,
   onRequestProjectDefault,
   onWorkflowTemplatesChange,
@@ -743,7 +745,8 @@ export function RunModeManagementPage({
     // template link, and both outrank the library's last-used default.
     const previousRepair = handledRepairTargetRef.current;
     const repair = repairTarget && (previousRepair?.workflowTemplateId !== repairTarget.workflowTemplateId
-      || previousRepair.nodeId !== repairTarget.nodeId)
+      || previousRepair.nodeId !== repairTarget.nodeId || previousRepair.projectId !== repairTarget.projectId
+      || previousRepair.dependencyId !== repairTarget.dependencyId)
       ? workflowTemplateList.find(item => item.id === repairTarget.workflowTemplateId
         && item.workflow.nodes.some(node => node.id === repairTarget.nodeId)) : null;
     const open = openTemplateId && handledOpenRequestRef.current !== openTemplateId
@@ -1637,6 +1640,10 @@ export function RunModeManagementPage({
                     profileCatalog={profileCatalog}
                     workflowTemplates={effectiveWorkflowTemplates}
                     currentTemplateId={wfEditTemplateId}
+                    dependencyProjects={dependencyProjects}
+                    dependencyProjectId={repairTarget?.workflowTemplateId === wfEditTemplateId ? repairTarget.projectId : undefined}
+                    focusDependencyId={repairTarget?.workflowTemplateId === wfEditTemplateId ? repairTarget.dependencyId : undefined}
+                    saving={wfSaving}
                     currentTemplateName={selectedWfTemplate ? workflowTemplateDisplayName(selectedWfTemplate, t) : null}
                     focusNodeId={repairTarget?.workflowTemplateId === wfEditTemplateId ? repairTarget.nodeId : null}
                     validateModelBindings={selectedWfTemplate?.isBuiltIn === true}

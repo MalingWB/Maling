@@ -91,6 +91,108 @@ fn model_and_full_save_use_authorized_ids_and_can_switch_to_an_existing_persona(
 }
 
 #[test]
+fn source_template_save_preserves_distinct_same_named_manual_roles() {
+    let (app, _temp) = fixture();
+    let mut workflow = gold_band::forge::compiler::compile(&paired_roles())
+        .unwrap()
+        .remove(0)
+        .workflow;
+    let profiles = ["Alpha charter", "Beta charter"].map(|charter| {
+        app.create_profile(gold_band::app::ProfileInput {
+            name: "Reviewer".into(),
+            content: charter.into(),
+            summary: charter.into(),
+            dynamic_template: false,
+        })
+        .unwrap()
+    });
+    assert_ne!(profiles[0].id, profiles[1].id);
+    for (node, profile) in workflow.nodes.iter_mut().zip(&profiles) {
+        let NodeDsl::Worker(worker) = node else {
+            panic!("worker")
+        };
+        worker.profile = Some(profile.id.clone());
+    }
+    let store = app
+        .save_workflow_template("Source".into(), workflow)
+        .unwrap();
+    let original = store.templates.iter().find(|t| t.name == "Source").unwrap();
+    let (task, mut draft) = source_task(&app, &original.id);
+    assert_eq!(draft.workflows[0].stages.len(), profiles.len());
+    for (stage, profile) in draft.workflows[0].stages.iter().zip(&profiles) {
+        assert_eq!(stage.custom_role_name(), Some("Reviewer"));
+        assert_eq!(stage.profile_id.as_ref(), Some(&profile.id));
+    }
+    draft.name = Some("Renamed template".into());
+    // Neither swapping the submitted IDs nor identical display names authorize a rebind.
+    draft.workflows[0].stages[0].profile_id = Some(profiles[1].id.clone());
+    draft.workflows[0].stages[1].profile_id = None;
+    assert_eq!(
+        saved(app.forge_compile(&draft, Some(&task), 1)),
+        original.id
+    );
+    let archive = app.forge_spec(&task).unwrap().unwrap();
+    let stored = template(&app, &original.id);
+    assert_eq!(stored.name, "Renamed template");
+    assert_eq!(stored.workflow.nodes.len(), profiles.len());
+    assert_eq!(archive.workflows[0].stages.len(), profiles.len());
+    for ((stage, node), profile) in archive.workflows[0]
+        .stages
+        .iter()
+        .zip(&stored.workflow.nodes)
+        .zip(&profiles)
+    {
+        assert_eq!(stage.profile_id.as_deref(), Some(profile.id.as_str()));
+        assert_eq!(node.profile(), Some(profile.id.as_str()));
+        assert_eq!(
+            serde_json::json!(app.profile_show(&profile.id).unwrap()),
+            serde_json::json!(profile)
+        );
+    }
+    let mut ambiguous = archive.clone();
+    let mut joined = draft.workflows[0].stages[0].clone();
+    joined.id = Some("extra".into());
+    joined.goal = spec().workflows.remove(0).stages.remove(0).goal;
+    ambiguous.workflows[0].stages.push(joined);
+    let ForgeCompileOutcome::Repairable { errors, .. } =
+        app.forge_compile(&ambiguous, Some(&task), 1).unwrap()
+    else {
+        panic!("ambiguous save must not succeed")
+    };
+    assert!(errors.iter().any(|e| e.code == "forge/role-id-conflict"));
+    assert_eq!(
+        serde_json::json!(template(&app, &original.id)),
+        serde_json::json!(stored)
+    );
+    assert_eq!(
+        serde_json::json!(app.forge_spec(&task).unwrap().unwrap()),
+        serde_json::json!(archive)
+    );
+
+    // A copy retains both external IDs: there is no loss of identity to reject here.
+    let copy = saved(app.forge_compile_as_copy(
+        &archive,
+        &task,
+        &archive.workflows[0].id,
+        "Independent",
+        1,
+    ));
+    assert_ne!(copy, original.id);
+    let copy = template(&app, &copy);
+    assert_eq!(
+        copy.workflow
+            .nodes
+            .iter()
+            .map(NodeDsl::profile)
+            .collect::<Vec<_>>(),
+        profiles
+            .iter()
+            .map(|p| Some(p.id.as_str()))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn healthy_copy_detaches_generated_roles_only_after_the_name_is_accepted() {
     let (app, _temp) = fixture();
     let task = task(&app);

@@ -200,6 +200,7 @@ mod tests {
                     config_options: Default::default(),
                     manual_check: None,
                     prompt_envelope: crate::dsl::PromptEnvelopeMode::RuntimeManaged,
+                    dependencies: Vec::new(),
                 }),
                 crate::dsl::NodeDsl::Worker(crate::dsl::WorkerNode {
                     id: "b".to_string(),
@@ -215,6 +216,7 @@ mod tests {
                     config_options: Default::default(),
                     manual_check: None,
                     prompt_envelope: crate::dsl::PromptEnvelopeMode::RuntimeManaged,
+                    dependencies: Vec::new(),
                 }),
             ],
             edges: vec![

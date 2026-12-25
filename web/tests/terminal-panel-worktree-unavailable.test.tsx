@@ -31,8 +31,8 @@ vi.mock('@/api', () => ({
   listTerminalSessions: () => Promise.resolve(h.state.sessionList),
   listServerConnections: vi.fn().mockResolvedValue([]),
   createServerConnection: vi.fn().mockResolvedValue({ id: 'saved', name: 'Saved', host: 'example.invalid', port: 22 }),
-  listDetachedWindows: () => Promise.resolve([]),
-  subscribeDetachedWindowClosed: () => Promise.resolve(() => {}),
+  listDetachedWindows: vi.fn().mockResolvedValue([]),
+  subscribeDetachedWindowClosed: vi.fn().mockResolvedValue(() => {}),
   subscribeTerminalEvents: (listener: (event: Record<string, unknown>) => void) => {
     h.state.listeners.push(listener);
     return Promise.resolve(() => {
@@ -48,8 +48,8 @@ vi.mock('@/api', () => ({
     return Promise.resolve(session);
   },
   openRemoteTerminal: () => Promise.reject(new Error('not used')),
-  closeTerminalSession: () => Promise.resolve(),
-  openDetachedWindow: () => Promise.resolve(),
+  closeTerminalSession: vi.fn().mockResolvedValue(undefined),
+  openDetachedWindow: vi.fn().mockResolvedValue(undefined),
   pickDirectory: () => {
     h.state.pickCalls += 1;
     return Promise.resolve(h.state.pickResult);
@@ -57,7 +57,7 @@ vi.mock('@/api', () => ({
   provideTerminalAuth: () => Promise.resolve(),
   resizeTerminal: () => Promise.resolve(),
   writeTerminalInput: () => Promise.resolve(),
-  getTerminalHistory: () => Promise.resolve(''),
+  getTerminalHistory: vi.fn().mockResolvedValue(''),
 }));
 
 vi.mock('@/lib/feature-availability', () => ({
@@ -94,7 +94,7 @@ vi.mock('@xterm/addon-fit', () => ({ FitAddon: class { loadAddon() {} fit() {} d
 vi.mock('@/components/connections/ConnectionDialog', () => ({
   ConnectionDialog: ({ onSave }: { onSave: (input: object) => void }) => <button data-save onClick={() => onSave({})} />,
 }));
-import { listServerConnections } from '@/api';
+import { listServerConnections, openDetachedWindow, listDetachedWindows } from '@/api';
 import { ComposerRunConnections } from '@/components/conversation/ComposerAddMenu';
 import { TerminalPanel } from '@/components/terminal/TerminalPanel';
 import { TooltipProvider } from '@/components/ui/tooltip';
@@ -130,6 +130,145 @@ const render = async (props: Parameters<typeof TerminalPanel>[0]) => {
     );
   });
 };
+
+it('drops stale auth when returning to an already connected workspace', async () => {
+  const session = { sessionId: 'quiet', kind: 'remote', scopeKey: 'quiet-root', status: 'AwaitingAuth' };
+  h.setSessionList([session]);
+  try {
+    await render({ scopeKey: 'quiet-root' });
+    await act(async () => h.emit({ event: 'authPrompt', sessionId: 'quiet', prompts: [{ text: 'Old code', echo: false }] }));
+    expect(host.textContent).toContain('Old code');
+    await render({ scopeKey: 'away' });
+    h.setSessionList([{ ...session, status: 'Connected' }]);
+    await render({ scopeKey: 'quiet-root' });
+    expect(host.querySelector('[data-terminal-auth-prompt]')).toBeNull();
+  } finally { await act(async () => root.unmount()); }
+});
+
+it('ignores a late close failure after switching workspace', async () => {
+  let reject!: (error: Error) => void;
+  const close = vi.mocked((await import('@/api')).closeTerminalSession);
+  close.mockReturnValueOnce(new Promise<void>((_, fail) => { reject = fail; }));
+  h.setSessionList(['old', 'new'].map(id => ({ sessionId: id, scopeKey: id, kind: 'remote', status: 'Connected' })));
+  try {
+    await render({ scopeKey: 'old' });
+    await act(async () => host.querySelector<HTMLElement>('[aria-label="terminal.close"]')!.click());
+    expect(close).toHaveBeenCalledWith('old');
+    await render({ scopeKey: 'new' });
+    await act(async () => reject(new Error('late')));
+    expect(host.querySelector('[aria-label="terminal.dismissError"]')).toBeNull();
+  } finally { await act(async () => root.unmount()); }
+});
+
+it('isolates remote history, auth and selection across workspace switches', async () => {
+  const history = vi.mocked((await import('@/api')).getTerminalHistory);
+  history.mockClear();
+  const action = vi.fn(() => null);
+  h.setSessionList(['A', 'B', 'A-tree'].map(id => ({ sessionId: id, kind: 'remote', status: 'Connected', scopeKey: id, label: `server-${id}` })));
+  try {
+    await render({ scopeKey: 'A', windowAction: action });
+    expect.soft(history.mock.calls.map(([id]) => id)).toEqual(['A']);
+    await render({ scopeKey: 'B', windowAction: action });
+    h.setSessionList(h.state.sessionList.map(item => item.sessionId === 'A' ? { ...item, status: 'AwaitingAuth' } : item));
+    await act(async () => h.emit({ event: 'authPrompt', sessionId: 'A', scopeKey: 'A', prompts: [{ text: 'Private code', echo: false }] }));
+    expect.soft(action).toHaveBeenLastCalledWith('B', false);
+    expect.soft(host.textContent).not.toContain('Private code');
+    await render({ scopeKey: 'A', windowAction: action });
+    expect(action).toHaveBeenLastCalledWith('A', true);
+  } finally { await act(async () => root.unmount()); }
+});
+
+it('keeps a single controller across two panels and hands off on release', async () => {
+  const history = vi.mocked((await import('@/api')).getTerminalHistory);
+  history.mockClear();
+  h.setSessionList([{ sessionId: 'one', kind: 'local', status: 'Connected', scopeKey: 'same' }, { sessionId: 'ssh', kind: 'remote', status: 'Connected', scopeKey: 'same' }]);
+  await render({ detached: true, scopeKey: 'same' });
+  const second = createRoot(document.body.appendChild(document.createElement('div')));
+  try {
+    await act(async () => second.render(<TooltipProvider><TerminalPanel scopeKey="same" /></TooltipProvider>));
+    expect.soft(history.mock.calls.map(([id]) => id)).toEqual(['one', 'ssh']);
+    await act(async () => root.render(null));
+    expect(history).toHaveBeenCalledTimes(4);
+  } finally { await act(async () => { second.unmount(); root.unmount(); }); }
+});
+
+it('blocks connecting transfers and restores the complete pending challenge', async () => {
+  const action = vi.fn(() => null);
+  h.setSessionList([{ sessionId: 'ssh', kind: 'remote', status: 'Connecting' }]);
+  await render({ windowAction: action });
+  try {
+    expect.soft(action).toHaveBeenLastCalledWith('ssh', true);
+    await act(async () => root.render(null));
+    h.setSessionList([{ sessionId: 'ssh', kind: 'remote', status: 'AwaitingAuth', pendingAuth: { message: 'Login', prompts: [{ text: 'User', echo: true }, { text: 'Code', echo: false }] } }]);
+    await render({ detached: true });
+    expect(Array.from(host.querySelectorAll('input'), input => input.type)).toEqual(['text', 'password']);
+  } finally { await act(async () => root.unmount()); }
+});
+
+it('blocks panel transfer until the session and authentication state is known', async () => {
+  const action = vi.fn(() => null);
+  await render({ windowAction: action });
+  try {
+    expect(action.mock.calls[0]).toEqual([null, true]);
+    expect(action).toHaveBeenLastCalledWith(null, false);
+  } finally { await act(async () => root.unmount()); }
+});
+
+it('does not overwrite the transferred selection while loading the detached panel', async () => {
+  h.setSessionList([{ sessionId: 'two', kind: 'remote', status: 'Connected', label: 'server' }]);
+  const onSelection = vi.fn();
+  await render({ detached: true, initialSessionId: 'two', onSelection });
+  try {
+    expect(onSelection.mock.calls).toEqual([['two']]);
+    expect(host.querySelector('header')).toBeNull();
+  } finally { await act(async () => root.unmount()); }
+});
+
+it('does not filter panel sessions through the legacy single-window registry', async () => {
+  h.setSessionList([{ sessionId: 'one', kind: 'local', status: 'Connected', cwd: '/repo/one' }]);
+  vi.mocked(listDetachedWindows).mockResolvedValue([{ label: 'detached-terminal-one' }]);
+  await render({});
+  try {
+    expect(listDetachedWindows).not.toHaveBeenCalled();
+    expect(host.querySelector('button[aria-pressed]')).not.toBeNull();
+  } finally { await act(async () => root.unmount()); }
+});
+
+it('distinguishes local and remote sessions and has no single-session window control', async () => {
+  h.setSessionList([{sessionId:'one',kind:'local',cwd:'/repo',status:'Connected'}, {sessionId:'two',kind:'remote',label:'server',status:'Connected'}]);
+  await render({});
+  try {
+    expect(host.querySelectorAll('button[aria-pressed] .lucide-square-terminal')).toHaveLength(1);
+    expect(host.querySelectorAll('button[aria-pressed] .lucide-plug')).toHaveLength(1);
+    expect(host.querySelector('[data-window-action]')).toBeNull();
+  } finally { await act(async () => root.unmount()); }
+});
+
+it('does not replay an old handoff after the user selects another session and reopens the panel', async () => {
+  const scopeKey = 'handoff-test';
+  h.setSessionList(['one', 'two'].map(sessionId => ({ sessionId, scopeKey, kind: 'local', status: 'Connected', cwd: `/repo/${sessionId}` })));
+  const selection = { scopeKey, sessionId: 'two' };
+  const props = { scopeKey, initialSessionId: selection.sessionId, onSelection: (id: string | null) => { if (id) selection.sessionId = id; } };
+  await render(props);
+  try {
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-pressed]')!.click());
+    await act(async () => root.render(null));
+    await render({ ...props, initialSessionId: selection.sessionId });
+    expect(host.querySelector('button[aria-pressed]')?.getAttribute('aria-pressed')).toBe('true');
+  } finally { await act(async () => root.unmount()); }
+});
+
+it('restores a panel selection without reopening the PTY or hiding its siblings', async () => {
+  h.setSessionList(['one', 'two'].map(sessionId => ({ sessionId, kind: 'local', status: 'Connected', cwd: `/repo/${sessionId}` })));
+  await render({ initialSessionId: 'two' });
+  try {
+    const tabs = host.querySelectorAll<HTMLButtonElement>('button[aria-pressed]');
+    expect(tabs).toHaveLength(2);
+    expect(tabs[1].getAttribute('aria-pressed')).toBe('true');
+    expect(openDetachedWindow).not.toHaveBeenCalled();
+    expect(h.state.openLocalCalls).toHaveLength(0);
+  } finally { await act(async () => root.unmount()); }
+});
 
 const flush = async () => {
   await act(async () => {
@@ -250,13 +389,12 @@ describe('TerminalPanel worktree-unavailable fallback guard (fix 06)', () => {
 
   it('shows the full workspace path and session label in a shared tooltip on focus', async () => {
     const path = '/workspace/a-very-long-worktree-name';
-    const workspaceName = 'Another workspace';
     try {
-      await render({ scopeKey: 'project-1', workspaceName, activeWorkspacePath: path });
+      await render({ scopeKey: 'project-1', activeWorkspacePath: path });
       await act(async () => newLocalButton().click());
 
-      const workspace = Array.from(host.querySelectorAll<HTMLElement>('[data-slot="tooltip-trigger"]'))
-        .find(trigger => trigger.textContent === workspaceName)!;
+      const workspace = host.querySelector<HTMLElement>('header h1')!;
+      expect(workspace.textContent).toBe('terminal.panelTitle');
       await act(async () => workspace.focus());
       const description = () => document.querySelector('[role="tooltip"]')?.textContent;
       expect(description()).toBe(path);

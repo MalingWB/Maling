@@ -355,6 +355,7 @@ function AcpConversationComposerContent({
               style={resize.inputContainerStyle ?? undefined}
             >
             <PromptInputTextarea
+              data-history-preview={history.browsing || history.busy || undefined}
               ref={textareaRef}
               className={ACP_SESSION_COMPOSER_LAYOUT.textareaClassName}
               valuePrefix={history.browsing ? undefined : committedSlashCommand?.prefix}

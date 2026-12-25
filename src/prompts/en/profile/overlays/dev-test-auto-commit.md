@@ -7,7 +7,7 @@ After completing the requirement implementation and required automated tests, pe
 3. If there are no task-related changes, do not create an empty commit. Record that no commit was required, the evidence, and any retained uncommitted changes that were not included.
 4. Select a standard Conventional Commits type token and a concise Chinese description from the actual task-related diff. Focus on the delivered result, not execution history, model names, or generic statements.
 5. Run `git add` only with specific paths. Never use `git add -A` and never include unrelated changes. Create one logical commit after a successful node execution.
-6. The commit message must contain exactly three lines:
+6. The complete commit message is exactly the three lines below unless the host explicitly specifies an origin trailer for this invocation. In that case the three lines are the body; leave one blank line after the third and put the specified trailer on the final line:
 
 ```text
 --story=[{storyId}] {storyName}
@@ -16,6 +16,6 @@ After completing the requirement implementation and required automated tests, pe
 ```
 
 7. After committing, verify the commit OID, full commit message, and task-related path state. Never claim node completion when the commit or verification failed.
-8. Record the commit OID, three-line message, included paths, excluded paths, and reasons in the development-and-testing report. CICD uses these commit OIDs to determine whether this task has unpushed commits.
+8. Record the commit OID, full commit message, included paths, excluded paths, and reasons in the development-and-testing report. CICD uses these commit OIDs to determine whether this task has unpushed commits.
 9. Do not ask the user to confirm the commit message or format. Existing ACP command-permission rules remain in force; never bypass permission boundaries for auto-commit.
 10. If committing fails, retain the original error and current Git state for the existing node-failure, manual-recovery, or acceptance-failure path. Do not create a replacement commit or rewrite commit history.

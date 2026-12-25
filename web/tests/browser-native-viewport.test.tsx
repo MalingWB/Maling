@@ -48,6 +48,8 @@ describe('NativeBrowserViewport', () => {
     const root = createRoot(container);
     const frames: FrameRequestCallback[] = [];
     const originalRequestAnimationFrame = globalThis.requestAnimationFrame;
+    const slot = new DOMRect(0, 124, 960, 596);
+    const measure = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(slot);
     vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
       frames.push(callback);
       return frames.length;
@@ -56,9 +58,11 @@ describe('NativeBrowserViewport', () => {
       await act(async () => {
         root.render(<NativeBrowserViewport page={page} visible loadingLabel="Loading page" />);
       });
-      expect(host.ensurePage).toHaveBeenCalled();
+      expect(container.querySelector('[data-browser-native-host]')).toBe(measure.mock.contexts[0]);
+      expect(host.ensurePage).toHaveBeenCalledWith(page, { x: 0, y: 124, width: 960, height: 596 }, true);
       expect(frames).toHaveLength(0);
     } finally {
+      measure.mockRestore();
       await act(async () => root.unmount());
       container.remove();
       vi.stubGlobal('requestAnimationFrame', originalRequestAnimationFrame);

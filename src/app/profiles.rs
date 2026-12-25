@@ -534,13 +534,13 @@ const DEFAULT_PROFILE_SEEDS: &[DefaultProfileSeed] = &[
             "生成", "產生", "Generate", "生成", "생성", "Gerar", "Generar",
         ),
         summary: LocalizedProfileText::all(
-            "工作流生成角色：把会话记录或 skill 组合变成带产物契约的工作流草稿，先给完整草稿，再按反馈修订。",
-            "工作流產生角色：把會話記錄或 skill 組合變成帶產物契約的工作流草稿，先給完整草稿，再依回饋修訂。",
-            "Workflow generation role: turns conversation records or skill sets into a workflow draft with artifact contracts — a complete draft first, then revised on feedback.",
-            "会話記録やスキルの組み合わせを、産物契約付きワークフローの下書きに変えるロールです。まず完全な下書きを出し、フィードバックで修正します。",
-            "대화 기록이나 스킬 조합을 산출물 계약이 있는 워크플로 초안으로 만드는 역할입니다. 먼저 완전한 초안을 제시하고 피드백으로 수정합니다.",
-            "Papel de geração de workflows: transforma registros de conversa ou conjuntos de skills em um rascunho de workflow com contratos de artefato — primeiro o rascunho completo, depois revisões com o feedback.",
-            "Rol de generación de workflows: convierte registros de conversación o conjuntos de skills en un borrador de workflow con contratos de artefacto; primero el borrador completo y luego se revisa con el feedback.",
+            "根据会话或素材澄清流程，确认方案后生成工作流，也可修改已有工作流。",
+            "依據對話或素材釐清流程，確認方案後產生工作流，也可修改已有工作流。",
+            "Clarifies the process from a conversation or materials, generates a workflow after plan approval, and revises existing workflows.",
+            "会話や素材を基に手順を整理し、案の確認後にワークフローを生成します。既存のワークフローも編集できます。",
+            "대화나 자료를 바탕으로 절차를 정리하고 계획을 확인한 후 워크플로를 생성합니다. 기존 워크플로도 수정할 수 있습니다.",
+            "Esclarece o processo com base em conversas ou materiais, gera o fluxo de trabalho após a aprovação do plano e edita fluxos existentes.",
+            "Aclara el proceso a partir de conversaciones o recursos, genera el flujo de trabajo tras aprobar el plan y modifica flujos existentes.",
         ),
         dynamic_template: false,
     },
@@ -1529,7 +1529,8 @@ pub(super) fn read_profile_materials(
     scope: ProfileScope,
     ids: &BTreeSet<&str>,
     language: DesktopLanguage,
-    body_char_limit: usize,
+    mode: crate::skill::MaterialBody,
+    budget: &crate::skill::claude_plugin::PackageBudget,
 ) -> Result<BTreeMap<String, ProfileMaterial>> {
     use crate::app::forge_service::ForgeMaterialUnavailable;
     use std::io::BufReader;
@@ -1545,13 +1546,15 @@ pub(super) fn read_profile_materials(
                 ProfileMaterial {
                     name: seed.name.value(language).into(),
                     summary: seed.summary.value(language).into(),
-                    body: if body_char_limit == 0 {
-                        String::new()
+                    body: if budget.with_body {
+                        let body = built_in_profile_content(seed.key, language);
+                        mode.read(
+                            std::io::Cursor::new(body.as_bytes()),
+                            body.len() as u64,
+                            budget,
+                        )?
                     } else {
-                        built_in_profile_content(seed.key, language)
-                            .chars()
-                            .take(body_char_limit)
-                            .collect()
+                        String::new()
                     },
                 },
             );
@@ -1583,7 +1586,7 @@ pub(super) fn read_profile_materials(
     for (index, entry) in directory.entries()?.enumerate() {
         // Fail closed rather than use the first of possibly duplicate stored IDs.
         anyhow::ensure!(
-            index < MATERIAL_PROFILE_DIRECTORY_CAP,
+            index < MATERIAL_PROFILE_DIRECTORY_CAP && budget.index_entry(),
             ForgeMaterialUnavailable
         );
         let entry = entry?;
@@ -1597,9 +1600,9 @@ pub(super) fn read_profile_materials(
         let Ok(file) = directory.open_with(name, &open) else {
             continue;
         };
-        if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        let Some(meta) = file.metadata().ok().filter(|m| m.is_file()) else {
             continue;
-        }
+        };
         // Keep the same open handle through the optional body read. Never reopen by name.
         let mut reader = BufReader::with_capacity(1_024, file);
         let Ok(Some(mut fields)) = crate::frontmatter::read_material_header(&mut reader) else {
@@ -1618,7 +1621,7 @@ pub(super) fn read_profile_materials(
             ProfileMaterial {
                 name: stored_profile_name(&fields),
                 summary: fields.remove("summary").unwrap_or_default().trim().into(),
-                body: crate::frontmatter::read_material_body(reader, body_char_limit)?,
+                body: mode.read(reader, meta.len(), budget)?,
             },
         );
     }

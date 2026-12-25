@@ -181,7 +181,7 @@ CICD 人工判定失败或执行阻塞时展示原因，用户处理后可以仅
 
 正式对接：WeTest 双语角色已接入共享记忆工具。WB 默认模板的 CICD 节点改为人工 check，不配置 `output`、`success_condition` 或 `cicd-result`；自定义节点显式配置 AI 输出验证时仍保留既有产物与控制结果校验。CICD 单次提交，失败通过既有人工恢复生命周期处理；不触发自动产物补问或 provider 自动重试。
 
-WB 需求身份与提交职责：采访、拷问通过 `memory_read` 检查任务作用域 `storyId/storyName`，缺失时以“不存在 / 其他（用户自行输入）”语义提问并写任务记忆；开发测试在节点成功收尾时自动按具体路径提交本次任务改动，生成 `--story=[{storyId}] {storyName}`、`{type}: {中文描述}`、`#AI COMMIT#` 三行提交并报告 commit OID。CICD 只检查这些提交是否已推送；拒绝 push 或 push 失败时必须询问用户是否继续构建，选择继续后按远端现状推进。
+WB 需求身份与提交职责：采访、拷问通过 `memory_read` 检查任务作用域 `storyId/storyName`，缺失时以“不存在 / 其他（用户自行输入）”语义提问并写任务记忆；开发测试在节点成功收尾时自动按具体路径提交本次任务改动，生成 `--story=[{storyId}] {storyName}`、`{type}: {中文描述}`、`#AI COMMIT#` 三行业务正文并报告 commit OID。默认完整提交消息就是这三行；开启[桌面 Git 提交来源标记](../interaction/app/source-control.md#提交来源标记)的任务在正文后空一行并追加固定来源尾注。CICD 只检查这些提交是否已推送；拒绝 push 或 push 失败时必须询问用户是否继续构建，选择继续后按远端现状推进。
 
 上述行为实现为渠道中立的 `requirement-identity` 和 `dev-test-auto-commit` overlay。文件名、标题和正文不包含渠道名；Profile 组合根据 `ProfileChannelCapability` 决定是否追加，非启用渠道仍使用原基础角色正文。
 

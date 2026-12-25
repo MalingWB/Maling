@@ -30,6 +30,8 @@ test('PR Web checks install only the root dependencies before exercising all thr
   assert.ok(requiredCommand(job, 'npm run demo:typecheck') > root);
   const rust = job.steps.findIndex(step => step.uses === 'dtolnay/rust-toolchain@stable' && !step.if && !step['continue-on-error']);
   const scripts = requiredCommand(job, 'npm run test:scripts');
+  const directCargo = requiredCommand(job, "sed -i '/^replace-with = \"rsproxy-sparse\"/d' .cargo/config.toml");
+  assert.ok(rust < directCargo && directCargo < scripts, 'use crates.io before the Agent Catalog build gate');
   assert.ok(scripts > root && rust >= 0 && rust < scripts, 'the Agent Catalog build gate needs Cargo');
   assert.ok(requiredCommand(job, 'npm run web:test') > root);
   assert.ok(requiredCommand(job, 'npm run web:build') > root);

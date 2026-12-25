@@ -603,6 +603,7 @@
     },
     "rightWorkspace": "Espaço de trabalho à direita",
     "openWorkspace": "Expandir espaço de trabalho à direita",
+    "switchPreview": "Clique com o botão direito para alternar entre arquivos abertos",
     "closeWorkspace": "Recolher espaço de trabalho à direita",
     "openNewTab": "Abrir nova aba",
     "panelFailed": "Não foi possível exibir esta aba",
@@ -863,6 +864,8 @@
       "push-branch-not-current": "O branch atual mudou. Abra novamente a confirmação de push.",
       "push-remote-required": "Selecione um remote para publicar.",
       "push-confirmation-required": "Confirme primeiro o branch de origem e o destino do push.",
+      "invalid-commit-subject": "Insira o assunto do commit em uma única linha.",
+      "commit-message-changed": "A configuração de origem ou a mensagem mudou. Nenhum commit foi feito. Revise a mensagem novamente.",
       "push-target-changed": "O branch de origem ou o destino do push mudou. Confirme novamente.",
       "repository-locked": "Outra operação de gravação no repositório está em execução.",
       "workspace-locked": "Outra operação de gravação no espaço de trabalho está em execução.",
@@ -970,6 +973,8 @@
       "composer-history-stale": "O histórico de entrada mudou. Limpe a entrada e tente novamente.",
       "composer-history-not-found": "Esta entrada do histórico não está mais disponível.",
       "composer-history-query-failed": "Não foi possível carregar o histórico de entrada. Tente novamente.",
+      "commit-origin-slash-unmarked": "Mensagem enviada sem alterações e sem a regra de origem do commit neste turno.",
+      "commit-origin-command-unavailable": "Comando não enviado. Este Agent não pode receber a regra de origem do commit sem alterar o comando. Descreva a ação em texto simples ou escolha um Agent que aceite contexto separado.",
       "turn-execution-failed": "Esta mensagem não pôde ser processada. Tente novamente.",
       "session-request-failed": "A sessão não pôde ser preparada. Tente novamente.",
       "session-restore-reference-missing": "Esta sessão ACP não tem uma referência de sessão do Provider, portanto a sessão original não pode ser retomada. Inicie uma nova sessão e envie a mensagem novamente.",
@@ -1130,6 +1135,20 @@
       },
       "session-restore-reference-missing": "Esta sessão não tem uma referência de sessão do Provider."
     },
+    "workflow-dependency": {
+      "invalid": "A definição da dependência de execução é inválida. Verifique a dependência e os nós que a utilizam.",
+      "unavailable": "A dependência não está disponível. Verifique o recurso ou o ambiente de destino.",
+      "unsupported": "Esta forma de uso ainda não é compatível. Torne a dependência opcional ou substitua-a.",
+      "unauthorized": "É necessária uma autorização local. Conceda a permissão no nó correspondente do fluxo de trabalho.",
+      "changed": "A dependência ou o fluxo de trabalho mudou. Revise as alterações antes de tentar novamente.",
+      "excluded": "Este recurso foi excluído. Selecione a origem novamente ou altere a forma de tratamento.",
+      "limit": "O limite de dependências foi excedido. Reduza a quantidade de dependências ou o tamanho dos arquivos.",
+      "unverified": "Não foi possível validar o resultado do uso da dependência. Confira manualmente.",
+      "execution-failed": "Falha ao chamar a dependência. Verifique a ferramenta e os argumentos.",
+      "unknown-result": "O resultado da chamada à dependência é desconhecido. Confira o que aconteceu antes de decidir se deseja tentar novamente.",
+      "review-required": "Primeiro, revise e confirme as dependências de execução.",
+      "share-unsupported": "O protocolo de compartilhamento atual não permite manter as dependências de execução. Este fluxo de trabalho não foi compartilhado nem instalado."
+    },
     "workflow": {
       "retry": {
         "run-active": "O Workflow está em execução, então o nó atual não pode ser repetido.",
@@ -1265,11 +1284,14 @@
       "missing-goal": "A etapa \"{{stage}}\" ainda não tem objetivo",
       "missing-goal-element": "O objetivo da etapa \"{{stage}}\" não tem: {{element}}",
       "missing-success-condition": "A saída JSON da etapa \"{{stage}}\" ainda não tem condição de sucesso",
+      "invalid-success-expression": "A condição de sucesso de {{stage}} não é uma expressão de comparação válida",
+      "unknown-success-path": "A condição de sucesso de {{stage}} usa um caminho não declarado no esquema de saída",
       "empty-stages": "O workflow \"{{workflow}}\" ainda não tem etapas",
       "too-many-stages": "O workflow \"{{workflow}}\" tem {{count}} etapas, acima do limite de {{limit}}",
       "missing-name": "O workflow ainda não tem nome",
       "compile-failed": "A estrutura do workflow não passou na validação: {{detail}}",
       "unresolved-questions": "Ainda há perguntas a confirmar na conversa",
+      "draft-missing": "O rascunho desta conversa não foi encontrado. Restaure-o ou recomece com os materiais originais.",
       "invalid-spec": "O rascunho de geração está malformado: {{detail}}",
       "unknown-failure-target": "Destino de falha «{{target}}» inexistente em «{{stage}}»",
       "role-id-conflict": "As etapas {{stages}} referenciam papéis diferentes para «{{role}}»",
@@ -1289,7 +1311,8 @@
     "plugin": {
       "asset-unavailable": "O material mudou ou não pode ser lido. Atualize e tente novamente.",
       "bundle-unreadable": "Não foi possível importar a Skill completa. Confira a codificação, a quantidade e o tamanho dos arquivos.",
-      "role-exists": "O papel «{{name}}» já existe e não foi sobrescrito."
+      "role-exists": "O papel «{{name}}» já existe e não foi sobrescrito.",
+      "package-limit": "O plugin excede o limite de recursos, de extensão do catálogo ou de tamanho total. Selecione menos materiais."
     }
   },
   "status": {
@@ -1651,12 +1674,12 @@
       "forgeSelect": "Selecionar {{name}}",
       "forgeAnchorTitle": "Escolha o projeto âncora",
       "forgeAnchorInfo": "A sessão de geração e o teste se anexam ao projeto escolhido; os templates gerados ficam disponíveis para todos os projetos.",
-      "forgeAnchorConfirm": "Começar a geraçãor",
+      "forgeAnchorConfirm": "Avançar",
       "plugins": {
-        "tab": "Plugin",
+        "tab": "Plugins",
         "loading": "Carregando fontes de plugins…",
         "empty": "Nenhum plugin ou fonte manual neste escopo.",
-        "noAssets": "Nenhuma skill, command ou agent para usar como material"
+        "noAssets": "Não há Skills, comandos ou Agents para usar como material"
       }
     },
     "importProfile": "Importar papéis",
@@ -1761,6 +1784,80 @@
       "failed": "Falhou",
       "invalid": "Problemas de configuração"
     }
+  },
+  "workflowDependency": {
+    "title": "Dependências de execução",
+    "kind": {
+      "skill": "Skill",
+      "command": "Comando",
+      "agent": "Agent",
+      "document": "Documento",
+      "template": "Modelo",
+      "script": "Script",
+      "cli": "CLI",
+      "mcp": "MCP",
+      "hook": "Hook"
+    },
+    "status": {
+      "available": "Recurso encontrado",
+      "external": "Requer fornecimento externo",
+      "excluded": "Excluído",
+      "unavailable": "Indisponível",
+      "ambiguous": "Referência ambígua",
+      "unsupported": "Ainda sem suporte"
+    },
+    "action": {
+      "internalize": "Incorporar à lógica do nó",
+      "retain": "Manter recurso",
+      "external": "Fornecer externamente",
+      "omit": "Não usar"
+    },
+    "usage": {
+      "optional": "Opcional",
+      "required": "Obrigatório"
+    },
+    "reviewHint": "Confirme como tratar cada dependência. Gerar o fluxo de trabalho não concede permissão de execução.",
+    "internalizeHint": "Ao gerar o fluxo de trabalho, o conteúdo deste recurso será enviado ao modelo.",
+    "deliveryOnly": "Fornecido apenas como material de referência. Não há garantia de que o modelo entenda ou execute o conteúdo.",
+    "problems": "Origens que exigem atenção",
+    "unplanned": "Ainda não há sugestões",
+    "pending": "Aguardando confirmação: {{count}}",
+    "approve": "Confirmar item",
+    "approved": "Confirmado",
+    "edit": "Editar",
+    "apply": "Aplicar alterações nas dependências",
+    "noSource": "Para manter o recurso, selecione novamente uma origem específica. Você também pode optar por não usá-lo.",
+    "type": "Tipo de dependência",
+    "method": "Forma de tratamento",
+    "purpose": "Finalidade ou motivo",
+    "stage": "Nó que usa a dependência",
+    "stageHint": "O identificador do nó pode ter até 64 caracteres. Use apenas letras, números, sublinhados e hífens.",
+    "limits": "Verifique a quantidade de nós que usam a dependência e se há duplicatas.",
+    "addStage": "Adicionar nó que usa a dependência",
+    "name": "Nome da dependência",
+    "add": "Adicionar dependência",
+    "replace": "Substituir",
+    "pick": "Selecionar arquivo",
+    "invalid": "As dependências de execução do nó “{{node}}” são inválidas. Verifique os tipos, os nomes, as finalidades e se há duplicatas.",
+    "saveFirst": "Salve o fluxo de trabalho para verificar as dependências e gerenciar as autorizações locais aqui.",
+    "check": "Verificar disponibilidade",
+    "verified": "Verificação concluída com sucesso",
+    "grant": "Autorização para esta sessão",
+    "grantScope": "A autorização vale apenas para a sessão atual do aplicativo. Os diretórios de trabalho podem incluir os worktrees gerenciados deste projeto.",
+    "invalidGrant": "Verifique o formato e o tamanho dos argumentos. O nome da ferramenta pode conter apenas letras, números, pontos, hífens e sublinhados.",
+    "granted": "Autorização concedida",
+    "nativeTitle": "Confirmar autorização de execução",
+    "nativeWarning": "Confira o nó, o programa e os argumentos abaixo. Sempre que for executado, esse nó poderá realizar esta ação no projeto e nos worktrees que ele gerencia. Autorize apenas ações em que você confia. A autorização expira ao sair do aplicativo.",
+    "authorize": "Confirmar autorização",
+    "revoke": "Revogar autorização",
+    "revoked": "Autorização revogada",
+    "executable": "Selecione o programa a executar. Insira um argumento fixo por linha. Não inclua credenciais.",
+    "interpreter": "Selecione o interpretador de scripts. Insira um argumento fixo por linha. Não inclua credenciais.",
+    "args": "Argumentos fixos",
+    "server": "Serviço MCP",
+    "tool": "Nome da ferramenta",
+    "arguments": "Argumentos da ferramenta (objeto JSON, sem credenciais)",
+    "noServers": "Não há serviços MCP disponíveis neste espaço de trabalho."
   },
   "workflow": {
     "moduleTitle": "Orquestração de tarefas / Fluxo de trabalho",
@@ -1886,6 +1983,9 @@
     "syncOverwriteCount": "Sobrescrever",
     "syncSkipCount": "Ignorar",
     "syncConfirm": "Aplicar sincronização",
+    "inspectRoute": "Ver uma rota",
+    "routeExecutionResult": "Com base no resultado da execução do nó",
+    "routeGroupResult": "Com base nos resultados reunidos das ramificações",
     "edgeConfig": "Configuração de aresta",
     "nodeId": "ID do nó",
     "agent": "Agent",
@@ -2223,6 +2323,7 @@
     "stageAll": "Preparar todos",
     "unstageAll": "Desfazer preparação de todos",
     "clean": "O espaço de trabalho não tem alterações",
+    "commitMessagePreview": "Confirmar mensagem do commit",
     "commitSubject": "Assunto do commit",
     "commitBody": "Corpo do commit (opcional)",
     "stagedCount": "{{count}} arquivos preparados",
@@ -2573,10 +2674,10 @@
     "manageSkills": "Gerenciar habilidades",
     "connectionSaved": "Conexão salva: {{name}}",
     "searchSkills": "Buscar habilidades",
-    "shortcutsWithRole": "{{lead}} Comece com @ para arquivos ou funções, ou / para habilidades.",
-    "mentionFilesOnly": "{{lead}} Comece com @ para referenciar um arquivo do espaço de trabalho.",
-    "mentionFilesAndRoles": "{{lead}} Comece com @ para referenciar um arquivo do espaço de trabalho ou escolher uma função.",
-    "shortcuts": "{{lead}} Comece com @ para arquivos ou / para habilidades.",
+    "shortcutsWithRole": "{{lead}} Use @ em qualquer lugar para arquivos. Comece com @ para funções ou / para habilidades.",
+    "mentionFilesOnly": "{{lead}} Digite @ em qualquer lugar para referenciar um arquivo do espaço de trabalho.",
+    "mentionFilesAndRoles": "{{lead}} Use @ em qualquer lugar para arquivos do espaço de trabalho. Comece com @ para escolher uma função.",
+    "shortcuts": "{{lead}} Use @ em qualquer lugar para arquivos. Comece com / para habilidades.",
     "mentionRoles": "Papéis",
     "mentionWorkspaceRoot": "Espaço de trabalho",
     "mentionLoading": "Carregando…",
@@ -3196,6 +3297,10 @@
         "goToSettings": "Ir para Configurações"
       }
     },
+    "commitSourceMarker": {
+      "label": "Marcar commits do Git feitos pelo Maling",
+      "description": "Adiciona Submitted-via: Maling ao final das mensagens de commit de novas tarefas do aplicativo e dos commits feitos no painel de controle de código-fonte. As tarefas existentes não são afetadas."
+    },
     "remoteImages": {
       "title": "Domínios de imagem confiáveis",
       "description": "Imagens da web em Markdown desses domínios carregam automaticamente. Outras imagens da web carregam depois que você clica em \"Carregar\".",
@@ -3793,6 +3898,7 @@
     "checking": "Verificando ambiente…",
     "runtimeVersion": "Node.js recomendado: {{version}}; faixas verificadas: {{ranges}}",
     "recheck": "Verificar novamente",
+    "documentGuide": "Documentação",
     "installGuide": "Guia oficial de instalação",
     "discovering": "Verificando Agents locais…",
     "discovered": "{{count}} Agents disponíveis detectados",
@@ -3995,7 +4101,8 @@
     }
   },
   "terminal": {
-    "panelTitle": "Sessões de terminal",
+    "panelTitle": "Terminal e conexões remotas",
+    "focusController": "Alternar para a janela que usa este terminal",
     "panelDescription": "Abra um terminal local ou remoto",
     "newLocal": "Novo terminal local",
     "close": "Fechar sessão",
@@ -4051,14 +4158,16 @@
   "forge": {
     "entry": {
       "action": "Gerar workflow",
-      "fromHere": "Gerar workflow a partir daqui"
+      "fromHere": "Gerar fluxo de trabalho com esta resposta"
     },
     "prefill": {
       "intro": "Gere um workflow a partir da conversa de origem abaixo — acrescente requisitos e envie:"
     },
     "preview": {
       "title": "Prévia do workflow",
+      "syncUnavailable": "A sincronização do rascunho está temporariamente indisponível",
       "open": "Abrir prévia do workflow",
+      "openPending": "Abrir prévia do workflow ({{count}} pendente)",
       "loading": "Carregando rascunho da geração…",
       "empty": "Conforme a conversa define o processo, cada etapa aparece aqui.",
       "openQuestions": "Perguntas abertas",
@@ -4121,8 +4230,13 @@
       "turnCancelled": "Esta rodada foi cancelada. O rascunho não mudou. Você pode continuar na conversa.",
       "deltaInvalid": "O incremento do Spec na última resposta está malformado e não foi aplicado. Peça ao agente para gerar de novo.",
       "untitled": "Workflow sem nome",
+      "customAnswer": "Resposta própria",
+      "customAnswerFor": "Resposta própria na conversa: {{question}}",
+      "customAnswerDraft": "Pergunta: {{question}}\nMinha resposta: ",
+      "composerUnavailable": "Não é possível editar a mensagem agora. Volte a uma conversa editável e tente novamente.",
+      "commandDraftPending": "O rascunho contém um comando de barra. Salve ou mova o rascunho antes de escrever sua resposta.",
       "adoptRecommendation": "Usar recomendação",
-      "adoptAll": "Usar todas",
+      "adoptAll": "Usar as {{count}} recomendações",
       "adoptSent": "Enviado",
       "adoptUnavailable": "Não foi possível enviar. Responda na conversa.",
       "recommendationLabel": "Recomendação",
@@ -4142,11 +4256,40 @@
       "roleDefinition": "Responsabilidades",
       "failureTargetLabel": "Voltar à etapa",
       "restartTargetLabel": "Iniciar rodada em",
-      "failureTargetPlaceholder": "Selecionar etapa",
+      "historyInstruction": "Instruções anteriores",
+      "returnToPreview": "Voltar à prévia do fluxo",
+      "failureTargetPlaceholder": "Selecionar destino",
+      "retryOnly": "Tentar novamente apenas: {{stage}}",
+      "groupTarget": "Grupo paralelo {{group}} ({{steps}})",
+      "repeatGroup": "Executar o grupo inteiro novamente: {{target}}",
+      "endBranch": "Encerrar esta ramificação e reunir os resultados no grupo",
       "continueSessionLabel": "Continuar sessão anterior",
       "conversationActiveHint": "Edite após a resposta atual.",
       "trialSampleLabel": "Requisito de exemplo do teste",
-      "trialSamplePlaceholder": "Informe o requisito de exemplo desta execução"
+      "trialSamplePlaceholder": "Informe o requisito de exemplo desta execução",
+      "consensus": "Plano do fluxo de trabalho",
+      "decisions": "Decisões",
+      "materials": "Materiais e ferramentas",
+      "decisionsPending": "Decisões pendentes: {{count}}",
+      "materialsPending": "Materiais a revisar: {{count}}",
+      "sourceDetails": "Origem e versão",
+      "sourceLabel": "Origem",
+      "referencedBy": "Referenciado por",
+      "contentDigest": "Hash do conteúdo",
+      "clarifying": "Acrescente requisitos na conversa e revise o plano antes de gerar.",
+      "repairDraft": "Corrigir rascunho",
+      "draftRepairUnavailable": "Não foi possível enviar o pedido de correção. Tente novamente.",
+      "draftUnchanged": "O rascunho não mudou nesta rodada.",
+      "confirmGeneration": "Confirmar e gerar",
+      "confirmMessage": "Confirmo este plano. Gere o fluxo de trabalho conforme combinado.",
+      "confirmFailed": "O fluxo de trabalho não foi gerado. Revise o plano e tente novamente.",
+      "publication": {
+        "published": "Esta versão foi salva como modelo de fluxo de trabalho",
+        "modified": "Esta versão mudou depois de salvar e ainda não foi salva novamente",
+        "pending": "O resultado do salvamento está pendente de confirmação",
+        "unverified": "Não foi possível confirmar se esta versão foi salva",
+        "unpublished": "Esta versão ainda não foi salva"
+      }
     },
     "modifyPrefill": {
       "intro": "Workflow \"{{name}}\" carregado ({{count}} estágios). Descreva as mudanças desejadas e envie para iniciar o ajuste guiado:",
@@ -4166,6 +4309,7 @@
       "turnFailed": "A rodada de correção falhou ao executar — você pode compilar de novo.",
       "noChange": "Esta rodada de correção não produziu uma alteração utilizável — diga na conversa o que deve mudar.",
       "compileFailed": "A recompilação falhou — você pode tentar de novo.",
+      "superseded": "O rascunho mudou enquanto este reparo rodava, então ele foi interrompido. Revise o rascunho mais recente antes de salvar.",
       "aborted": "Correção automática interrompida.",
       "invalidDelta": "O incremento do Spec que o modelo gerou nesta rodada está malformado e não foi aplicado. Compile de novo para tentar outra vez."
     },
@@ -4185,13 +4329,14 @@
       "lastActivity": "Última atividade: {{time}}"
     },
     "itemsPrefill": {
-      "intro": "Gere um workflow com estes materiais:",
+      "intro": "Primeiro, vamos definir como usar estes materiais e organizar o fluxo de trabalho:",
       "title": "Gerar workflow a partir de {{count}} itens",
       "kind": {
         "role": "papel",
-        "skill": "skill",
-        "command": "command",
-        "agent": "agent"
+        "skill": "Skill",
+        "command": "Comando",
+        "agent": "Agent",
+        "pluginPackage": "Plugin completo"
       },
       "scope": {
         "built-in": "Integrado",
@@ -4246,9 +4391,24 @@
     "replaceDirectory": "Trocar pasta",
     "directoryHint": "Escolha a pasta de instalação do WorkBuddy, uma pasta com SKILL.md ou um pacote de especialistas descompactado. Os recursos são listados sem instalar o plugin.",
     "assetCount": "Recursos: {{count}}",
-    "showRemaining": "Mostrar mais {{count}}",
-    "collapse": "Mostrar menos",
     "workBuddyCompatible": "Compatível com o modo de desenvolvimento de código do WorkBuddy",
-    "roleImported": "Adicionado à biblioteca de papéis."
+    "roleImported": "Adicionado à biblioteca de papéis.",
+    "selectPackage": "Selecionar o plugin inteiro: {{name}}",
+    "packageSelection": "Recursos selecionados: {{selected}} de {{total}}",
+    "packageUnavailable": "O plugin ou um recurso excluído não está mais disponível. O plugin inteiro foi desmarcado. Confira a seleção.",
+    "showNext": "Mostrar mais {{count}}",
+    "details": "Ver detalhes",
+    "openDetails": "Ver detalhes do plugin: {{name}}",
+    "search": "Buscar por nome ou descrição do recurso",
+    "all": "Todos",
+    "noMatches": "Nenhum recurso encontrado",
+    "selectAll": "Selecionar o plugin inteiro",
+    "done": "Concluir",
+    "summaryTotal": "Total de recursos: {{count}}",
+    "type": {
+      "skill": "Skill",
+      "agent": "Agent",
+      "command": "Comando"
+    }
   }
 }

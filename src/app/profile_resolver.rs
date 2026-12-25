@@ -63,6 +63,7 @@ mod tests {
             entry: "worker".to_string(),
             control: Default::default(),
             nodes: vec![NodeDsl::Worker(WorkerNode {
+                dependencies: Vec::new(),
                 id: "worker".to_string(),
                 execution_slot_id: None,
                 provider: Some("claude-acp".to_string()),
