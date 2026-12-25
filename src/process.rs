@@ -1192,7 +1192,7 @@ fn scan_process_groups(
         };
         let bytes = match std::fs::read(entry.path().join("stat")) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) if process_vanished(&error) => continue,
             Err(error) => return Err(error),
         };
         let (state, group) = proc_stat_state_and_group(&String::from_utf8_lossy(&bytes))
@@ -1212,6 +1212,25 @@ fn scan_process_groups(
         return Err(io::ErrorKind::TimedOut.into());
     }
     Ok(())
+}
+
+/// A process that disappeared between the directory listing and the stat read
+/// reports ENOENT once its dentry is gone and, on Linux, ESRCH while only the
+/// task is gone but its dentry is still listed. Both prove absence; any other
+/// failure leaves the scan incomplete.
+#[cfg(any(target_os = "linux", test))]
+fn process_vanished(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::NotFound {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        error.raw_os_error() == Some(libc::ESRCH)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 /// State and process group of a `/proc/<pid>/stat` line: `pid (comm) state ppid pgrp ...`,
@@ -1234,6 +1253,21 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Stdio;
     use std::time::Duration;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_scan_treats_both_vanished_process_errors_as_disappeared() {
+        assert!(super::process_vanished(&std::io::Error::from_raw_os_error(
+            libc::ENOENT
+        )));
+        assert!(super::process_vanished(&std::io::Error::from_raw_os_error(
+            libc::ESRCH
+        )));
+        assert!(!super::process_vanished(
+            &std::io::Error::from_raw_os_error(libc::EACCES)
+        ));
+        assert!(!super::process_vanished(&std::io::Error::other("stat")));
+    }
 
     #[test]
     fn path_sources_preserve_priority_and_remove_duplicates() {
