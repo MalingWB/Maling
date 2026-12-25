@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { WindowAction } from '../WorkspaceWindowActions';
 import { AlertTriangle, AppWindow, PictureInPicture2, FilePlus2, FileQuestion, FolderOpen, Globe, ImageIcon, LoaderCircle, Pause, Play, RefreshCw, SearchX, ShieldAlert } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -38,6 +38,13 @@ import { isMarkdownDocumentPath } from './markdown-document';
 import { markdownHasTableImages } from './markdown-live-preview';
 import { WorkspaceFileTree } from './WorkspaceFileTree';
 import { WorkspaceRootUnavailable } from '../WorkspaceRootUnavailable';
+import { externalAppsStore } from '@/lib/external-apps-store';
+import { workspaceFileErrorKey } from '@/lib/workspace-file-errors';
+import { TableViewer } from './TableViewer';
+
+/** Document viewers load pdf.js / docx-preview with the document, never with the file panel chunk. */
+const PdfViewer = lazy(() => import('./PdfViewer').then((module) => ({ default: module.PdfViewer })));
+const DocxViewer = lazy(() => import('./DocxViewer').then((module) => ({ default: module.DocxViewer })));
 import { workspaceRootKey, workspaceRootRef, type WorkspaceTabRoot } from '@/lib/workspace-root';
 
 interface FileWorkspacePanelProps {
@@ -221,6 +228,13 @@ function FileWorkspaceRootPanel({ resource, workspacePath, layout }: FileWorkspa
       void fileContentStore.stopRootWatch(root).catch(() => undefined);
     };
   }, [root]);
+
+  // 「打开方式」detection runs `--version` probes in the background pool; warm the 60 s cache once the
+  // file panel is open so the first context menu already shows icons, off the first-screen path.
+  useEffect(() => {
+    const timer = setTimeout(() => void externalAppsStore.ensure(), 0);
+    return () => clearTimeout(timer);
+  }, []);
 
   const openFile = useCallback((entry: WorkspaceDirectoryEntryVm) => {
     workspace.openResource(fileResourceFromEntry(resource, root.workspacePath, entry));
@@ -425,6 +439,15 @@ function FileSnapshotContent({
   onOpenInBrowser?: () => void | Promise<void>;
 }) {
   const { t } = useTranslation();
+  // Transient toast for gutter-menu failures (copy, external app launch); never enters the document flow.
+  const [actionFailure, setActionFailure] = useState<string | null>(null);
+  const actionFailureTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (actionFailureTimer.current) clearTimeout(actionFailureTimer.current); }, []);
+  const showActionFailure = (messageKey: string) => {
+    if (actionFailureTimer.current) clearTimeout(actionFailureTimer.current);
+    setActionFailure(messageKey);
+    actionFailureTimer.current = setTimeout(() => setActionFailure(null), 3_000);
+  };
   const markdownResourceLinkHandler = useMarkdownResourceLinkHandler();
   const entry = useFileContentEntry(resource.key);
   const persistEditorState = useCallback((state: unknown, viewportAnchor?: EditorViewportAnchor | null, scrollTop?: number) => {
@@ -538,7 +561,7 @@ function FileSnapshotContent({
             </Button>
           </div>
         ) : null}
-        <div className="min-h-0 flex-1">
+        <div className="relative min-h-0 flex-1">
         <WorkspaceFileEditor
           key={`${resource.key}:${entry.contentRevision}`}
           documentKey={resource.key}
@@ -558,6 +581,7 @@ function FileSnapshotContent({
           initialConsumedLocationRevision={fileContentStore.consumedLocationTarget(resource.key)}
           onConsumeLocationTarget={(revision) => fileContentStore.consumeLocationTarget(resource.key, revision)}
           onPersistState={persistEditorState}
+          onCursorChange={(line) => fileContentStore.setCursorLine(resource.key, line)}
           onLocationAdjusted={onLocationAdjusted}
           markdownMode={markdownMode}
           markdownLivePreviewAvailable={markdownLivePreviewAvailable}
@@ -568,13 +592,49 @@ function FileSnapshotContent({
           onMarkdownImagePreviewError={handleMarkdownImagePreviewError}
           onMarkdownLinkClick={handleMarkdownLinkClick}
           onOpenInBrowser={onOpenInBrowser}
+          lineActions={{
+            absolutePath: resource.locator.canonicalPath,
+            relativePath: resource.locator.relativePath,
+            openWith: {
+              projectId: resource.projectId,
+              workspacePath: resource.workspacePath,
+              canonicalPath: resource.locator.canonicalPath,
+              externalAccessToken: fileContentStore.externalAccessToken(resource.key),
+            },
+            onError: (code) => showActionFailure(workspaceFileErrorKey(code)),
+            onCopyFailed: () => showActionFailure('workspace.filesPanel.pathCopyFailed'),
+          }}
         />
+        {actionFailure ? (
+          <p role="status" className="pointer-events-none absolute bottom-3 left-3 z-20 max-w-80 rounded-md border border-border/60 bg-popover/95 px-2 py-1 text-xs text-muted-foreground shadow-sm">
+            {t(actionFailure)}
+          </p>
+        ) : null}
         </div>
       </div>
     );
   }
   if (snapshot.kind === 'image') return <ImagePreview key={resource.key} resource={resource} onOpenInBrowser={onOpenInBrowser} />;
+  if (snapshot.kind === 'table') return <TableViewer key={`${resource.key}:${entry.contentRevision}`} resource={resource} snapshot={snapshot} />;
+  if (snapshot.kind === 'document') {
+    const Viewer = snapshot.format === 'pdf' ? PdfViewer : DocxViewer;
+    return (
+      <Suspense fallback={<ViewerSkeleton />}>
+        <Viewer key={`${resource.key}:${entry.contentRevision}`} snapshot={snapshot} />
+      </Suspense>
+    );
+  }
   return <UnsupportedFile resource={resource} />;
+}
+
+/** The skeleton is the visible middle state while a document viewer chunk downloads (≤ 100 ms rule). */
+function ViewerSkeleton() {
+  const { t } = useTranslation();
+  return (
+    <div className="flex h-full items-center justify-center text-sm text-muted-foreground" role="status" aria-label={t('workspace.filesPanel.documentLoading')}>
+      <LoaderCircle className="size-4 animate-spin" />
+    </div>
+  );
 }
 
 function ImagePreview({ resource, onOpenInBrowser }: { resource: FileWorkspaceResource; onOpenInBrowser?: () => void | Promise<void> }) {

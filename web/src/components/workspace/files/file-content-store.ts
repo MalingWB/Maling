@@ -25,6 +25,7 @@ import type { FileWorkspaceResource } from '../right-workspace-context';
 import type { EditorViewportAnchor } from './WorkspaceFileEditor';
 import { workspacePathIsWithin } from './workspace-path';
 import { workspaceRootKey, workspaceRootRef } from '@/lib/workspace-root';
+import { defaultMarkdownEditorMode, markdownViewFromEditorMode, saveMarkdownViewPreference } from '@/lib/markdown-view-preference';
 
 export type FileSaveState =
   | { kind: 'clean' }
@@ -84,6 +85,8 @@ interface SaveRuntime {
   consumedLocationRevision: number;
   imageViewState: ImageCanvasViewState | null;
   markdownMode: MarkdownEditorMode;
+  /** Last primary-cursor line reported by the editor; lets "打开方式" open at the caret without a DOM query. */
+  cursorLine: number | null;
   markdownImages: Map<string, MarkdownImageState>;
   markdownImageSources: Set<string>;
   markdownImageRequestRevision: number;
@@ -126,6 +129,11 @@ function sameDiskContent(
     && previous.revision.contentHash === next.revision.contentHash;
 }
 
+/** Bytes an entry keeps alive in the webview; only a text snapshot holds its content. */
+function retainedBytes(entry: FileContentEntry): number {
+  return entry.snapshot?.kind === 'text' ? entry.snapshot.revision.byteLength : 0;
+}
+
 export class FileContentStore {
   private config: WorkspaceFilesVm = FALLBACK_WORKSPACE_FILES;
   private readonly entries = new Map<string, FileContentEntry>();
@@ -164,11 +172,23 @@ export class FileContentStore {
     if (mode === 'live-preview' && entry.snapshot?.kind === 'text'
       && !this.canUseMarkdownLivePreview(entry.snapshot.content.length)) return;
     runtime.markdownMode = mode;
+    // The view choice is a per-extension user preference, so the next Markdown file opens the same way.
+    if (entry.snapshot?.kind === 'text') saveMarkdownViewPreference(entry.snapshot.name, markdownViewFromEditorMode(mode));
     this.setEntry(resourceKey, { ...entry });
   }
 
   markdownImages(resourceKey: string) {
     return new Map(this.runtimes.get(resourceKey)?.markdownImages ?? []);
+  }
+
+  cursorLine(resourceKey: string): number | null {
+    return this.runtimes.get(resourceKey)?.cursorLine ?? null;
+  }
+
+  /** Transient per-document state; never published, so moving the caret re-renders nothing. */
+  setCursorLine(resourceKey: string, line: number) {
+    const runtime = this.runtimes.get(resourceKey);
+    if (runtime) runtime.cursorLine = line;
   }
 
   async syncMarkdownImages(resourceKey: string, rawSources: string[]) {
@@ -388,8 +408,8 @@ export class FileContentStore {
         });
       }
       if (
-        existing?.snapshot?.kind === 'image'
-        && (snapshot.kind !== 'image' || snapshot.previewGrant.token !== existing.snapshot.previewGrant.token)
+        (existing?.snapshot?.kind === 'image' || existing?.snapshot?.kind === 'document')
+        && ((snapshot.kind !== 'image' && snapshot.kind !== 'document') || snapshot.previewGrant.token !== existing.snapshot.previewGrant.token)
       ) {
         await releaseWorkspaceFilePreview(existing.snapshot.previewGrant.token).catch(() => undefined);
       }
@@ -569,7 +589,9 @@ export class FileContentStore {
     if (runtime?.timer) clearTimeout(runtime.timer);
     if (runtime?.renewalTimer) clearTimeout(runtime.renewalTimer);
     if (runtime?.previewRefreshTimer) clearTimeout(runtime.previewRefreshTimer);
-    const previewToken = entry?.snapshot?.kind === 'image' ? entry.snapshot.previewGrant.token : null;
+    const previewToken = entry?.snapshot?.kind === 'image' || entry?.snapshot?.kind === 'document'
+      ? entry.snapshot.previewGrant.token
+      : null;
     const markdownPreviewTokens = runtime
       ? [...runtime.markdownImages.values()].flatMap((image) => image.kind === 'ready' ? [image.previewGrant.token] : [])
       : [];
@@ -826,7 +848,8 @@ export class FileContentStore {
       viewportScrollTop: 0,
       consumedLocationRevision: 0,
       imageViewState: existing?.imageViewState ?? null,
-      markdownMode: existing?.markdownMode ?? 'live-preview',
+      markdownMode: existing?.markdownMode ?? defaultMarkdownEditorMode(snapshot.name),
+      cursorLine: null,
       markdownImages: new Map(),
       markdownImageSources: new Set(),
       markdownImageRequestRevision: (existing?.markdownImageRequestRevision ?? 0) + 1,
@@ -862,7 +885,7 @@ export class FileContentStore {
     const entry = this.entries.get(key);
     const snapshot = entry?.snapshot;
     if (!snapshot) return;
-    const expirations = snapshot.kind === 'image'
+    const expirations = snapshot.kind === 'image' || snapshot.kind === 'document'
       ? [Number(snapshot.previewGrant.expiresAtMs)]
       : [...runtime.markdownImages.values()].flatMap((image) => image.kind === 'ready'
         ? [Number(image.previewGrant.expiresAtMs)]
@@ -875,7 +898,7 @@ export class FileContentStore {
       const currentEntry = this.entries.get(key);
       const currentRuntime = this.runtimes.get(key);
       if (!currentEntry || currentRuntime !== runtime) return;
-      if (currentEntry.snapshot?.kind === 'image' && currentEntry.saveState.kind === 'clean') {
+      if ((currentEntry.snapshot?.kind === 'image' || currentEntry.snapshot?.kind === 'document') && currentEntry.saveState.kind === 'clean') {
         void this.load(currentEntry.resource, false, true);
       } else if (currentEntry.snapshot?.kind === 'text') {
         void this.refreshMarkdownImages(key);
@@ -978,11 +1001,22 @@ export class FileContentStore {
   }
 
   private prune() {
-    let totalBytes = [...this.entries.values()].reduce((total, entry) => total + (entry.snapshot?.revision.byteLength ?? 0), 0);
+    // The byte budget measures what an entry retains: a text snapshot holds its content. Image,
+    // table and document snapshots hold a grant and a page at most — their viewers bound their own
+    // memory — so the file size on disk must not count, or a large PDF evicts the entry that was
+    // just installed (and the open tab spun on "loading" forever).
+    let totalBytes = [...this.entries.values()].reduce((total, entry) => total + retainedBytes(entry), 0);
+    // Bytes first: only entries that hold bytes can bring the budget down.
     for (const [key, entry] of this.entries) {
-      if (this.entries.size <= this.config.contentCacheEntries && totalBytes <= this.config.contentCacheMaxBytes) break;
+      if (totalBytes <= this.config.contentCacheMaxBytes) break;
+      if (entry.saveState.kind !== 'clean' || retainedBytes(entry) === 0) continue;
+      totalBytes -= retainedBytes(entry);
+      void this.release(key);
+    }
+    // Then the entry count, oldest first.
+    for (const [key, entry] of this.entries) {
+      if (this.entries.size <= this.config.contentCacheEntries) break;
       if (entry.saveState.kind !== 'clean') continue;
-      totalBytes -= entry.snapshot?.revision.byteLength ?? 0;
       void this.release(key);
     }
   }

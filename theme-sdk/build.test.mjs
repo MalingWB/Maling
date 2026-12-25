@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
-import { existsSync, globSync } from 'node:fs';
+import { existsSync, globSync, readFileSync } from 'node:fs';
 import { cp, link, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { CODE_TEXT_CONTRAST_RATIO, CODE_TOKEN_NAMES } from './src/contract.mjs';
+import { codeCssVariable, contrastRatio, deriveCodePalette, validateCodeContrast } from './src/code-palette.mjs';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const fixtureRoot = join(repoRoot, '.codex-tmp');
@@ -601,3 +603,71 @@ test('removes stale generated assets when rebuilding the generated asset directo
   assert.equal(result.status, 0, buildOutput(result));
   assert.equal(result.inspection, false, 'stale assets must not leak into later frontendDist builds');
 });
+
+test('rejects a syntax palette token below WCAG AA with its JSON path', () => {
+  const semantic = { ...builtinSemantic('light') };
+  const themePackage = {
+    id: 'builtin.fixture', schemes: {
+      light: { semantic, code: { ...deriveCodePalette(semantic), comment: '#c4c4c4' } },
+      dark: { semantic: builtinSemantic('dark'), code: deriveCodePalette(builtinSemantic('dark')) },
+    },
+  };
+  assert.throws(() => validateCodeContrast(themePackage), (error) => {
+    assert.equal(error.code, 'theme.code-contrast-insufficient');
+    assert.match(error.message, /\/schemes\/light\/code\/comment/u);
+    return true;
+  });
+});
+
+test('derives a contrast-safe palette for packages that declare no code group', () => {
+  for (const scheme of ['light', 'dark']) {
+    const semantic = builtinSemantic(scheme);
+    const palette = deriveCodePalette(semantic);
+    assert.deepEqual(Object.keys(palette).toSorted(), [...CODE_TOKEN_NAMES].toSorted());
+    validateCodeContrast({ id: 'builtin.fixture', schemes: { light: { semantic, code: palette }, dark: { semantic, code: palette } } });
+    assert.equal(palette.heading, semantic.editorForeground);
+    assert.equal(palette.variable, semantic.editorForeground);
+    assert.equal(palette.link, meetsContrast(semantic.link, semantic.editor, CODE_TEXT_CONTRAST_RATIO) ? semantic.link : palette.link);
+    assert.notEqual(palette.controlKeyword, palette.keyword, 'control flow is the louder sibling of keyword');
+  }
+});
+
+test('emits one --gb-code-* variable per token for every scheme in the built CSS', async () => {
+  const result = await withBuildFixture(undefined, async (directory) => {
+    const catalog = JSON.parse(await readFile(join(directory, 'resources', 'themes', 'builtin-theme-catalog.json'), 'utf8'));
+    return { catalog, css: await readFile(join(directory, 'web', 'src', 'themes', 'generated', 'builtin-themes.css'), 'utf8') };
+  });
+  assert.equal(result.status, 0, buildOutput(result));
+  for (const theme of result.inspection.catalog) {
+    for (const [schemeName, scheme] of Object.entries(theme.schemes)) {
+      assert.deepEqual(Object.keys(scheme.code).toSorted(), [...CODE_TOKEN_NAMES].toSorted(), `${theme.id}/${schemeName}`);
+      const block = result.inspection.css.slice(result.inspection.css.indexOf(`:root[data-theme='${theme.id}'][data-color-scheme='${schemeName}']{`));
+      for (const [token, value] of Object.entries(scheme.code)) {
+        assert.ok(block.includes(`${codeCssVariable(token)}:${value}`), `${theme.id}/${schemeName} ${token}`);
+      }
+    }
+  }
+});
+
+test('builds a package without a code group by deriving its palette from semantic tokens', async () => {
+  const result = await withBuildFixture(async (directory) => {
+    await updateJson(join(directory, 'themes', 'meadow', 'tokens', 'light.tokens.json'), (tokens) => { delete tokens.code; });
+    await updateJson(join(directory, 'themes', 'meadow', 'tokens', 'dark.tokens.json'), (tokens) => { delete tokens.code; });
+  }, async (directory) => {
+    const catalog = JSON.parse(await readFile(join(directory, 'resources', 'themes', 'builtin-theme-catalog.json'), 'utf8'));
+    return catalog.find((theme) => theme.id === 'builtin.meadow');
+  });
+  assert.equal(result.status, 0, buildOutput(result));
+  for (const schemeName of ['light', 'dark']) {
+    const scheme = result.inspection.schemes[schemeName];
+    assert.deepEqual(Object.keys(scheme.code).toSorted(), [...CODE_TOKEN_NAMES].toSorted());
+    validateCodeContrast({ id: result.inspection.id, schemes: { light: result.inspection.schemes.light, dark: result.inspection.schemes.dark } });
+  }
+});
+
+function builtinSemantic(scheme) {
+  const catalog = JSON.parse(readFileSync(join(repoRoot, 'resources', 'themes', 'builtin-theme-catalog.json'), 'utf8'));
+  return catalog.find((theme) => theme.id === 'builtin.gold-band').schemes[scheme].semantic;
+}
+
+function meetsContrast(foreground, background, minimum) { return contrastRatio(foreground, background) >= minimum; }

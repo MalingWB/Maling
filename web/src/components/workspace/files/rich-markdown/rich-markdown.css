@@ -1,0 +1,318 @@
+/* Rich Markdown editor: a ProseMirror surface styled from theme tokens only, so every theme ×
+   scheme reads the same way the source editor and the chat renderer do. */
+
+.gb-rich-markdown {
+  min-height: 100%;
+  outline: none;
+  color: var(--foreground);
+  font-size: 15px;
+  line-height: 1.95;
+  overflow-wrap: anywhere;
+}
+
+.gb-rich-markdown ::selection {
+  background: var(--text-selection);
+  color: var(--text-selection-foreground);
+}
+
+/* Blocks set their own margins to 0 below at (0,1,1); the gap rule must outrank them. */
+.gb-rich-markdown > :not(:first-child) {
+  margin-top: 1.2em;
+}
+
+.gb-rich-markdown > h1:not(:first-child),
+.gb-rich-markdown > h2:not(:first-child),
+.gb-rich-markdown > h3:not(:first-child),
+.gb-rich-markdown > h4:not(:first-child),
+.gb-rich-markdown > h5:not(:first-child),
+.gb-rich-markdown > h6:not(:first-child) {
+  margin-top: 1.6em;
+}
+
+.gb-rich-markdown h1,
+.gb-rich-markdown h2,
+.gb-rich-markdown h3,
+.gb-rich-markdown h4,
+.gb-rich-markdown h5,
+.gb-rich-markdown h6 {
+  margin: 0;
+  font-weight: var(--gb-font-weight-emphasize, 600);
+  line-height: 1.4;
+  color: var(--foreground);
+}
+
+.gb-rich-markdown h1 { font-size: 1.6em; }
+
+.gb-rich-markdown h2 { font-size: 1.35em; }
+
+.gb-rich-markdown h3 { font-size: 1.2em; }
+
+.gb-rich-markdown h4 { font-size: 1.1em; }
+
+.gb-rich-markdown h5,
+.gb-rich-markdown h6 { font-size: 1em; }
+
+.gb-rich-markdown p {
+  margin: 0;
+}
+
+.gb-rich-markdown ul,
+.gb-rich-markdown ol {
+  margin: 0;
+  padding-left: 1.5em;
+}
+
+.gb-rich-markdown ul { list-style: disc; }
+
+.gb-rich-markdown ol { list-style: decimal; }
+
+.gb-rich-markdown li > p { margin: 0; }
+
+.gb-rich-markdown li + li { margin-top: 0.4em; }
+
+.gb-rich-markdown li p + p { margin-top: 0.6em; }
+
+.gb-rich-markdown ul[data-type='taskList'] {
+  list-style: none;
+  padding-left: 0.25em;
+}
+
+.gb-rich-markdown ul[data-type='taskList'] li {
+  display: flex;
+  gap: 0.5em;
+  align-items: flex-start;
+}
+
+.gb-rich-markdown ul[data-type='taskList'] li > label {
+  flex: none;
+  margin-top: 0.45em;
+  user-select: none;
+}
+
+.gb-rich-markdown ul[data-type='taskList'] li > label input {
+  accent-color: var(--ring);
+  margin: 0;
+}
+
+.gb-rich-markdown ul[data-type='taskList'] li > div {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.gb-rich-markdown blockquote {
+  margin: 0;
+  padding-left: 1em;
+  border-left: 3px solid var(--border);
+  color: var(--muted-foreground);
+}
+
+.gb-rich-markdown hr {
+  margin: 1.5em 0;
+  border: none;
+  border-top: 1px solid var(--border);
+}
+
+.gb-rich-markdown a {
+  color: var(--link);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.gb-rich-markdown a:hover {
+  color: var(--foreground);
+}
+
+.gb-rich-markdown img {
+  display: inline-block;
+  max-width: 100%;
+  height: auto;
+  border-radius: 6px;
+  vertical-align: middle;
+}
+
+.gb-rich-markdown img.ProseMirror-selectednode {
+  outline: 2px solid var(--ring);
+}
+
+.gb-rich-markdown code {
+  font-family: var(--gb-theme-editor-font-family, ui-monospace, Consolas, monospace);
+  font-size: 0.9em;
+  background: var(--muted);
+  border-radius: 4px;
+  padding: 0.1em 0.35em;
+}
+
+.gb-rich-markdown pre {
+  margin: 0;
+  padding: 12px 14px;
+  background: var(--muted);
+  border-radius: 8px;
+  overflow-x: auto;
+  font-family: var(--gb-theme-editor-font-family, ui-monospace, Consolas, monospace);
+  font-size: 13px;
+  line-height: var(--gb-theme-editor-line-height, 1.55);
+  color: var(--foreground);
+}
+
+.gb-rich-markdown pre code {
+  background: none;
+  padding: 0;
+  font-size: inherit;
+}
+
+/* Raw HTML and front matter stay as written; the editor shows them as the source text they are. */
+.gb-rich-markdown pre[data-raw] {
+  padding: 8px 12px;
+  border-left: 2px solid var(--border);
+  color: var(--muted-foreground);
+  white-space: pre-wrap;
+}
+
+.gb-rich-markdown pre[data-raw] code {
+  color: inherit;
+}
+
+.gb-rich-markdown pre[data-raw='front-matter']::before {
+  content: 'YAML';
+  display: block;
+  margin-bottom: 2px;
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  color: var(--muted-foreground);
+}
+
+.gb-rich-markdown pre[data-raw].ProseMirror-selectednode {
+  border-left-color: var(--ring);
+}
+
+.gb-rich-markdown code[data-raw='html'] {
+  color: var(--muted-foreground);
+  font-size: 0.85em;
+}
+
+.gb-rich-markdown code[data-raw='html'].ProseMirror-selectednode {
+  outline: 2px solid var(--ring);
+  outline-offset: 1px;
+  border-radius: 4px;
+}
+
+.gb-rich-markdown table {
+  table-layout: fixed;
+  width: 100%;
+  margin: 0;
+  border-collapse: collapse;
+}
+
+.gb-rich-markdown td,
+.gb-rich-markdown th {
+  position: relative;
+  min-width: 1em;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  vertical-align: top;
+}
+
+.gb-rich-markdown th {
+  background: var(--muted);
+  font-weight: var(--gb-font-weight-emphasize, 600);
+  text-align: left;
+}
+
+.gb-rich-markdown .selectedCell::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  background: var(--text-selection);
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+/* lowlight token classes → the same code palette the source editor and chat use. */
+.gb-rich-markdown .hljs-comment,
+.gb-rich-markdown .hljs-quote { color: var(--gb-code-comment); font-style: italic; }
+
+.gb-rich-markdown .hljs-keyword,
+.gb-rich-markdown .hljs-selector-tag,
+.gb-rich-markdown .hljs-literal,
+.gb-rich-markdown .hljs-meta,
+.gb-rich-markdown .hljs-doctag { color: var(--gb-code-keyword); }
+
+.gb-rich-markdown .hljs-string,
+.gb-rich-markdown .hljs-regexp,
+.gb-rich-markdown .hljs-addition,
+.gb-rich-markdown .hljs-selector-pseudo { color: var(--gb-code-string); }
+
+.gb-rich-markdown .hljs-number,
+.gb-rich-markdown .hljs-symbol,
+.gb-rich-markdown .hljs-bullet,
+.gb-rich-markdown .hljs-link { color: var(--gb-code-number); }
+
+.gb-rich-markdown .hljs-title,
+.gb-rich-markdown .hljs-section,
+.gb-rich-markdown .hljs-selector-id,
+.gb-rich-markdown .hljs-selector-class { color: var(--gb-code-function); }
+
+.gb-rich-markdown .hljs-type,
+.gb-rich-markdown .hljs-class .hljs-title,
+.gb-rich-markdown .hljs-attr,
+.gb-rich-markdown .hljs-built_in,
+.gb-rich-markdown .hljs-selector-attr { color: var(--gb-code-type); }
+
+.gb-rich-markdown .hljs-attribute,
+.gb-rich-markdown .hljs-property { color: var(--gb-code-property); }
+
+.gb-rich-markdown .hljs-variable,
+.gb-rich-markdown .hljs-template-variable,
+.gb-rich-markdown .hljs-subst { color: var(--gb-code-variable); }
+
+.gb-rich-markdown .hljs-operator,
+.gb-rich-markdown .hljs-punctuation { color: var(--gb-code-operator); }
+
+.gb-rich-markdown .hljs-name,
+.gb-rich-markdown .hljs-tag { color: var(--gb-code-tag-name); }
+
+.gb-rich-markdown .hljs-deletion { color: var(--gb-code-invalid); }
+
+/* Selection menu and its buttons. */
+.gb-rich-markdown-bubble {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--popover);
+  color: var(--popover-foreground);
+  box-shadow: var(--gb-elevation-overlay);
+}
+
+.gb-rich-markdown-bubble-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  color: var(--foreground);
+  cursor: pointer;
+}
+
+.gb-rich-markdown-bubble-button:hover,
+.gb-rich-markdown-bubble-button.is-active {
+  background: var(--accent);
+  color: var(--accent-foreground);
+}
+
+.gb-rich-markdown-bubble-confirm {
+  width: auto;
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+/* Text chips (heading levels) in the selection menu size to their label. */
+.gb-rich-markdown-bubble-text {
+  width: auto;
+  min-width: 28px;
+  padding: 0 6px;
+}

@@ -43,6 +43,10 @@ type TerminalPanelProps = {
   workspaces?: readonly { projectId: string; name: string }[];
   workspaceRoot?: string | null;
   activeWorkspacePath?: string | null;
+  /** Directory requested by "在此目录打开终端": opens a local session there once, then hands control back. */
+  initialCwd?: string | null;
+  /** Called after the session for initialCwd opened, so the caller can drop the request. */
+  onInitialCwdConsumed?: () => void;
   activeWorkspaceUnavailable?: boolean;
 };
 
@@ -55,7 +59,7 @@ function SessionIcon({ session, className }: { session: TerminalSessionVm; class
   return <Icon className={className} aria-hidden="true" />;
 }
 
-export function TerminalPanel({ scopeKey = null, detached, onTransferBlocked, windowAction, initialSessionId, onSelection, workspaces, workspaceRoot, activeWorkspacePath, activeWorkspaceUnavailable = false }: TerminalPanelProps) {
+export function TerminalPanel({ scopeKey = null, detached, onTransferBlocked, windowAction, initialSessionId, onSelection, workspaces, workspaceRoot, activeWorkspacePath, activeWorkspaceUnavailable = false, initialCwd = null, onInitialCwdConsumed }: TerminalPanelProps) {
   const { t } = useTranslation();
   const { remoteConnectionsEnabled } = useFeatureAvailability();
   const [sessions, setSessions] = useState<TerminalSessionVm[]>([]);
@@ -227,13 +231,36 @@ export function TerminalPanel({ scopeKey = null, detached, onTransferBlocked, wi
   }, [sessions, loadSessions]);
 
   const [invalidPath, setInvalidPath] = useState<string | null>(null);
-  const openLocalSession = async () => {
+  // One local session per requested directory; a failed open surfaces the normal error state and
+  // is not retried until the user asks for the directory again.
+  const consumedCwd = useRef<string | null>(null);
+  useEffect(() => {
+    if (!initialCwd || consumedCwd.current === initialCwd) return;
+    consumedCwd.current = initialCwd;
+    void openLocalSession(initialCwd);
+    // openLocalSession reads the latest session list through refs; only the request drives this.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialCwd]);
+  const openLocalSession = async (requestedCwd?: string | null) => {
     if (terminalLoading || isTerminalSessionLimitReached(sessions.length, MAX_TERMINAL_SESSIONS)) return;
     const generation = localGeneration.current;
     const current = () => mounted.current && generation === localGeneration.current;
     setLocalLoading(true);
     setTerminalErrorCode(null);
     try {
+      if (requestedCwd && requestedCwd !== invalidPath) {
+        // "在此目录打开终端": the requested directory is authoritative for this one session.
+        const session = await openLocalTerminal(requestedCwd, scopeKey);
+        if (!current()) {
+          localOpened.dispatchEvent(new Event('opened'));
+          return;
+        }
+        setSessions(current => current.some(item => item.sessionId === session.sessionId) ? current : [...current, session]);
+        void loadSessions();
+        setActiveSessionId(session.sessionId);
+        onInitialCwdConsumed?.();
+        return;
+      }
       // A rejected preset requires an explicit directory on the next attempt.
       // 修复06：工作位置不可用（worktree 已释放/未解析）时两条预设路径都被
       // 跳过——主仓库根目录绝不自动充当 cwd，否则 shell 会作用于主仓库文件；

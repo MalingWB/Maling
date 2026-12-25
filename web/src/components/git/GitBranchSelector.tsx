@@ -207,11 +207,15 @@ export function GitBranchSelector({
   }
 
   const versionCapabilityError = isGitVersionCapabilityError(error?.code);
-  const currentBranch = error?.code === 'git.version-unsupported'
-    ? t('conversation.branchPicker.versionUnsupportedLabel')
-    : error?.code === 'git.version-unavailable'
-      ? t('conversation.branchPicker.versionUnavailableLabel')
-      : snapshot?.currentBranch ?? t('conversation.branchPicker.unavailable');
+  // A workspace that is not a Git repository is a fact, not a failure: say so instead of an error.
+  const notRepository = error?.code === 'git.repository-not-found';
+  const currentBranch = notRepository
+    ? t('conversation.branchPicker.notRepository')
+    : error?.code === 'git.version-unsupported'
+      ? t('conversation.branchPicker.versionUnsupportedLabel')
+      : error?.code === 'git.version-unavailable'
+        ? t('conversation.branchPicker.versionUnavailableLabel')
+        : snapshot?.currentBranch ?? t('conversation.branchPicker.unavailable');
   const workspaceDisplayName = workspaceName?.trim() ?? '';
   const branchSearchPlaceholder = gitBranchSearchPlaceholder(t, workspaceName);
   const blocked = disabled
@@ -306,7 +310,7 @@ export function GitBranchSelector({
             }}
           >
             <Command>
-              {!versionCapabilityError ? <CommandInput placeholder={branchSearchPlaceholder} /> : null}
+              {!versionCapabilityError && !notRepository ? <CommandInput placeholder={branchSearchPlaceholder} /> : null}
               <CommandList className="max-h-72">
               {loading ? (
                 <div className="flex items-center justify-center gap-2 px-3 py-6 text-xs text-muted-foreground">
@@ -314,7 +318,13 @@ export function GitBranchSelector({
                   {t('conversation.branchPicker.loading')}
                 </div>
               ) : null}
-              {!loading && error && !snapshot && !versionCapabilityError ? (
+              {!loading && notRepository ? (
+                <div className="space-y-1 px-3 py-4 text-xs text-muted-foreground" role="status" data-git-branch-not-repository="true">
+                  <p className="text-sm font-medium text-foreground">{t('conversation.branchPicker.notRepositoryTitle')}</p>
+                  <p>{t('conversation.branchPicker.notRepositoryDescription')}</p>
+                </div>
+              ) : null}
+              {!loading && error && !snapshot && !versionCapabilityError && !notRepository ? (
                 <div className="space-y-2 px-3 py-3 text-xs text-destructive">
                   <p>{error.message}</p>
                   <Button type="button" variant="outline" size="xs" onClick={() => void loadSnapshot()}>

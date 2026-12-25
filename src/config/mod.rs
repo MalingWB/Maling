@@ -1995,6 +1995,12 @@ pub struct WorkspaceFilesConfig {
     pub markdown_live_preview_max_chars: usize,
     pub markdown_embedded_image_limit: usize,
     pub markdown_embedded_image_max_concurrent: usize,
+    /// Largest CSV/TSV/XLSX opened as a table (bytes on disk).
+    pub table_max_bytes: u64,
+    /// Rows per table page; the frontend only ever holds one page.
+    pub table_page_rows: usize,
+    /// Largest PDF/DOCX handed to the document viewers.
+    pub document_max_bytes: u64,
 }
 
 impl WorkspaceFilesConfig {
@@ -2018,6 +2024,9 @@ impl WorkspaceFilesConfig {
         self.markdown_embedded_image_limit = self.markdown_embedded_image_limit.max(1);
         self.markdown_embedded_image_max_concurrent =
             self.markdown_embedded_image_max_concurrent.max(1);
+        self.table_max_bytes = self.table_max_bytes.max(1);
+        self.table_page_rows = self.table_page_rows.clamp(1, 5_000);
+        self.document_max_bytes = self.document_max_bytes.max(1);
         self
     }
 }
@@ -2041,6 +2050,9 @@ impl Default for WorkspaceFilesConfig {
             markdown_live_preview_max_chars: 200_000,
             markdown_embedded_image_limit: 100,
             markdown_embedded_image_max_concurrent: 4,
+            table_max_bytes: 50 * 1024 * 1024,
+            table_page_rows: 500,
+            document_max_bytes: 50 * 1024 * 1024,
         }
     }
 }

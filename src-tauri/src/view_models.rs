@@ -132,6 +132,9 @@ pub struct WorkspaceFilesVm {
     pub markdown_live_preview_max_chars: usize,
     pub markdown_embedded_image_limit: usize,
     pub markdown_embedded_image_max_concurrent: usize,
+    pub table_max_bytes: u64,
+    pub table_page_rows: usize,
+    pub document_max_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1390,6 +1393,9 @@ fn app_config_vm(config: &RuntimeConfig) -> AppConfigVm {
             markdown_embedded_image_max_concurrent: config
                 .workspace_files
                 .markdown_embedded_image_max_concurrent,
+            table_max_bytes: config.workspace_files.table_max_bytes,
+            table_page_rows: config.workspace_files.table_page_rows,
+            document_max_bytes: config.workspace_files.document_max_bytes,
         },
     }
 }

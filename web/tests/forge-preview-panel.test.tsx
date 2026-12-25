@@ -10,6 +10,7 @@ const reviewDependencies = vi.fn();
 const setStageFailure = vi.fn();
 const setGroupFailure = vi.fn();
 const forgeCompileMock = vi.fn();
+const recordAnswers = vi.fn();
 const forgeStartTrialMock = vi.fn();
 let settledListener: ((event: ForgeTurnSettledEventVm) => void) | null = null;
 const subscribeSettled = vi.fn(async (listener: (event: ForgeTurnSettledEventVm) => void) => {
@@ -26,6 +27,7 @@ vi.mock('../src/api', async () => {
     forgeGetSpec: (...args: unknown[]) => forgeGetSpecMock(...args),
     forgeConfirmGeneration: (...args: unknown[]) => confirmGeneration(...args),
     forgeReviewDependencies: (...args: unknown[]) => reviewDependencies(...args),
+    forgeRecordAnswers: (...args: unknown[]) => recordAnswers(...args),
     forgeSetStageFailure: (...args: unknown[]) => setStageFailure(...args),
     forgeSetGroupFailure: (...args: unknown[]) => setGroupFailure(...args),
     forgeCompile: (...args: unknown[]) => forgeCompileMock(...args),
@@ -97,6 +99,8 @@ const stage: ForgeStageVm = {
 
 const sampleSpec: ForgeSpecVm = {
   specVersion: '0.1',
+  // Every archived preview carries the revision it was read at (answers are recorded against it).
+  revision: 1,
   name: '登录功能流水线',
   intent: '实现登录并验证',
   sourceSkills: [],
@@ -172,6 +176,18 @@ describe('ForgePreviewPanel', () => {
     root = createRoot(host);
     forgeGetSpecMock.mockReset();
     forgeCompileMock.mockReset();
+    // Mirrors the backend: decided questions leave the open list and come back as decisions.
+    recordAnswers.mockReset();
+    recordAnswers.mockImplementation(async (_projectId: string, _taskId: string, _taskUuid: string, revision: number, answers: Array<{ question: string; answer: string }>) => {
+      const current = await forgeGetSpecMock();
+      const decided = new Set(answers.map((answer) => answer.question));
+      return {
+        ...current,
+        revision: revision + 1,
+        openQuestions: (current.openQuestions ?? []).filter((item) => !decided.has(typeof item === 'string' ? item : item.question)),
+        answeredQuestions: [...(current.answeredQuestions ?? []), ...answers],
+      };
+    });
     forgeStartTrialMock.mockReset();
     confirmGeneration.mockReset();
     reviewDependencies.mockReset();
@@ -1226,7 +1242,7 @@ describe('ForgePreviewPanel', () => {
     expect(host.querySelector('[data-forge-trial-sample]')).toBeNull();
   });
 
-  it('sends only the chosen recommendation and waits for the archived answer', async () => {
+  it('sends only the chosen recommendation once and clears the sent marker when the turn settles', async () => {
     const question = { question: '测试失败后去哪里？', recommendation: '回到开发' };
     forgeGetSpecMock.mockResolvedValue({ ...sampleSpec, openQuestions: [question] });
     const submit = vi.fn().mockResolvedValue('accepted');
@@ -1234,34 +1250,78 @@ describe('ForgePreviewPanel', () => {
     await until(() => !!button(host, '采用推荐'));
     const adopt = button(host, '采用推荐')!;
     await act(async () => { adopt.click(); adopt.click(); });
+    // Re-entry is blocked by the pending adoption: one decision, one message.
     expect(submit).toHaveBeenCalledTimes(1);
     expect(submit.mock.calls[0][0]).toContain(question.recommendation);
+    expect(recordAnswers).toHaveBeenCalledTimes(1);
     expect(host.querySelector('[data-forge-adopt-pending]')).not.toBeNull();
-    expect(button(host, '保存为工作流')).toBeUndefined();
-    forgeGetSpecMock.mockResolvedValue(converged);
+    // The decision is already in the archive, so the next step is offered right away instead of
+    // waiting for the model to echo the answer back.
+    expect(button(host, '保存为工作流')).toBeDefined();
+    // The archived answer arrives as a newer revision than the recorded decision.
+    forgeGetSpecMock.mockResolvedValue({ ...converged, revision: 2 });
     await act(async () => settledListener?.(settled('completed', true)));
-    await until(() => !!button(host, '保存为工作流'));
-    expect(host.querySelector('[data-forge-open-questions]')).toBeNull();
+    await until(() => host.querySelector('[data-forge-open-questions]') === null);
+    expect(host.querySelector('[data-forge-adopt-pending]')).toBeNull();
   });
 
-  it('allows retry after a rejected recommendation and ignores a late receipt from an earlier attempt', async () => {
-    const question = { question: 'How?', recommendation: 'Retry' };
-    forgeGetSpecMock.mockResolvedValue({ ...sampleSpec, openQuestions: [question] });
-    let rejectLate!: () => void;
+  it('records the decision in the archive before the message goes out and shows it decided at once', async () => {
+    const question = { question: '测试失败后去哪里？', recommendation: '回到开发' };
+    forgeGetSpecMock.mockResolvedValue({ ...sampleSpec, revision: 5, openQuestions: [question] });
+    const submit = vi.fn().mockResolvedValue('accepted');
+    await act(async () => root.render(<ForgePreviewPanel resource={resource} onSubmitPrompt={submit} />));
+    await until(() => !!button(host, '采用推荐'));
+    await act(async () => button(host, '采用推荐')!.click());
+    await until(() => submit.mock.calls.length === 1);
+    // The archive accepted the decision for the exact revision on screen, before the prompt.
+    expect(recordAnswers).toHaveBeenCalledTimes(1);
+    expect(recordAnswers.mock.calls[0]!.slice(3)).toEqual([5, [{ question: question.question, answer: question.recommendation }]]);
+    expect(recordAnswers.mock.invocationCallOrder[0]!).toBeLessThan(submit.mock.invocationCallOrder[0]!);
+    // Status changes immediately: no open card, one decision, the message still marked as sent.
+    expect(host.querySelector('[data-forge-question]')).toBeNull();
+    expect(host.querySelector('[data-forge-answered-question]')?.textContent).toContain('回到开发');
+    expect(host.querySelector('[data-forge-adopt-pending]')).not.toBeNull();
+  });
+
+  it('keeps the question open and explains when the archive refuses the decision', async () => {
+    const question = { question: '测试失败后去哪里？', recommendation: '回到开发' };
+    forgeGetSpecMock.mockResolvedValue({ ...sampleSpec, revision: 5, openQuestions: [question] });
+    recordAnswers.mockRejectedValue(new Error('revision conflict'));
+    const submit = vi.fn().mockResolvedValue('accepted');
+    await act(async () => root.render(<ForgePreviewPanel resource={resource} onSubmitPrompt={submit} />));
+    await until(() => !!button(host, '采用推荐'));
+    await act(async () => button(host, '采用推荐')!.click());
+    await until(() => !!host.querySelector('[role="alert"]'));
+    expect(submit).not.toHaveBeenCalled();
+    expect(host.querySelector('[data-forge-question]')).not.toBeNull();
+    expect(host.querySelector('[data-forge-answered-question]')).toBeNull();
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('未能发送');
+  });
+
+  it('keeps a decision when its message cannot be sent and reports a busy conversation for the next one', async () => {
+    const first = { question: 'How?', recommendation: 'Retry' };
+    const second = { question: 'When?', recommendation: 'Now' };
+    forgeGetSpecMock.mockResolvedValue({ ...sampleSpec, openQuestions: [first, second] });
+    let settleSecond!: (result: string) => void;
     const submit = vi.fn().mockRejectedValueOnce(new Error('offline'))
-      .mockReturnValueOnce(new Promise(resolve => { rejectLate = () => resolve('busy'); }))
+      .mockReturnValueOnce(new Promise(resolve => { settleSecond = resolve; }))
       .mockResolvedValue('accepted');
     await act(async () => root.render(<ForgePreviewPanel resource={resource} onSubmitPrompt={submit} />));
     const adopt = () => act(async () => button(host, '采用推荐')!.click());
     await adopt();
+    await until(() => !!host.querySelector('[role="alert"]'));
+    // The archive kept the decision although the message failed; the other question stays open.
+    expect(host.querySelectorAll('[data-forge-answered-question]')).toHaveLength(1);
+    expect(host.querySelectorAll('[data-forge-question]')).toHaveLength(1);
     expect(host.querySelector('[role="alert"]')?.textContent).toContain('未能发送');
+    expect(host.querySelector('[data-forge-adopt-pending]')).toBeNull();
+
     await adopt();
-    await act(async () => settledListener!(settled('completed', true)));
-    await adopt();
-    await act(async () => rejectLate());
-    expect(submit).toHaveBeenCalledTimes(3);
     expect(host.querySelector('[data-forge-adopt-pending]')).not.toBeNull();
-    expect(host.querySelector('[role="alert"]')).toBeNull();
+    await act(async () => settleSecond('busy'));
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(host.querySelector('[data-forge-adopt-pending]')).toBeNull();
+    expect(host.querySelector('[role="alert"]')).not.toBeNull();
   });
 
   it('reports an in-place template update instead of a created one', async () => {

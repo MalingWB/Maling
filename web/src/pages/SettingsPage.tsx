@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { AppearancePreference, AppInfoVm, AvatarKind, AvatarPreferencesVm, AvatarShape, BrowserPreferences, ColorSchemePreference, DesktopLanguage, MetricsSettingsVm, PersonalizationPreference, PreferencesVm, ResolvedColorScheme, SaveDesktopAvatarInput, UpdateStatusVm, UpdaterSettingsVm, VisualQuality, WallpaperFitPreference, WallpaperPreferencesVm } from '../types';
 import {
@@ -58,6 +58,8 @@ import { BrowserSettings } from '@/components/settings/BrowserSettings';
 import { CommitSourceMarkerSettings } from '@/components/settings/CommitSourceMarkerSettings';
 import { OnboardingSettings } from '@/components/settings/OnboardingSettings';
 import { RemoteImageTrustSettings } from '@/components/settings/RemoteImageTrustSettings';
+import { EXTERNAL_APPS_SETTINGS_SECTION_ID, ExternalAppsSettings } from '@/components/settings/ExternalAppsSettings';
+import { useNavigationRequest } from '@/lib/navigation-request';
 import { PromptQueueSettings } from '@/components/settings/PromptQueueSettings';
 import { UpdateDownloadProgress } from '@/components/update/UpdateDownloadProgress';
 import { describeUpdateError, updateActionState } from '@/components/update/update-state';
@@ -132,6 +134,28 @@ export function SettingsPage({ preferences, appInfo, updaterSettings, metricsSet
   const readOnly = useReadOnlyExperience();
   useThemeWallpaperSurface();
   const { t } = useTranslation();
+  // A navigation request may name a section to reveal (for example「自定义…」from the 打开方式 menu).
+  const navigationRequest = useNavigationRequest();
+  const revealedRequestRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!navigationRequest?.anchor || revealedRequestRef.current === navigationRequest.id) return;
+    const element = document.getElementById(navigationRequest.anchor);
+    if (!element) return;
+    revealedRequestRef.current = navigationRequest.id;
+    // Sections above (updates, metrics) finish loading after the first scroll and push the target
+    // down; keep the section at the top until the page has settled (bounded, instant scrolls).
+    let attempts = 0;
+    const timers: number[] = [];
+    const settle = () => {
+      attempts += 1;
+      const top = element.getBoundingClientRect().top;
+      if (top < 0 || top > 48) element.scrollIntoView({ block: 'start' });
+      if (attempts < 6) timers.push(window.setTimeout(settle, 200));
+    };
+    element.scrollIntoView({ block: 'start' });
+    timers.push(window.setTimeout(settle, 200));
+    return () => { for (const timer of timers) window.clearTimeout(timer); };
+  }, [navigationRequest]);
   const [appearance, setAppearance] = useState(preferences.appearance);
   const [personalization, setPersonalization] = useState(preferences.personalization);
   const [language, setLanguage] = useState(preferences.language);
@@ -376,6 +400,9 @@ export function SettingsPage({ preferences, appInfo, updaterSettings, metricsSet
             </SettingsSection>}
             {!readOnly && <SettingsSection title={t('settings.im.title')} divided>
               <ImIntegrationSettings />
+            </SettingsSection>}
+            {!readOnly && <SettingsSection id={EXTERNAL_APPS_SETTINGS_SECTION_ID} title={t('settings.externalApps.title')} divided>
+              <ExternalAppsSettings />
             </SettingsSection>}
           </AppCard>
         </TabsContent>
@@ -692,7 +719,7 @@ export function SettingsPage({ preferences, appInfo, updaterSettings, metricsSet
           </AppCard>
         </TabsContent>
 
-        {clientVersion ? <Badge variant="outline" className="font-mono text-muted-foreground"><span className="mr-2 size-2 rounded-full bg-gold-success" /> {t('settings.clientVersion', { version: clientVersion })}</Badge> : null}
+        {clientVersion ? <Badge variant="outline" className="mt-6 font-mono text-muted-foreground"><span className="mr-2 size-2 rounded-full bg-gold-success" /> {t('settings.clientVersion', { version: clientVersion })}</Badge> : null}
         </div>
       </Tabs>
     </Page>
@@ -742,11 +769,11 @@ function formatCheckedAt(value: string) {
   return formatLocalDateTime(value, value);
 }
 
-function SettingsSection({ title, children, divided = false }: { title: ReactNode; children: ReactNode; divided?: boolean }) {
+function SettingsSection({ id, title, children, divided = false }: { id?: string; title: ReactNode; children: ReactNode; divided?: boolean }) {
   const measuredSectionRef = useWebviewMeasuredContainer<HTMLElement>('settings-section');
   const measuredContentRef = useWebviewMeasuredContainer<HTMLDivElement>('settings-content');
   return (
-    <section ref={measuredSectionRef} className={cn('@container/settings-section', divided && 'border-t border-border/45')}>
+    <section ref={measuredSectionRef} id={id} className={cn('@container/settings-section', divided && 'border-t border-border/45')}>
       <div className="grid gap-4 px-5 py-5 @3xl/settings-section:grid-cols-[160px_minmax(0,1fr)]">
         <h2 className="text-base font-semibold text-foreground">{title}</h2>
         <div ref={measuredContentRef} className="@container/settings-content min-w-0 space-y-4">{children}</div>

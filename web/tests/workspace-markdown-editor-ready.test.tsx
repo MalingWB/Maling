@@ -70,8 +70,9 @@ describe('Markdown editor availability', () => {
       expect(container.querySelector('[aria-label="workspace-markdown-loading"]')).toBeNull();
       expect(container.querySelector('.workspace-markdown-live-preview')).not.toBeNull();
       expect(container.querySelector('.cm-lineNumbers')).toBeNull();
-      const toggle = container.querySelector<HTMLButtonElement>('[data-markdown-mode-toggle="true"]');
-      expect(toggle?.getAttribute('aria-label')).toContain('viewMarkdownSource');
+      const switchControl = container.querySelector('[data-markdown-view-switch="true"]');
+      expect(switchControl).not.toBeNull();
+      expect(container.querySelector('[data-markdown-view-option="preview"]')?.getAttribute('data-state')).toBe('active');
     } finally {
       await act(async () => root.unmount());
     }
@@ -107,10 +108,10 @@ describe('Markdown editor availability', () => {
           <WorkspaceFileEditor {...props} markdownMode="source" />
         </TooltipProvider>,
       ));
-      const toggle = container.querySelector<HTMLButtonElement>('[data-markdown-mode-toggle="true"]');
-      expect(toggle).not.toBeNull();
-      expect(toggle?.disabled).toBe(false);
-      await act(async () => toggle?.click());
+      const preview = container.querySelector<HTMLButtonElement>('[data-markdown-view-option="preview"]');
+      expect(preview).not.toBeNull();
+      expect(preview?.disabled).toBe(false);
+      await act(async () => preview?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })));
       expect(onMarkdownModeChange).toHaveBeenCalledWith('live-preview');
     } finally {
       await act(async () => root.unmount());

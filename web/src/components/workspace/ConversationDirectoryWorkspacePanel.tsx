@@ -114,7 +114,15 @@ function ConversationDirectoryTextPreview({
     });
   }, [browserDocument, resource.locator.projectId, selected.canonicalPath, t, workspace.openResource, workspace.scopeKey]);
   if (isMarkdownDocumentPath(selected.canonicalPath)) {
-    return <ReadonlyMarkdownWorkspaceViewer documentKey={`${resource.key}:${selected.canonicalPath}`} value={snapshot.content} quoteLabel={selected.canonicalPath} />;
+    return (
+      <ReadonlyMarkdownWorkspaceViewer
+        documentKey={`${resource.key}:${selected.canonicalPath}`}
+        value={snapshot.content}
+        quoteLabel={selected.canonicalPath}
+        documentPath={selected.canonicalPath}
+        root={{ projectId: resource.locator.projectId, workspacePath: null }}
+      />
+    );
   }
   return (
     <WorkspaceFileEditor

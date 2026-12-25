@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import CodeMirror, { basicSetup, type ReactCodeMirrorRef } from '@uiw/react-codemirror';
 import { historyField } from '@codemirror/commands';
 import { foldGutter } from '@codemirror/language';
@@ -11,12 +11,13 @@ import {
   keymap,
   lineNumbers,
 } from '@codemirror/view';
-import { Check, Code2, Copy, Eye, Globe, LoaderCircle } from 'lucide-react';
+import { Check, Copy, CopySlash, Globe, LoaderCircle } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { isDocumentAnchorHref } from '@/lib/file-link';
 import { MARKDOWN_ALERT_TYPES, markdownAlertTitleKey, type MarkdownAlertType } from '@/lib/markdown-alerts';
+import { DEFAULT_HTML_VIEW_MODE, loadMarkdownViewPreference, markdownEditorModeFromView, markdownViewFromEditorMode, saveMarkdownViewPreference, type MarkdownViewMode } from '@/lib/markdown-view-preference';
 import { useRemoteImageTrust } from '@/lib/remote-image-trust-store';
 import type { FileTargetLocationVm } from '@/types';
 import type { MarkdownEditorMode, MarkdownImageState } from './file-content-store';
@@ -40,9 +41,20 @@ import {
 } from './markdown-table-viewport';
 import '@atomic-editor/editor/styles.css';
 import { EditorSelectionQuote } from './EditorSelectionQuote';
+import { workspaceFilePreviewUrl } from '@/api';
+import { HtmlSandboxPreview } from './HtmlSandboxPreview';
+import { MarkdownViewMenu, MarkdownViewSwitch, type RichViewOption } from './MarkdownViewSwitch';
+import { RICH_MARKDOWN_MAX_BYTES, utf8ByteLength } from './rich-markdown/limits';
+
+// Tiptap and the Markdown codec are only needed once a file enters 编辑 mode.
+const RichMarkdownEditor = lazy(() => import('./RichMarkdownEditor').then((module) => ({ default: module.RichMarkdownEditor })));
+import { OpenWithMenuItem, type OpenWithTarget } from './OpenWithMenuItem';
+import { copyableAbsolutePath, copyableRelativePath } from './WorkspaceFileActionItems';
+import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from '@/components/ui/context-menu';
 import {
   loadWorkspaceLanguage,
   workspaceEditorTheme,
+  workspaceStructureExtensions,
   workspaceSyntaxHighlighting,
 } from './editor-extensions';
 
@@ -64,9 +76,13 @@ interface WorkspaceFileEditorProps {
   initialConsumedLocationRevision?: number;
   onConsumeLocationTarget?: (revision: number) => void;
   onPersistState: (state: unknown, viewportAnchor?: EditorViewportAnchor | null, scrollTop?: number) => void;
+  /** Reports the 1-based line of the primary cursor after selection or document changes (for "打开方式" 定位). */
+  onCursorChange?: (line: number) => void;
   onLocationAdjusted?: (adjusted: boolean) => void;
   markdownMode?: MarkdownEditorMode | null;
   markdownLivePreviewAvailable?: boolean;
+  /** The parent renders "preview" itself (read-only rendered view), so the option stays enabled. */
+  markdownRenderedPreviewAvailable?: boolean;
   onMarkdownModeChange?: (mode: MarkdownEditorMode) => void;
   markdownImages?: ReadonlyMap<string, MarkdownImageState>;
   markdownHasTableImages?: boolean;
@@ -75,6 +91,23 @@ interface WorkspaceFileEditorProps {
   onOpenInBrowser?: () => void | Promise<void>;
   /** Names the file in quotes taken from a selection; without it the editor offers no quoting. */
   quoteLabel?: string | null;
+  /** Enables the line-number gutter menu (copy path with line, open elsewhere at this line). */
+  lineActions?: {
+    absolutePath: string;
+    relativePath: string | null;
+    openWith: OpenWithTarget;
+    onError: (code: string) => void;
+    onCopyFailed: () => void;
+  };
+}
+
+/** Visible middle state while the rich editor chunk downloads (≤ 100 ms rule). */
+function ViewerSkeleton() {
+  return (
+    <div className="flex h-full items-center justify-center text-sm text-muted-foreground" role="status" aria-label="rich-markdown-loading">
+      <LoaderCircle className="size-4 animate-spin" />
+    </div>
+  );
 }
 
 export interface EditorViewportAnchor {
@@ -283,9 +316,11 @@ export function WorkspaceFileEditor({
   initialConsumedLocationRevision = 0,
   onConsumeLocationTarget,
   onPersistState,
+  onCursorChange,
   onLocationAdjusted,
   markdownMode = null,
   markdownLivePreviewAvailable = true,
+  markdownRenderedPreviewAvailable = false,
   onMarkdownModeChange,
   markdownImages = EMPTY_MARKDOWN_IMAGES,
   markdownHasTableImages = false,
@@ -293,11 +328,14 @@ export function WorkspaceFileEditor({
   onMarkdownLinkClick,
   onOpenInBrowser,
   quoteLabel = null,
+  lineActions,
 }: WorkspaceFileEditorProps) {
   const { t } = useTranslation();
   const editorRef = useRef<ReactCodeMirrorRef>(null);
   const liveViewRef = useRef<EditorView | null>(null);
   const onSaveRef = useRef(onSave);
+  const cursorChangeRef = useRef(onCursorChange);
+  const lastCursorLineRef = useRef<number | null>(null);
   const onChangeRef = useRef(onChange);
   const onMarkdownLinkClickRef = useRef(onMarkdownLinkClick);
   const onMarkdownImagePreviewErrorRef = useRef(onMarkdownImagePreviewError);
@@ -361,6 +399,37 @@ export function WorkspaceFileEditor({
   const [previewExtensionsFailed, setPreviewExtensionsFailed] = useState(false);
   const [previewLoadAttempt, setPreviewLoadAttempt] = useState(0);
   const [copied, setCopied] = useState(false);
+  // HTML documents share the Markdown 预览｜源码 switch; "preview" renders the current text in a
+  // sandboxed frame. The choice is remembered per extension like the Markdown one.
+  const [htmlView, setHtmlView] = useState<MarkdownViewMode>(() => loadMarkdownViewPreference(quoteLabel ?? '', undefined, DEFAULT_HTML_VIEW_MODE));
+  // 编辑 (rich) mode for editable Markdown: opens on it when remembered, provided the document is
+  // within the size limit; the lossless round-trip check runs off the critical path below.
+  const [richEditing, setRichEditing] = useState(() => Boolean(markdownMode)
+    && loadMarkdownViewPreference(quoteLabel ?? '') === 'rich'
+    && utf8ByteLength(value) <= RICH_MARKDOWN_MAX_BYTES);
+  const [richOption, setRichOption] = useState<RichViewOption>(() => (markdownMode && utf8ByteLength(value) <= RICH_MARKDOWN_MAX_BYTES ? 'available' : markdownMode ? 'unavailable-size' : 'hidden'));
+  // Line-number gutter menu: the line under the pointer is captured when the menu opens.
+  const [gutterMenuOpen, setGutterMenuOpen] = useState(false);
+  const [gutterLine, setGutterLine] = useState<number | null>(null);
+  const onGutterContextMenu = (event: React.MouseEvent<HTMLDivElement>) => {
+    const target = event.target as HTMLElement | null;
+    const view = editorRef.current?.view;
+    const position = view?.posAtCoords({ x: event.clientX, y: event.clientY }) ?? null;
+    // Preventing default here tells the Radix trigger not to open for content-area right clicks.
+    if (!lineActions || !view || position === null || !target?.closest('.cm-gutters')) {
+      event.preventDefault();
+      return;
+    }
+    setGutterLine(view.state.doc.lineAt(position).number);
+  };
+  const copyLinePath = async (event: Event, value: string | null) => {
+    event.stopPropagation();
+    if (value === null) return;
+    void (async () => {
+      if (!navigator.clipboard) throw new Error('clipboard-unavailable');
+      await navigator.clipboard.writeText(value);
+    })().catch(lineActions?.onCopyFailed);
+  };
   const [openingInBrowser, setOpeningInBrowser] = useState(false);
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cancelPendingViewportMeasure = useCallback(() => {
@@ -369,6 +438,7 @@ export function WorkspaceFileEditor({
     pendingViewportMeasureFrameRef.current = null;
   }, []);
   onSaveRef.current = onSave;
+  cursorChangeRef.current = onCursorChange;
   onChangeRef.current = onChange;
   onMarkdownLinkClickRef.current = onMarkdownLinkClick;
   onMarkdownImagePreviewErrorRef.current = onMarkdownImagePreviewError;
@@ -479,6 +549,15 @@ export function WorkspaceFileEditor({
     }),
     workspaceEditorTheme,
     workspaceSyntaxHighlighting,
+    workspaceStructureExtensions,
+    // Cursor line for "打开方式" positioning; read through a ref so the extension identity is stable.
+    EditorView.updateListener.of((update) => {
+      if (!update.selectionSet && !update.docChanged) return;
+      const line = update.state.doc.lineAt(update.state.selection.main.head).number;
+      if (line === lastCursorLineRef.current) return;
+      lastCursorLineRef.current = line;
+      cursorChangeRef.current?.(line);
+    }),
     EditorView.lineWrapping,
     EditorView.scrollHandler.of((view, range, options) => {
       const anchor = pendingViewportRestoreRef.current;
@@ -797,10 +876,9 @@ export function WorkspaceFileEditor({
     copiedTimerRef.current = setTimeout(() => setCopied(false), 1_500);
   };
 
-  const switchMarkdownMode = async () => {
+  const switchMarkdownMode = async (requested: MarkdownEditorMode) => {
     if (!markdownMode || !onMarkdownModeChange || modeTransitionPending) return;
-    const showingPreview = desiredEditorMode === 'live-preview';
-    const nextMode = showingPreview ? 'source' : 'live-preview';
+    const nextMode = requested;
     const view = editorRef.current?.view ?? activeEditorView;
     if (!view || (nextMode === 'live-preview' && !markdownPreviewProfile)) {
       onMarkdownModeChange(nextMode);
@@ -839,74 +917,148 @@ export function WorkspaceFileEditor({
 
   const showMarkdownCopy = Boolean(markdownMode);
   const canSwitchMarkdownMode = Boolean(markdownMode && onMarkdownModeChange);
-  const showingPreview = desiredEditorMode === 'live-preview';
+  const canSwitchHtmlPreview = Boolean(onOpenInBrowser) && !markdownMode;
+  const htmlPreviewVisible = canSwitchHtmlPreview && htmlView === 'preview';
+  // The rich editor only edits documents it can round-trip without loss; the check needs the
+  // Markdown codec, so it runs once per loaded revision in idle time and again when the user asks
+  // for 编辑 mode (the text may have changed in 源码 mode since).
+  useEffect(() => {
+    if (!markdownMode) return;
+    let cancelled = false;
+    const source = value;
+    const option: RichViewOption = utf8ByteLength(source) > RICH_MARKDOWN_MAX_BYTES ? 'unavailable-size' : 'available';
+    setRichOption(option);
+    if (option !== 'available') return;
+    const schedule: (callback: () => void) => number = window.requestIdleCallback ?? ((callback) => window.setTimeout(callback, 200));
+    const cancel: (handle: number) => void = window.cancelIdleCallback ?? ((handle) => window.clearTimeout(handle));
+    const handle = schedule(() => {
+      void import('./rich-markdown/round-trip').then(({ richMarkdownEligibility }) => {
+        if (cancelled) return;
+        const eligibility = richMarkdownEligibility(source);
+        if (!eligibility.eligible) {
+          setRichOption(eligibility.reason === 'size' ? 'unavailable-size' : 'unavailable-lossless');
+          setRichEditing(false);
+        }
+      });
+    });
+    return () => { cancelled = true; cancel(handle); };
+  }, [documentKey, contentRevision, markdownMode]);
+  const activateRichEditing = async () => {
+    const source = valueRef.current;
+    if (utf8ByteLength(source) > RICH_MARKDOWN_MAX_BYTES) {
+      setRichOption('unavailable-size');
+      return;
+    }
+    const { richMarkdownEligibility } = await import('./rich-markdown/round-trip');
+    const eligibility = richMarkdownEligibility(source);
+    if (!eligibility.eligible) {
+      setRichOption(eligibility.reason === 'size' ? 'unavailable-size' : 'unavailable-lossless');
+      return;
+    }
+    setRichEditing(true);
+    saveMarkdownViewPreference(quoteLabel ?? '', 'rich');
+  };
+  const leaveRichEditing = (mode: 'preview' | 'source') => {
+    setRichEditing(false);
+    saveMarkdownViewPreference(quoteLabel ?? '', mode);
+    const editorMode = markdownEditorModeFromView(mode);
+    // A mode transition only completes when the mode actually changes; returning to the mode the
+    // CodeMirror host already has just re-measures it (it was display:none while editing richly).
+    if (editorMode === desiredEditorMode) liveViewRef.current?.requestMeasure();
+    else void switchMarkdownMode(editorMode);
+  };
+  const resolveRichImageSrc = useCallback((src: string) => {
+    const image = markdownImagesRef.current.get(src);
+    return image && image.kind === 'ready' ? workspaceFilePreviewUrl(image.previewGrant.token) : null;
+  }, []);
+  const switchHtmlView = (mode: MarkdownViewMode) => {
+    setHtmlView(mode);
+    saveMarkdownViewPreference(quoteLabel ?? '', mode);
+    // The editor was display:none while previewing; CodeMirror re-measures on demand.
+    if (mode === 'source') liveViewRef.current?.requestMeasure();
+  };
   const showEditorOverlay = showMarkdownCopy || Boolean(onOpenInBrowser);
 
+  // Host controls: the copy button is shared; source / preview modes show the segmented switch in a
+  // floating header, while the rich editor shows a compact mode menu inside its toolbar row (the
+  // three-segment control would leave no room for tools on a narrow panel).
+  const copySourceButton = showMarkdownCopy ? (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button
+          size="icon"
+          variant="ghost"
+          className="size-6"
+          data-markdown-copy-source="true"
+          onClick={() => void copySource()}
+          aria-label={t('workspace.filesPanel.copyMarkdownSource')}
+        >
+          {copied ? <Check className="size-3 text-emerald-600" /> : <Copy className="size-3" />}
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent>{t(copied ? 'workspace.filesPanel.markdownSourceCopied' : 'workspace.filesPanel.copyMarkdownSource')}</TooltipContent>
+    </Tooltip>
+  ) : null;
+  const editorHeaderItems = (
+    <>
+        {copySourceButton}
+        {canSwitchMarkdownMode ? (
+        <MarkdownViewSwitch
+          value={richEditing ? 'rich' : markdownViewFromEditorMode(desiredEditorMode)}
+          onChange={(mode) => {
+            if (mode === 'rich') void activateRichEditing();
+            else if (richEditing) leaveRichEditing(mode);
+            else void switchMarkdownMode(markdownEditorModeFromView(mode));
+          }}
+          rich={richOption}
+          previewUnavailable={!markdownLivePreviewAvailable && !markdownRenderedPreviewAvailable}
+          pending={modeTransitionPending}
+        />
+        ) : null}
+        {canSwitchHtmlPreview ? (
+        <MarkdownViewSwitch value={htmlView} onChange={switchHtmlView} />
+        ) : null}
+        {onOpenInBrowser ? (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                size="icon"
+                variant="ghost"
+                className="size-6"
+                data-html-open-in-browser="true"
+                disabled={openingInBrowser}
+                aria-busy={openingInBrowser}
+                onClick={() => void openInBrowser()}
+                aria-label={t('workspace.filesPanel.openHtmlInBrowser')}
+              >
+                {openingInBrowser
+                  ? <LoaderCircle className="size-3 animate-spin" />
+                  : <Globe className="size-3" />}
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>{t('workspace.filesPanel.openHtmlInBrowser')}</TooltipContent>
+          </Tooltip>
+        ) : null}
+    </>
+  );
+  const richHeaderItems = (
+    <>
+      {copySourceButton}
+      <MarkdownViewMenu value="rich" pending={modeTransitionPending} onChange={(mode) => { if (mode === 'preview' || mode === 'source') leaveRichEditing(mode); }} />
+    </>
+  );
   return (
     <div data-theme-role="editor" className="relative h-full min-h-0 min-w-0 w-full">
-      {showEditorOverlay ? (
+      {showEditorOverlay && !richEditing ? (
         <div className="absolute right-2 top-2 z-20 flex items-center gap-0.5 rounded-md border border-border/50 bg-background/88 p-0.5 shadow-sm backdrop-blur">
-          {showMarkdownCopy ? (
-            <>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                size="icon"
-                variant="ghost"
-                className="size-6"
-                data-markdown-copy-source="true"
-                onClick={() => void copySource()}
-                aria-label={t('workspace.filesPanel.copyMarkdownSource')}
-              >
-                {copied ? <Check className="size-3 text-emerald-600" /> : <Copy className="size-3" />}
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent>{t(copied ? 'workspace.filesPanel.markdownSourceCopied' : 'workspace.filesPanel.copyMarkdownSource')}</TooltipContent>
-          </Tooltip>
-          {canSwitchMarkdownMode ? (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                size="icon"
-                variant="ghost"
-                className="size-6"
-                data-markdown-mode-toggle="true"
-                disabled={modeTransitionPending || (!showingPreview && !markdownLivePreviewAvailable)}
-                onClick={() => void switchMarkdownMode()}
-                aria-label={t(showingPreview ? 'workspace.filesPanel.viewMarkdownSource' : 'workspace.filesPanel.viewMarkdownLivePreview')}
-              >
-                {showingPreview ? <Code2 className="size-3" /> : <Eye className="size-3" />}
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent>{t(showingPreview ? 'workspace.filesPanel.viewMarkdownSource' : 'workspace.filesPanel.viewMarkdownLivePreview')}</TooltipContent>
-          </Tooltip>
-          ) : null}
-            </>
-          ) : null}
-          {onOpenInBrowser ? (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  size="icon"
-                  variant="ghost"
-                  className="size-6"
-                  data-html-open-in-browser="true"
-                  disabled={openingInBrowser}
-                  aria-busy={openingInBrowser}
-                  onClick={() => void openInBrowser()}
-                  aria-label={t('workspace.filesPanel.openHtmlInBrowser')}
-                >
-                  {openingInBrowser
-                    ? <LoaderCircle className="size-3 animate-spin" />
-                    : <Globe className="size-3" />}
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>{t('workspace.filesPanel.openHtmlInBrowser')}</TooltipContent>
-            </Tooltip>
-          ) : null}
+          {editorHeaderItems}
         </div>
       ) : null}
       {editorReady ? (
+      <>
+      <ContextMenu open={gutterMenuOpen} onOpenChange={setGutterMenuOpen}>
+        <ContextMenuTrigger asChild>
+      <div className={htmlPreviewVisible || richEditing ? 'hidden' : 'h-full min-h-0'} onContextMenu={onGutterContextMenu} data-editor-host="true">
       <CodeMirror
         ref={editorRef}
         value={editorValue}
@@ -931,6 +1083,32 @@ export function WorkspaceFileEditor({
           : 'h-full min-h-0 overflow-hidden [&_.cm-editor]:h-full [&_.cm-scroller]:overflow-auto'}
         aria-label="workspace-file-editor"
       />
+      </div>
+        </ContextMenuTrigger>
+        <ContextMenuContent className="min-w-48" data-gutter-line-menu="true">
+          {lineActions && gutterLine !== null ? (
+            <>
+              <ContextMenuItem className="h-8 gap-2 px-2 py-1 text-xs"
+                onSelect={(event) => void copyLinePath(event, `${copyableAbsolutePath(lineActions.absolutePath)}:${gutterLine}`)}>
+                <Copy className="size-3.5" />{t('workspace.filesPanel.copyPathWithLine')}
+              </ContextMenuItem>
+              <ContextMenuItem className="h-8 gap-2 px-2 py-1 text-xs" disabled={lineActions.relativePath === null}
+                onSelect={(event) => void copyLinePath(event, lineActions.relativePath === null ? null : `${copyableRelativePath(lineActions.relativePath)}:${gutterLine}`)}>
+                <CopySlash className="size-3.5" />{t('workspace.filesPanel.copyRelativePathWithLine')}
+              </ContextMenuItem>
+              <ContextMenuSeparator className="my-1" />
+              <OpenWithMenuItem target={{ ...lineActions.openWith, line: gutterLine, column: null }} onError={lineActions.onError} />
+            </>
+          ) : null}
+        </ContextMenuContent>
+      </ContextMenu>
+      {htmlPreviewVisible ? <HtmlSandboxPreview value={editorValue} title={quoteLabel ?? ''} /> : null}
+      {richEditing ? (
+        <Suspense fallback={<ViewerSkeleton />}>
+          <RichMarkdownEditor value={editorValue} onChange={handleChange} onSave={() => onSaveRef.current()} resolveImageSrc={resolveRichImageSrc} trailing={richHeaderItems} aria-label="workspace-file-editor" />
+        </Suspense>
+      ) : null}
+      </>
       ) : (
         <div className="flex h-full items-center justify-center text-sm text-muted-foreground" aria-label="workspace-markdown-loading">…</div>
       )}

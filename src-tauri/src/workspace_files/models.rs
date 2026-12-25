@@ -61,7 +61,7 @@ pub struct WorkspaceFileSearchVm {
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(
     tag = "kind",
     rename_all = "lowercase",
@@ -92,6 +92,26 @@ pub enum WorkspaceFileSnapshotVm {
         source_editable: bool,
         external_access_grant: Option<ExternalFileAccessGrantVm>,
     },
+    /// CSV/TSV/XLSX opened as a paged table: sheet summaries plus the first page only.
+    Table {
+        locator: WorkspaceFileLocatorVm,
+        name: String,
+        revision: FileRevisionVm,
+        mime_type: String,
+        table: TableSnapshotVm,
+        external_access_grant: Option<ExternalFileAccessGrantVm>,
+    },
+    /// PDF/DOCX handed to a viewer through a size-bounded preview grant.
+    Document {
+        locator: WorkspaceFileLocatorVm,
+        name: String,
+        revision: FileRevisionVm,
+        format: WorkspaceFileDocumentFormat,
+        mime_type: String,
+        byte_length: u64,
+        preview_grant: WorkspaceFilePreviewGrantVm,
+        external_access_grant: Option<ExternalFileAccessGrantVm>,
+    },
     Unsupported {
         locator: WorkspaceFileLocatorVm,
         name: String,
@@ -100,6 +120,79 @@ pub enum WorkspaceFileSnapshotVm {
         limitation_code: String,
         external_access_grant: Option<ExternalFileAccessGrantVm>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkspaceFileDocumentFormat {
+    Pdf,
+    Docx,
+}
+
+impl WorkspaceFileDocumentFormat {
+    pub fn mime_type(self) -> &'static str {
+        match self {
+            WorkspaceFileDocumentFormat::Pdf => "application/pdf",
+            WorkspaceFileDocumentFormat::Docx => {
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TableSheetSummaryVm {
+    pub name: String,
+    pub columns: Vec<String>,
+    /// Known row count (XLSX dimensions); `None` while streaming CSV/TSV.
+    pub row_count: Option<u64>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase"
+)]
+pub enum TableCellVm {
+    Text {
+        value: String,
+    },
+    Number {
+        value: f64,
+        /// The cell text as stored (`007`, `2.50`); the grid shows this, never a reformatted number.
+        raw: String,
+    },
+    Bool {
+        value: bool,
+    },
+    Empty,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TableSnapshotVm {
+    pub sheets: Vec<TableSheetSummaryVm>,
+    pub active_sheet: String,
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<TableCellVm>>,
+    pub offset: u64,
+    pub total_rows: Option<u64>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TablePageVm {
+    pub sheet: String,
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<TableCellVm>>,
+    pub offset: u64,
+    pub total_rows: Option<u64>,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,6 +227,9 @@ pub struct SearchWorkspaceFilesInput {
     pub query: String,
     pub request_id: String,
     pub limit: usize,
+    /// Restrict matches to this directory (relative to the root); `None` searches the whole root.
+    #[serde(default)]
+    pub scope_relative_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -309,6 +405,20 @@ pub struct RenameWorkspaceEntryInput {
     pub workspace_path: Option<String>,
     pub relative_path: String,
     pub new_name: String,
+}
+
+/// Move (cut → paste) or copy an entry into another directory of the same root.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferWorkspaceEntryInput {
+    pub project_id: String,
+    /// Linked worktree the session works in; `None` is the project root.
+    #[serde(default)]
+    pub workspace_path: Option<String>,
+    pub relative_path: String,
+    /// Destination directory relative to the root; empty for the root.
+    #[serde(default)]
+    pub target_parent_relative_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

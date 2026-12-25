@@ -9853,6 +9853,7 @@ async fn execute_admitted_acp_prompt_with_configured_app(
                 .map_err(command_error)?;
             let adapter_workspace_dir = prepared_prompt.adapter_workspace_dir;
             let session_workspace_dir = prepared_prompt.session_workspace_dir;
+            let workspace_resolution_dir = prepared_prompt.workspace_resolution_dir;
             let mcp_servers = prepared_prompt.mcp_servers;
             let mut prompt_bundle = prepared_prompt.prompt;
             prompt_bundle.display_text = Some(display_text.clone());
@@ -9874,7 +9875,7 @@ async fn execute_admitted_acp_prompt_with_configured_app(
             }
             attach_admitted_workspace_files(
                 &app,
-                &session_workspace_dir,
+                &workspace_resolution_dir,
                 &mut prompt_bundle,
                 &workspace_files,
                 attachment_paths.as_ref().map_or(0, Vec::len),
@@ -10023,6 +10024,7 @@ async fn execute_admitted_acp_prompt_with_configured_app(
             .map_err(command_error)?;
         let adapter_workspace_dir = prepared_prompt.adapter_workspace_dir;
         let session_workspace_dir = prepared_prompt.session_workspace_dir;
+        let workspace_resolution_dir = prepared_prompt.workspace_resolution_dir;
         let mcp_servers = prepared_prompt.mcp_servers;
         let mut prompt_bundle = prepared_prompt.prompt;
         prompt_bundle.display_text = Some(display_text);
@@ -10044,7 +10046,7 @@ async fn execute_admitted_acp_prompt_with_configured_app(
         }
         attach_admitted_workspace_files(
             &app,
-            &session_workspace_dir,
+            &workspace_resolution_dir,
             &mut prompt_bundle,
             &workspace_files,
             attachment_paths.as_ref().map_or(0, Vec::len),

@@ -7,6 +7,8 @@ const api = vi.hoisted(() => ({
   renameWorkspaceEntry: vi.fn(),
   deleteWorkspaceEntry: vi.fn(),
   restoreWorkspaceEntry: vi.fn(),
+  moveWorkspaceEntry: vi.fn(),
+  copyWorkspaceEntry: vi.fn(),
   readFileResource: vi.fn(),
   resolveMarkdownImage: vi.fn(),
   writeFileResource: vi.fn(),
@@ -266,5 +268,82 @@ describe('file tree operations and undo', () => {
 
     expect(undone).toBe(20);
     expect(api.deleteWorkspaceEntry).not.toHaveBeenCalledWith(PROJECT, 'file-0.txt');
+  });
+});
+
+describe('cut / copy / paste within the workspace', () => {
+  const setup = async () => {
+    const store = await readyStore();
+    const mutations = recordMutations(store);
+    return { store, mutations };
+  };
+
+  beforeEach(() => {
+    api.moveWorkspaceEntry.mockReset();
+    api.copyWorkspaceEntry.mockReset();
+  });
+
+  it('cut → paste moves across directories, follows the open file and undoes by moving back', async () => {
+    const { store, mutations } = await setup();
+    const source = entry('src/a.ts', 'file');
+    api.moveWorkspaceEntry
+      .mockResolvedValueOnce(entry('lib/a.ts', 'file'))
+      .mockResolvedValueOnce(entry('src/a.ts', 'file'));
+    store.cutEntry(PROJECT, source);
+    expect(store.snapshot(PROJECT).clipboard).toEqual({ mode: 'cut', entry: source });
+    // A cut cannot be pasted into its own parent, into itself or into a descendant.
+    expect(store.canPaste(PROJECT, 'src')).toBe(false);
+    expect(store.canPaste(PROJECT, 'lib')).toBe(true);
+    const result = await store.pasteEntry(PROJECT, 'lib');
+    expect(result).toEqual({ status: 'done', entry: entry('lib/a.ts', 'file') });
+    expect(api.moveWorkspaceEntry).toHaveBeenCalledWith(PROJECT, 'src/a.ts', 'lib');
+    expect(store.snapshot(PROJECT).clipboard).toBeNull();
+    expect(mutations).toEqual([{ root: PROJECT, kind: 'moved', from: source, to: entry('lib/a.ts', 'file') }]);
+    expect(store.canUndo(PROJECT)).toBe(true);
+    const undone = await store.undo(PROJECT);
+    expect(undone.status).toBe('done');
+    expect(api.moveWorkspaceEntry).toHaveBeenLastCalledWith(PROJECT, 'lib/a.ts', 'src');
+    expect(mutations.at(-1)).toEqual({ root: PROJECT, kind: 'moved', from: entry('lib/a.ts', 'file'), to: entry('src/a.ts', 'file') });
+  });
+
+  it('copy → paste copies with a backend-chosen name, keeps the clipboard and undoes by trashing the copy', async () => {
+    const { store, mutations } = await setup();
+    api.copyWorkspaceEntry.mockResolvedValueOnce(entry('lib/a (2).ts', 'file'));
+    api.deleteWorkspaceEntry.mockResolvedValueOnce({ receiptId: 'receipt-1', entry: entry('lib/a (2).ts', 'file') });
+    store.copyEntry(PROJECT, entry('src/a.ts', 'file'));
+    expect(store.canPaste(PROJECT, 'src')).toBe(true);
+    const result = await store.pasteEntry(PROJECT, 'src');
+    expect(result).toEqual({ status: 'done', entry: entry('lib/a (2).ts', 'file') });
+    expect(api.copyWorkspaceEntry).toHaveBeenCalledWith(PROJECT, 'src/a.ts', 'src');
+    expect(store.snapshot(PROJECT).clipboard).toEqual({ mode: 'copy', entry: entry('src/a.ts', 'file') });
+    expect(mutations).toEqual([]);
+    const undone = await store.undo(PROJECT);
+    expect(undone.status).toBe('done');
+    expect(api.deleteWorkspaceEntry).toHaveBeenCalledWith(PROJECT, 'lib/a (2).ts');
+  });
+
+  it('skips a paste into an invalid target and surfaces backend conflicts without clearing the clipboard', async () => {
+    const { store } = await setup();
+    store.cutEntry(PROJECT, entry('docs', 'directory'));
+    expect(await store.pasteEntry(PROJECT, 'docs/guide')).toEqual({ status: 'skipped' });
+    expect(api.moveWorkspaceEntry).not.toHaveBeenCalled();
+    api.moveWorkspaceEntry.mockRejectedValueOnce({ code: 'workspace-file.already-exists', params: { path: 'x' } });
+    const failed = await store.pasteEntry(PROJECT, 'lib');
+    expect(failed).toEqual({ status: 'failed', errorCode: 'workspace-file.already-exists', params: { path: 'x' } });
+    // A failed cut-paste leaves nothing to undo and keeps the cut entry marked.
+    expect(store.canUndo(PROJECT)).toBe(false);
+  });
+
+  it('scopes file-name search to a folder and clears the scope with the query', async () => {
+    const { store } = await setup();
+    api.searchWorkspaceFiles.mockResolvedValue({ requestId: 'project-1:1', entries: [], truncated: false });
+    store.setSearchScope(PROJECT, 'src/');
+    expect(store.snapshot(PROJECT).searchScope).toBe('src');
+    expect(store.snapshot(PROJECT).searchStatus).toBe('idle');
+    store.setSearchQuery(PROJECT, 'a');
+    await vi.waitFor(() => expect(api.searchWorkspaceFiles).toHaveBeenCalled(), { timeout: 2_000 });
+    expect(api.searchWorkspaceFiles).toHaveBeenCalledWith(PROJECT, 'a', expect.any(String), 500, 'src');
+    await store.revealFile(PROJECT, 'src/a.ts').catch(() => undefined);
+    expect(store.snapshot(PROJECT).searchScope).toBeNull();
   });
 });

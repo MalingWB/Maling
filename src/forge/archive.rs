@@ -193,9 +193,38 @@ pub(crate) fn authoring_etag(template: &crate::app::WorkflowTemplate) -> String 
 /// An interview has no executable definition. Only the explicit approval command may
 /// bind one prompt to the reviewed plan; changing the plan clears that binding.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub(crate) struct ForgeInterview {
     pub consensus: String,
     pub approval: Option<GenerationApproval>,
+}
+
+/// One decided open question. Matches a spec question through [`question_key`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeAnswer {
+    pub question: String,
+    pub answer: String,
+}
+
+/// Question identity for matching: whitespace-insensitive, otherwise exact.
+pub fn question_key(question: &str) -> String {
+    question.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Removes every question that has a recorded answer.
+pub fn drop_answered_questions(
+    questions: &mut Vec<super::spec::ForgeQuestion>,
+    answers: &[ForgeAnswer],
+) {
+    if answers.is_empty() {
+        return;
+    }
+    let answered: std::collections::BTreeSet<String> = answers
+        .iter()
+        .map(|answer| question_key(&answer.question))
+        .collect();
+    questions.retain(|question| !answered.contains(&question_key(&question.question)));
 }
 
 /// A confirmation reserves a fresh prompt. The first admitted invocation pins
@@ -229,6 +258,12 @@ pub(crate) struct ForgeDraft {
     pub targets: BTreeMap<String, TemplateBinding>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interview: Option<ForgeInterview>,
+    /// Decisions the user made on open questions (「采用推荐」or a custom answer), newest per
+    /// question, in every phase. They are facts of the archive, not of a reply: a question
+    /// recorded here is resolved even if the model keeps listing it, and the baseline tells the
+    /// model so it can fold the decision into the consensus.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<ForgeAnswer>,
     /// Locators of turns whose delta was successfully applied (see
     /// [`crate::app::forge_service`]). A redelivered terminal hits this set and
     /// replays the recorded outcome instead of merging the same delta twice.
@@ -250,13 +285,14 @@ impl ForgeDraft {
         workflow_id: String,
         binding: TemplateBinding,
     ) -> Self {
-        let (mut targets, settled_turns, dependencies, generation_prompts) = base
+        let (mut targets, settled_turns, dependencies, generation_prompts, answers) = base
             .map(|d| {
                 (
                     d.targets,
                     d.settled_turns,
                     d.dependencies,
                     d.generation_prompts,
+                    d.answers,
                 )
             })
             .unwrap_or_default();
@@ -268,6 +304,7 @@ impl ForgeDraft {
             dependencies,
             targets,
             interview: None,
+            answers,
             settled_turns,
             generation_prompts,
         }
@@ -375,6 +412,8 @@ pub(crate) fn load_draft(task_dir: &Utf8Path) -> Result<Option<ForgeDraft>, Forg
                 targets: Option<BTreeMap<String, TemplateBinding>>,
                 interview: Option<ForgeInterview>,
                 #[serde(default)]
+                answers: Vec<ForgeAnswer>,
+                #[serde(default)]
                 settled_turns: BTreeSet<String>,
                 #[serde(default)]
                 generation_prompts: BTreeSet<String>,
@@ -384,6 +423,7 @@ pub(crate) fn load_draft(task_dir: &Utf8Path) -> Result<Option<ForgeDraft>, Forg
                 targets,
                 dependencies,
                 interview,
+                answers,
                 settled_turns,
                 generation_prompts,
             } = serde_json::from_slice(&data)?;
@@ -426,6 +466,7 @@ pub(crate) fn load_draft(task_dir: &Utf8Path) -> Result<Option<ForgeDraft>, Forg
                 targets,
                 dependencies,
                 interview,
+                answers,
                 settled_turns,
                 generation_prompts,
             }))
@@ -519,6 +560,7 @@ fn save_spec_archive(task_dir: &Utf8Path, spec: &ForgeSpec) -> Result<(), ForgeE
             dependencies: Default::default(),
             targets: Default::default(),
             interview: None,
+            answers: Vec::new(),
             settled_turns: Default::default(),
             generation_prompts: Default::default(),
         },

@@ -9,6 +9,7 @@ import { imageSize } from 'image-size';
 import StyleDictionary from 'style-dictionary';
 
 import {
+  CODE_TOKEN_NAMES,
   MAX_THEME_ASSETS,
   MAX_THEME_ASSET_BYTES,
   RECIPE_ROLE_NAMES,
@@ -20,6 +21,7 @@ import {
   themeAssetSourceSchema,
   themeManifestSchema,
 } from './src/contract.mjs';
+import { codeCssVariable, deriveCodePalette, themeError, validateCodeContrast } from './src/code-palette.mjs';
 
 const sdkRoot = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(sdkRoot, '..');
@@ -98,12 +100,16 @@ async function buildTheme(themeDirectory) {
   const themePackage = {
     schemaVersion: 2, contractVersion: 2, id: manifest.id, version: manifest.version, source: manifest.source,
     name: manifest.name, author: manifest.author, capabilities: manifest.capabilities,
-    schemes: { light: { ...light, ...presets.light }, dark: { ...dark, ...presets.dark } },
+    schemes: {
+      light: { ...light, ...presets.light, code: light.code ?? deriveCodePalette(light.semantic) },
+      dark: { ...dark, ...presets.dark, code: dark.code ?? deriveCodePalette(dark.semantic) },
+    },
     recipes, assets: assetManifest, ...(runtimeFonts ? { fonts: runtimeFonts } : {}), ...(icons ? { icons } : {}),
     ...(wallpapers ? { wallpapers } : {}), ...(visualQualityProfiles ? { visualQualityProfiles } : {}),
   };
   assertSchema(validateRuntimeTheme, themePackage, `${manifest.id} runtime package`, 'theme.package-invalid');
   validateRecipeInvariants(themePackage);
+  validateCodeContrast(themePackage);
   const stageDist = join(stageRoot, 'theme-dist', basename(themeDirectory));
   await mkdir(stageDist, { recursive: true });
   await Promise.all([
@@ -138,7 +144,7 @@ async function resolveSchemeTokens(themeDirectory, scheme) {
   const resolved = await dictionary.getPlatformTokens('runtime');
   const values = stripTokenMetadata(resolved.tokens);
   return {
-    windowSurface: values.windowSurface, preview: values.preview, semantic: values.semantic,
+    windowSurface: values.windowSurface, preview: values.preview, semantic: values.semantic, code: values.code,
     material: values.material, shape: values.shape, elevation: values.elevation,
     motion: values.motion, scrollbar: values.scrollbar,
   };
@@ -309,6 +315,7 @@ function compilePackageCss(themePackage) {
   }
   for (const [schemeName, scheme] of Object.entries(themePackage.schemes)) {
     const declarations = Object.entries(scheme.semantic).map(([name, value]) => `${semanticCssVariable(name)}:${value}`);
+    declarations.push(...CODE_TOKEN_NAMES.map((name) => `${codeCssVariable(name)}:${scheme.code[name]}`));
     declarations.push(...tokenDeclarations(scheme), ...typographyDeclarations(themePackage, scheme));
     blocks.push(`${selector}[data-color-scheme='${schemeName}']{${declarations.join(';')}}`);
   }
@@ -511,7 +518,6 @@ async function replaceFile(source, target) {
 }
 function assertUnique(values, label, code = 'theme.package-invalid') { if (new Set(values).size !== values.length) throw themeError(code, `duplicate ${label}`); }
 function assertSchema(validate, value, label, code) { if (validate(value)) return; const details = validate.errors?.map((error) => `${error.instancePath || '/'} ${error.message}`).join('; '); throw themeError(code, `${label}: ${details}`); }
-function themeError(code, detail) { return Object.assign(new Error(`${code}: ${detail}`), { code, detail }); }
 async function pathExists(path) { try { await stat(path); return true; } catch (error) { if (error.code === 'ENOENT') return false; throw error; } }
 async function readJson(path) { return JSON.parse(await readFile(path, 'utf8')); }
 async function writeJson(path, value) { await writeFile(path, `${JSON.stringify(value, null, 2)}\n`, 'utf8'); }

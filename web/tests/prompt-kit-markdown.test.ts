@@ -161,8 +161,9 @@ describe('prompt-kit Markdown', () => {
     expect(html).toContain('data-language="ts"');
     expect(html).toContain('data-streamdown="code-block-copy-button"');
     expect(html).toContain('data-slot="tooltip-trigger"');
-    expect(html).toContain('aria-label="common.copyCode"');
-    expect(html).not.toContain('title="common.copyCode"');
+    // The copy affordance is named for assistive tech (translated) and never falls back to a native title.
+    expect(html).toMatch(/aria-label="[^"]+"[^>]*data-streamdown="code-block-copy-button"/u);
+    expect(html).not.toMatch(/title="/u);
     expect(html).not.toContain('node=');
   });
 
@@ -178,7 +179,7 @@ describe('prompt-kit Markdown', () => {
     ));
 
     expect(html).toContain('data-gb-markdown-image="true"');
-    expect(html).toContain('aria-label="common.downloadImage"');
+    expect(html).toMatch(/aria-label="[^"]+"[^>]*data-slot="tooltip-trigger"/u);
     expect(html).toContain('data-slot="tooltip-trigger"');
     expect(html).not.toContain('title=');
     expect(html).not.toContain('data-streamdown="image-wrapper"');

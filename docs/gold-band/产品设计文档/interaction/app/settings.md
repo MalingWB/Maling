@@ -341,3 +341,13 @@ MVP 中设置页由 `web/src/pages/SettingsPage.tsx` 实现，通过 Tauri comma
 - 「高级」页的“待发送”分组提供「立即发送前确认打断当前回复」开关，默认开启。开启时，会话回复进行中点击待发送队列的“立即发送”会先弹确认框；关闭后直接打断并发送。确认框中的“后续不再提示”与该开关写入同一偏好。
 - 偏好保存在用户级设置的 `confirmQueuedPromptInterrupt`，后端是唯一事实源；前端以单一 store 懒加载一次，写入以最后一次请求为准，加载完成前按默认值（确认）处理，避免慢加载跳过确认。
 - 2026-11-16 主题壁纸接入与画境更名：① \`builtin.mobius\`（莫比乌斯）更名为 \`builtin.vista\`（画境 / Vista，历经 highland 远山过渡命名），配色从 Logo 三色迁移为远山两景锚点（浅色黛青 \`#2F6157\` 主色 + 砖红 \`#B0483F\` danger、深色金杏 \`#E8A54A\`），Logo 藏蓝/朱红/杏橙预留给未来品牌主题；壁纸替换为黑金雪山（深）与纸墨水彩（浅）。② 六张新壁纸以规范命名接入：Gold Band（goldband-study-light / goldband-stargaze-dark）、春野（meadow-kite-light / meadow-bamboo-dark）、画境（vista-inkwash-light / vista-summit-dark），全部 2048×1280 WebP；三主题新增 \`wallpapers\` 能力，技术中性保持纯色。③ 源图为 AIGC JPEG 伪装 .png，经 Rust image 管线（Lanczos3 缩放 + WebP 编码）规范化转换。
+
+## 16. 外部应用（打开方式）
+
+- 「通用」页的“外部应用”分组管理文件右键菜单「打开方式」行内图标条里出现的编辑器 / IDE。检测范围：PATH 含 PATHEXT → 已知安装目录 → Windows 注册表：`App Paths\<exe>` 与 JetBrains 安装器登记的 `SOFTWARE\JetBrains\<产品>\<版本>`，HKCU/HKLM 与 32/64 位视图都读，自定义盘符根目录安装的 IDE 也能发现 → `--version` 排除同名冒牌，例如 OpenZFS 的 `zed`。「打开方式」菜单的「自定义…」直达本分区。
+- 列表分两层（2026-12-25 起，此前把二十余个未检测到的内置应用全部平铺）：主列表“已检测到（N）”只放本机检测到的应用与全部自定义命令，按用户顺序显示，每行是图标、名称、可执行文件路径、上移/下移（首尾禁用，Tooltip 与 aria 同名）、Switch（开 = 在「打开方式」中显示；隐藏不改变顺序）、自定义命令额外有编辑与移除；“未检测到（N）”折叠为一条可展开行，展开后只列名称、不提供开关。标题行右侧是“重新检测”（强制刷新 60 s 缓存，检测中显示 spinner）与“添加自定义应用”。
+- 图标：设置列表、「打开方式」图标条与溢出菜单都用可执行文件自身的图标（`external_app_icon` 按 appId 解析检测到的可执行文件或自定义命令的可执行文件，Windows 经 `SHGetFileInfoW` 读取大图标、还原 alpha、缩放至 ≤ 32 px 并编码为 base64 PNG，按可执行文件路径缓存；webview 不传路径），因此各 JetBrains 产品、Insiders、自定义命令各显示自己的图标；没有读到图标时退回随应用发布的品牌 SVG（`iconKey`），再退回首字母 monogram。
+- “添加自定义应用”就是选一个可执行文件（2026-12-25 起）：点击后直接打开系统文件选择器（过滤 exe/bat/cmd/lnk，经 Tauri dialog 插件），选中即保存为自定义命令，不再有名称 / 参数模板表单——名称取可执行文件版本信息里的 FileDescription（“Visual Studio Code”“记事本”，`describe_executable` 只读版本资源、不运行文件），没有版本信息时用文件名（去扩展名）；参数模板固定为 `{file}`。自定义命令与内置应用同列（上移 / 下移 / Switch / 移除），图标同样取自可执行文件；取消选择不产生任何改动。
+- 「打开方式」只给文件：文件右键菜单有「打开方式」图标条，文件夹菜单没有（它打开的是文件，用在文件夹上真机会报错，且与“在文件管理器中打开”重复）。
+- 数据：`state.json` 的 `preferences.externalApps { schemaVersion: 1, hidden, order, custom[] }`，经 `with_state` 原子读改写；`save_external_app_preferences` 全量替换，任一自定义项非法时整体拒绝并返回 `workspace-file.external-app-invalid { reason }`。保存后后端失效检测缓存并重新探测。
+- 探测结果不落盘：`list_external_apps` 在阻塞池执行并按 60 s TTL 缓存，文件面板打开后才预热，不进入首屏关键路径；远程工作区不存在文件面板，不涉及此设置。

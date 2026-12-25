@@ -1762,7 +1762,11 @@ fn configured_permission_modes_for_node(node: &NodeDsl) -> Vec<(String, Option<S
 pub struct PreparedAcpPrompt {
     pub prompt: PromptBundle,
     pub adapter_workspace_dir: Utf8PathBuf,
+    /// The agent's working directory (ACP `session/new` cwd).
     pub session_workspace_dir: Utf8PathBuf,
+    /// Where admitted workspace-file references resolve: the project, even when the agent works
+    /// in an isolated directory (workflow generation).
+    pub workspace_resolution_dir: Utf8PathBuf,
     pub mcp_servers: Vec<serde_json::Value>,
 }
 
@@ -6697,6 +6701,7 @@ impl App {
             prompt,
             adapter_workspace_dir: invocation.adapter_workspace_dir,
             session_workspace_dir: invocation.workspace_dir,
+            workspace_resolution_dir: invocation.workspace_resolution_dir,
             mcp_servers: invocation.mcp_servers,
         })
     }

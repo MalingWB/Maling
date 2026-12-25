@@ -57,6 +57,18 @@ export const SEMANTIC_TOKEN_NAMES = [
   'scrollbarThumbHover',
 ];
 
+// Syntax palette consumed by the CodeMirror editor and the chat Shiki code blocks through the same
+// `--gb-code-*` variables. `comment` is the only "weakened" token (>= 3:1); every other token is
+// body text and must reach WCAG AA 4.5:1 against `semantic.editor`.
+export const CODE_TOKEN_NAMES = [
+  'comment', 'keyword', 'controlKeyword', 'string', 'number', 'constant', 'type', 'function',
+  'variable', 'property', 'operator', 'punctuation', 'tagName', 'attributeName', 'regexp',
+  'annotation', 'invalid', 'heading', 'link',
+];
+export const CODE_WEAK_TOKEN_NAMES = ['comment'];
+export const CODE_TEXT_CONTRAST_RATIO = 4.5;
+export const CODE_WEAK_CONTRAST_RATIO = 3;
+
 const stringProperties = (names) => Object.fromEntries(names.map((name) => [name, { type: 'string', minLength: 1 }]));
 const optionalSlotMap = (slots, valueSchema) => ({
   type: 'object', additionalProperties: false,
@@ -106,6 +118,8 @@ const previewSchema = {
   properties: stringProperties(['background', 'surface', 'border', 'primary', 'foreground', 'muted', 'success', 'danger']),
 };
 const semanticSchema = { type: 'object', additionalProperties: false, required: SEMANTIC_TOKEN_NAMES, properties: stringProperties(SEMANTIC_TOKEN_NAMES) };
+// Source packages may omit `code` (the build derives it from semantic tokens); runtime packages always carry it.
+const codeSchema = { type: 'object', additionalProperties: false, required: CODE_TOKEN_NAMES, properties: stringProperties(CODE_TOKEN_NAMES) };
 const dimension = { type: 'string', pattern: '^(0|(?:[0-9]+(?:\\.[0-9]+)?)(?:px|rem))$' };
 const duration = { type: 'string', pattern: '^(?:0|[0-9]+(?:\\.[0-9]+)?(?:ms|s))$' };
 const easing = { type: 'string', pattern: '^(?:linear|cubic-bezier\\([^)]{1,80}\\)|steps\\([1-9][0-9]*(?:, ?(?:start|end))?\\))$' };
@@ -208,8 +222,8 @@ const assetRecordSchema = {
 const assetSummarySchema = { type: 'object', additionalProperties: false, required: ['schemaVersion', 'count', 'totalBytes', 'records'], properties: { schemaVersion: { const: 2 }, count: { type: 'integer', minimum: 0 }, totalBytes: { type: 'integer', minimum: 0 }, records: { type: 'array', items: assetRecordSchema } } };
 const schemeSchema = {
   type: 'object', additionalProperties: false,
-  required: ['windowSurface', 'preview', 'semantic', 'material', 'shape', 'elevation', 'motion', 'scrollbar', 'typography', 'avatars'],
-  properties: { windowSurface: { type: 'string', minLength: 1 }, preview: previewSchema, semantic: semanticSchema, material: materialSchema, shape: shapeSchema, elevation: elevationSchema, motion: motionSchema, scrollbar: scrollbarSchema, typography: typographyPresetSchema, avatars: avatarSchema },
+  required: ['windowSurface', 'preview', 'semantic', 'code', 'material', 'shape', 'elevation', 'motion', 'scrollbar', 'typography', 'avatars'],
+  properties: { windowSurface: { type: 'string', minLength: 1 }, preview: previewSchema, semantic: semanticSchema, code: codeSchema, material: materialSchema, shape: shapeSchema, elevation: elevationSchema, motion: motionSchema, scrollbar: scrollbarSchema, typography: typographyPresetSchema, avatars: avatarSchema },
 };
 const performanceSchema = {
   type: 'object', additionalProperties: false, required: ['blur', 'saturate', 'textureOpacity'],

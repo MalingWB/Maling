@@ -2,7 +2,8 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AppearancePreference } from '../src/types';
-import { themePackageSchema } from '../src/theme-contract';
+import { CODE_TOKEN_NAMES, codeCssVariable, themePackageSchema } from '../src/theme-contract';
+import { contrastRatio } from '../../theme-sdk/src/code-palette.mjs';
 import { builtinThemes } from '../src/themes/builtin-themes';
 import {
   appearanceWithQuality,
@@ -343,5 +344,38 @@ describe('appearance resolver', () => {
     expect(properties.get('--gb-theme-ui-font-size')).toBe(`${effective.typography.ui.size}px`);
     expect(properties.get('--gb-radius-control')).toBe(effective.shape.radiusControl);
     expect(properties.get('--gb-elevation-overlay')).toBe(effective.elevation.overlay);
+    expect(properties.get('--gb-code-keyword')).toBe(effective.scheme.code.keyword);
+    expect(properties.get('--gb-code-control-keyword')).toBe(effective.scheme.code.controlKeyword);
+    expect(properties.get('--gb-code-tag-name')).toBe(effective.scheme.code.tagName);
+  });
+
+  it('ships a complete syntax palette per scheme and projects it to --gb-code-* variables', () => {
+    const cssVariables = new Set(Array.from(generatedThemeCss.matchAll(/(--gb-code-[a-z-]+):/gu), (match) => match[1]));
+    const expectedVariables = CODE_TOKEN_NAMES.map(codeCssVariable);
+    expect([...cssVariables].toSorted()).toEqual(expectedVariables.toSorted());
+    for (const theme of builtinThemes) {
+      for (const scheme of ['light', 'dark'] as const) {
+        const code = theme.schemes[scheme].code;
+        expect(Object.keys(code).toSorted(), `${theme.id}/${scheme} code tokens`).toEqual([...CODE_TOKEN_NAMES].toSorted());
+        for (const token of CODE_TOKEN_NAMES) {
+          expect(code[token], `${theme.id}/${scheme}/${token}`).toMatch(/^#[0-9a-f]{6}$/iu);
+          const selector = `:root[data-theme='${theme.id}'][data-color-scheme='${scheme}']{`;
+          const block = generatedThemeCss.slice(generatedThemeCss.indexOf(selector));
+          expect(block.slice(0, block.indexOf('}'))).toContain(`${codeCssVariable(token)}:${code[token]}`);
+        }
+      }
+    }
+  });
+
+  it('keeps every code palette token at WCAG AA against the editor surface', () => {
+    for (const theme of builtinThemes) {
+      for (const scheme of ['light', 'dark'] as const) {
+        const { code, semantic } = theme.schemes[scheme];
+        for (const token of CODE_TOKEN_NAMES) {
+          const ratio = contrastRatio(code[token], semantic.editor);
+          expect(ratio, `${theme.id}/${scheme}/${token} ${code[token]} on ${semantic.editor}`).toBeGreaterThanOrEqual(token === 'comment' ? 3 : 4.5);
+        }
+      }
+    }
   });
 });

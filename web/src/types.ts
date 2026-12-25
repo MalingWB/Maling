@@ -428,6 +428,9 @@ export interface WorkspaceFilesVm {
   markdownLivePreviewMaxChars: number;
   markdownEmbeddedImageLimit: number;
   markdownEmbeddedImageMaxConcurrent: number;
+  tableMaxBytes: number;
+  tablePageRows: number;
+  documentMaxBytes: number;
 }
 
 export interface FileRevisionVm {
@@ -539,9 +542,82 @@ export interface UnsupportedFileSnapshotVm extends WorkspaceFileSnapshotBaseVm {
   limitationCode: string;
 }
 
+/** A typed cell of a CSV/TSV/XLSX grid (Rust `TableCellVm`). */
+export type TableCellVm =
+  | { kind: 'text'; value: string }
+  | { kind: 'number'; value: number; raw: string }
+  | { kind: 'bool'; value: boolean }
+  | { kind: 'empty' }
+  | { kind: 'error' };
+
+export interface TableSheetSummaryVm {
+  name: string;
+  columns: string[];
+  /** Known row count (XLSX dimensions); null while streaming CSV/TSV. */
+  rowCount: number | null;
+  truncated: boolean;
+}
+
+/** First page of a table plus the sheet list; later pages come from `read_table_page`. */
+export interface TableSnapshotVm {
+  sheets: TableSheetSummaryVm[];
+  activeSheet: string;
+  columns: string[];
+  rows: TableCellVm[][];
+  offset: number;
+  totalRows: number | null;
+  truncated: boolean;
+}
+
+export interface TablePageVm {
+  sheet: string;
+  columns: string[];
+  rows: TableCellVm[][];
+  offset: number;
+  totalRows: number | null;
+  truncated: boolean;
+}
+
+export interface ReadTablePageInput {
+  projectId: string;
+  workspacePath: string | null;
+  canonicalPath: string;
+  externalAccessToken: string | null;
+  sheet?: string | null;
+  offset?: number | null;
+  limit?: number | null;
+  /** Revision of the displayed snapshot; the backend rejects paging a file that changed on disk. */
+  expectedRevision?: FileRevisionVm | null;
+}
+
+export interface TableFileSnapshotVm {
+  kind: 'table';
+  locator: WorkspaceFileLocatorVm;
+  name: string;
+  revision: FileRevisionVm;
+  mimeType: string;
+  table: TableSnapshotVm;
+  externalAccessGrant: ExternalFileAccessGrantVm | null;
+}
+
+/** PDF/DOCX: the bytes are fetched through `previewGrant`, never inlined. */
+export interface DocumentFileSnapshotVm {
+  kind: 'document';
+  locator: WorkspaceFileLocatorVm;
+  name: string;
+  revision: FileRevisionVm;
+  format: 'pdf' | 'docx';
+  mimeType: string;
+  byteLength: number;
+  previewGrant: WorkspaceFilePreviewGrantVm;
+  externalAccessGrant: ExternalFileAccessGrantVm | null;
+}
+
 export type WorkspaceFileSnapshotVm =
   | TextFileSnapshotVm
   | ImageFileSnapshotVm
+  | TableFileSnapshotVm
+  | DocumentFileSnapshotVm
   | UnsupportedFileSnapshotVm;
 
 export type MarkdownImageSource =
@@ -586,6 +662,44 @@ export interface OpenFileWithSystemAppInput {
   workspacePath: string | null;
   canonicalPath: string;
   externalAccessToken: string | null;
+}
+
+/** One entry of the "打开方式" catalog with its availability on this machine (Rust `list_external_apps`). */
+export interface ExternalAppEntryVm {
+  id: string;
+  label: string;
+  /** Shipped brand mark (`web/src/assets/editors/<key>.svg`) used when the executable's own icon is unavailable; empty for custom commands. */
+  iconKey: string;
+  available: boolean;
+  executable: string | null;
+  launch: 'direct-path' | 'goto' | 'line-column' | 'jetbrains' | 'custom';
+  builtin: boolean;
+  hidden: boolean;
+}
+
+export interface CustomExternalAppVm {
+  id: string;
+  label: string;
+  executable: string;
+  /** Space-separated template with `{file}` `{line}` `{column}` `{folder}` `{project}`. */
+  argumentTemplate: string;
+}
+
+export interface ExternalAppPreferencesVm {
+  hidden: string[];
+  order: string[];
+  custom: CustomExternalAppVm[];
+}
+
+export interface OpenWithExternalAppInput {
+  appId: string;
+  projectId: string;
+  workspacePath: string | null;
+  canonicalPath: string;
+  externalAccessToken: string | null;
+  /** 1-based position to open at; omitted opens without a position. */
+  line?: number | null;
+  column?: number | null;
 }
 
 export interface WriteFileResourceInput {
@@ -3735,6 +3849,12 @@ export interface ForgeWorkflowVm {
   stages: ForgeStageVm[];
 }
 
+/** 一条已决定的未决项。 */
+export interface ForgeAnswerVm {
+  question: string;
+  answer: string;
+}
+
 export interface ForgeSpecVm {
   /** Preview-only, derived from this revision; absent on definition-only receipts. */
   diagnostics?: ForgeErrorVm[];
@@ -3752,6 +3872,8 @@ export interface ForgeSpecVm {
   workflows?: ForgeWorkflowVm[];
   /// 后端统一序列化为对象；字符串形态只在旧存档里出现。
   openQuestions?: Array<string | ForgeQuestionVm>;
+  /// 用户已决定的问题（采用推荐或自定义回答），按问题最新一条；已决定的不会出现在 openQuestions。
+  answeredQuestions?: ForgeAnswerVm[];
   /// ForgePreview 顶层字段（serde flatten 后与 Spec 同层）：逐成员发布投影，
   /// 以草稿工作流稳定 ID 为键。旧版后端/浏览器桩不返回时按未发布兜底展示由
   /// 调用方决定，这里只声明契约。

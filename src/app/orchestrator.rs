@@ -1736,16 +1736,54 @@ pub(crate) fn attempt_session_workspace_dir(
 
 pub(crate) fn run_workspace_dir(app: &App, task_id: &str, run_id: &str) -> Result<Utf8PathBuf> {
     let run = app.run_status(task_id, run_id)?;
-    workspace_dir_for_run(app, task_id, run_id, run.worktree.as_ref())
+    let forge_generation = is_forge_generation_task(app, task_id)?;
+    workspace_dir_for_run(
+        app,
+        task_id,
+        run_id,
+        run.worktree.as_ref(),
+        forge_generation,
+    )
 }
 
+/// Whether `task_id` is a workflow-generation session (origin `Forge`), as opposed to a task that
+/// runs a generated workflow (`ForgeTrial`) or an ordinary task.
+pub(crate) fn is_forge_generation_task(app: &App, task_id: &str) -> Result<bool> {
+    Ok(matches!(
+        app.task_show(task_id)?.origin,
+        Some(crate::runtime::TaskOrigin::Forge)
+    ))
+}
+
+/// The only content of a Forge workspace, so nothing in it can steer the agent.
+const FORGE_WORKSPACE_README: &str = "# 码灵工作流生成工作区\n\n这是码灵为「生成工作流」会话创建的隔离工作目录，不属于任何项目。\n生成会话的 agent 在这里工作，因此不会读取任何项目里的 CLAUDE.md、.claude/ 或 .mcp.json；素材以任务目录下的绝对路径提供。\n可以安全删除；下一次生成会话会重新创建。\n";
+
+/// Creates (once) and returns the app-owned working directory of Forge sessions.
+fn ensure_forge_workspace_dir(app: &App) -> Result<Utf8PathBuf> {
+    let dir = app.paths.forge_workspace_dir();
+    std::fs::create_dir_all(dir.as_std_path())?;
+    let readme = dir.join("README.md");
+    if !readme.exists() {
+        std::fs::write(readme.as_std_path(), FORGE_WORKSPACE_README)?;
+    }
+    Ok(dir)
+}
+
+/// The directory the agent itself works in for this run: the run's worktree, else the project
+/// root — except for workflow-generation sessions, which work in an app-owned directory so the
+/// agent cannot auto-load the project's `CLAUDE.md`, `.claude/` or `.mcp.json`. Host-side
+/// resolvers (quoted workspace files, inline skills) keep the project root regardless.
 pub(super) fn workspace_dir_for_run(
     app: &App,
     task_id: &str,
     run_id: &str,
     worktree: Option<&RunWorktreeState>,
+    forge_generation: bool,
 ) -> Result<Utf8PathBuf> {
     let Some(worktree) = worktree else {
+        if forge_generation {
+            return ensure_forge_workspace_dir(app);
+        }
         return Ok(app.paths.repo_root.clone());
     };
     if let Some(owner) = &worktree.graph_owner {
@@ -14553,6 +14591,7 @@ pub(crate) fn prepare_dynamic_acp_prompt(
         prompt,
         adapter_workspace_dir: invocation.adapter_workspace_dir,
         session_workspace_dir: invocation.workspace_dir,
+        workspace_resolution_dir: invocation.workspace_resolution_dir,
         mcp_servers: invocation.mcp_servers,
     })
 }
@@ -14930,6 +14969,7 @@ fn build_dynamic_worker_invocation(
         requirement_path: None,
         requirement_text: Some(requirement_text),
         adapter_workspace_dir: ctx.app.paths.repo_root.clone(),
+        workspace_resolution_dir: workspace_dir.clone(),
         workspace_dir,
         attempt_dir: runtime_context.attempt_dir.clone(),
         output_contract,
