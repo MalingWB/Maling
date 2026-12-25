@@ -431,7 +431,7 @@ impl ManagedAgentConfig {
         request: AgentLaunchRequest,
     ) -> Result<ResolvedAgentLaunch> {
         let mut adapter = self.executable_adapter(id)?;
-        adapter.args = resolve_adapter(&adapter)?.args;
+        resolve_adapter(&adapter)?;
         adapter.env = resolved_adapter_env(&adapter.env);
         let command = platform_adapter_command(&adapter.command);
         let executable =

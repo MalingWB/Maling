@@ -141,8 +141,12 @@ pub struct ResolvedAcpAdapter {
     pub args: Vec<String>,
 }
 
+/// Persisted `args` are already real process arguments: the editor splits
+/// them on whitespace when saving. Launch must never split them again, or an
+/// argument that legitimately contains whitespace (a script path, a `-c`
+/// body) is turned into several arguments on every POSIX platform.
 pub fn resolve_adapter(config: &AcpAdapterConfig) -> Result<ResolvedAcpAdapter> {
-    adapter_with_args(config, normalize_args(&config.args))
+    adapter_with_args(config, config.args.clone())
 }
 
 fn adapter_with_args(config: &AcpAdapterConfig, args: Vec<String>) -> Result<ResolvedAcpAdapter> {
@@ -330,12 +334,6 @@ impl std::error::Error for AcpAdapterStartFailed {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.source)
     }
-}
-
-fn normalize_args(args: &[String]) -> Vec<String> {
-    args.iter()
-        .flat_map(|arg| arg.split_whitespace().map(str::to_string))
-        .collect()
 }
 
 #[cfg(windows)]
@@ -606,6 +604,18 @@ fn command_requires_path_lookup(command: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn resolve_adapter_keeps_configured_arguments_as_argv() {
+        let config = AcpAdapterConfig {
+            command: "/bin/sh".into(),
+            args: vec!["-c".into(), "read fixture".into()],
+            display_name: "Fixture".into(),
+            env: Default::default(),
+        };
+        let resolved = super::resolve_adapter(&config).unwrap();
+        assert_eq!(resolved.args, vec!["-c", "read fixture"]);
+    }
+
     use super::{
         apply_session_execution_policy, local_claude_executable_for_env, resolve_command_with_path,
         resolve_local_claude_executable, should_require_local_claude_resolution, spawn_adapter,
