@@ -159,6 +159,28 @@ fn a_draft_whose_defects_were_created_cannot_become_a_pass() {
 }
 
 #[test]
+fn a_turn_still_running_cannot_be_completed_by_a_save() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let f = DirectFixture::new(&task.owner, "prompt-1", 0);
+    let published = publish(&store, &task, &f, None, 0, PASS);
+    let next = DirectFixture::new(&task.owner, "prompt-2", 0);
+    // The claim is valid, so only the missing draft can refuse the save.
+    let auth = authority(&task, &next, None);
+    let revision = store
+        .begin(&task, None, next.source, published)
+        .unwrap()
+        .revision();
+    assert!(matches!(
+        store.save(&task, revision, DraftInput::default(), || Some(
+            auth.clone()
+        )),
+        Err(StoreError::InvalidRevision)
+    ));
+    assert_eq!(record(&store, &task).revision, revision);
+}
+
+#[test]
 fn save_rejects_bad_field_values_and_missing_frozen_reference() {
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
@@ -408,7 +430,7 @@ fn save_requires_authority_and_cas_revision() {
         store.save(&task, revision, input("a"), || None),
         Err(StoreError::InvalidClaim)
     ));
-    assert_eq!(snapshot_dirs(&store), 1, "failed candidate must clean up");
+    assert_eq!(snapshot_dirs(&store), 1, "a refused save touches no file");
     assert!(matches!(
         store.save(&task, revision + 1, input("b"), || Some(auth.clone())),
         Err(StoreError::Conflict)

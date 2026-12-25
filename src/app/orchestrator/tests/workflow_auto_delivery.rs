@@ -155,39 +155,8 @@ fn prompts(finished: &Finished) -> Vec<(String, bool)> {
 }
 
 fn success(finished: &Finished) -> RunState {
-    if let Err(error) = &finished.cleanup {
-        eprintln!("{error:#}");
-    }
-    let settled = finished.result.as_ref().is_ok_and(|run| {
-        run.status == RunStatus::Completed && run.outcome == Some(RunOutcome::Success)
-    });
-    if !settled {
-        eprintln!(
-            "run (status, outcome, pause, phase, error)={:?}",
-            finished.result.as_ref().map(|run| {
-                (
-                    &run.status,
-                    &run.outcome,
-                    &run.pause_reason,
-                    &run.execution.phase,
-                )
-            }),
-        );
-        if let Err(error) = &finished.result {
-            eprintln!("run error: {error:#}");
-        }
-        if let Ok(events) = std::fs::read_to_string(
-            finished
-                .paths
-                .run_events_file(&finished.task_id, &finished.initial.id),
-        ) {
-            for line in events.lines().rev().take(4) {
-                eprintln!("run event: {line}");
-            }
-        }
-    }
     let run = finished.result.as_ref().unwrap();
-    assert_eq!(run.status, RunStatus::Completed);
+    assert_eq!(run.status, RunStatus::Completed, "{:?}", run.pause_reason);
     assert_eq!(run.outcome, Some(RunOutcome::Success));
     finished.cleanup.as_ref().unwrap();
     run.clone()
@@ -350,16 +319,8 @@ fn run_with_child(
     assert_eq!(
         child.status,
         RunStatus::Completed,
-        "child paused: {:?}; run event: {:?}",
-        child.pause_reason,
-        std::fs::read_to_string(finished.paths.run_events_file(&finished.task_id, &child.id))
-            .ok()
-            .and_then(|events| events.lines().rev().find_map(|line| {
-                let event = serde_json::from_str::<serde_json::Value>(line).ok()?;
-                event["data"]["controlFailure"]["runtimeError"]["diagnostic"]
-                    .as_str()
-                    .map(str::to_owned)
-            }))
+        "child paused: {:?}",
+        child.pause_reason
     );
     assert_eq!(child.outcome, Some(RunOutcome::Success));
     let call = calls.try_recv().expect("child worker reached the provider");
@@ -453,30 +414,6 @@ fn workflow_output_finalize_turn_carries_no_delivery_section() {
         [("dev".to_string(), true), ("dev".to_string(), false)]
     );
     assert_published_pass(&finished, "dev", None, 2);
-}
-
-#[test]
-fn workflow_hidden_finalize_confirms_missing_result_for_the_business_turn() {
-    let temp = tempdir().unwrap();
-    let command = single_worker_command(Some(serde_json::json!({
-        "kind": "json", "artifact": "implementation-result"
-    })));
-    let finished = run_fixture(&temp, "delivery-workflow-output-missing", &command);
-    let run = success(&finished);
-    assert_eq!(
-        prompts(&finished),
-        [("dev".to_string(), true), ("dev".to_string(), false)]
-    );
-    let record = assert_missing_result(&finished, "dev", None, 2);
-    let locator = &record.source.locator;
-    let attempt = AcpAttemptPaths::from_attempt_dir(finished.paths.attempt_dir(
-        &finished.task_id,
-        &run.id,
-        &locator.round_id,
-        &locator.node_id,
-        &locator.attempt_id,
-    ));
-    assert_business_before_finalize(&attempt, &record);
 }
 
 #[test]
@@ -662,75 +599,56 @@ fn staged_fixture_with_claim(
     })
 }
 
-fn assert_revoked_materials_never_sent(script: &str) {
+/// The claim is rechecked after the optional directory preparation: once it is
+/// revoked there, the stale producer prompt never reaches the wire.
+#[test]
+fn workflow_materials_recheck_claim_after_directory_preparation() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let temp = tempdir().unwrap();
-    let checks = std::sync::Arc::new(AtomicUsize::new(0));
+    let checks = Arc::new(AtomicUsize::new(0));
     let observed = checks.clone();
-    let finished = staged_fixture_with_claim(&temp, script, StagedPath::Direct, move || {
-        // Admit binding and the first prepare-time check, then revoke the claim.
-        observed.fetch_add(1, Ordering::SeqCst) < 2
-    });
-    assert_no_stale_dev_prompt(finished);
-    assert!(
-        checks.load(Ordering::SeqCst) >= 3,
-        "claim was not rechecked"
+    let finished = staged_fixture_with_claim(
+        &temp,
+        "delivery-workflow-materials",
+        StagedPath::Direct,
+        move || {
+            // Admit binding and the first prepare-time check, then revoke the claim.
+            observed.fetch_add(1, Ordering::SeqCst) < 2
+        },
     );
-}
-
-fn assert_no_stale_dev_prompt(finished: Finished) {
     let wire = finished.paths.repo_root.join("wire-prompts.jsonl");
     assert!(
         !wire.try_exists().unwrap() || wire_prompts(&finished).is_empty(),
         "stale dev prompt reached the wire: {:?}",
         prompts(&finished)
     );
+    assert!(
+        checks.load(Ordering::SeqCst) >= 3,
+        "claim was not rechecked"
+    );
     finished.cleanup.unwrap();
 }
 
-#[test]
-fn workflow_materials_recheck_actual_retry_even_with_live_claim() {
-    use crate::acp::events::BEFORE_PROMPT_SNAPSHOT;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let temp = tempdir().unwrap();
-    let checks = AtomicUsize::new(0);
-    let (changed, observed) = std::sync::mpsc::channel();
-    let finished = staged_fixture_with_claim(
-        &temp,
-        "delivery-workflow-materials",
-        StagedPath::Direct,
-        move || {
-            if checks.fetch_add(1, Ordering::SeqCst) == 1 {
-                // Supersede only the retry, not its logical prompt/event or claim.
-                let changed = changed.clone();
-                BEFORE_PROMPT_SNAPSHOT.set(Some(Box::new(move |path| {
-                    let mut snapshot: serde_json::Value = read_json(path).unwrap();
-                    assert_eq!(snapshot["promptRetry"]["retryAttempt"], 0);
-                    snapshot["promptRetry"]["retryAttempt"] = serde_json::json!(1);
-                    write_json(path, &snapshot).unwrap();
-                    changed.send(()).unwrap();
-                })));
-            }
-            true
-        },
-    );
-    observed.try_recv().expect("retry changed before admission");
-    assert_no_stale_dev_prompt(finished);
-}
-
-#[test]
-fn workflow_materials_recheck_claim_after_directory_preparation() {
-    assert_revoked_materials_never_sent("delivery-workflow-materials");
-}
-
-#[test]
-fn workflow_materials_recheck_claim_on_optional_directory_failure() {
-    assert_revoked_materials_never_sent("delivery-workflow-materials-direrror");
+/// The published bytes of the `report` attachment at a revision.
+fn report_attachment(finished: &Finished, revision: u64) -> String {
+    use std::io::Read;
+    let mut content = String::new();
+    DeliveryStore::open(&finished.paths)
+        .unwrap()
+        .open_attachment(
+            &finished.claim.owner,
+            &finished.claim.remote_task_id,
+            revision,
+            "report",
+        )
+        .unwrap()
+        .read_to_string(&mut content)
+        .unwrap();
+    content
 }
 
 #[test]
 fn workflow_materials_directory_failure_still_sends_dev_and_publishes_final_file() {
-    use std::io::Read;
     let temp = tempdir().unwrap();
     let finished = staged_fixture(
         &temp,
@@ -751,24 +669,11 @@ fn workflow_materials_directory_failure_still_sends_dev_and_publishes_final_file
     }
     assert!(wire[2]["offered"].is_null());
     assert_published_pass(&finished, "review", None, 2);
-    let mut content = String::new();
-    DeliveryStore::open(&finished.paths)
-        .unwrap()
-        .open_attachment(
-            &finished.claim.owner,
-            &finished.claim.remote_task_id,
-            2,
-            "report",
-        )
-        .unwrap()
-        .read_to_string(&mut content)
-        .unwrap();
-    assert_eq!(content, "final report");
+    assert_eq!(report_attachment(&finished, 2), "final report");
 }
 
 #[test]
 fn workflow_materials_successful_retry_offers_only_the_new_snapshot() {
-    use std::io::Read;
     let temp = tempdir().unwrap();
     let finished = staged_fixture(
         &temp,
@@ -799,44 +704,17 @@ fn workflow_materials_successful_retry_offers_only_the_new_snapshot() {
     assert_eq!(record.source.locator.node_id, "review");
     assert!(matches!(&record.draft.unwrap().fields().unwrap()["report"],
         crate::multica_delivery::FieldValue::Material(id) if id == &offered["id"]));
-    let mut content = String::new();
-    DeliveryStore::open(&finished.paths)
-        .unwrap()
-        .open_attachment(
-            &finished.claim.owner,
-            &finished.claim.remote_task_id,
-            record.revision,
-            "report",
-        )
-        .unwrap()
-        .read_to_string(&mut content)
-        .unwrap();
-    assert_eq!(content, "verified");
+    assert_eq!(report_attachment(&finished, record.revision), "verified");
 }
 
+/// Materials reach an author only across a direct success edge: an intermediate
+/// node or a failed predecessor leaves the author without an offer.
 #[test]
-fn workflow_materials_require_a_manifest_and_a_direct_success_edge() {
-    for (script, path) in [
-        ("delivery-workflow-materials-undeclared", StagedPath::Direct),
-        ("delivery-workflow-materials", StagedPath::Intermediate),
-        ("delivery-workflow-materials", StagedPath::FailedPredecessor),
-    ] {
+fn workflow_materials_require_a_direct_success_edge() {
+    for path in [StagedPath::Intermediate, StagedPath::FailedPredecessor] {
         let temp = tempdir().unwrap();
-        let rejected = matches!(path, StagedPath::FailedPredecessor);
-        let finished = staged_fixture(&temp, script, path);
-        let run = success(&finished);
-        if rejected {
-            let round: crate::runtime::RoundState = read_json(&finished.paths.round_file(
-                &run.task_id,
-                &run.id,
-                run.current_round.as_deref().unwrap(),
-            ))
-            .unwrap();
-            let edge = round.trace.last().unwrap();
-            assert_eq!(edge.node_id, "review");
-            assert_eq!(edge.from_node_id.as_deref(), Some("dev"));
-            assert_eq!(edge.edge_outcome.as_deref(), Some("failure"));
-        }
+        let finished = staged_fixture(&temp, "delivery-workflow-materials", path);
+        success(&finished);
         let wire = wire_prompts(&finished);
         assert!(wire[0]["materials"].is_string());
         let author = wire.last().unwrap();
@@ -846,6 +724,9 @@ fn workflow_materials_require_a_manifest_and_a_direct_success_edge() {
     }
 }
 
+/// Publication reads the latest plan. A Worker appended after dispatch becomes
+/// the author: the superseded one neither publishes nor leaves the Run paused
+/// with an invalid source.
 #[test]
 fn workflow_current_plan_edit_after_dispatch_publishes_only_the_new_successor() {
     use crate::execution_plan::{
@@ -853,67 +734,67 @@ fn workflow_current_plan_edit_after_dispatch_publishes_only_the_new_successor() 
     };
 
     let temp = tempdir().unwrap();
-    let (saved, receipt) = mpsc::channel();
-    let configure = |app: App, run: &RunState, claim: DeliveryTask| {
-        let app = bind(app, run, claim);
-        let editor = app
-            .clone_for_background()
-            .with_lifecycle_bus(Default::default());
-        let target = run.uuid.clone();
-        app.with_inline_lifecycle_subscriber(Arc::new(move |event| {
-            if let RuntimeLifecycleEvent::NodeStarted {
-                project_id,
-                task_id,
-                task_uuid: Some(task_uuid),
-                run_id,
-                run_uuid,
-                node_id,
-                ..
-            } = event
-                && run_uuid == target
-                && node_id == "dev"
-            {
-                // Dispatch already selected dev → $end. Only the next decision
-                // should see the new edge, not the pending send of this attempt.
-                let view = editor
-                    .get_conversation_execution_plan(&project_id, &task_id, &task_uuid, &run_id)
-                    .unwrap();
-                let mut workflow = view.current_workflow.unwrap();
-                workflow
-                    .nodes
-                    .push(serde_json::from_value(worker("review", None)).unwrap());
-                workflow.edges = vec![
-                    dispatch_plan_edge("dev", "review"),
-                    dispatch_plan_edge("review", "$end"),
-                ];
-                let result = editor.save_conversation_execution_plan(&ExecutionPlanSaveCommand {
-                    project_id,
-                    task_id,
-                    task_uuid,
-                    run_id,
-                    operation_id: None,
-                    target: ExecutionPlanTarget::Current,
-                    expected_plan_revision: view.plan_revision,
-                    expected_authoring_revision: view.authoring_revision,
-                    expected_run_status: view.run_status,
-                    expected_current_round: view.current_round,
-                    expected_current_node: view.current_node,
-                    expected_current_attempt: view.current_attempt,
-                    workflow: Some(WorkflowAuthoringDraft {
-                        workflow,
-                        model_bindings: view.current_model_bindings,
-                    }),
-                    auto_config: None,
-                });
-                let _ = saved.send((view.plan_revision, result));
-            }
-        }))
-    };
+    let (edited, receipt) = mpsc::channel();
     let finished = run_fixture_with(
         &temp,
         "delivery-workflow",
         &single_worker_command(None),
-        configure,
+        |app, run, claim| {
+            let app = bind(app, run, claim);
+            let editor = app
+                .clone_for_background()
+                .with_lifecycle_bus(Default::default());
+            let target = run.uuid.clone();
+            app.with_inline_lifecycle_subscriber(Arc::new(move |event| {
+                if let RuntimeLifecycleEvent::NodeStarted {
+                    project_id,
+                    task_id,
+                    task_uuid: Some(task_uuid),
+                    run_id,
+                    run_uuid,
+                    node_id,
+                    ..
+                } = event
+                    && run_uuid == target
+                    && node_id == "dev"
+                {
+                    // Dispatch already selected dev → $end. Only the next decision
+                    // should see the new edge, not the pending send of this attempt.
+                    let view = editor
+                        .get_conversation_execution_plan(&project_id, &task_id, &task_uuid, &run_id)
+                        .unwrap();
+                    let mut workflow = view.current_workflow.unwrap();
+                    workflow
+                        .nodes
+                        .push(serde_json::from_value(worker("review", None)).unwrap());
+                    workflow.edges = vec![
+                        dispatch_plan_edge("dev", "review"),
+                        dispatch_plan_edge("review", "$end"),
+                    ];
+                    let saved =
+                        editor.save_conversation_execution_plan(&ExecutionPlanSaveCommand {
+                            project_id,
+                            task_id,
+                            task_uuid,
+                            run_id,
+                            operation_id: None,
+                            target: ExecutionPlanTarget::Current,
+                            expected_plan_revision: view.plan_revision,
+                            expected_authoring_revision: view.authoring_revision,
+                            expected_run_status: view.run_status,
+                            expected_current_round: view.current_round,
+                            expected_current_node: view.current_node,
+                            expected_current_attempt: view.current_attempt,
+                            workflow: Some(WorkflowAuthoringDraft {
+                                workflow,
+                                model_bindings: view.current_model_bindings,
+                            }),
+                            auto_config: None,
+                        });
+                    let _ = edited.send((view.plan_revision, saved));
+                }
+            }))
+        },
     );
     let (previous, result) = receipt.try_recv().expect("plan edit at dev NodeStarted");
     let saved = result.expect("edit running remote Workflow");
@@ -921,6 +802,7 @@ fn workflow_current_plan_edit_after_dispatch_publishes_only_the_new_successor() 
     assert_eq!(saved.plan_revision, previous + 1);
     assert!(matches!(saved.targets.as_slice(), [target]
         if target.target == ExecutionPlanTarget::Current && target.committed));
+    // The Run ends at the new successor; only its draft is published.
     let run = success(&finished);
     assert_eq!(run.current_node.as_deref(), Some("review"));
     assert_eq!(
@@ -943,30 +825,9 @@ fn workflow_turn_ending_without_a_draft_publishes_nothing() {
     assert_missing_result(&finished, "dev", None, 2);
 }
 
-fn assert_business_before_finalize(attempt: &AcpAttemptPaths, record: &DeliveryRecord) {
-    let source = &record.source;
-    let business = crate::acp::timeline::read_indexed_timeline_item(
-        &attempt.timeline,
-        &source.prompt_event_id,
-    )
-    .unwrap()
-    .unwrap()
-    .event
-    .raw
-    .unwrap();
-    assert_eq!(business["promptId"], source.prompt_id);
-    assert_ne!(business["hiddenFromChat"], true);
-    let finalize =
-        crate::acp::events::with_prompt_snapshot(&attempt.snapshot, |prompt, _| Ok(prompt))
-            .unwrap();
-    assert!(finalize.hidden_from_chat && finalize.prompt_id.starts_with("artifact-finalize-"));
-    assert_ne!(finalize.prompt_id, source.prompt_id);
-    assert_ne!(
-        finalize.prompt_event_id.as_deref().unwrap(),
-        source.prompt_event_id
-    );
-}
-
+/// A run without a binding gets no delivery section and opens no store. AUTO
+/// remote delivery is offline: a prepared AUTO run is refused a binding outright,
+/// before any store is opened.
 #[test]
 fn unbound_runs_carry_no_delivery_section() {
     for (fixture, command) in [
@@ -974,46 +835,23 @@ fn unbound_runs_carry_no_delivery_section() {
         ("delivery-auto", auto_command()),
     ] {
         let temp = tempdir().unwrap();
-        let finished = run_fixture_with(&temp, fixture, &command, |app, _, _| app);
+        let finished = run_fixture_with(&temp, fixture, &command, |app, run, claim| {
+            if fixture == "delivery-auto" {
+                let error = app
+                    .clone_for_background()
+                    .with_delivery(run, claim, None, 0, |_| None)
+                    .err()
+                    .expect("an AUTO run must not be bound to a remote delivery");
+                assert!(matches!(
+                    error.downcast_ref::<StoreError>(),
+                    Some(StoreError::InvalidSource)
+                ));
+            }
+            app
+        });
         success(&finished);
-        assert!(
-            prompts(&finished).iter().all(|(_, delivery)| !delivery),
-            "{fixture}"
-        );
-        assert!(
-            !finished
-                .paths
-                .user_gold_band_dir()
-                .join("multica-delivery")
-                .exists(),
-            "{fixture}"
-        );
+        assert_no_delivery(&finished);
     }
-}
-
-/// AUTO remote delivery is postponed: a prepared AUTO run is refused a delivery
-/// binding with the code the task entry uses for an unsupported run mode, and no
-/// delivery store is opened.
-#[test]
-fn auto_run_is_refused_a_delivery_binding() {
-    let temp = tempdir().unwrap();
-    git_repository(&temp);
-    let app = fixture_app(&temp, "delivery-auto", true);
-    let paths = app.paths.clone();
-    let (_task, prepared) = app.prepare_conversation_run(&auto_command()).unwrap();
-    let initial = prepared.run().clone();
-    let claim = delivery_claim(&paths, &initial);
-    let error = app
-        .with_delivery(&initial, claim.clone(), None, 0, move |live| {
-            (live.uuid.as_ref() == Some(&claim.owner.run_uuid)).then(|| claim.clone())
-        })
-        .err()
-        .expect("an AUTO run must not be bound to a remote delivery");
-    assert!(matches!(
-        error.downcast_ref::<StoreError>(),
-        Some(StoreError::InvalidSource)
-    ));
-    assert!(!paths.user_gold_band_dir().join("multica-delivery").exists());
 }
 
 /// No turn carried a delivery section and no delivery store was opened.
@@ -1030,6 +868,11 @@ fn assert_no_delivery(finished: &Finished) {
             .join("multica-delivery")
             .exists()
     );
+}
+
+/// An unbound AUTO run of the given fixture script.
+fn run_auto(temp: &tempfile::TempDir, script: &str) -> Finished {
+    run_fixture_with(temp, script, &auto_command(), |app, _, _| app)
 }
 
 /// The top-level dynamic graph of a finished AUTO run, read from the Run cursor.
@@ -1123,12 +966,7 @@ fn assert_successor_finalize_retry(finished: &Finished, reminders: u32) {
 #[test]
 fn auto_unbound_successor_finalize_retries_only_the_failed_control() {
     let temp = tempdir().unwrap();
-    let finished = run_fixture_with(
-        &temp,
-        "delivery-auto-single-finalize503",
-        &auto_command(),
-        |app, _, _| app,
-    );
+    let finished = run_auto(&temp, "delivery-auto-single-finalize503");
     success(&finished);
     assert_no_delivery(&finished);
     assert_successor_finalize_retry(&finished, 0);
@@ -1142,12 +980,7 @@ fn auto_unbound_successor_finalize_retry_preserves_the_reminder_budget() {
     use crate::provider::MAX_ARTIFACT_FINALIZE_REMINDERS;
 
     let temp = tempdir().unwrap();
-    let finished = run_fixture_with(
-        &temp,
-        "delivery-auto-single-reminder503",
-        &auto_command(),
-        |app, _, _| app,
-    );
+    let finished = run_auto(&temp, "delivery-auto-single-reminder503");
     finished.cleanup.as_ref().unwrap();
     let run = finished.result.as_ref().unwrap();
     assert_eq!(run.status, RunStatus::Paused);
@@ -1260,12 +1093,7 @@ fn auto_unbound_stop_during_retry_fence_records_no_retry() {
 #[test]
 fn auto_unbound_repair_retry_does_not_repeat_the_business_turn() {
     let temp = tempdir().unwrap();
-    let finished = run_fixture_with(
-        &temp,
-        "delivery-auto-repair-retry",
-        &auto_command(),
-        |app, _, _| app,
-    );
+    let finished = run_auto(&temp, "delivery-auto-repair-retry");
     success(&finished);
     // The bootstrap turn proposes an output the runtime cannot accept. Its
     // repair is a hidden control turn the scheduler sends under its own

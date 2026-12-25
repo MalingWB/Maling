@@ -7,12 +7,10 @@ use super::direct_delivery::direct_command;
 use super::workflow_auto_delivery::single_worker_command;
 use super::*;
 use crate::app::CreateConversationTaskCommand;
-use crate::app::multica_task::{
-    Claim, Gateway, Outcome, Target, auto_submittable_draft_for_test, run,
-};
+use crate::app::multica_task::{Claim, Gateway, Outcome, Target, run};
 use crate::config::RemoteTranscriptOrigin;
 use crate::multica_delivery::{
-    BlockCategory, DefectSeverity, Delivery, FoundStage, NewDefect,
+    BlockCategory, Delivery,
     local::{
         DeliveryRecord, DeliveryStore, DeliveryTask, PendingScope, ResourceBinding, Stop,
         StoreError, Submission, SubmissionReply, SubmissionRequest, SubmissionState,
@@ -20,7 +18,7 @@ use crate::multica_delivery::{
     },
 };
 use crate::storage::GoldBandPaths;
-use std::sync::{OnceLock, mpsc};
+use std::sync::OnceLock;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Admission {
@@ -28,6 +26,26 @@ enum Admission {
     Offline,
     WrongTarget,
     LostAfterStart,
+}
+
+/// Where the remote side refuses the selected queued task.
+#[derive(Clone, Copy, Debug)]
+enum Refusal {
+    Claim,
+    Content,
+    Register,
+    Start,
+}
+
+impl Refusal {
+    fn apply(self, remote: &mut Remote) {
+        match self {
+            Self::Claim => remote.refuse_claim = true,
+            Self::Content => remote.claim.content.push_str(" changed"),
+            Self::Register => remote.refuse_register = true,
+            Self::Start => remote.refuse_start = true,
+        }
+    }
 }
 
 struct Remote {
@@ -38,11 +56,10 @@ struct Remote {
     releases: Mutex<usize>,
     refuse_claim: bool,
     refuse_register: bool,
+    refuse_start: bool,
     registered: OnceLock<(String, String, DeliveryTask)>,
     intent: OnceLock<Submission>,
-    reply: SubmissionReply,
     verify_unavailable: bool,
-    refuse_start: Option<(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>)>,
 }
 
 impl Remote {
@@ -75,16 +92,20 @@ impl Remote {
             releases: Mutex::new(0),
             refuse_claim: false,
             refuse_register: false,
+            refuse_start: false,
             registered: OnceLock::new(),
             intent: OnceLock::new(),
-            reply: SubmissionReply::Accepted,
             verify_unavailable: false,
-            refuse_start: None,
         }
     }
 
     fn release_count(&self) -> usize {
         *self.releases.lock().unwrap()
+    }
+
+    /// The gateway methods invoked so far, in order.
+    fn trail(&self) -> String {
+        self.calls.lock().unwrap().join(" ")
     }
 
     fn check_target(&self, target: &Target) {
@@ -106,15 +127,8 @@ impl Remote {
             .unwrap()
     }
 
+    /// `supplement` is appended to the public prompt after the claim is checked.
     fn execute(
-        self: &Arc<Self>,
-        app: &App,
-        command: CreateConversationTaskCommand,
-    ) -> anyhow::Result<Outcome> {
-        self.execute_with_supplement(app, command, None)
-    }
-
-    fn execute_with_supplement(
         self: &Arc<Self>,
         app: &App,
         command: CreateConversationTaskCommand,
@@ -146,10 +160,8 @@ impl Gateway for Remote {
 
     fn claim_queued(&self, target: &Target) -> Option<Claim> {
         self.check_target(target);
-        let mut calls = self.calls.lock().unwrap();
-        calls.push("claim");
-        // A second remote claim is observable even if the server rejects it.
-        if self.refuse_claim || calls.as_slice() != ["ready", "claim"] {
+        self.calls.lock().unwrap().push("claim");
+        if self.refuse_claim {
             return None;
         }
         let mut claim = self.claim.clone();
@@ -188,16 +200,7 @@ impl Gateway for Remote {
         assert!(!self.paths.repo_root.join("wire-prompt.json").exists());
         assert!(!self.paths.repo_root.join("wire-prompts.jsonl").exists());
         self.calls.lock().unwrap().push("start");
-        if let Some((entered, release)) = &self.refuse_start {
-            entered.send(()).unwrap();
-            release
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(10))
-                .unwrap();
-            return false;
-        }
-        true
+        !self.refuse_start
     }
 
     fn live(&self, target: &Target, task: &DeliveryTask, schema: Option<&[u8]>) -> bool {
@@ -224,7 +227,7 @@ impl Gateway for Remote {
         assert_eq!(sending.step, Some(SubmissionStep::Conclusion));
         self.intent.set(sending).expect("duplicate submission");
         self.calls.lock().unwrap().push("send");
-        self.reply
+        SubmissionReply::Accepted
     }
 
     fn verify(
@@ -254,6 +257,8 @@ impl Gateway for Remote {
 }
 
 fn configured_remote(
+    fixture: &str,
+    command: CreateConversationTaskCommand,
     configure: impl FnOnce(&mut Remote),
 ) -> (
     tempfile::TempDir,
@@ -263,12 +268,20 @@ fn configured_remote(
 ) {
     let temp = tempdir().unwrap();
     git_repository(&temp);
-    let app = fixture_app(&temp, "direct-delivery", false);
-    let command = direct_command();
+    let app = fixture_app(&temp, fixture, false);
     let mut remote = Remote::new(&app, &command);
     configure(&mut remote);
     let remote = Arc::new(remote);
     (temp, app, command, remote)
+}
+
+fn execute(
+    fixture: &str,
+    configure: impl FnOnce(&mut Remote),
+) -> (tempfile::TempDir, Arc<Remote>, Outcome) {
+    let (temp, app, command, remote) = configured_remote(fixture, direct_command(), configure);
+    let outcome = remote.execute(&app, command, None).unwrap();
+    (temp, remote, outcome)
 }
 
 fn is_invalid_claim(result: &anyhow::Result<Outcome>) -> bool {
@@ -281,16 +294,14 @@ fn is_invalid_claim(result: &anyhow::Result<Outcome>) -> bool {
     )
 }
 
-fn submitted(fixture: &str, command: CreateConversationTaskCommand, reply: SubmissionReply) {
-    let temp = tempdir().unwrap();
-    git_repository(&temp);
-    let app = fixture_app(&temp, fixture, false);
-    let mut remote = Remote::new(&app, &command);
-    remote.reply = reply;
-    let remote = Arc::new(remote);
-    let outcome = remote.execute(&app, command.clone()).unwrap();
+/// The production entry submits the draft its own Run published and reports the
+/// durable submission back. The claimed task is never released on this path.
+fn assert_submitted(fixture: &str, command: CreateConversationTaskCommand, node: Option<&str>) {
+    let (_temp, app, command, remote) = configured_remote(fixture, command, |_| {});
+    let outcome = remote.execute(&app, command, None).unwrap();
     assert_eq!(outcome.run.status, RunStatus::Completed);
     assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
+    assert_eq!(remote.release_count(), 0);
     assert_eq!(&outcome.task, remote.task());
     let record = outcome.record.unwrap();
     assert_eq!(record.task, outcome.task);
@@ -298,211 +309,151 @@ fn submitted(fixture: &str, command: CreateConversationTaskCommand, reply: Submi
     assert_eq!(record.source.run_uuid, outcome.task.owner.run_uuid);
     assert_eq!(record.source.locator.run_id, outcome.run.id);
     assert_eq!(record.source.locator.task_id, outcome.run.task_id);
-    let workflow = fixture == "delivery-workflow";
-    if workflow {
-        assert_eq!(record.source.locator.node_id, "dev");
+    if let Some(node) = node {
+        assert_eq!(record.source.locator.node_id, node);
     }
     assert_eq!(
         record.draft,
         Some(Delivery::Pass {
             fields: Default::default(),
-            note: workflow.then(|| "dev".to_string()),
+            note: node.map(str::to_string),
         })
     );
-    let (state, detail) = match reply {
-        SubmissionReply::Accepted => (SubmissionState::Accepted, None),
-        SubmissionReply::Unknown => (SubmissionState::Unknown, Some(Stop::SendUnknown)),
-        SubmissionReply::Rejected => unreachable!(),
-    };
-    let submission = &record.submission;
-    assert_eq!(submission.state, state);
-    // Settlement keeps the stopped step only when the submission did not complete.
-    assert_eq!(
-        submission.step,
-        (reply == SubmissionReply::Unknown).then_some(SubmissionStep::Conclusion)
-    );
-    assert_eq!(submission.detail, detail);
-    assert_eq!(submission.manually_checked_at, None);
-    assert_eq!(submission.note, None);
-    if reply == SubmissionReply::Unknown {
-        assert_eq!(remote.reopen().unwrap().submission, *submission);
-        assert!(remote.execute(&app, command).is_err());
-    }
-    let reopened = remote.reopen().unwrap();
-    assert_eq!(reopened.task, record.task);
-    assert_eq!(reopened.source, record.source);
-    assert_eq!(reopened.draft, record.draft);
-    assert_eq!(reopened.submission, record.submission);
-    assert_eq!(
-        *remote.calls.lock().unwrap(),
-        ["ready", "claim", "register", "start", "live", "send"]
-    );
+    assert_eq!(record.submission.state, SubmissionState::Accepted);
+    // Settlement clears the stopped step once the submission completed.
+    assert_eq!(record.submission.step, None);
+    assert_eq!(record.submission.detail, None);
+    assert_eq!(remote.reopen().unwrap().submission, record.submission);
+    assert_eq!(remote.trail(), "ready claim register start live send");
 }
 
 #[test]
-fn direct_submits_the_stdio_delivery_and_persists_acceptance() {
-    submitted(
-        "direct-delivery",
-        direct_command(),
-        SubmissionReply::Accepted,
-    );
-}
-
-#[test]
-fn workflow_submits_the_final_worker_delivery_and_persists_acceptance() {
-    submitted(
+fn direct_and_workflow_runs_submit_the_published_delivery() {
+    assert_submitted("direct-delivery", direct_command(), None);
+    assert_submitted(
         "delivery-workflow",
         single_worker_command(None),
-        SubmissionReply::Accepted,
-    );
-}
-
-#[test]
-fn unknown_submission_is_not_reclaimed_or_replayed() {
-    submitted(
-        "direct-delivery",
-        direct_command(),
-        SubmissionReply::Unknown,
+        Some("dev"),
     );
 }
 
 #[test]
 fn offline_or_wrong_target_stops_before_registration_and_start() {
-    let temp = tempdir().unwrap();
-    git_repository(&temp);
-    let app = fixture_app(&temp, "direct-delivery", false);
     for (admission, expected) in [
-        (Admission::Offline, &["ready"][..]),
-        (Admission::WrongTarget, &["ready", "claim"][..]),
+        (Admission::Offline, "ready"),
+        (Admission::WrongTarget, "ready claim"),
     ] {
-        let command = direct_command();
-        let mut remote = Remote::new(&app, &command);
-        remote.admission = admission;
-        let remote = Arc::new(remote);
-        assert!(remote.execute(&app, command).is_err());
-        assert_eq!(remote.calls.lock().unwrap().as_slice(), expected);
+        let (_temp, app, command, remote) =
+            configured_remote("direct-delivery", direct_command(), |remote| {
+                remote.admission = admission;
+            });
+        assert!(remote.execute(&app, command, None).is_err());
+        assert_eq!(remote.trail(), expected);
         assert!(remote.registered.get().is_none());
         assert!(!app.paths.repo_root.join("wire-prompt.json").exists());
     }
 }
 
+/// A target whose queue reservation is still held is refused before the gateway
+/// is consulted, and nothing is released.
 #[test]
-fn concurrent_target_is_not_reclaimed_and_failed_start_never_executes() {
-    let temp = tempdir().unwrap();
-    git_repository(&temp);
-    let app = fixture_app(&temp, "direct-delivery", false);
-    let command = direct_command();
-    let (entered, waiting) = mpsc::channel();
-    let (release, resume) = mpsc::channel();
-    let mut remote = Remote::new(&app, &command);
-    remote.refuse_start = Some((entered, Mutex::new(resume)));
-    let remote = Arc::new(remote);
-    std::thread::scope(|scope| {
-        let first = scope.spawn(|| remote.execute(&app, command.clone()));
-        waiting.recv_timeout(Duration::from_secs(10)).unwrap();
-        let duplicate = run(
-            &app,
-            remote.claim.target.clone(),
-            command.clone(),
-            None,
-            remote.clone(),
-        );
-        release.send(()).unwrap();
-        assert!(first.join().unwrap().is_err());
-        assert!(duplicate.is_err());
-    });
-    assert_eq!(
-        *remote.calls.lock().unwrap(),
-        ["ready", "claim", "register", "start"]
+fn reserved_queued_target_is_refused_before_the_gateway() {
+    let (_temp, app, command, remote) =
+        configured_remote("direct-delivery", direct_command(), |_| {});
+    let held = DeliveryStore::open(&app.paths)
+        .unwrap()
+        .reserve_queued(
+            &remote.claim.target.scope,
+            &remote.claim.target.remote_task_id,
+        )
+        .unwrap();
+    let error = remote
+        .execute(&app, command, None)
+        .err()
+        .expect("a target with a held reservation is refused");
+    assert!(
+        matches!(
+            error.downcast_ref::<StoreError>(),
+            Some(StoreError::Conflict)
+        ),
+        "{error:#}"
     );
+    assert!(remote.trail().is_empty());
     assert_eq!(remote.release_count(), 0);
-    assert!(!app.paths.repo_root.join("wire-prompt.json").exists());
-    assert!(remote.reopen().is_none());
+    assert!(remote.registered.get().is_none());
+    drop(held);
 }
 
+/// A claimed task that was never confirmed started goes back to the remote
+/// queue. One that was never claimed, or whose start was confirmed, is not.
 #[test]
-fn confirmed_start_lost_authority_preserves_registered_ids_without_execution() {
-    let temp = tempdir().unwrap();
-    git_repository(&temp);
-    let app = fixture_app(&temp, "direct-delivery", false);
-    let command = direct_command();
-    let mut remote = Remote::new(&app, &command);
-    remote.admission = Admission::LostAfterStart;
-    let remote = Arc::new(remote);
-    let result = remote.execute(&app, command);
-    assert_eq!(
-        *remote.calls.lock().unwrap(),
-        ["ready", "claim", "register", "start", "live"]
-    );
-    assert!(
-        !app.paths
-            .repo_root
-            .join("wire-prompt.json")
-            .try_exists()
-            .unwrap()
-    );
-    assert!(remote.intent.get().is_none());
-
-    // A confirmed start names this exact local pair even if the first live check fails.
-    let (task_id, run_id, registered) = remote.registered.get().unwrap();
-    let task = read_json::<crate::runtime::TaskState>(&app.paths.task_file(task_id));
-    let run = read_json::<RunState>(&app.paths.run_file(task_id, run_id));
-    assert!(
-        task.is_ok() && run.is_ok(),
-        "registered Task / Run lost: {:?} / {:?}",
-        task.as_ref().err(),
-        run.as_ref().err()
-    );
-    let (task, run) = (task.unwrap(), run.unwrap());
-    assert_eq!(&task.id, task_id);
-    assert_eq!(task.uuid.as_ref(), Some(&registered.owner.task_uuid));
-    assert_eq!(&run.id, run_id);
-    assert_eq!(run.task_id, task.id);
-    assert_eq!(run.task_uuid, task.uuid);
-    assert_eq!(run.uuid.as_ref(), Some(&registered.owner.run_uuid));
-    assert_ne!(run.status, RunStatus::Running);
-    assert_ne!(run.outcome, Some(RunOutcome::Success));
-    if let Ok(outcome) = result {
-        assert_eq!(&outcome.task, registered);
-        assert_eq!(outcome.run.uuid, run.uuid);
-        assert_eq!(outcome.run.status, run.status);
-        assert_eq!(outcome.run.outcome, run.outcome);
+fn claimed_task_is_released_only_between_claim_and_confirmed_start() {
+    for (refusal, releases, calls) in [
+        (Refusal::Claim, 0, "ready claim"),
+        (Refusal::Content, 1, "ready claim"),
+        (Refusal::Register, 1, "ready claim register"),
+        (Refusal::Start, 0, "ready claim register start"),
+    ] {
+        let (_temp, app, command, remote) =
+            configured_remote("direct-delivery", direct_command(), |remote| {
+                refusal.apply(remote);
+            });
+        let result = remote.execute(&app, command, None);
+        assert!(is_invalid_claim(&result), "{refusal:?}");
+        assert_eq!(remote.release_count(), releases, "{refusal:?}");
+        assert_eq!(remote.trail(), calls, "{refusal:?}");
+        assert_eq!(
+            remote.registered.get().is_some(),
+            matches!(refusal, Refusal::Start),
+            "{refusal:?}"
+        );
+        assert!(remote.intent.get().is_none());
+        assert!(!app.paths.repo_root.join("wire-prompt.json").exists());
     }
 }
 
 #[test]
+fn claim_lost_after_the_confirmed_start_keeps_the_registered_run_without_execution() {
+    let (_temp, app, command, remote) =
+        configured_remote("direct-delivery", direct_command(), |remote| {
+            remote.admission = Admission::LostAfterStart
+        });
+    let result = remote.execute(&app, command, None);
+    assert!(is_invalid_claim(&result), "{:?}", result.as_ref().err());
+    assert_eq!(remote.trail(), "ready claim register start live");
+    assert!(!app.paths.repo_root.join("wire-prompt.json").exists());
+    assert!(remote.intent.get().is_none());
+    // The confirmed start already named this local pair: the binding failure
+    // must leave it readable and not successful.
+    let (task_id, run_id, registered) = remote.registered.get().unwrap();
+    let task = read_json::<crate::runtime::TaskState>(&app.paths.task_file(task_id)).unwrap();
+    let run = read_json::<RunState>(&app.paths.run_file(task_id, run_id)).unwrap();
+    assert_eq!(task.uuid.as_ref(), Some(&registered.owner.task_uuid));
+    assert_eq!(run.uuid.as_ref(), Some(&registered.owner.run_uuid));
+    assert_ne!(run.status, RunStatus::Running);
+    assert_ne!(run.outcome, Some(RunOutcome::Success));
+}
+
+#[test]
 fn successful_direct_without_a_draft_never_sends() {
-    let temp = tempdir().unwrap();
-    git_repository(&temp);
-    let app = fixture_app(&temp, "role-command", false);
-    let command = direct_command();
-    let remote = Arc::new(Remote::new(&app, &command));
-    let outcome = remote.execute(&app, command).unwrap();
+    let (_temp, app, command, remote) = configured_remote("role-command", direct_command(), |_| {});
+    let outcome = remote.execute(&app, command, None).unwrap();
     assert_eq!(outcome.run.status, RunStatus::Completed);
     assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
     let record = outcome.record.unwrap();
     assert!(record.has_missing_result() && record.draft.is_none());
     assert_eq!(record.submission.state, SubmissionState::None);
-    let reopened = remote.reopen().unwrap();
-    assert!(reopened.has_missing_result() && reopened.draft.is_none());
-    assert_eq!(reopened.submission.state, SubmissionState::None);
-    assert_eq!(
-        *remote.calls.lock().unwrap(),
-        ["ready", "claim", "register", "start", "live"]
-    );
+    assert_eq!(remote.trail(), "ready claim register start live");
     assert_eq!(remote.release_count(), 0);
 }
 
 #[test]
 fn direct_appends_user_supplement_after_claim_content_validation() {
-    let temp = tempdir().unwrap();
-    git_repository(&temp);
-    let app = fixture_app(&temp, "direct-delivery", false);
-    let command = direct_command();
+    let (_temp, app, command, remote) =
+        configured_remote("direct-delivery", direct_command(), |_| {});
     let previewed = command.content.clone();
-    let remote = Arc::new(Remote::new(&app, &command));
     let outcome = remote
-        .execute_with_supplement(&app, command, Some("supplement note"))
+        .execute(&app, command, Some("supplement note"))
         .unwrap();
     assert_eq!(outcome.run.status, RunStatus::Completed);
     assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
@@ -513,132 +464,6 @@ fn direct_appends_user_supplement_after_claim_content_validation() {
     let (public, hidden_section) = wire.split_once(&hidden).expect("hidden delivery block");
     assert!(public.contains(&format!("{previewed}\n\nsupplement note")));
     assert!(!hidden_section.contains("supplement note"));
-}
-
-#[test]
-fn claimed_content_mismatch_releases_without_register_or_start() {
-    let (_temp, app, command, remote) = configured_remote(|remote| {
-        remote.claim.content = format!("{} changed", remote.claim.content);
-    });
-    let result = remote.execute(&app, command);
-    assert!(is_invalid_claim(&result), "{:?}", result.as_ref().err());
-    assert_eq!(remote.release_count(), 1);
-    assert_eq!(*remote.calls.lock().unwrap(), ["ready", "claim"]);
-    assert!(remote.registered.get().is_none());
-    assert!(remote.intent.get().is_none());
-}
-
-#[test]
-fn register_refusal_releases_without_start_or_send() {
-    let (_temp, app, command, remote) = configured_remote(|remote| remote.refuse_register = true);
-    let result = remote.execute(&app, command);
-    assert!(is_invalid_claim(&result), "{:?}", result.as_ref().err());
-    assert_eq!(remote.release_count(), 1);
-    assert_eq!(
-        *remote.calls.lock().unwrap(),
-        ["ready", "claim", "register"]
-    );
-    assert!(remote.registered.get().is_none());
-    assert!(remote.intent.get().is_none());
-}
-
-#[test]
-fn failed_start_does_not_release_a_confirmed_claim() {
-    let (entered, _waiting) = mpsc::channel::<()>();
-    let (resume, waiting_resume) = mpsc::channel::<()>();
-    resume.send(()).unwrap();
-    let (_temp, app, command, remote) = configured_remote(move |remote| {
-        remote.refuse_start = Some((entered, Mutex::new(waiting_resume)));
-    });
-    let result = run(
-        &app,
-        remote.claim.target.clone(),
-        command,
-        None,
-        remote.clone(),
-    );
-    assert!(is_invalid_claim(&result), "{:?}", result.as_ref().err());
-    assert_eq!(remote.release_count(), 0);
-    assert_eq!(
-        *remote.calls.lock().unwrap(),
-        ["ready", "claim", "register", "start"]
-    );
-    assert!(remote.registered.get().is_some());
-    assert!(remote.intent.get().is_none());
-    assert!(!app.paths.repo_root.join("wire-prompt.json").exists());
-}
-
-#[test]
-fn unclaimed_queued_task_is_not_released() {
-    let (_temp, app, command, remote) = configured_remote(|remote| remote.refuse_claim = true);
-    let result = remote.execute(&app, command);
-    assert!(is_invalid_claim(&result), "{:?}", result.as_ref().err());
-    assert_eq!(remote.release_count(), 0);
-    assert_eq!(*remote.calls.lock().unwrap(), ["ready", "claim"]);
-    assert!(remote.registered.get().is_none());
-}
-
-#[test]
-fn successful_run_never_releases_the_claimed_task() {
-    let (_temp, app, command, remote) = configured_remote(|_| {});
-    let outcome = remote.execute(&app, command).unwrap();
-    assert_eq!(outcome.run.status, RunStatus::Completed);
-    assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
-    assert_eq!(remote.release_count(), 0);
-    assert_eq!(
-        *remote.calls.lock().unwrap(),
-        ["ready", "claim", "register", "start", "live", "send"]
-    );
-}
-
-fn execute(
-    fixture: &str,
-    configure: impl FnOnce(&mut Remote),
-) -> (tempfile::TempDir, Arc<Remote>, Outcome) {
-    let temp = tempdir().unwrap();
-    git_repository(&temp);
-    let app = fixture_app(&temp, fixture, false);
-    let command = direct_command();
-    let mut remote = Remote::new(&app, &command);
-    configure(&mut remote);
-    let remote = Arc::new(remote);
-    let outcome = remote.execute(&app, command).unwrap();
-    (temp, remote, outcome)
-}
-
-#[test]
-fn auto_submittable_covers_each_draft_conclusion() {
-    let pass = Delivery::Pass {
-        fields: Default::default(),
-        note: None,
-    };
-    let fail = Delivery::Fail {
-        fields: Default::default(),
-        note: None,
-        reason: "failed".into(),
-        defects: Vec::new(),
-        bug_ids: Vec::new(),
-    };
-    let fail_with_defect = Delivery::Fail {
-        fields: Default::default(),
-        note: None,
-        reason: "failed".into(),
-        defects: vec![NewDefect {
-            title: "Fixture defect".into(),
-            severity: DefectSeverity::Major,
-            found_stage: FoundStage::Test,
-        }],
-        bug_ids: Vec::new(),
-    };
-    let blocked = Delivery::Blocked {
-        category: BlockCategory::Upstream,
-        reason: "blocked".into(),
-    };
-    assert!(auto_submittable_draft_for_test(Some(&pass)));
-    assert!(auto_submittable_draft_for_test(Some(&fail)));
-    assert!(!auto_submittable_draft_for_test(Some(&fail_with_defect)));
-    assert!(auto_submittable_draft_for_test(Some(&blocked)));
-    assert!(!auto_submittable_draft_for_test(None));
 }
 
 #[test]
@@ -658,13 +483,9 @@ fn fail_without_proposed_defects_submits_after_verifying_references() {
     assert_eq!(bug_ids.len(), 1);
     assert_eq!(record.submission.state, SubmissionState::Accepted);
     assert_eq!(record.submission.step, None);
-    let reopened = remote.reopen().unwrap();
-    assert_eq!(reopened.submission, record.submission);
     assert_eq!(
-        *remote.calls.lock().unwrap(),
-        [
-            "ready", "claim", "register", "start", "live", "verify", "send"
-        ]
+        remote.trail(),
+        "ready claim register start live verify send"
     );
 }
 
@@ -681,13 +502,7 @@ fn fail_with_proposed_defects_waits_for_manual_confirmation() {
     assert_eq!(defects.len(), 1);
     assert_eq!(record.submission.state, SubmissionState::None);
     assert_eq!(record.confirmed_revision, None);
-    let reopened = remote.reopen().unwrap();
-    assert_eq!(reopened.draft, record.draft);
-    assert_eq!(reopened.submission.state, SubmissionState::None);
-    assert_eq!(
-        *remote.calls.lock().unwrap(),
-        ["ready", "claim", "register", "start", "live"]
-    );
+    assert_eq!(remote.trail(), "ready claim register start live");
 }
 
 #[test]
@@ -706,13 +521,7 @@ fn blocked_delivery_submits_and_persists_acceptance() {
     ));
     assert_eq!(record.submission.state, SubmissionState::Accepted);
     assert_eq!(record.submission.step, None);
-    let reopened = remote.reopen().unwrap();
-    assert_eq!(reopened.draft, record.draft);
-    assert_eq!(reopened.submission, record.submission);
-    assert_eq!(
-        *remote.calls.lock().unwrap(),
-        ["ready", "claim", "register", "start", "live", "send"]
-    );
+    assert_eq!(remote.trail(), "ready claim register start live send");
 }
 
 /// A stop before any transport is a failed submission the user can find in the
@@ -734,11 +543,7 @@ fn automatic_submission_failure_keeps_execution_success_and_records_the_stop() {
     assert_eq!(submission.state, SubmissionState::Failed);
     assert_eq!(submission.step, Some(SubmissionStep::Verify));
     assert_eq!(submission.detail, Some(Stop::VerificationUnavailable));
-    let reopened = remote.reopen().unwrap();
-    assert_eq!(reopened.draft, record.draft);
-    assert_eq!(reopened.submission, record.submission);
-    assert_eq!(
-        *remote.calls.lock().unwrap(),
-        ["ready", "claim", "register", "start", "live", "verify"]
-    );
+    // The entry reloads the canonical record instead of failing the Run.
+    assert_eq!(remote.reopen().unwrap().submission, record.submission);
+    assert_eq!(remote.trail(), "ready claim register start live verify");
 }

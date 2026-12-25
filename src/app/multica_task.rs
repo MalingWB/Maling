@@ -322,11 +322,6 @@ fn auto_submittable_draft(draft: Option<&Delivery>) -> bool {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn auto_submittable_draft_for_test(draft: Option<&Delivery>) -> bool {
-    auto_submittable_draft(draft)
-}
-
 fn with_direct_completion(worker: App, run: &RunState) -> Result<App> {
     let completion = worker.clone_for_background();
     let label =

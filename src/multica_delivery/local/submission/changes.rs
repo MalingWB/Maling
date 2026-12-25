@@ -47,6 +47,10 @@ fn stored_fields(record: &DeliveryRecord) -> impl Iterator<Item = (&String, &Fie
 /// The new draft of one save; its attachments are the ones already frozen.
 pub(super) fn merge(record: &DeliveryRecord, input: DraftInput) -> Result<Delivery, StoreError> {
     let invalid = || StoreError::InvalidRevision;
+    // A turn still running has no draft to edit; its result arrives through publication.
+    if record.draft.is_none() && !record.has_missing_result() {
+        return Err(invalid());
+    }
     let proposed = !input.bug_ids.is_empty() || !input.defects.is_empty();
     let reason = input.reason.filter(|reason| !reason.trim().is_empty());
     let mut fields = input.fields;

@@ -58,15 +58,6 @@ impl DeliveryStore {
             let mut db = self.connection()?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             SubmissionAuthority::authorize(&record, live())?;
-            if !defects::proposals(&record).is_empty()
-                && tx.query_row(
-                    "SELECT confirmed_revision FROM deliveries WHERE task_key=?1",
-                    [&drive.key],
-                    |row| row.get::<_, Option<u64>>(0),
-                )? != Some(expected_revision)
-            {
-                return Err(StoreError::ConfirmationRequired);
-            }
             if tx.execute(
                 "UPDATE submissions SET state='sending',step='verify',detail=NULL,
                         manually_checked_at=NULL,note=NULL,updated_at=?2
@@ -80,6 +71,17 @@ impl DeliveryStore {
             )? != 1
             {
                 return Err(StoreError::Conflict);
+            }
+            // Proposals are created only after the user confirmed this very revision;
+            // a refusal here rolls the claim back.
+            if !defects::proposals(&record).is_empty()
+                && tx.query_row(
+                    "SELECT confirmed_revision FROM deliveries WHERE task_key=?1 AND revision=?2",
+                    params![drive.key, expected_revision],
+                    |row| row.get::<_, Option<u64>>(0),
+                )? != Some(expected_revision)
+            {
+                return Err(StoreError::ConfirmationRequired);
             }
             tx.commit()?;
         }
