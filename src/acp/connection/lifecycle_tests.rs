@@ -1346,7 +1346,16 @@ fn batch5_provider_shutdown_submits_all_targets_before_first_poll() {
         assert_eq!(result.unwrap(), ConnectionCloseOutcome::Confirmed);
         assert_eq!(trace.requests, expected);
         assert_eq!(closed, count);
-        assert!(isolated);
+        assert!(
+            isolated,
+            "provider-scoped close touched the bystander: transport_closed={} status={:?}",
+            outside.is_transport_closed(),
+            outside
+                .child
+                .lock()
+                .ok()
+                .and_then(|child| child.confirmed_status()),
+        );
         assert!(last < CLOSE_BUDGET);
         polls.push(trace.first_poll_after);
     }
