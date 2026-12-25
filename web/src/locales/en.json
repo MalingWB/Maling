@@ -3620,7 +3620,7 @@
       "fieldFilePlaceholder": "HTTP(S) link or existing attachment UUID",
       "fieldDatePlaceholder": "YYYY-MM-DD",
       "noReferences": "None",
-      "staleResult": "The delivery draft has changed. Check Local pending for the latest state."
+      "staleResult": "The delivery draft has changed. Refresh to see the latest state."
     },
     "pending": {
       "title": "Local pending",

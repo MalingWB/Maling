@@ -88,9 +88,10 @@ pub(super) fn merge(record: &DeliveryRecord, input: DraftInput) -> Result<Delive
             defects: input.defects,
             bug_ids: input.bug_ids,
         },
-        // A block has no completion fields and cannot keep a frozen attachment.
+        // A block has no completion fields, cannot keep a frozen attachment, and
+        // cannot conclude a draft whose defects were already created.
         DraftConclusion::Blocked(category) => {
-            if proposed || !record.attachments.is_empty() {
+            if proposed || !record.attachments.is_empty() || record.created.has_defect() {
                 return Err(invalid());
             }
             Delivery::Blocked {

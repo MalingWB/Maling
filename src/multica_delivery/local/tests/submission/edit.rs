@@ -126,7 +126,7 @@ fn a_draft_that_is_sending_or_accepted_cannot_be_replaced_by_a_new_turn() {
 }
 
 #[test]
-fn a_draft_whose_defects_were_created_cannot_become_a_pass() {
+fn a_draft_whose_defects_were_created_must_stay_a_fail() {
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
     let f = DirectFixture::new(&task.owner, "prompt-1", 0);
@@ -148,8 +148,17 @@ fn a_draft_whose_defects_were_created_cannot_become_a_pass() {
         .unwrap()
         .execute("UPDATE deliveries SET created=?1", [created])
         .unwrap();
+    let blocked = DraftInput {
+        conclusion: DraftConclusion::Blocked(BlockCategory::Upstream),
+        reason: Some("waiting".into()),
+        ..DraftInput::default()
+    };
     assert!(matches!(
         store.save(&task, next, pass("fine after all"), || Some(auth.clone())),
+        Err(StoreError::InvalidRevision)
+    ));
+    assert!(matches!(
+        store.save(&task, next, blocked, || Some(auth.clone())),
         Err(StoreError::InvalidRevision)
     ));
     assert!(matches!(

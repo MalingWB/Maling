@@ -3620,7 +3620,7 @@
       "fieldFilePlaceholder": "HTTP(S) 連結或已有附件 UUID",
       "fieldDatePlaceholder": "YYYY-MM-DD",
       "noReferences": "無",
-      "staleResult": "交付稿已變更，請從本機待處理查看最新狀態。"
+      "staleResult": "交付稿已變更，請重新整理後查看最新狀態。"
     },
     "pending": {
       "title": "本機待處理",

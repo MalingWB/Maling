@@ -3620,7 +3620,7 @@
       "fieldFilePlaceholder": "Enlace HTTP(S) o UUID de adjunto existente",
       "fieldDatePlaceholder": "YYYY-MM-DD",
       "noReferences": "Ninguno",
-      "staleResult": "El borrador de entrega ha cambiado. Consulta las pendientes locales para ver el estado más reciente."
+      "staleResult": "El borrador de entrega ha cambiado. Actualiza para ver el estado más reciente."
     },
     "pending": {
       "title": "Pendientes locales",

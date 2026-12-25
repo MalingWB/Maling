@@ -3620,7 +3620,7 @@
       "fieldFilePlaceholder": "HTTP(S) リンクまたは既存の添付ファイル UUID",
       "fieldDatePlaceholder": "YYYY-MM-DD",
       "noReferences": "なし",
-      "staleResult": "納品稿が変更されました。最新の状態はこの端末の保留中データで確認してください。"
+      "staleResult": "納品稿が変更されました。更新して最新の状態を確認してください。"
     },
     "pending": {
       "title": "この端末で保留中",
