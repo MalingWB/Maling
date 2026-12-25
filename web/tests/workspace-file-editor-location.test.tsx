@@ -39,12 +39,14 @@ afterEach(() => {
 });
 
 function markdownModeToggle(container: HTMLElement) {
-  return container.querySelector('[data-markdown-mode-toggle="true"]')
-    ?? Array.from(container.querySelectorAll('button')).find((button) => {
-      const label = button.getAttribute('aria-label') ?? '';
-      return /viewMarkdownSource|viewMarkdownLivePreview|源码模式|实时预览|source mode|live preview/iu.test(label);
-    })
-    ?? null;
+  return container.querySelector('[data-markdown-view-switch="true"]') ?? null;
+}
+
+// Radix tabs activate on mousedown (left button) or keyboard, not on click.
+async function activateMarkdownViewOption(container: HTMLElement, option: 'preview' | 'source') {
+  const target = container.querySelector<HTMLButtonElement>(`[data-markdown-view-option="${option}"]`);
+  expect(target, `markdown view option ${option}`).toBeInstanceOf(HTMLButtonElement);
+  await act(async () => target?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })));
 }
 
 describe('WorkspaceFileEditor target intent', () => {
@@ -454,9 +456,11 @@ describe('WorkspaceFileEditor target intent', () => {
       );
     }
     const switchMode = async () => {
-      const button = container.querySelectorAll('button')[1];
-      expect(button).toBeInstanceOf(HTMLButtonElement);
-      await act(async () => button.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+      const active = container.querySelector('[data-markdown-view-option][data-state="active"]');
+      const next = active?.getAttribute('data-markdown-view-option') === 'live-preview' || active?.getAttribute('data-markdown-view-option') === 'preview'
+        ? 'source'
+        : 'preview';
+      await activateMarkdownViewOption(container, next);
     };
     const viewportRestoreCalls = () => vi.mocked(EditorView.scrollIntoView).mock.calls.filter(
       ([, options]) => options?.y === 'start',
@@ -515,9 +519,9 @@ describe('WorkspaceFileEditor target intent', () => {
       );
     }
     const switchMode = async () => {
-      const button = container.querySelectorAll('button')[1];
-      expect(button).toBeInstanceOf(HTMLButtonElement);
-      await act(async () => button.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+      const active = container.querySelector('[data-markdown-view-option][data-state="active"]');
+      const next = active?.getAttribute('data-markdown-view-option') === 'preview' ? 'source' : 'preview';
+      await activateMarkdownViewOption(container, next);
     };
     try {
       await act(async () => root.render(<ModeHarness />));

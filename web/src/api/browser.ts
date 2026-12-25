@@ -1277,6 +1277,30 @@ const browserTurnFileChangeSet = {
 };
 
 const browserWorkspaceRoot = '/default';
+const BROWSER_TYPESCRIPT_FIXTURE = [
+  '// Demo: every token class of the code palette',
+  'import { readFile } from "node:fs/promises";',
+  '',
+  'export interface Options {',
+  '  retries: number;',
+  '  verbose?: boolean;',
+  '}',
+  '',
+  '/** Reads a file with retries. */',
+  'export async function readWithRetries(path: string, options: Options = { retries: 3 }): Promise<string> {',
+  '  const pattern = /\\.(ts|tsx)$/u;',
+  '  for (let attempt = 0; attempt < options.retries; attempt += 1) {',
+  '    try {',
+  '      return await readFile(path, { encoding: "utf8" });',
+  '    } catch (error) {',
+  '      if (attempt === options.retries - 1 || !(error instanceof Error)) throw error;',
+  '      console.warn(`retrying ${path}: ${error.message}`);',
+  '    }',
+  '  }',
+  '  return "";',
+  '}',
+  '',
+].join('\n');
 const browserWorkspaceFiles = new Map<string, string>([
   ['/default/README.md', '# Gold Band\n\n右侧工作区文件预览。\n'],
   ['/default/src/main.rs', 'fn main() {\n    println!("Gold Band");\n}\n'],
@@ -1284,7 +1308,13 @@ const browserWorkspaceFiles = new Map<string, string>([
   ['/default/assets/logo.svg', '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="120"><rect width="240" height="120" rx="24" fill="#b9922e"/><text x="120" y="70" text-anchor="middle" fill="#18140a" font-size="24">Gold Band</text></svg>'],
   ['/browser-attempt/attachments/report.md', '# Turn report\n\nThis attachment is editable in the workspace.\n'],
   ['/browser-attempt/attachments/summary.txt', 'Browser attachment summary.\n'],
+  ['/default/src/app.ts', BROWSER_TYPESCRIPT_FIXTURE],
+  ['/default/src/data/sales.csv', 'region,units,active\nnorth,1200,true\nsouth,2.5,false\n"west, coastal",42,true\n'],
+  ['/default/src/data/notes.md', '# Notes\n\n- [x] shipped\n- [ ] follow up\n\n```ts\nconst answer: string = "hi";\nif (answer) { call(1); }\n```\n'],
+  ['/default/src/data/gbk-demo.txt', 'GBK legacy text is decoded by the Rust service in the desktop app.\n'],
 ]);
+
+/** Exercises every palette token class so the editor colours can be compared with chat code blocks. */
 const browserFileRevisions = new Map<string, number>();
 const browserWorkspaceFileListeners = new Set<(event: WorkspaceFileChangedEventVm) => void>();
 const browserExternalFileGrants = new Map<string, { canonicalPath: string; expiresAtMs: number }>();
@@ -4114,6 +4144,7 @@ export const browserApi: RuntimeApi = {
     return Promise.resolve(null);
   },
   forgeReviewDependencies() { return browserCommandError('workflow-dependency.unsupported'); },
+  forgeRecordAnswers() { return browserCommandError('forge.answer-recording-unavailable'); },
   pickWorkflowDependency() { return browserCommandError('workflow-dependency.unsupported'); },
   listWorkflowDependencyServers() { return browserCommandError('workflow-dependency.unsupported'); },
   checkWorkflowDependency() { return browserCommandError('workflow-dependency.unsupported'); },
@@ -4338,6 +4369,40 @@ export const browserApi: RuntimeApi = {
     browserWorkspaceTrash.set(receiptId, { path, ...browserTakeEntry(path) });
     return Promise.resolve({ receiptId, entry });
   },
+  moveWorkspaceEntry(_root, relativePath, targetParentRelativePath) {
+    const source = browserWorkspacePath(relativePath);
+    if (!browserWorkspaceEntryExists(source)) return Promise.reject({ code: 'workspace-file.not-found', params: { path: source } });
+    const targetParent = browserWorkspacePath(targetParentRelativePath);
+    const name = relativePath.slice(relativePath.lastIndexOf('/') + 1);
+    const target = targetParentRelativePath ? `${targetParent}/${name}` : name;
+    if (target === source) return Promise.resolve(browserWorkspaceEntry(source));
+    if (target.startsWith(`${source}/`)) return Promise.reject({ code: 'workspace-file.path-invalid', params: { path: target, reason: 'into-self' } });
+    if (browserWorkspaceEntryExists(target)) return Promise.reject({ code: 'workspace-file.already-exists', params: { path: target } });
+    const { files, directories } = browserTakeEntry(source);
+    for (const [path, content] of files) browserWorkspaceFiles.set(`${target}${path.slice(source.length)}`, content);
+    for (const path of directories) browserWorkspaceDirectories.add(`${target}${path.slice(source.length)}`);
+    return Promise.resolve(browserWorkspaceEntry(target));
+  },
+  copyWorkspaceEntry(_root, relativePath, targetParentRelativePath) {
+    const source = browserWorkspacePath(relativePath);
+    if (!browserWorkspaceEntryExists(source)) return Promise.reject({ code: 'workspace-file.not-found', params: { path: source } });
+    const name = relativePath.slice(relativePath.lastIndexOf('/') + 1);
+    const base = targetParentRelativePath ? `${targetParentRelativePath}/${name}` : name;
+    let target = base;
+    for (let counter = 2; browserWorkspaceEntryExists(target) && counter < 10_000; counter += 1) {
+      const dot = name.lastIndexOf('.');
+      target = dot > 0 ? `${base.slice(0, base.length - name.length + dot)} (${counter})${name.slice(dot)}` : `${base} (${counter})`;
+    }
+    if (browserWorkspaceEntryExists(target)) return Promise.reject({ code: 'workspace-file.already-exists', params: { path: target } });
+    if (browserWorkspaceDirectories.has(source)) {
+      browserWorkspaceDirectories.add(target);
+      for (const path of browserWorkspaceDirectories) if (path.startsWith(`${source}/`)) browserWorkspaceDirectories.add(`${target}${path.slice(source.length)}`);
+      for (const [path, content] of browserWorkspaceFiles) if (path.startsWith(`${source}/`)) browserWorkspaceFiles.set(`${target}${path.slice(source.length)}`, content);
+    } else {
+      browserWorkspaceFiles.set(target, browserWorkspaceFiles.get(source) ?? '');
+    }
+    return Promise.resolve(browserWorkspaceEntry(target));
+  },
   restoreWorkspaceEntry(_projectId, receiptId) {
     const trashed = browserWorkspaceTrash.get(receiptId);
     if (!trashed) return Promise.reject({ code: 'workspace-file.restore-unavailable', params: { reason: 'receipt-not-found' } });
@@ -4350,10 +4415,12 @@ export const browserApi: RuntimeApi = {
   listConversationDirectory(_input) { return Promise.resolve([]); },
   openConversationDirectoryPathInFileManager(_input) { return Promise.resolve(); },
   readConversationDirectoryFile(_input) { return Promise.reject(new Error('conversation-directory.unavailable')); },
-  searchWorkspaceFiles(_projectId, query, requestId, limit) {
+  searchWorkspaceFiles(_projectId, query, requestId, limit, scopeRelativePath = null) {
     const normalized = query.trim().toLocaleLowerCase();
+    const scope = scopeRelativePath?.replaceAll('\\', '/').replace(/^\/+|\/+$/gu, '');
+    const scopePrefix = scope ? `${scope}/` : '';
     const matches = [...browserWorkspaceFiles.entries()]
-      .filter(([path]) => path.toLocaleLowerCase().includes(normalized))
+      .filter(([path]) => path.toLocaleLowerCase().includes(normalized) && (!scopePrefix || (browserRelativePath(path) ?? '').startsWith(scopePrefix)))
       .slice(0, limit)
       .map(([path, content]) => ({
         name: path.split('/').at(-1) ?? path,
@@ -4418,6 +4485,29 @@ export const browserApi: RuntimeApi = {
     const locator = { projectId, canonicalPath, relativePath, scope: relativePath == null ? 'external' as const : 'workspace' as const };
     const name = canonicalPath.split('/').at(-1) ?? canonicalPath;
     const revision = browserFileRevision(canonicalPath, content);
+    if (/\.(csv|tsv)$/u.test(canonicalPath) && !preferSource) {
+      const delimiter = canonicalPath.endsWith('.tsv') ? '\t' : ',';
+      const records = content.split('\n').filter((line) => line.length > 0).map((line) => line.split(delimiter).map((field) => field.trim()));
+      const header = records[0] ?? [];
+      const isHeader = header.some((field) => !/^(?:-?\d+(?:\.\d+)?|true|false|)$/u.test(field));
+      const columns = isHeader ? header : header.map((_, index) => String.fromCharCode(65 + index));
+      const rows = (isHeader ? records.slice(1) : records).map((record) => record.map((field) => {
+        if (/^(?:true|false)$/u.test(field)) return { kind: 'bool' as const, value: field === 'true' };
+        if (/^-?\d+$/u.test(field)) return { kind: 'number' as const, value: Number(field), raw: field };
+        if (/^-?\d+\.\d+$/u.test(field)) return { kind: 'number' as const, value: Number(field), raw: field };
+        if (field === '') return { kind: 'empty' as const };
+        return { kind: 'text' as const, value: field };
+      }));
+      return Promise.resolve({
+        kind: 'table' as const,
+        locator,
+        name,
+        revision,
+        mimeType: canonicalPath.endsWith('.tsv') ? 'text/tab-separated-values' : 'text/csv',
+        table: { sheets: [{ name: '', columns, rowCount: rows.length, truncated: false }], activeSheet: '', columns, rows, offset: 0, totalRows: rows.length, truncated: false },
+        externalAccessGrant,
+      });
+    }
     if (canonicalPath.toLocaleLowerCase().endsWith('.svg') && !preferSource) {
       return Promise.resolve({
         kind: 'image' as const,
@@ -4443,7 +4533,7 @@ export const browserApi: RuntimeApi = {
       revision,
       content,
       encoding: 'utf-8',
-      language: canonicalPath.endsWith('.rs') ? 'rust' : canonicalPath.endsWith('.json') ? 'json' : canonicalPath.endsWith('.svg') ? 'xml' : 'markdown',
+      language: browserLanguageForPath(canonicalPath),
       lineEnding: 'lf' as const,
       editable: true,
       limitationCode: null,
@@ -4633,6 +4723,27 @@ export const browserApi: RuntimeApi = {
   openFileWithSystemApp(_input) {
     return Promise.resolve();
   },
+  listExternalApps() {
+    return Promise.resolve([]);
+  },
+  externalAppIcon() {
+    return Promise.resolve(null);
+  },
+  pickExternalAppExecutable() {
+    return Promise.resolve(null);
+  },
+  readTablePage() {
+    return Promise.reject(new Error('table pages are only available in the desktop app'));
+  },
+  openWithExternalApp(_input) {
+    return Promise.resolve();
+  },
+  getExternalAppPreferences() {
+    return Promise.resolve({ hidden: [], order: [], custom: [] });
+  },
+  saveExternalAppPreferences(input) {
+    return Promise.resolve(input);
+  },
   async copyImageToClipboard(input) {
     if (!navigator.clipboard?.write || typeof ClipboardItem === 'undefined') {
       return Promise.reject({ code: 'image-action.clipboard-unavailable', params: {} });
@@ -4786,3 +4897,13 @@ void mockRoundDetail;
 void mockRunDetail;
 void mockLogPage;
 void mockTaskList;
+
+/** Browser-demo language mapping for the editor (desktop derives it in Rust `language_for_path`). */
+function browserLanguageForPath(canonicalPath: string): string {
+  const extension = canonicalPath.split('.').at(-1)?.toLowerCase() ?? '';
+  const languages: Record<string, string> = {
+    rs: 'rust', json: 'json', svg: 'xml', md: 'markdown', ts: 'typescript', tsx: 'tsx', js: 'javascript', jsx: 'jsx',
+    py: 'python', css: 'css', html: 'html', yml: 'yaml', yaml: 'yaml', toml: 'toml', sh: 'shell', ps1: 'powershell', java: 'java', go: 'go',
+  };
+  return languages[extension] ?? 'markdown';
+}

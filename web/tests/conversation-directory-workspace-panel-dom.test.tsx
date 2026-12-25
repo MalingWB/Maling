@@ -1,6 +1,7 @@
 /** @vitest-environment jsdom */
 
 import React, { act } from 'react';
+import { TooltipProvider } from '@/components/ui/tooltip';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -189,9 +190,9 @@ describe('conversation directory responsive tree lifecycle', () => {
     document.body.append(container);
     const root = createRoot(container);
     try {
-      await act(async () => root.render(<RightWorkspaceProvider initialWidth={397}>
+      await act(async () => root.render(<TooltipProvider><RightWorkspaceProvider initialWidth={397}>
         <ConversationDirectoryWorkspacePanel resource={resource} layout={layout} />
-      </RightWorkspaceProvider>));
+      </RightWorkspaceProvider></TooltipProvider>));
       expect(apiMocks.listConversationDirectory.mock.calls.map(([input]) => input.relativePath)).toEqual(['', 'logs']);
       expect(apiMocks.readConversationDirectoryFile).toHaveBeenCalledWith({ ...resource.locator, relativePath: entry.relativePath });
       expect(conversationDirectoryView(key)).toEqual({ expanded: ['logs'], selected: entry });
@@ -208,9 +209,9 @@ describe('conversation directory responsive tree lifecycle', () => {
     try {
       await act(async () => {
         root.render(
-          <RightWorkspaceProvider initialWidth={760}>
+          <TooltipProvider><RightWorkspaceProvider initialWidth={760}>
             <ConversationDirectoryWorkspacePanel resource={resource} layout={layout} />
-          </RightWorkspaceProvider>,
+          </RightWorkspaceProvider></TooltipProvider>,
         );
       });
       await act(async () => { await Promise.resolve(); });
@@ -261,9 +262,9 @@ describe('conversation directory responsive tree lifecycle', () => {
     const root = createRoot(container);
     const renderPanels = (keys: string[]) => root.render(
       <React.StrictMode>
-        <RightWorkspaceProvider initialWidth={397}>
+        <TooltipProvider><RightWorkspaceProvider initialWidth={397}>
           {keys.map((key) => <ConversationDirectoryWorkspacePanel key={key} resource={resource} layout={layout} />)}
-        </RightWorkspaceProvider>
+        </RightWorkspaceProvider></TooltipProvider>
       </React.StrictMode>,
     );
 
@@ -293,10 +294,10 @@ describe('conversation directory responsive tree lifecycle', () => {
     try {
       await act(async () => {
         root.render(
-          <RightWorkspaceProvider initialWidth={397}>
+          <TooltipProvider><RightWorkspaceProvider initialWidth={397}>
             <WorkspaceWidthProbe onWidth={(width) => widths.push(width)} />
             <ConversationDirectoryWorkspacePanel resource={resource} layout={layout} />
-          </RightWorkspaceProvider>,
+          </RightWorkspaceProvider></TooltipProvider>,
         );
       });
       await act(async () => { await Promise.resolve(); });
@@ -307,17 +308,18 @@ describe('conversation directory responsive tree lifecycle', () => {
     }
   });
 
-  it('opens Markdown run artifacts in the shared read-only preview and source viewer', async () => {
+  it('opens Markdown run artifacts in the shared rendered preview and switches to the source viewer', async () => {
     const container = document.createElement('div');
     document.body.append(container);
     const root = createRoot(container);
+    localStorage.clear();
 
     try {
       await act(async () => {
         root.render(
-          <RightWorkspaceProvider initialWidth={397}>
-            <ConversationDirectoryWorkspacePanel resource={resource} layout={layout} />
-          </RightWorkspaceProvider>,
+          <TooltipProvider><RightWorkspaceProvider initialWidth={397}>
+              <ConversationDirectoryWorkspacePanel resource={resource} layout={layout} />
+            </RightWorkspaceProvider></TooltipProvider>,
         );
       });
       await act(async () => { await Promise.resolve(); });
@@ -329,20 +331,21 @@ describe('conversation directory responsive tree lifecycle', () => {
         await Promise.resolve();
       });
 
-      let editor = container.querySelector<HTMLElement>('[data-testid="run-directory-file-editor"]');
       expect(apiMocks.readConversationDirectoryFile).toHaveBeenCalledWith({
         ...resource.locator,
         relativePath: artifact.relativePath,
       });
-      expect(editor?.dataset.editable).toBe('false');
-      expect(editor?.dataset.markdownMode).toBe('live-preview');
+      // Markdown artifacts open rendered through the chat renderer, not in a live-preview editor.
+      expect(container.querySelector('[data-markdown-rendered-view="true"]')).not.toBeNull();
+      expect(container.querySelector('[data-testid="run-directory-file-editor"]')).toBeNull();
 
-      await act(async () => {
-        editor?.querySelector<HTMLButtonElement>('button')?.click();
-      });
-      editor = container.querySelector<HTMLElement>('[data-testid="run-directory-file-editor"]');
+      const sourceOption = container.querySelector<HTMLButtonElement>('[data-markdown-view-option="source"]');
+      await act(async () => sourceOption?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })));
+      const editor = container.querySelector<HTMLElement>('[data-testid="run-directory-file-editor"]');
+      expect(editor?.dataset.editable).toBe('false');
       expect(editor?.dataset.markdownMode).toBe('source');
     } finally {
+      localStorage.clear();
       await act(async () => root.unmount());
     }
   });
@@ -368,9 +371,9 @@ describe('conversation directory responsive tree lifecycle', () => {
     try {
       await act(async () => {
         root.render(
-          <RightWorkspaceProvider initialWidth={397}>
+          <TooltipProvider><RightWorkspaceProvider initialWidth={397}>
             <ConversationDirectoryWorkspacePanel resource={resource} layout={layout} />
-          </RightWorkspaceProvider>,
+          </RightWorkspaceProvider></TooltipProvider>,
         );
       });
       await act(async () => { await Promise.resolve(); });
@@ -396,9 +399,9 @@ describe('conversation directory responsive tree lifecycle', () => {
     const root = createRoot(container);
     const Harness = ({ revision }: { revision: number }) => (
       <div data-parent-revision={revision}>
-        <RightWorkspaceProvider initialWidth={397}>
+        <TooltipProvider><RightWorkspaceProvider initialWidth={397}>
           <ConversationDirectoryWorkspacePanel resource={resource} layout={layout} />
-        </RightWorkspaceProvider>
+        </RightWorkspaceProvider></TooltipProvider>
       </div>
     );
 
@@ -457,16 +460,16 @@ describe('conversation directory responsive tree lifecycle', () => {
     try {
       await act(async () => {
         root.render(
-          <RightWorkspaceProvider initialWidth={397}>
+          <TooltipProvider><RightWorkspaceProvider initialWidth={397}>
             <ConversationDirectoryWorkspacePanel resource={resource} layout={layout} />
-          </RightWorkspaceProvider>,
+          </RightWorkspaceProvider></TooltipProvider>,
         );
       });
       await act(async () => {
         root.render(
-          <RightWorkspaceProvider initialWidth={397}>
+          <TooltipProvider><RightWorkspaceProvider initialWidth={397}>
             <ConversationDirectoryWorkspacePanel resource={nextResource} layout={layout} />
-          </RightWorkspaceProvider>,
+          </RightWorkspaceProvider></TooltipProvider>,
         );
       });
       await act(async () => { resolveSecond?.([nextArtifact]); await second; });

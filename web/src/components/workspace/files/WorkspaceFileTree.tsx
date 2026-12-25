@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import { ChevronDown, ChevronRight, File, FileCode2, FilePlus, Folder, FolderOpen, FolderPlus, ListCollapse, ListTree, LoaderCircle, Search, X } from 'lucide-react';
 import { Tree, type NodeRendererProps, type TreeApi } from 'react-arborist';
 import { useTranslation } from 'react-i18next';
@@ -40,7 +40,11 @@ import {
   type FileTreeViewNode,
 } from './file-explorer-store';
 import { fileContentStore } from './file-content-store';
-import { WorkspaceDirectoryContextMenu, type WorkspaceEntryMenuActions } from './WorkspaceDirectoryContextMenu';
+import { WorkspaceDirectoryContextMenu, WorkspaceRootPasteItems, type WorkspaceEntryMenuActions } from './WorkspaceDirectoryContextMenu';
+import { useOptionalRightWorkspaceCommands } from '../right-workspace-context';
+import type { OpenWithTarget } from './OpenWithMenuItem';
+import { openExternalAppSettings } from '@/lib/external-apps-store';
+import { workspaceFileErrorKey } from '@/lib/workspace-file-errors';
 
 interface WorkspaceFileTreeProps {
   root: WorkspaceRootRef;
@@ -53,6 +57,18 @@ interface TreeRowContextValue {
   onOpenFile: (entry: WorkspaceDirectoryEntryVm) => void;
   onCopyFailed: () => void;
   onOpenInFileManager: (relativePath: string) => void;
+  openWith: ((canonicalPath: string) => { target: OpenWithTarget; onError: (code: string) => void; onCustomize?: () => void }) | null;
+  /** Rows at or below a cut entry render dimmed until the paste or a new copy/cut. */
+  cutPath: string | null;
+  clipboard: {
+    mode: 'cut' | 'copy';
+    canPaste: (targetParentRelativePath: string) => boolean;
+    onCut: (entry: WorkspaceDirectoryEntryVm) => void;
+    onCopy: (entry: WorkspaceDirectoryEntryVm) => void;
+    onPaste: (targetParentRelativePath: string) => void;
+  } | null;
+  onOpenTerminal: ((relativePath: string, canonicalPath: string) => void) | null;
+  onSearchInFolder: (relativePath: string) => void;
   onReferenceToConversation: ((entry: WorkspaceDirectoryEntryVm) => AddWorkspaceFileRefResult) | null;
   canReferenceToConversation: boolean;
   onContextMenuOpenChange: (open: boolean) => void;
@@ -195,6 +211,22 @@ export function shouldActivateTreeFile(contextMenuOpen: boolean, suppressContext
   return !contextMenuOpen && !suppressContextMenuActivation;
 }
 
+/**
+ * The virtualizer keeps a small horizontal inset around every row. A right-click in that inset is
+ * still about the row it belongs to, so it is handed to the row's own menu instead of letting the
+ * event bubble to the tree's blank-area menu.
+ */
+export function forwardRowInsetContextMenu(event: ReactMouseEvent<HTMLDivElement>) {
+  const target = event.target as HTMLElement | null;
+  const row = target?.closest('[role="treeitem"]');
+  if (!row || target?.closest('[data-tree-entry-content]')) return;
+  const entry = row.querySelector<HTMLElement>('[data-tree-entry-content]');
+  if (!entry) return;
+  event.preventDefault();
+  event.stopPropagation();
+  entry.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2, clientX: event.clientX, clientY: event.clientY }));
+}
+
 function fileIcon(name: string) {
   return /\.(?:rs|js|jsx|ts|tsx|py|go|java|kt|c|cc|cpp|h|hpp|cs|swift|php|rb|sh|ps1|sql|json|ya?ml|toml|xml|html|css|scss|md)$/iu.test(name)
     ? FileCode2
@@ -230,47 +262,49 @@ function TreeNodeRow({ style, node, dragHandle }: NodeRendererProps<FileTreeView
       </div>
     );
   }
-  const row = (
-    <div
-      ref={dragHandle}
-      style={{
-        ...style,
-        ...treeRowOverflowStyle(context.displayMode, node.level),
-      }}
-      aria-busy={pending || undefined}
-      className={cn(
-        'group flex h-full w-full cursor-pointer items-center gap-1.5 rounded-md px-1.5 text-xs outline-none transition-[background-color,color,box-shadow]',
-        fileTreeRowStateClassName(context.selectedPath === entry.canonicalPath, node.isFocused),
-        pending && 'opacity-60',
-      )}
-      onClick={(event) => {
-        event.stopPropagation();
-        node.select();
-        if (isDirectory) node.toggle();
-        else if (context.canActivateFile()) context.onOpenFile(entry);
-      }}
-      onDoubleClick={(event) => event.preventDefault()}
-    >
-      <span style={{ width: node.level * 14 }} className="shrink-0" aria-hidden="true" />
-      {isDirectory || pending ? (
-        <span className="flex size-4 shrink-0 items-center justify-center">
-          {entry.loading || pending ? <LoaderCircle className="size-3 animate-spin" /> : node.isOpen ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}
-        </span>
-      ) : <span className="size-4 shrink-0" />}
-      <Icon className={cn('size-3.5 shrink-0', fileTreeIconStateClassName(context.selectedPath === entry.canonicalPath))} />
-      <span className={cn(
-        context.displayMode === 'compact'
-          ? 'shrink-0 whitespace-nowrap pr-2'
-          : 'min-w-0 flex-1 truncate',
-      )}>{entry.displayName}</span>
-    </div>
-  );
+  // The entry's menu covers the whole row: a right-click anywhere on a file or folder is about
+  // that entry, and only the space below the rows opens the tree's blank-area menu.
   return (
     <ContextMenu dir="ltr" onOpenChange={context.onContextMenuOpenChange}>
-      {/* Keep the blank-area menu of the tree from opening underneath this row menu. */}
-      <ContextMenuTrigger asChild onContextMenu={(event) => event.stopPropagation()}>{row}</ContextMenuTrigger>
+      <ContextMenuTrigger asChild onContextMenu={(event) => event.stopPropagation()}>
+        <div
+          ref={dragHandle}
+          style={{
+            ...style,
+            ...treeRowOverflowStyle(context.displayMode, node.level),
+          }}
+          aria-busy={pending || undefined}
+          data-tree-entry-content="true"
+          className={cn(
+            'group flex h-full w-full cursor-pointer items-center gap-1.5 rounded-md px-1.5 text-xs outline-none transition-[background-color,color,box-shadow]',
+            fileTreeRowStateClassName(context.selectedPath === entry.canonicalPath, node.isFocused),
+            pending && 'opacity-60',
+            context.cutPath !== null && (entry.relativePath === context.cutPath || entry.relativePath.startsWith(`${context.cutPath}/`)) && 'opacity-55',
+          )}
+          onClick={(event) => {
+            event.stopPropagation();
+            node.select();
+            if (isDirectory) node.toggle();
+            else if (context.canActivateFile()) context.onOpenFile(entry);
+          }}
+          onDoubleClick={(event) => event.preventDefault()}
+        >
+          <span style={{ width: node.level * 14 }} className="shrink-0" aria-hidden="true" />
+          {isDirectory || pending ? (
+            <span className="flex size-4 shrink-0 items-center justify-center">
+              {entry.loading || pending ? <LoaderCircle className="size-3 animate-spin" /> : node.isOpen ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}
+            </span>
+          ) : <span className="size-4 shrink-0" />}
+          <Icon className={cn('size-3.5 shrink-0', fileTreeIconStateClassName(context.selectedPath === entry.canonicalPath))} />
+          <span className={cn(
+            context.displayMode === 'compact'
+              ? 'shrink-0 whitespace-nowrap pr-2'
+              : 'min-w-0 truncate pr-2',
+          )}>{entry.displayName}</span>
+        </div>
+      </ContextMenuTrigger>
       <ContextMenuContent
-        className="w-40 min-w-40 p-1"
+        className="w-60 min-w-60 p-1"
         onPointerDown={(event) => event.stopPropagation()}
         onClick={(event) => event.stopPropagation()}
         onCloseAutoFocus={context.onMenuCloseAutoFocus}
@@ -282,7 +316,17 @@ function TreeNodeRow({ style, node, dragHandle }: NodeRendererProps<FileTreeView
           canReferenceToConversation={context.canReferenceToConversation}
           onCopyFailed={context.onCopyFailed}
           onOpenInFileManager={context.onOpenInFileManager}
+          openWith={context.openWith?.(entry.canonicalPath)}
           onReferenceToConversation={context.onReferenceToConversation ?? undefined}
+          clipboard={context.clipboard ? {
+            mode: context.clipboard.mode,
+            canPaste: context.clipboard.canPaste(entry.relativePath),
+            onCut: context.clipboard.onCut,
+            onCopy: context.clipboard.onCopy,
+            onPaste: context.clipboard.onPaste,
+          } : undefined}
+          onOpenTerminal={context.onOpenTerminal && entry.kind === 'directory' ? (relativePath) => context.onOpenTerminal?.(relativePath, entry.canonicalPath) : undefined}
+          onSearchInFolder={entry.kind === 'directory' ? context.onSearchInFolder : undefined}
           entryActions={context.pendingPath === null ? (context.entryActions ?? undefined) : undefined}
         />
       </ContextMenuContent>
@@ -390,6 +434,46 @@ export function WorkspaceFileTree({ root, selectedPath, onOpenFile }: WorkspaceF
       showActionFailure({ messageKey: 'workspace.filesPanel.fileManagerOpenFailed' });
     });
   }, [root, showActionFailure]);
+  const onOpenWithFailed = useCallback((code: string) => {
+    showActionFailure({ messageKey: workspaceFileErrorKey(code) });
+  }, [showActionFailure]);
+  const openWith = useCallback((canonicalPath: string) => ({
+    target: { projectId: root.projectId, workspacePath: root.workspacePath, canonicalPath, externalAccessToken: null } satisfies OpenWithTarget,
+    onError: onOpenWithFailed,
+    onCustomize: openExternalAppSettings,
+  }), [onOpenWithFailed, root.projectId, root.workspacePath]);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  // The menu returns focus to the tree when it closes; "在此文件夹中搜索" moves it to the search box instead.
+  const focusSearchAfterMenuCloseRef = useRef(false);
+  const searchInFolder = useCallback((relativePath: string) => {
+    fileExplorerStore.setSearchScope(root, relativePath);
+    focusSearchAfterMenuCloseRef.current = true;
+  }, [root]);
+  const onCut = useCallback((entry: WorkspaceDirectoryEntryVm) => fileExplorerStore.cutEntry(root, entry), [root]);
+  const onCopy = useCallback((entry: WorkspaceDirectoryEntryVm) => fileExplorerStore.copyEntry(root, entry), [root]);
+  const onPaste = useCallback((targetParentRelativePath: string) => {
+    void fileExplorerStore.pasteEntry(root, targetParentRelativePath).then(reportOperation);
+  }, [reportOperation, root]);
+  const canPaste = useCallback((targetParentRelativePath: string) => fileExplorerStore.canPaste(root, targetParentRelativePath), [root]);
+  // Stable identity while the clipboard is unchanged so the row-context memo (and every tree row)
+  // survives unrelated snapshots such as filter keystrokes.
+  const clipboardMode = snapshot.clipboard?.mode ?? 'copy';
+  const clipboard = useMemo(
+    () => (readOnly ? null : { mode: clipboardMode, canPaste, onCut, onCopy, onPaste }),
+    [readOnly, clipboardMode, canPaste, onCut, onCopy, onPaste],
+  );
+  const workspaceCommands = useOptionalRightWorkspaceCommands();
+  const onOpenTerminal = useCallback((relativePath: string, canonicalPath: string) => {
+    if (!workspaceCommands?.scopeKey) return;
+    void workspaceCommands.openResource({
+      kind: 'terminal',
+      key: 'terminal',
+      scopeKey: workspaceCommands.scopeKey,
+      title: t('terminal.panelTitle'),
+      attention: false,
+      initialCwd: canonicalPath,
+    });
+  }, [t, workspaceCommands]);
   const focusTree = useCallback(() => asideRef.current?.focus({ preventScroll: true }), []);
   const treeNodesRef = useRef(treeNodes);
   treeNodesRef.current = treeNodes;
@@ -407,6 +491,12 @@ export function WorkspaceFileTree({ root, selectedPath, onOpenFile }: WorkspaceF
   }), [root, readOnly]);
   /** Radix restores focus to the trigger on close, which would blur a freshly mounted name editor. */
   const onMenuCloseAutoFocus = useCallback((event: Event) => {
+    if (focusSearchAfterMenuCloseRef.current) {
+      focusSearchAfterMenuCloseRef.current = false;
+      event.preventDefault();
+      searchInputRef.current?.focus();
+      return;
+    }
     const edit = pendingEditRef.current;
     if (!edit) return;
     pendingEditRef.current = null;
@@ -473,6 +563,11 @@ export function WorkspaceFileTree({ root, selectedPath, onOpenFile }: WorkspaceF
     onOpenFile,
     onCopyFailed,
     onOpenInFileManager,
+    openWith,
+    cutPath: snapshot.clipboard?.mode === 'cut' ? snapshot.clipboard.entry.relativePath : null,
+    clipboard,
+    onOpenTerminal,
+    onSearchInFolder: searchInFolder,
     onReferenceToConversation,
     canReferenceToConversation,
     onContextMenuOpenChange,
@@ -484,9 +579,16 @@ export function WorkspaceFileTree({ root, selectedPath, onOpenFile }: WorkspaceF
     pendingPath: snapshot.pendingPath,
     onSubmitName,
     onCancelName,
-  }), [canActivateFile, canReferenceToConversation, entryActions, onCancelName, onContextMenuOpenChange, onCopyFailed, onMenuCloseAutoFocus, onOpenFile, onOpenInFileManager, onReferenceToConversation, onSubmitName, renamingId, selectedPath, snapshot.displayMode, snapshot.pendingPath]);
+  }), [canActivateFile, canReferenceToConversation, clipboard, entryActions, onCancelName, onContextMenuOpenChange, onCopyFailed, onMenuCloseAutoFocus, onOpenFile, onOpenInFileManager, onOpenTerminal, openWith, onReferenceToConversation, onSubmitName, renamingId, searchInFolder, selectedPath, snapshot.clipboard, snapshot.displayMode, snapshot.pendingPath]);
   const searchEntries = snapshot.searchResult?.entries ?? [];
   const searching = snapshot.searchQuery.trim().length > 0;
+  // The header's create buttons are the blank-area menu's actions without the right-click; a
+  // second draft or a filter in flight leaves no place for the new row.
+  const creatingBlocked = readOnly || snapshot.pendingPath !== null || searching;
+  const createAtRoot = (entryKind: 'file' | 'directory') => {
+    focusTree();
+    void fileExplorerStore.startDraft(root, '', entryKind);
+  };
 
   return (
     <aside
@@ -500,11 +602,15 @@ export function WorkspaceFileTree({ root, selectedPath, onOpenFile }: WorkspaceF
         <div className="relative min-w-0 flex-1">
           <Search className="pointer-events-none absolute left-2 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
           <Input
+            ref={searchInputRef}
             variant="toolbar"
             value={snapshot.searchQuery}
             onChange={(event) => fileExplorerStore.setSearchQuery(root, event.target.value)}
-            placeholder={t('workspace.filesPanel.filterPlaceholder')}
-            className="h-8 pl-8 pr-8 text-xs"
+            placeholder={snapshot.searchScope
+              ? t('workspace.filesPanel.filterPlaceholderInFolder', { folder: snapshot.searchScope.split('/').at(-1) ?? snapshot.searchScope })
+              : t('workspace.filesPanel.filterPlaceholder')}
+            aria-describedby={snapshot.searchScope ? 'workspace-search-scope' : undefined}
+            className={snapshot.searchScope ? 'h-8 pl-8 pr-8 text-xs' : 'h-8 pl-8 pr-8 text-xs'}
           />
           {snapshot.searchQuery ? (
             <Button
@@ -519,6 +625,42 @@ export function WorkspaceFileTree({ root, selectedPath, onOpenFile }: WorkspaceF
             </Button>
           ) : null}
         </div>
+        <>
+          <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  className="size-8 text-muted-foreground"
+                  disabled={creatingBlocked}
+                  onClick={() => createAtRoot('file')}
+                  aria-label={t('workspace.filesPanel.newFileAtRoot')}
+                  data-tree-create="file"
+                >
+                  <FilePlus className="size-4" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom" sideOffset={6}>{t('workspace.filesPanel.newFileAtRoot')}</TooltipContent>
+            </Tooltip>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  className="size-8 text-muted-foreground"
+                  disabled={creatingBlocked}
+                  onClick={() => createAtRoot('directory')}
+                  aria-label={t('workspace.filesPanel.newFolderAtRoot')}
+                  data-tree-create="directory"
+                >
+                  <FolderPlus className="size-4" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom" sideOffset={6}>{t('workspace.filesPanel.newFolderAtRoot')}</TooltipContent>
+            </Tooltip>
+        </>
         <Tooltip>
           <TooltipTrigger asChild>
             <Button
@@ -537,6 +679,22 @@ export function WorkspaceFileTree({ root, selectedPath, onOpenFile }: WorkspaceF
           </TooltipContent>
         </Tooltip>
       </div>
+      {snapshot.searchScope ? (
+        <div id="workspace-search-scope" className="flex shrink-0 items-center gap-1 border-b border-border/40 bg-muted/30 px-2 py-1 text-ui-micro text-muted-foreground" data-search-scope={snapshot.searchScope}>
+          <FolderOpen className="size-3 shrink-0" aria-hidden="true" />
+          <span className="min-w-0 flex-1 truncate">{t('workspace.filesPanel.searchScopeLabel', { folder: snapshot.searchScope })}</span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            className="size-5 shrink-0"
+            onClick={() => fileExplorerStore.setSearchScope(root, null)}
+            aria-label={t('workspace.filesPanel.searchScopeClear')}
+          >
+            <X className="size-3" />
+          </Button>
+        </div>
+      ) : null}
       {actionFailure ? (
         <div role="status" className="pointer-events-none absolute right-2 top-12 z-20 max-w-[calc(100%-1rem)] rounded-md border border-destructive/20 bg-popover/95 px-2 py-1 text-ui-caption text-destructive shadow-sm">
           {t(actionFailure.messageKey, { ...actionFailure.params, defaultValue: t('workspace.filesPanel.operationFailed') })}
@@ -568,7 +726,7 @@ export function WorkspaceFileTree({ root, selectedPath, onOpenFile }: WorkspaceF
                       <span className="min-w-0"><span className="block truncate text-foreground">{entry.name}</span><span className="block truncate text-ui-micro">{entry.relativePath}</span></span>
                     </button>
                   </ContextMenuTrigger>
-                  <ContextMenuContent className="w-40 min-w-40 p-1" onPointerDown={(event) => event.stopPropagation()} onClick={(event) => event.stopPropagation()}>
+                  <ContextMenuContent className="w-60 min-w-60 p-1" onPointerDown={(event) => event.stopPropagation()} onClick={(event) => event.stopPropagation()}>
                     <WorkspaceDirectoryContextMenu
                       canonicalPath={entry.canonicalPath}
                       relativePath={entry.relativePath}
@@ -576,7 +734,10 @@ export function WorkspaceFileTree({ root, selectedPath, onOpenFile }: WorkspaceF
                       canReferenceToConversation={canReferenceToConversation}
                       onCopyFailed={onCopyFailed}
                       onOpenInFileManager={onOpenInFileManager}
+                      openWith={openWith(entry.canonicalPath)}
                       onReferenceToConversation={onReferenceToConversation}
+                      clipboard={!readOnly ? { mode: snapshot.clipboard?.mode ?? 'copy', canPaste: canPaste(entry.relativePath), onCut, onCopy, onPaste } : undefined}
+                      onSearchInFolder={entry.kind === 'directory' ? searchInFolder : undefined}
                     />
                   </ContextMenuContent>
                 </ContextMenu>
@@ -589,7 +750,7 @@ export function WorkspaceFileTree({ root, selectedPath, onOpenFile }: WorkspaceF
           <TreeRowContext.Provider value={contextValue}>
             <ContextMenu dir="ltr">
             <ContextMenuTrigger asChild disabled={readOnly || snapshot.pendingPath !== null}>
-            <div className="h-full">
+            <div className="h-full" onContextMenuCapture={forwardRowInsetContextMenu}>
             <Tree<FileTreeViewNode>
               key={snapshot.displayMode}
               ref={treeRef}
@@ -630,7 +791,7 @@ export function WorkspaceFileTree({ root, selectedPath, onOpenFile }: WorkspaceF
             </Tree>
             </div>
             </ContextMenuTrigger>
-            <ContextMenuContent className="w-40 min-w-40 p-1" onCloseAutoFocus={onMenuCloseAutoFocus}>
+            <ContextMenuContent className="w-48 min-w-48 p-1" onCloseAutoFocus={onMenuCloseAutoFocus}>
               <ContextMenuItem className="h-8 gap-2 px-2 py-1 text-xs" onSelect={() => { pendingEditRef.current = { kind: 'create', parentRelativePath: '', entryKind: 'file' }; }}>
                 <FilePlus className="size-3.5" />
                 {t('workspace.filesPanel.newFile')}
@@ -639,6 +800,7 @@ export function WorkspaceFileTree({ root, selectedPath, onOpenFile }: WorkspaceF
                 <FolderPlus className="size-3.5" />
                 {t('workspace.filesPanel.newFolder')}
               </ContextMenuItem>
+              {!readOnly && snapshot.clipboard ? <WorkspaceRootPasteItems canPaste={canPaste('')} onPaste={() => onPaste('')} /> : null}
             </ContextMenuContent>
             </ContextMenu>
           </TreeRowContext.Provider>

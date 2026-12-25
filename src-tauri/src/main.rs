@@ -380,6 +380,7 @@ fn run() -> anyhow::Result<()> {
         .manage(personal_analytics::PersonalAnalyticsRuntime::default())
         .manage(personal_analytics::PersonalAnalyticsInsightRuntime::default())
         .manage(WorkspaceFileRuntime::default())
+        .manage(workspace_files::external_apps::ExternalAppRegistry::default())
         .manage(WorkspaceFileWatchRuntime::default())
         .manage(detached_window::WorkspaceWindows::default())
         .manage(browser::BrowserHost::default())
@@ -404,10 +405,16 @@ fn run() -> anyhow::Result<()> {
                     .inner()
                     .clone();
                 let request_path = request.uri().path().to_string();
+                let app = protocol_context.app_handle().clone();
+                let webview_label = protocol_context.webview_label().to_string();
                 std::thread::spawn(move || {
+                    // Resolving the webview URL round-trips through the main thread, so it runs
+                    // here and not in the WebView2 callback (which is the main thread).
+                    let origin = workspace_files::webview_origin(&app, &webview_label);
                     responder.respond(workspace_files::preview_protocol_response(
                         &runtime,
                         &request_path,
+                        origin.as_deref(),
                     ));
                 });
             },
@@ -642,6 +649,7 @@ fn run() -> anyhow::Result<()> {
             commands_forge::forge_get_spec_summary,
             commands_forge::forge_confirm_generation,
             commands_forge::forge_review_dependencies,
+            commands_forge::forge_record_answers,
             commands_dependency::pick_workflow_dependency,
             commands_dependency::list_workflow_dependency_servers,
             commands_dependency::grant_workflow_dependency,
@@ -893,6 +901,16 @@ fn run() -> anyhow::Result<()> {
             workspace_files::list_workspace_directory,
             workspace_files::open_workspace_path_in_file_manager,
             workspace_files::open_file_with_system_app,
+            workspace_files::read_table_page,
+            workspace_files::move_workspace_entry,
+            workspace_files::copy_workspace_entry,
+            workspace_files::external_apps::list_external_apps,
+            workspace_files::external_apps::open_with_external_app,
+            workspace_files::external_apps::get_external_app_preferences,
+            workspace_files::external_apps::external_app_icon,
+            workspace_files::external_apps::describe_executable,
+            workspace_files::external_apps::external_app_picker_directory,
+            workspace_files::external_apps::save_external_app_preferences,
             workspace_files::search_workspace_files,
             workspace_files::resolve_workspace_file_link,
             workspace_files::read_file_resource,

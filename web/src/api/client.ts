@@ -19,6 +19,7 @@ import type {
   RemoteConversationStartVm,
   ConversationCreateInput,
   InstalledPluginVm,
+  ForgeAnswerVm,
   ForgeCompileOutcomeVm,
   ForgeSessionCreatedVm,
   ForgeOnFailureVm,
@@ -183,6 +184,11 @@ import type {
   MarkdownImagePreviewVm,
   WriteFileResourceInput,
   OpenFileWithSystemAppInput,
+  ReadTablePageInput,
+  TablePageVm,
+  OpenWithExternalAppInput,
+  ExternalAppEntryVm,
+  ExternalAppPreferencesVm,
   TurnFileLocatorVm,
   TurnFileChangeSetVm,
   FileComparisonVm,
@@ -324,6 +330,12 @@ export interface AttachmentFileRef {
   size: number;
   previewUrl?: string | null;
   contentUrl?: string | null;
+}
+
+/** An executable the user picked for a custom "打开方式" command, named the way its publisher calls it. */
+export interface PickedExternalAppExecutable {
+  path: string;
+  label: string;
 }
 
 export interface MaterializeAttachmentFileInput {
@@ -754,6 +766,8 @@ export interface RuntimeApi {
   forgeGetSpecSummary(projectId: string, taskId: string, taskUuid: string): Promise<import('./client').ForgeSpecSummaryVm | null>;
   forgeConfirmGeneration(projectId: string, taskId: string, taskUuid: string, revision: number, promptId: string, decisions?: DependencyDecision[]): Promise<ForgeSpecVm>;
   forgeReviewDependencies(projectId: string, taskId: string, taskUuid: string, revision: number, decisions: DependencyDecision[]): Promise<ForgeSpecVm>;
+  /** Records the user's decisions on open questions; returns the preview with them resolved. */
+  forgeRecordAnswers(projectId: string, taskId: string, taskUuid: string, revision: number, answers: ForgeAnswerVm[]): Promise<ForgeSpecVm>;
   pickWorkflowDependency(projectId: string, kind: DependencyKind): Promise<WorkflowDependency | null>;
   listWorkflowDependencyServers(projectId: string): Promise<Array<{ id: string; name: string }>>;
   checkWorkflowDependency(projectId: string, target: DependencyTarget): Promise<void>;
@@ -793,12 +807,14 @@ export interface RuntimeApi {
   openWorkspacePathInFileManager(root: WorkspaceRootRef, relativePath?: string): Promise<void>;
   createWorkspaceEntry(input: CreateWorkspaceEntryInput): Promise<WorkspaceDirectoryEntryVm>;
   renameWorkspaceEntry(root: WorkspaceRootRef, relativePath: string, newName: string): Promise<WorkspaceDirectoryEntryVm>;
+  moveWorkspaceEntry(root: WorkspaceRootRef, relativePath: string, targetParentRelativePath: string): Promise<WorkspaceDirectoryEntryVm>;
+  copyWorkspaceEntry(root: WorkspaceRootRef, relativePath: string, targetParentRelativePath: string): Promise<WorkspaceDirectoryEntryVm>;
   deleteWorkspaceEntry(root: WorkspaceRootRef, relativePath: string): Promise<WorkspaceEntryDeletionVm>;
   restoreWorkspaceEntry(root: WorkspaceRootRef, receiptId: string): Promise<WorkspaceDirectoryEntryVm>;
   listConversationDirectory(input: ConversationDirectoryInput): Promise<WorkspaceDirectoryEntryVm[]>;
   openConversationDirectoryPathInFileManager(input: ConversationDirectoryInput): Promise<void>;
   readConversationDirectoryFile(input: ConversationDirectoryInput): Promise<WorkspaceFileSnapshotVm>;
-  searchWorkspaceFiles(root: WorkspaceRootRef, query: string, requestId: string, limit: number): Promise<WorkspaceFileSearchVm>;
+  searchWorkspaceFiles(root: WorkspaceRootRef, query: string, requestId: string, limit: number, scopeRelativePath?: string | null): Promise<WorkspaceFileSearchVm>;
   resolveWorkspaceFileLink(root: WorkspaceRootRef, rawHref: string, baseCanonicalPath?: string | null): Promise<ResolvedWorkspaceFileLinkVm>;
   readFileResource(root: WorkspaceRootRef, canonicalPath: string, externalAccessToken?: string | null, preferSource?: boolean): Promise<WorkspaceFileSnapshotVm>;
   resolveMarkdownImage(input: ResolveMarkdownImageInput): Promise<MarkdownImagePreviewVm>;
@@ -856,6 +872,13 @@ export interface RuntimeApi {
   subscribeBrowserPageEvents?(listener: (event: BrowserPageNativeEventVm) => void): Promise<() => void>;
   subscribeBrowserAddressSuggestionActions?(listener: (event: BrowserAddressSuggestionActionVm) => void): Promise<() => void>;
   openFileWithSystemApp(input: OpenFileWithSystemAppInput): Promise<void>;
+  readTablePage(input: ReadTablePageInput): Promise<TablePageVm>;
+  listExternalApps(forceRefresh?: boolean): Promise<ExternalAppEntryVm[]>;
+  externalAppIcon(appId: string): Promise<string | null>;
+  pickExternalAppExecutable(filterName: string): Promise<PickedExternalAppExecutable | null>;
+  openWithExternalApp(input: OpenWithExternalAppInput): Promise<void>;
+  getExternalAppPreferences(): Promise<ExternalAppPreferencesVm>;
+  saveExternalAppPreferences(input: ExternalAppPreferencesVm): Promise<ExternalAppPreferencesVm>;
   copyImageToClipboard(input: ImageActionInput): Promise<void>;
   saveImageAs(input: ImageActionInput): Promise<boolean>;
   pickAttachmentFiles(): Promise<AttachmentFileRef[]>;

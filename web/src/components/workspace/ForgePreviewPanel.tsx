@@ -3,7 +3,7 @@ import { flushSync } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { Check, ChevronDown, FlaskConical, Loader2, Pencil, Square, TriangleAlert } from 'lucide-react';
-import { forgeConfirmGeneration, forgeReviewDependencies, forgeSetGroupFailure, forgeSetStageFailure } from '../../api';
+import { forgeConfirmGeneration, forgeRecordAnswers, forgeReviewDependencies, forgeSetGroupFailure, forgeSetStageFailure } from '../../api';
 import { ForgeDependencyReview } from './ForgeDependencyReview';
 import { useForgePreviewSession, type ForgePreviewSession } from './forge-preview-session';
 import { ForgePublicationStatus } from './ForgePublicationStatus';
@@ -30,6 +30,7 @@ import type {
   ForgeOnFailureVm,
   ForgeParallelGroupVm,
   ForgeWorkflowVm,
+  ForgeAnswerVm,
   ForgeQuestionVm,
   ForgeSpecVm,
   ForgeStageVm,
@@ -169,6 +170,7 @@ function ForgePreviewView({
   }, [acceptDefinition, ownerMounted, setActionError]);
 
   const questions = useMemo(() => (spec?.openQuestions ?? []).map(forgeQuestion), [spec]);
+  const answered = useMemo(() => spec?.answeredQuestions ?? [], [spec]);
   // 头部/图标的定位请求：每次显式请求只定位一次。草稿未就绪（预览刚打开、
   // 问题清单还没投影）时请求保持待定，就绪后补一次，不随刷新或切回页面重抢焦点。
   const { questionFocusNonce, consumeQuestionFocus } = session;
@@ -287,8 +289,9 @@ function ForgePreviewView({
   /** 把待澄清项的推荐答案交给对话落实：一条消息说清采用哪几项。 */
   const adoptRecommendations = async (items: ForgeQuestionVm[]) => {
     if (pendingAdoption.current) return;
+    const current = snapshotRef.current.spec;
     const submit = submitTurn;
-    if (!submit) {
+    if (!submit || !current?.revision) {
       setAdoption({ pending: new Set(), notice: 'unavailable' });
       return;
     }
@@ -303,6 +306,24 @@ function ForgePreviewView({
     const pending = new Set(items.map((item) => item.question));
     pendingAdoption.current = pending;
     setAdoption({ pending, notice: null });
+    // The decision is a fact of the archive, recorded before the message goes out: the questions
+    // resolve from this checkpoint on, whatever the reply does with them.
+    try {
+      const decided = await forgeRecordAnswers(
+        resource.projectId,
+        resource.taskId,
+        resource.taskUuid,
+        current.revision,
+        items.map((item) => ({ question: item.question, answer: item.recommendation ?? '' })),
+      );
+      if (!ownerMounted.current || !acceptSpec(decided)) return;
+    } catch {
+      if (pendingAdoption.current === pending) {
+        pendingAdoption.current = null;
+        setAdoption({ pending: new Set(), notice: 'unavailable' });
+      }
+      return;
+    }
     let result: AcpPromptSubmitResult;
     try {
       result = await submit(prompt);
@@ -387,10 +408,11 @@ function ForgePreviewView({
     setActionError(result === 'prefilled' ? null : t(prefillErrorKey(result)));
   };
   const adoptable = questions.filter((item) => item.recommendation);
-  const questionList = questions.length > 0 ? (
+  const questionList = questions.length > 0 || answered.length > 0 ? (
     <ForgeOpenQuestions
       sectionRef={questionSection}
       questions={questions}
+      answered={answered}
       editing={spec.consensus === undefined}
       pending={adoption.pending}
       notice={adoption.notice}
@@ -706,6 +728,7 @@ function ForgeOpenQuestions({
   sectionRef,
   editing,
   questions,
+  answered,
   pending,
   notice,
   disabled,
@@ -716,6 +739,7 @@ function ForgeOpenQuestions({
   sectionRef: React.Ref<HTMLElement>;
   editing: boolean;
   questions: ForgeQuestionVm[];
+  answered: ForgeAnswerVm[];
   pending: ReadonlySet<string>;
   notice: AdoptionState['notice'];
   disabled: boolean;
@@ -786,6 +810,24 @@ function ForgeOpenQuestions({
         <p role="alert" className="mt-1.5 text-xs text-muted-foreground">
           {t(notice === 'busy' ? 'forge.repair.busy' : 'forge.preview.adoptUnavailable')}
         </p>
+      ) : null}
+      {answered.length > 0 ? (
+        <div className="mt-2" data-forge-answered-questions>
+          <h4 className="text-xs font-medium text-muted-foreground">{t('forge.preview.decided', { count: answered.length })}</h4>
+          <ul className="mt-1 space-y-1">
+            {answered.map((item) => (
+              <li key={item.question} data-forge-answered-question className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] gap-x-2 text-xs text-muted-foreground">
+                <Check className="mt-0.5 size-3.5 shrink-0 text-gold-success" aria-hidden="true" />
+                <span className="min-w-0 [overflow-wrap:anywhere]">{item.question}<span className="block">{item.answer}</span></span>
+                {pending.has(item.question) ? (
+                  <span className="mt-0.5 inline-flex items-center gap-1 text-muted-foreground" data-forge-adopt-pending>
+                    <Loader2 className="size-3 animate-spin" />{t('forge.preview.adoptSent')}
+                  </span>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        </div>
       ) : null}
       {editing && <p className="mt-1.5 text-xs text-muted-foreground">{t('forge.preview.compileBlocked')}</p>}
     </section>

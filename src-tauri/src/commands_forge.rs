@@ -238,6 +238,25 @@ pub async fn forge_review_dependencies(
     .await
 }
 
+/// 记录用户对未决项的决定；已决定的问题立即离开待决列表，并随下一轮基线交给模型。
+#[tauri::command]
+pub async fn forge_record_answers(
+    state: State<'_, DesktopState>,
+    project_id: String,
+    task_id: String,
+    task_uuid: String,
+    revision: u64,
+    answers: Vec<gold_band::forge::archive::ForgeAnswer>,
+) -> CommandResult<gold_band::app::forge_service::ForgePreview> {
+    let context = state.context().map_err(command_error)?;
+    spawn_blocking_command(move || {
+        let (app, _) = project_scoped_app(&context, &project_id)?;
+        app.forge_record_answers(&task_id, &task_uuid, revision, answers)
+            .map_err(command_error)
+    })
+    .await
+}
+
 /// 每轮 Spec 变更后原子写存档。
 #[tauri::command]
 pub async fn forge_save_spec(

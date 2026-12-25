@@ -1,8 +1,10 @@
 import { useSyncExternalStore } from 'react';
 import {
+  copyWorkspaceEntry,
   createWorkspaceEntry,
   deleteWorkspaceEntry,
   listWorkspaceDirectory,
+  moveWorkspaceEntry,
   renameWorkspaceEntry,
   restoreWorkspaceEntry,
   searchWorkspaceFiles,
@@ -31,7 +33,15 @@ export interface FileTreeDraft {
 export type FileTreeOperation =
   | { kind: 'create'; entry: WorkspaceDirectoryEntryVm }
   | { kind: 'rename'; from: WorkspaceDirectoryEntryVm; to: WorkspaceDirectoryEntryVm }
+  | { kind: 'move'; from: WorkspaceDirectoryEntryVm; to: WorkspaceDirectoryEntryVm }
+  | { kind: 'copy'; entry: WorkspaceDirectoryEntryVm }
   | { kind: 'delete'; receiptId: string; entry: WorkspaceDirectoryEntryVm };
+
+/** Cut/copy state of the tree. Session-only; a cut clears itself after the paste. */
+export interface TreeClipboard {
+  mode: 'cut' | 'copy';
+  entry: WorkspaceDirectoryEntryVm;
+}
 
 /** Path identity changes other domains (open file selection) must follow. */
 export type FileTreeEntryMutation =
@@ -63,6 +73,8 @@ export interface FileExplorerSnapshot {
   expanded: ReadonlySet<string>;
   errorCode: string | null;
   searchQuery: string;
+  /** Directory the search is restricted to ("在此文件夹中搜索"); null searches the whole root. */
+  searchScope: string | null;
   searchStatus: 'idle' | 'loading' | 'ready' | 'error';
   searchResult: WorkspaceFileSearchVm | null;
   treeScrollTop: number;
@@ -71,6 +83,7 @@ export interface FileExplorerSnapshot {
   draft: FileTreeDraft | null;
   /** Relative path of the entry a create/rename/delete/undo is writing; null when idle. */
   pendingPath: string | null;
+  clipboard: TreeClipboard | null;
 }
 
 export type FileExplorerWindowView = Pick<FileExplorerSnapshot, 'treeScrollTop' | 'treeWidth' | 'displayMode' | 'searchQuery'> & {
@@ -299,6 +312,7 @@ function idleSnapshot(root: WorkspaceRootRef): FileExplorerSnapshot {
     expanded: new Set(),
     errorCode: null,
     searchQuery: '',
+    searchScope: null,
     searchStatus: 'idle',
     searchResult: null,
     treeScrollTop: 0,
@@ -306,6 +320,7 @@ function idleSnapshot(root: WorkspaceRootRef): FileExplorerSnapshot {
     displayMode: 'compact',
     draft: null,
     pendingPath: null,
+    clipboard: null,
   };
 }
 
@@ -387,6 +402,49 @@ export class FileExplorerStore {
     }, [parentRelativePath(entry.relativePath)]);
   }
 
+  cutEntry(root: WorkspaceRootRef, entry: WorkspaceDirectoryEntryVm) {
+    const runtime = this.runtime(root);
+    if (runtime.snapshot.pendingPath !== null) return;
+    this.setSnapshot(runtime, { ...runtime.snapshot, clipboard: { mode: 'cut', entry } });
+  }
+
+  copyEntry(root: WorkspaceRootRef, entry: WorkspaceDirectoryEntryVm) {
+    const runtime = this.runtime(root);
+    this.setSnapshot(runtime, { ...runtime.snapshot, clipboard: { mode: 'copy', entry } });
+  }
+
+  /** A cut cannot be pasted into itself, a descendant, or the directory it already lives in. */
+  canPaste(root: WorkspaceRootRef, targetParentRelativePath: string): boolean {
+    const runtime = this.runtime(root, false);
+    const clipboard = runtime?.snapshot.clipboard;
+    if (!clipboard || runtime.snapshot.pendingPath !== null) return false;
+    const source = clipboard.entry.relativePath;
+    if (clipboard.mode === 'copy') return true;
+    if (parentRelativePath(source) === targetParentRelativePath) return false;
+    return source !== targetParentRelativePath && !targetParentRelativePath.startsWith(`${source}/`);
+  }
+
+  async pasteEntry(root: WorkspaceRootRef, targetParentRelativePath: string): Promise<FileTreeOperationResult> {
+    const runtime = this.runtime(root);
+    const clipboard = runtime.snapshot.clipboard;
+    if (!clipboard || runtime.snapshot.pendingPath !== null || !this.canPaste(root, targetParentRelativePath)) return { status: 'skipped' };
+    const entry = clipboard.entry;
+    const refresh = [parentRelativePath(entry.relativePath), targetParentRelativePath].filter((path, index, all) => all.indexOf(path) === index);
+    if (clipboard.mode === 'cut') {
+      this.setSnapshot(runtime, { ...runtime.snapshot, clipboard: null });
+      return this.runOperation(runtime, entry.relativePath, async () => {
+        const to = await this.moveWithContent(root, entry, targetParentRelativePath);
+        this.pushOperation(runtime, { kind: 'move', from: entry, to });
+        return { status: 'done', entry: to };
+      }, refresh);
+    }
+    return this.runOperation(runtime, targetParentRelativePath, async () => {
+      const copy = await copyWorkspaceEntry(root, entry.relativePath, targetParentRelativePath);
+      this.pushOperation(runtime, { kind: 'copy', entry: copy });
+      return { status: 'done', entry: copy };
+    }, [targetParentRelativePath]);
+  }
+
   async deleteEntry(root: WorkspaceRootRef, entry: WorkspaceDirectoryEntryVm): Promise<FileTreeOperationResult> {
     const runtime = this.runtime(root);
     if (runtime.snapshot.pendingPath !== null) return { status: 'skipped' };
@@ -425,12 +483,49 @@ export class FileExplorerStore {
           }
           return { status: 'done', entry };
         }, [parentRelativePath(operation.to.relativePath)]);
+      case 'move':
+        return this.runOperation(runtime, operation.to.relativePath, async () => {
+          let entry: WorkspaceDirectoryEntryVm;
+          try {
+            entry = await this.moveWithContent(root, operation.to, parentRelativePath(operation.from.relativePath));
+          } catch (reason) {
+            const failure = failedOperation(reason, 'workspace-file.write-failed');
+            if (failure.status === 'failed' && failure.errorCode === 'workspace-file.open-in-detached-window') {
+              this.pushOperation(runtime, operation);
+            }
+            return failure;
+          }
+          return { status: 'done', entry };
+        }, [operation.to.relativePath, operation.from.relativePath].map(parentRelativePath));
+      case 'copy':
+        return this.runOperation(runtime, operation.entry.relativePath, async () => {
+          const deletion = await deleteWorkspaceEntry(root, operation.entry.relativePath);
+          this.afterRemoved(runtime, deletion.entry);
+          return { status: 'done', entry: null };
+        }, [parentRelativePath(operation.entry.relativePath)]);
       case 'delete':
         return this.runOperation(runtime, operation.entry.relativePath, async () => {
           const entry = await restoreWorkspaceEntry(root, operation.receiptId);
           return { status: 'done', entry };
         }, [parentRelativePath(operation.entry.relativePath)]);
     }
+  }
+
+  /** Cut → paste across directories: same autosave flush, selection follow and release as a rename. */
+  private async moveWithContent(root: WorkspaceRootRef, entry: WorkspaceDirectoryEntryVm, targetParentRelativePath: string) {
+    if (!await fileContentStore.flushWithin(root.projectId, entry.canonicalPath)) {
+      throw { code: 'workspace-file.unsaved-changes', params: { path: entry.canonicalPath } };
+    }
+    const to = await moveWorkspaceEntry(root, entry.relativePath, targetParentRelativePath);
+    const runtime = this.runtime(root);
+    this.setSnapshot(runtime, {
+      ...runtime.snapshot,
+      expanded: new Set([...runtime.snapshot.expanded].map((path) => remapRelativePath(path, entry.relativePath, to.relativePath))),
+      clipboard: null,
+    });
+    await fileContentStore.releaseWithin(root.projectId, entry.canonicalPath);
+    this.emitMutation({ root, kind: 'moved', from: entry, to });
+    return to;
   }
 
   private async renameWithContent(root: WorkspaceRootRef, entry: WorkspaceDirectoryEntryVm, newName: string) {
@@ -674,6 +769,25 @@ export class FileExplorerStore {
     runtime.searchTimer = setTimeout(() => void this.runSearch(runtime, trimmed, revision), this.config.searchDebounceMs);
   }
 
+  /** Restricts file-name search to a directory; an empty scope searches the whole root. Re-runs an active search. */
+  setSearchScope(root: WorkspaceRootRef, scope: string | null) {
+    const runtime = this.runtime(root);
+    const normalized = scope?.replaceAll('\\', '/').replace(/^\/+|\/+$/gu, '') || null;
+    if (normalized === runtime.snapshot.searchScope) return;
+    if (runtime.searchTimer) clearTimeout(runtime.searchTimer);
+    runtime.searchRevision += 1;
+    const trimmed = runtime.snapshot.searchQuery.trim();
+    this.setSnapshot(runtime, {
+      ...runtime.snapshot,
+      searchScope: normalized,
+      searchStatus: trimmed ? 'loading' : 'idle',
+      searchResult: trimmed ? runtime.snapshot.searchResult : null,
+    });
+    if (!trimmed) return;
+    const revision = runtime.searchRevision;
+    runtime.searchTimer = setTimeout(() => void this.runSearch(runtime, trimmed, revision), this.config.searchDebounceMs);
+  }
+
   async revealFile(root: WorkspaceRootRef, relativePath: string) {
     const runtime = this.runtime(root);
     if (runtime.searchTimer) {
@@ -684,6 +798,7 @@ export class FileExplorerStore {
     this.setSnapshot(runtime, {
       ...runtime.snapshot,
       searchQuery: '',
+      searchScope: null,
       searchStatus: 'idle',
       searchResult: null,
     });
@@ -762,7 +877,7 @@ export class FileExplorerStore {
   private async runSearch(runtime: RootRuntime, query: string, revision: number, background = false) {
     const requestId = `${rootKeyOf(runtime.snapshot.root)}:${revision}`;
     try {
-      const result = await searchWorkspaceFiles(runtime.snapshot.root, query, requestId, this.config.searchResultLimit);
+      const result = await searchWorkspaceFiles(runtime.snapshot.root, query, requestId, this.config.searchResultLimit, runtime.snapshot.searchScope);
       if (runtime.searchRevision !== revision || result.requestId !== requestId) return;
       this.setSnapshot(runtime, { ...runtime.snapshot, searchStatus: 'ready', searchResult: result });
     } catch (reason) {

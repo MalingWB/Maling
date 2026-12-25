@@ -18,7 +18,7 @@ import { FileContentStore } from '@/components/workspace/files/file-content-stor
 import { prepareWorkspaceFileHandoff, acceptWorkspaceFileHandoff } from '@/components/workspace/files/file-handoff';
 import { FALLBACK_WORKSPACE_FILES } from '@/components/workspace/workspace-layout';
 import type { FileWorkspaceResource } from '@/components/workspace/right-workspace-context';
-import type { ExternalFileAccessGrantVm, FileRevisionVm, TextFileSnapshotVm, WorkspaceFileChangedEventVm } from '@/types';
+import type { DocumentFileSnapshotVm, ExternalFileAccessGrantVm, FileRevisionVm, TextFileSnapshotVm, WorkspaceFileChangedEventVm } from '@/types';
 
 const revision = (hash: string): FileRevisionVm => ({ byteLength: 5, modifiedAtNs: hash, contentHash: hash });
 const resource: FileWorkspaceResource = {
@@ -78,6 +78,25 @@ function externalSnapshot(content = 'outside', grant = externalGrant('grant-1'))
   };
 }
 
+const bigPdf = (name: string, byteLength: number): DocumentFileSnapshotVm => ({
+  kind: 'document',
+  locator: { ...resource.locator, canonicalPath: `D:/repo/${name}`, relativePath: name },
+  name,
+  revision: { byteLength, modifiedAtNs: 'pdf-1', contentHash: 'pdf-1' },
+  format: 'pdf',
+  mimeType: 'application/pdf',
+  byteLength,
+  previewGrant: previewGrant(`grant-${name}`),
+  externalAccessGrant: null,
+});
+
+const pdfResource = (name: string): FileWorkspaceResource => ({
+  ...resource,
+  key: `file:project-1:D:/repo/${name}`,
+  title: name,
+  locator: { ...resource.locator, canonicalPath: `D:/repo/${name}`, relativePath: name },
+});
+
 function createStore() {
   const store = new FileContentStore();
   store.configure({ ...FALLBACK_WORKSPACE_FILES, autoSaveDelayMs: 300 });
@@ -114,6 +133,32 @@ beforeEach(() => {
 afterEach(() => vi.useRealTimers());
 
 describe('FileContentStore autosave contract', () => {
+  it('keeps a document snapshot open even when the file on disk exceeds the text cache budget', async () => {
+    // A PDF/DOCX entry holds a grant, not bytes; its viewer bounds its own memory. Counting the
+    // file size against the text budget evicted the entry that was just installed, and the open
+    // tab spun on "loading" forever.
+    const store = createStore();
+    expect(FALLBACK_WORKSPACE_FILES.contentCacheMaxBytes).toBeLessThan(20 * 1024 * 1024);
+    api.readFileResource.mockImplementation(async (root, canonicalPath) => (String(canonicalPath).endsWith('.pdf')
+      ? bigPdf('manual.pdf', 20 * 1024 * 1024)
+      : snapshot()));
+    await store.load(resource);
+    const pdf = pdfResource('manual.pdf');
+    await store.load(pdf);
+    expect(store.snapshot(pdf.key).status).toBe('ready');
+    expect(store.snapshot(pdf.key).snapshot?.kind).toBe('document');
+    expect(api.releaseWorkspaceFilePreview).not.toHaveBeenCalledWith('grant-manual.pdf');
+    // Text entries are still evicted by the byte budget.
+    const nineMegabytes = (hash: string): FileRevisionVm => ({ byteLength: 9 * 1024 * 1024, modifiedAtNs: hash, contentHash: hash });
+    api.readFileResource.mockImplementation(async () => snapshot('x'.repeat(9 * 1024 * 1024), nineMegabytes('big-1')));
+    const bigText = { ...resource, key: 'file:project-1:D:/repo/big.txt', locator: { ...resource.locator, canonicalPath: 'D:/repo/big.txt', relativePath: 'big.txt' } };
+    await store.load(bigText);
+    const another = { ...bigText, key: 'file:project-1:D:/repo/big2.txt', locator: { ...resource.locator, canonicalPath: 'D:/repo/big2.txt', relativePath: 'big2.txt' } };
+    await store.load(another);
+    expect(store.snapshot(bigText.key).status).toBe('idle');
+    expect(store.snapshot(pdf.key).status).toBe('ready');
+  });
+
   it('hands off a saved file using its locator and reading position without transferring document text', async () => {
     const source = createStore();
     const destination = createStore();

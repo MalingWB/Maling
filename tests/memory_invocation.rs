@@ -249,6 +249,7 @@ fn test_worker_invocation(attempt_dir: Utf8PathBuf) -> WorkerInvocation {
         requirement_text: Some("Need a structured result".to_string()),
         adapter_workspace_dir: Utf8PathBuf::from("/repo"),
         workspace_dir: Utf8PathBuf::from("/repo"),
+        workspace_resolution_dir: Utf8PathBuf::from("/repo"),
         attempt_dir,
         output_contract: None,
         runtime_context,

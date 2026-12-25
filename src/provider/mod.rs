@@ -417,7 +417,12 @@ pub struct WorkerInvocation {
     pub requirement_path: Option<Utf8PathBuf>,
     pub requirement_text: Option<String>,
     pub adapter_workspace_dir: Utf8PathBuf,
+    /// The directory the agent works in (ACP `session/new` cwd).
     pub workspace_dir: Utf8PathBuf,
+    /// The root host-side resolvers use for workspace-file and inline-skill references: the
+    /// project for workflow-generation sessions, whose agent works in an isolated directory.
+    #[serde(default)]
+    pub workspace_resolution_dir: Utf8PathBuf,
     pub attempt_dir: Utf8PathBuf,
     pub output_contract: Option<PromptOutputContract>,
     pub runtime_context: PromptRuntimeContext,
@@ -3776,6 +3781,7 @@ mod tests {
             requirement_path: None,
             requirement_text: Some("Need a structured result".to_string()),
             adapter_workspace_dir: Utf8PathBuf::from("/repo"),
+            workspace_resolution_dir: Utf8PathBuf::from("/repo"),
             workspace_dir: Utf8PathBuf::from("/repo"),
             attempt_dir,
             output_contract: None,
@@ -5957,6 +5963,7 @@ mod tests {
             requirement_text: Some("Need a structured result".to_string()),
             adapter_workspace_dir: Utf8PathBuf::from("/repo"),
             workspace_dir: Utf8PathBuf::from("/repo"),
+            workspace_resolution_dir: Utf8PathBuf::from("/repo"),
             attempt_dir: runtime_context.attempt_dir.clone(),
             output_contract: None,
             runtime_context,

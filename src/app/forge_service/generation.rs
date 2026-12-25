@@ -16,6 +16,10 @@ use crate::workflow_dependency::{
 use anyhow::{Result, ensure};
 use std::collections::BTreeMap;
 
+/// Longest question / answer text accepted for a recorded decision on an open question.
+pub(crate) const MAX_ANSWER_QUESTION_CHARS: usize = 2_000;
+pub(crate) const MAX_ANSWER_CHARS: usize = 8_000;
+
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForgePreview {
@@ -23,6 +27,10 @@ pub struct ForgePreview {
     pub spec: ForgeSpec,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub consensus: Option<String>,
+    /// Decisions the user recorded on open questions, newest per question; the preview's
+    /// `open_questions` never contains a decided one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub answered_questions: Vec<crate::forge::archive::ForgeAnswer>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dependency_candidates: Vec<DependencyCandidate>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -135,7 +143,11 @@ impl ForgePreview {
         }
         Self {
             spec: draft.spec,
-            consensus: draft.interview.map(|review| review.consensus),
+            consensus: draft
+                .interview
+                .as_ref()
+                .map(|review| review.consensus.clone()),
+            answered_questions: draft.answers,
             dependency_candidates: draft.dependencies.dependency_candidates,
             dependency_plan: draft.dependencies.dependency_plan,
             publications,
@@ -280,6 +292,7 @@ impl App {
                 ..Default::default()
             },
             interview: Some(ForgeInterview::default()),
+            answers: Vec::new(),
             targets: Default::default(),
             settled_turns: Default::default(),
             generation_prompts: Default::default(),
@@ -324,6 +337,67 @@ impl App {
         decisions: Vec<DependencyDecision>,
     ) -> Result<ForgePreview> {
         self.approve_forge_dependencies(task_id, task_uuid, revision, None, decisions)
+    }
+
+    /// Records the user's decisions on open questions (「采用推荐」/ custom answers). A decided
+    /// question leaves the spec's open list in this same checkpoint — the UI shows it resolved at
+    /// once and no later reply can bring it back — and the next baseline carries the decisions so
+    /// the model folds them into the consensus.
+    pub fn forge_record_answers(
+        &self,
+        task_id: &str,
+        task_uuid: &str,
+        revision: u64,
+        answers: Vec<crate::forge::archive::ForgeAnswer>,
+    ) -> Result<ForgePreview> {
+        use crate::forge::archive::{ForgeAnswer, question_key};
+        let valid = |answer: &ForgeAnswer| {
+            let text = |value: &str, max: usize| {
+                !value.trim().is_empty()
+                    && value.chars().count() <= max
+                    && !value.chars().any(char::is_control)
+            };
+            text(&answer.question, MAX_ANSWER_QUESTION_CHARS)
+                && text(&answer.answer, MAX_ANSWER_CHARS)
+        };
+        for answer in &answers {
+            ensure!(
+                valid(answer),
+                ForgeError::InvalidAnswer {
+                    question: answer.question.chars().take(80).collect(),
+                }
+            );
+        }
+        let guard = self.forge_write_lock(task_id)?;
+        let dir = self.forge_instance_dir(task_id, Some(task_uuid))?;
+        let mut draft = load_authoring_checkpoint(&dir)?.ok_or(ForgeError::ConfirmationRequired)?;
+        check_forge_revision(revision, Some(&draft))?;
+        // Only questions that are open right now can be decided; a stale card's answer is no fact.
+        let open: std::collections::BTreeSet<String> = draft
+            .spec
+            .open_questions
+            .iter()
+            .map(|question| question_key(&question.question))
+            .collect();
+        for answer in answers {
+            if !open.contains(&question_key(&answer.question)) {
+                continue;
+            }
+            match draft
+                .answers
+                .iter_mut()
+                .find(|known| question_key(&known.question) == question_key(&answer.question))
+            {
+                Some(known) => *known = answer,
+                None => draft.answers.push(answer),
+            }
+        }
+        let answers = std::mem::take(&mut draft.answers);
+        crate::forge::archive::drop_answered_questions(&mut draft.spec.open_questions, &answers);
+        draft.answers = answers;
+        self.checkpoint_forge_draft(&dir, &mut draft)?;
+        drop(guard);
+        self.project_forge_preview(draft, None)
     }
 
     fn approve_forge_dependencies(
@@ -580,5 +654,8 @@ pub(super) fn apply_interview(
         .open_questions
         .clone()
         .ok_or(ForgeError::ConfirmationRequired)?;
+    // A question the user already decided stays decided: the model's list is what it still
+    // considers open, not what the archive resolved.
+    crate::forge::archive::drop_answered_questions(&mut spec.open_questions, &draft.answers);
     Ok(InterviewStep::Clarified)
 }

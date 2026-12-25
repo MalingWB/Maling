@@ -18,19 +18,14 @@ describe('workspace file editor theme contract', () => {
     expect(editorExtensionsSource).toContain("backgroundColor: 'transparent'");
   });
 
-  it('uses application theme tokens for syntax highlighting', () => {
+  it('drives syntax highlighting from the theme code palette instead of status colours', () => {
     expect(editorExtensionsSource).toContain('syntaxHighlighting(workspaceHighlightStyle)');
-    for (const token of [
-      'var(--foreground)',
-      'var(--muted-foreground)',
-      'var(--link)',
-      'var(--gold-running)',
-      'var(--gold-success)',
-      'var(--gold-warning)',
-      'var(--gold-danger)',
-    ]) {
-      expect(editorExtensionsSource).toContain(token);
-    }
+    expect(editorExtensionsSource).toContain("color: `var(${codeCssVariable(rule.token)})`");
+    // Foreground/muted tokens still own the editor chrome (text and gutter), links use the palette link token.
+    expect(editorExtensionsSource).toContain("color: 'var(--foreground)'");
+    expect(editorExtensionsSource).toContain("color: 'var(--muted-foreground)'");
+    // Status colours belong to run state, not syntax: none may colour a token.
+    expect(editorExtensionsSource).not.toMatch(/tags\.[a-zA-Z]+[^\n]*'var\(--gold-(running|success|warning|danger)'/u);
   });
 
   it('keeps semantic diff line backgrounds and softens the inline changed-text layer', () => {
@@ -51,6 +46,12 @@ describe('workspace file editor theme contract', () => {
   it('uses the application text-selection token for CodeMirror selections', () => {
     expect(editorExtensionsSource).toContain("backgroundColor: 'var(--text-selection)'");
     expect(editorExtensionsSource).not.toContain("backgroundColor: 'color-mix(in srgb, var(--primary) 20%, transparent)'");
+  });
+
+  it('colours the drawn caret with the foreground token instead of the base theme black', () => {
+    // CodeMirror's base theme draws `.cm-cursor` with a black border; in a dark scheme that caret
+    // is invisible on the editor surface.
+    expect(editorExtensionsSource).toContain("'.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--foreground)' }");
   });
 
   it('maps Markdown links and code surfaces to contrast-safe semantic tokens', () => {

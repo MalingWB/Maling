@@ -200,6 +200,7 @@ import { resolveConversationWorkspaceRemovalTransition } from '@/lib/conversatio
 import { WorkflowPage } from './pages/WorkflowPage';
 import { WorkspaceSelectPage } from './pages/WorkspaceSelectPage';
 import { pushRoute, replaceRoute, routeFromPath, taskListPage, conversationHomePage } from './routes';
+import { useNavigationRequest } from '@/lib/navigation-request';
 import { applyAppearance, applyPersonalization, applyWallpaperPersonalization, defaultPersonalizationPreference, resolveAppearance, syncDesktopWindowSurface } from './theme';
 import { useInterventionNotifications } from './lib/use-intervention-notifications';
 import { useScheduledNotifications } from './lib/use-scheduled-notifications';
@@ -1605,6 +1606,22 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
+
+  // Features outside the shell (file menus, panels) navigate through `requestNavigation`; the
+  // shell applies mode + page + route together, like the sidebar's own navigation does.
+  const navigationRequest = useNavigationRequest();
+  useEffect(() => {
+    if (!navigationRequest) return;
+    setWorkspacePickerOpen(false);
+    if (navigationRequest.destination.page === 'settings') {
+      if (uiMode === 'conversation') onSelectConversation({ kind: 'settings' });
+      else {
+        setPrimaryModule('settings');
+        setTaskPage(taskListPage);
+        pushRoute('settings', taskListPage);
+      }
+    }
+  }, [navigationRequest]);
 
   useEffect(() => {
     let active = true;

@@ -332,6 +332,84 @@
       "$value": "rgba(13,13,13,.28)"
     }
   },
+  "code": {
+    "comment": {
+      "$type": "color",
+      "$value": "#6e6e6e"
+    },
+    "keyword": {
+      "$type": "color",
+      "$value": "#cf222e"
+    },
+    "controlKeyword": {
+      "$type": "color",
+      "$value": "#a40e26"
+    },
+    "string": {
+      "$type": "color",
+      "$value": "#0a3069"
+    },
+    "number": {
+      "$type": "color",
+      "$value": "#0550ae"
+    },
+    "constant": {
+      "$type": "color",
+      "$value": "#0550ae"
+    },
+    "type": {
+      "$type": "color",
+      "$value": "#953800"
+    },
+    "function": {
+      "$type": "color",
+      "$value": "#8250df"
+    },
+    "variable": {
+      "$type": "color",
+      "$value": "#1f2328"
+    },
+    "property": {
+      "$type": "color",
+      "$value": "#953800"
+    },
+    "operator": {
+      "$type": "color",
+      "$value": "#1f2328"
+    },
+    "punctuation": {
+      "$type": "color",
+      "$value": "#59636e"
+    },
+    "tagName": {
+      "$type": "color",
+      "$value": "#116329"
+    },
+    "attributeName": {
+      "$type": "color",
+      "$value": "#0550ae"
+    },
+    "regexp": {
+      "$type": "color",
+      "$value": "#0a3069"
+    },
+    "annotation": {
+      "$type": "color",
+      "$value": "#953800"
+    },
+    "invalid": {
+      "$type": "color",
+      "$value": "#82071e"
+    },
+    "heading": {
+      "$type": "color",
+      "$value": "#0d0d0d"
+    },
+    "link": {
+      "$type": "color",
+      "$value": "#0a7a5e"
+    }
+  },
   "material": {
     "model": {
       "$type": "string",

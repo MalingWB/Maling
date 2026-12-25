@@ -357,6 +357,7 @@ impl App {
                 spec,
                 targets,
                 interview: None,
+                answers: Vec::new(),
                 dependencies: Default::default(),
                 settled_turns: Default::default(),
                 generation_prompts: Default::default(),
@@ -1533,6 +1534,7 @@ impl App {
                 spec: initial_forge_spec_baseline(),
                 targets: Default::default(),
                 interview: None,
+                answers: Vec::new(),
                 dependencies: Default::default(),
                 settled_turns: Default::default(),
                 generation_prompts: Default::default(),
@@ -1614,6 +1616,8 @@ impl App {
             return Ok(Some(draft.spec));
         }
         let mut next = crate::forge::interview::merge_delta(&draft.spec, &delta)?;
+        // Decided questions stay decided whatever the reply lists again.
+        crate::forge::archive::drop_answered_questions(&mut next.open_questions, &draft.answers);
         if let generation::InterviewStep::Generate(approved) = step {
             generation::install_bindings(&mut next, approved)?;
         }
@@ -2294,6 +2298,7 @@ fn prepare_full_draft(submitted: &ForgeSpec, baseline: Option<ForgeDraft>) -> Re
         spec,
         targets,
         interview: None,
+        answers: Vec::new(),
         dependencies,
         settled_turns,
         generation_prompts,
@@ -2339,6 +2344,10 @@ fn forge_baseline_payload(
         spec: &'a ForgeSpec,
         #[serde(skip_serializing_if = "Option::is_none")]
         consensus: Option<&'a str>,
+        /// Decisions the user already made; the model folds them into the consensus instead of
+        /// asking again.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        answered_questions: Vec<crate::forge::archive::ForgeAnswer>,
         #[serde(skip_serializing_if = "Option::is_none")]
         generation_confirmed: Option<bool>,
         #[serde(flatten)]
@@ -2351,6 +2360,7 @@ fn forge_baseline_payload(
         &Baseline {
             spec: &draft.spec,
             consensus: draft.interview.as_ref().map(|i| i.consensus.as_str()),
+            answered_questions: draft.answers.clone(),
             generation_confirmed: draft.interview.as_ref().map(|_| confirmed),
             dependencies: &draft.dependencies,
             internalized_sources: (!sources.is_empty()).then_some(sources),
@@ -4160,6 +4170,199 @@ pub(crate) mod tests {
         .unwrap()
         .task
         .id
+    }
+
+    #[test]
+    fn forge_record_answers_resolves_decided_questions_for_good() {
+        use crate::forge::archive::{ForgeAnswer, ForgeInterview};
+        use crate::forge::spec::ForgeQuestion;
+        let (app, _temp, _guard) = forge_test_app();
+        let task_id = forge_task(&app);
+        let task_uuid = app.task_show(&task_id).unwrap().uuid.unwrap();
+        let question = |text: &str, recommendation: &str| ForgeQuestion {
+            question: text.into(),
+            recommendation: Some(recommendation.into()),
+        };
+        let open = |preview: &ForgePreview| -> Vec<String> {
+            preview
+                .spec
+                .open_questions
+                .iter()
+                .map(|q| q.question.clone())
+                .collect()
+        };
+        // Seed an interview plan that leaves two questions open, as a plan turn would.
+        let dir = app.forge_instance_dir(&task_id, Some(&task_uuid)).unwrap();
+        let mut draft = app
+            .load_authoring_draft(&dir)
+            .unwrap()
+            .unwrap_or_else(|| ForgeDraft {
+                spec: initial_forge_spec_baseline(),
+                targets: Default::default(),
+                interview: None,
+                answers: Vec::new(),
+                dependencies: Default::default(),
+                settled_turns: Default::default(),
+                generation_prompts: Default::default(),
+            });
+        draft.interview = Some(ForgeInterview {
+            consensus: "Review first.".into(),
+            approval: None,
+        });
+        draft.spec.open_questions = vec![question("Q1", "R1"), question("Q2", "R2")];
+        app.checkpoint_forge_draft(&dir, &mut draft).unwrap();
+        let initial = app
+            .forge_spec_for_instance(&task_id, &task_uuid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(open(&initial), ["Q1", "Q2"]);
+
+        // Deciding Q1 resolves it at once (matched whitespace-insensitively) and the preview
+        // lists it under the decisions.
+        let decided = app
+            .forge_record_answers(
+                &task_id,
+                &task_uuid,
+                initial.spec.revision,
+                vec![ForgeAnswer {
+                    question: " Q1 ".into(),
+                    answer: "R1".into(),
+                }],
+            )
+            .unwrap();
+        assert_eq!(open(&decided), ["Q2"]);
+        assert_eq!(
+            decided.answered_questions,
+            vec![ForgeAnswer {
+                question: " Q1 ".into(),
+                answer: "R1".into()
+            }]
+        );
+        assert_eq!(decided.spec.revision, initial.spec.revision + 1);
+
+        // Every archive write is compare-and-swap: a stale revision is refused.
+        let stale = app
+            .forge_record_answers(
+                &task_id,
+                &task_uuid,
+                initial.spec.revision,
+                vec![ForgeAnswer {
+                    question: "Q2".into(),
+                    answer: "R2".into(),
+                }],
+            )
+            .unwrap_err();
+        assert!(matches!(
+            stale.downcast_ref::<ForgeError>(),
+            Some(ForgeError::RevisionConflict { .. })
+        ));
+
+        // An answer to a question that is not open is not a fact: nothing is decided.
+        let unchanged = app
+            .forge_record_answers(
+                &task_id,
+                &task_uuid,
+                decided.spec.revision,
+                vec![ForgeAnswer {
+                    question: "ghost".into(),
+                    answer: "x".into(),
+                }],
+            )
+            .unwrap();
+        assert_eq!(open(&unchanged), ["Q2"]);
+        assert_eq!(unchanged.answered_questions.len(), 1);
+
+        // Invalid answers are refused with a stable code and leave the archive alone.
+        let invalid = app
+            .forge_record_answers(
+                &task_id,
+                &task_uuid,
+                unchanged.spec.revision,
+                vec![ForgeAnswer {
+                    question: "Q2".into(),
+                    answer: "  ".into(),
+                }],
+            )
+            .unwrap_err();
+        assert_eq!(
+            invalid.downcast_ref::<ForgeError>().map(ForgeError::code),
+            Some("forge/invalid-answer")
+        );
+
+        // The model lists Q1 again in its next plan turn: the archive keeps it decided.
+        write_forge_turn(
+            &app,
+            &task_id,
+            "attempt-1",
+            "```json\n{\"name\":\"Review\",\"intent\":\"Check\",\"consensus\":\"Review first.\",\"openQuestions\":[{\"question\":\"Q1\",\"recommendation\":\"R1\"},{\"question\":\"Q2\",\"recommendation\":\"R2\"}]}\n```",
+        );
+        let settled = app
+            .forge_settle_turn(
+                &task_id,
+                "run-1",
+                "round-1",
+                "node-1",
+                "attempt-1",
+                Some("forge-prompt"),
+                crate::app::AcpTurnOutcome::Completed,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(settled.spec_updated, "{settled:?}");
+        let after = app
+            .forge_spec_for_instance(&task_id, &task_uuid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(open(&after), ["Q2"]);
+        assert_eq!(after.answered_questions.len(), 1);
+        // The baseline carries the decision so the model folds it into the consensus.
+        let baseline = forge_baseline_payload(
+            &load_authoring_checkpoint(&dir).unwrap().unwrap(),
+            false,
+            &[],
+        )
+        .unwrap();
+        let json: serde_json::Value = serde_json::from_str(&baseline).unwrap();
+        assert_eq!(json["answeredQuestions"][0]["question"], " Q1 ");
+        assert_eq!(json["openQuestions"].as_array().unwrap().len(), 1);
+
+        // Deciding the last question empties the list the generation gate reads.
+        let final_preview = app
+            .forge_record_answers(
+                &task_id,
+                &task_uuid,
+                after.spec.revision,
+                vec![ForgeAnswer {
+                    question: "Q2".into(),
+                    answer: "R2".into(),
+                }],
+            )
+            .unwrap();
+        assert!(final_preview.spec.open_questions.is_empty());
+        assert_eq!(final_preview.answered_questions.len(), 2);
+
+        // A draft from before the interview flow (no consensus record) decides questions the
+        // same way: the decision belongs to the draft, not to a phase.
+        let mut legacy = load_authoring_checkpoint(&dir).unwrap().unwrap();
+        legacy.interview = None;
+        legacy.answers.clear();
+        legacy.spec.open_questions = vec![question("L1", "R1")];
+        app.checkpoint_forge_draft(&dir, &mut legacy).unwrap();
+        let legacy_preview = app
+            .forge_record_answers(
+                &task_id,
+                &task_uuid,
+                legacy.spec.revision,
+                vec![ForgeAnswer {
+                    question: "L1".into(),
+                    answer: "R1".into(),
+                }],
+            )
+            .unwrap();
+        assert!(legacy_preview.spec.open_questions.is_empty());
+        assert_eq!(open(&legacy_preview).len(), 0);
+        assert_eq!(legacy_preview.answered_questions.len(), 1);
+        assert!(legacy_preview.consensus.is_none());
     }
 
     fn worker_of(template: &crate::app::WorkflowTemplate, index: usize) -> &crate::dsl::WorkerNode {

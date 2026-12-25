@@ -80,6 +80,9 @@ pub enum ForgeError {
     /// 未收敛项仍存在，尚不可编译。
     #[error("spec has unresolved questions: {items}")]
     UnresolvedQuestions { items: String },
+    /// 用户对未决项的回答不合法（空问题、空回答或超长）。
+    #[error("invalid answer for question `{question}`")]
+    InvalidAnswer { question: String },
     /// 失败策略指向的阶段不在同一条工作流里。
     #[error("stage `{stage}` onFailure targets unknown stage `{target}`")]
     UnknownFailureTarget { stage: String, target: String },
@@ -132,6 +135,7 @@ impl ForgeError {
             Self::EmptyStages { .. } => "forge/empty-stages",
             Self::CompileFailed { .. } => "forge/compile-failed",
             Self::UnresolvedQuestions { .. } => "forge/unresolved-questions",
+            Self::InvalidAnswer { .. } => "forge/invalid-answer",
             Self::UnknownFailureTarget { .. } => "forge/unknown-failure-target",
             Self::RoleIdConflict { .. } => "forge/role-id-conflict",
             Self::RoleDefinitionConflict { .. } => "forge/role-definition-conflict",

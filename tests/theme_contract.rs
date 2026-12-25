@@ -41,6 +41,32 @@ fn rust_catalog_deserializes_every_generated_declarative_theme() {
                     "status surfaces and borders must survive Rust decoding"
                 );
             }
+            for token in [
+                &scheme.code.comment,
+                &scheme.code.keyword,
+                &scheme.code.control_keyword,
+                &scheme.code.string,
+                &scheme.code.number,
+                &scheme.code.constant,
+                &scheme.code.r#type,
+                &scheme.code.function,
+                &scheme.code.variable,
+                &scheme.code.property,
+                &scheme.code.operator,
+                &scheme.code.punctuation,
+                &scheme.code.tag_name,
+                &scheme.code.attribute_name,
+                &scheme.code.regexp,
+                &scheme.code.annotation,
+                &scheme.code.invalid,
+                &scheme.code.heading,
+                &scheme.code.link,
+            ] {
+                assert!(
+                    token.starts_with('#') && token.len() == 7,
+                    "code palette tokens must survive Rust decoding as 6-digit hex colors"
+                );
+            }
         }
         if let Some(fonts) = theme.fonts.as_ref() {
             let ui_stack = fonts

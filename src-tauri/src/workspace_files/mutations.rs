@@ -1,4 +1,4 @@
-//! Create, rename, delete (to system trash) and restore workspace entries.
+//! Create, rename, move, copy, delete (to system trash) and restore workspace entries.
 //! Callers resolve and authorize paths; these functions only mutate.
 
 use std::fs::OpenOptions;
@@ -65,6 +65,144 @@ pub(crate) fn rename_entry(
     entry_vm_for_path(root, &target)
 }
 
+/// Moves an entry into another directory of the same workspace root (same volume, so `rename`
+/// is atomic). `new_name` defaults to the current name. Rejects an occupied destination and a
+/// directory moved into itself or a descendant.
+pub(crate) fn move_entry(
+    root: &ResolvedWorkspaceRoot,
+    source: &Path,
+    target_parent: &Path,
+    new_name: Option<&str>,
+) -> CommandResult<WorkspaceDirectoryEntryVm> {
+    let name: String = new_name.map(str::to_string).unwrap_or_else(|| {
+        source
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    });
+    validate_entry_name(&name)?;
+    let target = target_parent.join(&name);
+    if target.as_os_str() == source.as_os_str() {
+        return entry_vm_for_path(root, source);
+    }
+    if source.is_dir() && path_is_within(target_parent, source) {
+        return Err(error(
+            "workspace-file.path-invalid",
+            serde_json::json!({ "path": display_path(&target), "reason": "into-self" }),
+        ));
+    }
+    if std::fs::symlink_metadata(&target).is_ok() {
+        return Err(error(
+            "workspace-file.already-exists",
+            serde_json::json!({ "path": display_path(&target) }),
+        ));
+    }
+    std::fs::rename(source, &target)
+        .map_err(|io_error| io_path_error(io_error, source, "write"))?;
+    entry_vm_for_path(root, &target)
+}
+
+/// Copies a file or a whole directory. An occupied name yields the next free Explorer-style
+/// name (`name (2).ext`, `name (2)`); permissions are preserved for files. The caller keeps the
+/// final component unresolved, so a symlink is copied as the link itself on Unix and refused on
+/// Windows (no privilege) instead of following it out of the workspace; a directory is never
+/// copied into its own subtree.
+pub(crate) fn copy_entry(
+    root: &ResolvedWorkspaceRoot,
+    source: &Path,
+    target_parent: &Path,
+) -> CommandResult<WorkspaceDirectoryEntryVm> {
+    let metadata = std::fs::symlink_metadata(source)
+        .map_err(|io_error| io_path_error(io_error, source, "read"))?;
+    let name = source
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let target = unique_destination(target_parent, &name)?;
+    if metadata.file_type().is_symlink() {
+        #[cfg(unix)]
+        {
+            let link = std::fs::read_link(source)
+                .map_err(|io_error| io_path_error(io_error, source, "read"))?;
+            std::os::unix::fs::symlink(&link, &target)
+                .map_err(|io_error| io_path_error(io_error, source, "write"))?;
+        }
+        #[cfg(not(unix))]
+        return Err(error(
+            "workspace-file.path-invalid",
+            serde_json::json!({ "path": display_path(source), "reason": "symlink" }),
+        ));
+    } else if metadata.is_dir() {
+        // Copying a directory into its own subtree would walk the tree while growing it.
+        if path_is_within(target_parent, source) {
+            return Err(error(
+                "workspace-file.path-invalid",
+                serde_json::json!({ "path": display_path(&target), "reason": "into-self" }),
+            ));
+        }
+        copy_dir(source, &target).map_err(|io_error| io_path_error(io_error, source, "write"))?;
+    } else {
+        std::fs::copy(source, &target)
+            .map_err(|io_error| io_path_error(io_error, source, "write"))?;
+    }
+    entry_vm_for_path(root, &target)
+}
+
+/// `name.ext` → `name (2).ext`, `name (3).ext` …; directories have no extension to split.
+/// An exhausted range is a structured error, never a silent overwrite.
+pub(crate) fn unique_destination(parent: &Path, name: &str) -> CommandResult<std::path::PathBuf> {
+    let candidate = parent.join(name);
+    if std::fs::symlink_metadata(&candidate).is_err() {
+        return Ok(candidate);
+    }
+    let (stem, dot_ext) = match name.rfind('.') {
+        Some(index) if index > 0 => (&name[..index], &name[index..]),
+        _ => (name, ""),
+    };
+    (2..=10_000)
+        .map(|counter| parent.join(format!("{stem} ({counter}){dot_ext}")))
+        .find(|candidate| std::fs::symlink_metadata(candidate).is_err())
+        .ok_or_else(|| {
+            error(
+                "workspace-file.already-exists",
+                serde_json::json!({ "path": display_path(&candidate) }),
+            )
+        })
+}
+
+fn copy_dir(source: &Path, target: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(target)?;
+    for entry in walkdir::WalkDir::new(source).follow_links(false) {
+        let entry = entry.map_err(|error| {
+            error.into_io_error().unwrap_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::Other, "directory loop while copying")
+            })
+        })?;
+        let relative = entry
+            .path()
+            .strip_prefix(source)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "strip prefix"))?;
+        if relative.as_os_str().is_empty() {
+            continue;
+        }
+        let destination = target.join(relative);
+        let file_type = entry.file_type();
+        if file_type.is_symlink() {
+            // Symlinks are copied as links on Unix and skipped on Windows (no privilege).
+            #[cfg(unix)]
+            {
+                let link = std::fs::read_link(entry.path())?;
+                std::os::unix::fs::symlink(&link, &destination)?;
+            }
+        } else if file_type.is_dir() {
+            std::fs::create_dir_all(&destination)?;
+        } else {
+            std::fs::copy(entry.path(), &destination)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn delete_entry(
     root: &ResolvedWorkspaceRoot,
     path: &Path,
@@ -118,6 +256,116 @@ mod tests {
     use super::*;
     use crate::workspace_files::paths::resolve_workspace_entry_path;
     use tempfile::tempdir;
+
+    fn root_for(path: &Path) -> ResolvedWorkspaceRoot {
+        ResolvedWorkspaceRoot {
+            project_id: "project-1".to_string(),
+            path: path.to_path_buf(),
+            workspace_scope_path: None,
+            config: gold_band::config::WorkspaceFilesConfig::default(),
+        }
+    }
+
+    #[test]
+    fn move_entry_moves_files_and_directories_and_rejects_bad_targets() {
+        let dir = tempdir().unwrap();
+        let root = root_for(dir.path());
+        std::fs::create_dir_all(dir.path().join("src/nested")).unwrap();
+        std::fs::write(dir.path().join("src/a.txt"), "a").unwrap();
+        std::fs::create_dir_all(dir.path().join("dst")).unwrap();
+        let moved = move_entry(
+            &root,
+            &dir.path().join("src/a.txt"),
+            &dir.path().join("dst"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(moved.relative_path, "dst/a.txt");
+        assert!(!dir.path().join("src/a.txt").exists());
+        let renamed = move_entry(
+            &root,
+            &dir.path().join("dst/a.txt"),
+            &dir.path().join("dst"),
+            Some("b.txt"),
+        )
+        .unwrap();
+        assert_eq!(renamed.relative_path, "dst/b.txt");
+        // Occupied destination, directory into itself and invalid names are structured errors.
+        std::fs::write(dir.path().join("src/c.txt"), "c").unwrap();
+        let occupied = move_entry(
+            &root,
+            &dir.path().join("src/c.txt"),
+            &dir.path().join("dst"),
+            Some("b.txt"),
+        )
+        .unwrap_err();
+        assert_eq!(occupied.code, "workspace-file.already-exists");
+        let into_self = move_entry(
+            &root,
+            &dir.path().join("src"),
+            &dir.path().join("src/nested"),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(into_self.code, "workspace-file.path-invalid");
+        assert_eq!(into_self.params["reason"], "into-self");
+        let invalid = move_entry(
+            &root,
+            &dir.path().join("src/c.txt"),
+            &dir.path().join("dst"),
+            Some("bad:name"),
+        )
+        .unwrap_err();
+        assert_eq!(invalid.code, "workspace-file.name-invalid");
+    }
+
+    #[test]
+    fn copy_entry_picks_the_next_free_name_and_copies_directories() {
+        let dir = tempdir().unwrap();
+        let root = root_for(dir.path());
+        std::fs::create_dir_all(dir.path().join("pkg/lib")).unwrap();
+        std::fs::write(dir.path().join("pkg/lib/x.rs"), "x").unwrap();
+        std::fs::create_dir_all(dir.path().join("out")).unwrap();
+        let first = copy_entry(
+            &root,
+            &dir.path().join("pkg/lib/x.rs"),
+            &dir.path().join("out"),
+        )
+        .unwrap();
+        assert_eq!(first.relative_path, "out/x.rs");
+        let second = copy_entry(
+            &root,
+            &dir.path().join("pkg/lib/x.rs"),
+            &dir.path().join("out"),
+        )
+        .unwrap();
+        assert_eq!(second.relative_path, "out/x (2).rs");
+        let folder = copy_entry(&root, &dir.path().join("pkg"), &dir.path().join("out")).unwrap();
+        assert_eq!(folder.relative_path, "out/pkg");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("out/pkg/lib/x.rs")).unwrap(),
+            "x"
+        );
+        assert_eq!(
+            unique_destination(dir.path(), "notes")
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "notes"
+        );
+        // Copying a directory into its own subtree is refused before anything is written.
+        std::fs::create_dir_all(dir.path().join("out/pkg/inner")).unwrap();
+        let into_self = copy_entry(
+            &root,
+            &dir.path().join("out/pkg"),
+            &dir.path().join("out/pkg/inner"),
+        )
+        .unwrap_err();
+        assert_eq!(into_self.code, "workspace-file.path-invalid");
+        assert_eq!(into_self.params["reason"], "into-self");
+    }
 
     fn root(path: &Path) -> ResolvedWorkspaceRoot {
         ResolvedWorkspaceRoot {
