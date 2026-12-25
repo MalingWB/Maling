@@ -3638,6 +3638,8 @@
       "allProjects": "すべてのプロジェクト",
       "plan": "リリース計画",
       "allPlans": "すべての計画",
+      "searchProjects": "プロジェクトを検索",
+      "searchPlans": "リリース計画を検索",
       "unscheduled": "日程未定",
       "search": "要件番号またはタイトルで検索",
       "filter": {

@@ -1,10 +1,13 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState, type ComponentProps } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Loader2, Search } from 'lucide-react';
+import { Check, ChevronDown, Loader2, Search } from 'lucide-react';
 import { getRemoteTaskOptions } from '@/api';
 import { Button } from '@/components/ui/button';
+import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from '@/components/ui/command';
 import { Input } from '@/components/ui/input';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { cn } from '@/lib/utils';
+import { usePortalContainer } from '@/lib/portal-container';
 import type { RemoteTaskOptionsPageVm } from '@/types';
 import { checkBoardScope, useTaskRead, type AccessLost, type BoardScope } from './remoteTaskReads';
 
@@ -12,6 +15,8 @@ import { checkBoardScope, useTaskRead, type AccessLost, type BoardScope } from '
 const PROJECT_OPTION_LIMIT = 500;
 const OPTION_PAGE_SIZE = 50;
 const SEARCH_DELAY_MS = 300;
+/** One option list holds about eight rows; longer lists scroll inside it. */
+const OPTION_LIST_MAX_HEIGHT = 'max-h-72';
 
 type OptionPage = RemoteTaskOptionsPageVm & { clipped: boolean };
 interface OptionProps {
@@ -23,13 +28,33 @@ interface OptionProps {
   onAccessLost: AccessLost;
 }
 
-// An omitted project requests projects; a null project disables the plan picker.
 // Values are tagged so server IDs cannot collide with navigation or null/all.
+const ID = 'id:';
+const CHOICE = '__';
+const ALL = `${CHOICE}all`;
+const UNSCHEDULED = `${CHOICE}unscheduled`;
+const BACK = `${CHOICE}back`;
+const MORE = `${CHOICE}more`;
+
+// Navigation entries always stay listed but rank below real matches while searching,
+// so Enter and the arrow keys pick a match first. Names match anywhere in them.
+const filter: ComponentProps<typeof Command>['filter'] = (value, search, keywords) => {
+  const query = search.trim().toLowerCase();
+  if (!query) return 1;
+  return value.startsWith(CHOICE) ? 0.5
+    : (keywords ?? []).some(keyword => keyword.toLowerCase().includes(query)) ? 1
+    : 0;
+};
+
+// An omitted project requests projects; a null project disables the plan picker.
 export function RemoteTaskOptions({ scope, registrationId, projectId, value, onChange, onAccessLost }: OptionProps) {
   const { t } = useTranslation();
+  const portalContainer = usePortalContainer();
+  const [open, setOpen] = useState(false);
   const plan = projectId !== undefined;
   const label = t(plan ? 'remote.board.plan' : 'remote.board.project');
   const all = t(plan ? 'remote.board.allPlans' : 'remote.board.allProjects');
+  const unscheduled = t('remote.board.unscheduled');
   const { state, load } = useTaskRead<OptionPage>(onAccessLost);
   const options = state?.value;
   const matches = !registrationId || !options || registrationId === options.registrationId;
@@ -67,27 +92,55 @@ export function RemoteTaskOptions({ scope, registrationId, projectId, value, onC
   }, [matches, onAccessLost]);
   const busy = projectId !== null && (!state || state.status === 'loading');
   const failed = state?.status === 'error' || state?.status === 'unavailable';
-  const choice = value === undefined ? 'all' : value === null ? 'unscheduled' : `id:${value}`;
+  const choice = value === undefined ? ALL : value === null ? UNSCHEDULED : `${ID}${value}`;
+  const selected = choice === ALL ? all : choice === UNSCHEDULED ? unscheduled
+    : page?.items.find(item => item.id === value)?.name ?? value ?? all;
+  const choose = (next: string) => {
+    setOpen(false);
+    if (next === MORE) void read(page);
+    else if (next === BACK) void read();
+    else if (next === ALL) onChange(undefined);
+    else if (next === UNSCHEDULED) onChange(null);
+    else onChange(next.slice(ID.length));
+  };
   return <div className="flex min-w-0 max-w-full flex-[1_1_8rem] flex-wrap items-center gap-1">
-    <Select value={choice} disabled={projectId === null || busy || !page} onValueChange={next => {
-      if (next === 'more') void read(page);
-      else if (next === 'back') void read();
-      else if (next === 'all') onChange(undefined);
-      else if (next === 'unscheduled') onChange(null);
-      else if (next.startsWith('id:')) onChange(next.slice(3));
-    }}>
-      <SelectTrigger size="sm" className="min-w-0 flex-1 [&_[data-slot=select-value]]:truncate"
-        data-testid={plan ? 'remote-board-plan' : 'remote-board-project'} aria-label={label} aria-busy={busy}>
-        {busy && <Loader2 className="animate-spin" />}<SelectValue placeholder={all} />
-      </SelectTrigger>
-      <SelectContent align="start" className="max-w-80 [overflow-wrap:anywhere]">
-        <SelectItem value="all">{all}</SelectItem>
-        {plan && page && <SelectItem value="unscheduled">{t('remote.board.unscheduled')}</SelectItem>}
-        {page?.clipped && <SelectItem value="back">{t('common.back')}</SelectItem>}
-        {page?.items.map(item => <SelectItem key={item.id} value={`id:${item.id}`} textValue={item.name}>{item.name}</SelectItem>)}
-        {page?.nextCursor && <SelectItem value="more">{t('remote.board.moreOptions')}</SelectItem>}
-      </SelectContent>
-    </Select>
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <Button type="button" variant="outline" size="sm" role="combobox"
+          data-testid={plan ? 'remote-board-plan' : 'remote-board-project'} aria-label={label}
+          aria-expanded={open} aria-busy={busy} disabled={projectId === null || busy || !page}
+          onKeyDown={event => {
+            // Opens from the keyboard, as a closed select trigger does.
+            if (!open && ['Enter', ' ', 'ArrowDown'].includes(event.key)) {
+              event.preventDefault();
+              setOpen(true);
+            }
+          }}
+          className="min-w-0 flex-1 justify-between font-normal">
+          {busy && <Loader2 className="animate-spin" />}
+          <span className="min-w-0 truncate">{selected}</span>
+          <ChevronDown className="size-4 shrink-0 opacity-50" />
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent container={portalContainer} align="start" aria-label={label} className="p-0">
+        <Command filter={filter}>
+          <CommandInput placeholder={t(plan ? 'remote.board.searchPlans' : 'remote.board.searchProjects')} />
+          <CommandList className={OPTION_LIST_MAX_HEIGHT}>
+            <CommandEmpty>{t('common.noResults')}</CommandEmpty>
+            <CommandGroup>
+              <CommandItem value={ALL} onSelect={choose}>{all}</CommandItem>
+              {plan && page && <CommandItem value={UNSCHEDULED} onSelect={choose}>{unscheduled}</CommandItem>}
+              {page?.clipped && <CommandItem value={BACK} onSelect={choose}>{t('common.back')}</CommandItem>}
+              {page?.items.map(item => <CommandItem key={item.id} value={`${ID}${item.id}`} keywords={[item.name]} onSelect={choose}>
+                <Check className={cn('size-4 shrink-0', value === item.id ? 'opacity-100' : 'opacity-0')} />
+                <span className="min-w-0 [overflow-wrap:anywhere]">{item.name}</span>
+              </CommandItem>)}
+              {page?.nextCursor && <CommandItem value={MORE} onSelect={choose}>{t('remote.board.moreOptions')}</CommandItem>}
+            </CommandGroup>
+          </CommandList>
+        </Command>
+      </PopoverContent>
+    </Popover>
     {failed && <Button type="button" variant="ghost" size="sm" className="h-auto max-w-full whitespace-normal text-xs text-destructive"
       onClick={() => void read(page)}>{t('remote.board.optionsFailed')} · {t('common.retry')}</Button>}
   </div>;

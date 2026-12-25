@@ -3638,6 +3638,8 @@
       "allProjects": "모든 프로젝트",
       "plan": "릴리스 계획",
       "allPlans": "모든 계획",
+      "searchProjects": "프로젝트 검색",
+      "searchPlans": "릴리스 계획 검색",
       "unscheduled": "일정 미정",
       "search": "요구사항 번호 또는 제목으로 검색",
       "filter": {

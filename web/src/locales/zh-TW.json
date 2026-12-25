@@ -3638,6 +3638,8 @@
       "allProjects": "全部專案",
       "plan": "發布計畫",
       "allPlans": "全部計畫",
+      "searchProjects": "搜尋專案",
+      "searchPlans": "搜尋發布計畫",
       "unscheduled": "尚未排程",
       "search": "搜尋需求編號或標題",
       "filter": {

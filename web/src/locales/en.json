@@ -3638,6 +3638,8 @@
       "allProjects": "All projects",
       "plan": "Release plan",
       "allPlans": "All plans",
+      "searchProjects": "Search projects",
+      "searchPlans": "Search release plans",
       "unscheduled": "Unscheduled",
       "search": "Search by requirement number or title",
       "filter": {

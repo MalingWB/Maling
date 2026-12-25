@@ -3638,6 +3638,8 @@
       "allProjects": "Todos os projetos",
       "plan": "Plano de lançamento",
       "allPlans": "Todos os planos",
+      "searchProjects": "Buscar projetos",
+      "searchPlans": "Buscar planos de lançamento",
       "unscheduled": "Sem agendamento",
       "search": "Buscar por número ou título do requisito",
       "filter": {

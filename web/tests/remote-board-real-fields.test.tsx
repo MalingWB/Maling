@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { describe, expect, it } from 'vitest';
 import i18n from '@/i18n';
-import { byId, click, contains, draft, group, options, page, press, reads, renderPage, respond, scope, select, submission } from './remote-task-board-fixture';
+import { byId, click, contains, countRenders, draft, group, options, page, press, reads, renderPage, respond, scope, select, submission, typeInto } from './remote-task-board-fixture';
 
 type OptionItem = { id: string; name: string };
 const round = (value: number) => i18n.t('remote.queue.round', { round: value });
@@ -165,5 +165,58 @@ describe('remote board real fields', () => {
     view = await read(null, 50, true);
     expect(view.labels).toContain('PLAN0');
     expect(view.labels).not.toContain('PLAN50');
+  });
+
+  it('searches projects without reloading and keeps the list to a fixed height', async () => {
+    const projects = optionItems('p', 0, 60);
+    reads.getRemoteTaskOptions.mockImplementation(async query => ({
+      ...query, registrationId: page.registrationId, items: projects, nextCursor: null,
+    }));
+    await renderPage();
+    const shown = await options('remote-board-project');
+    expect(shown).toHaveLength(61);
+    expect(shown[0].closest('[data-slot="command-list"]')?.className).toContain('max-h-72');
+    const renders = countRenders();
+    await typeInto(document.querySelector<HTMLInputElement>('[data-slot="command-input"]')!, 'P5');
+    await act(async () => {});
+    // Typing belongs to the open list: no task row, group header or pending section renders again.
+    expect(renders).toEqual({ rows: 0, headers: 0, pending: 0 });
+    const labels = [...document.querySelectorAll<HTMLElement>('[role="option"]')].map(option => option.textContent);
+    // Matches come first so Enter picks one; "all" stays reachable below them.
+    expect(labels).toEqual(['P5', ...Array.from({ length: 10 }, (_, index) => `P${50 + index}`), i18n.t('remote.board.allProjects')]);
+    expect(document.querySelector('[role="option"][aria-selected="true"]')?.textContent).toBe('P5');
+    await click([...document.querySelectorAll<HTMLElement>('[role="option"]')].find(option => option.textContent === 'P53')!);
+    expect(document.querySelector('[role="option"]')).toBeNull();
+    // Searching issues no read; picking a project only starts the plan picker's first page.
+    expect(reads.getRemoteTaskOptions).toHaveBeenCalledTimes(2);
+    expect(reads.getRemoteTaskOptions).toHaveBeenLastCalledWith({ ...scope, projectId: 'p53', cursor: null });
+    expect(byId('remote-board-project').textContent).toContain('P53');
+    // The search is forgotten once the list closes.
+    expect((await options('remote-board-project')).length).toBe(61);
+  });
+
+  it('searches the loaded release plans and keeps the navigation entries listed', async () => {
+    const plans = [{ id: 'winter', name: 'Winter release' }, { id: 'spring', name: 'Spring release' }, { id: 'autumn', name: 'Autumn release' }];
+    reads.getRemoteTaskOptions.mockImplementation(async query => (query.projectId === null
+      ? { ...query, registrationId: page.registrationId, items: [{ id: 'p0', name: 'P0' }], nextCursor: null }
+      : { workspaceId: query.workspaceId, bindingGeneration: query.bindingGeneration,
+        registrationId: page.registrationId, projectId: query.projectId, items: plans, nextCursor: null }));
+    await renderPage();
+    await select('remote-board-project', 'P0');
+    await act(async () => {});
+    await options('remote-board-plan');
+    await typeInto(document.querySelector<HTMLInputElement>('[data-slot="command-input"]')!, 'SPR');
+    await act(async () => {});
+    const labels = [...document.querySelectorAll<HTMLElement>('[role="option"]')].map(option => option.textContent);
+    expect(labels).toEqual(['Spring release', i18n.t('remote.board.allPlans'), i18n.t('remote.board.unscheduled')]);
+    await typeInto(document.querySelector<HTMLInputElement>('[data-slot="command-input"]')!, 'zzz');
+    await act(async () => {});
+    // A search that matches no plan still leaves the two navigation entries, in their usual order.
+    expect([...document.querySelectorAll<HTMLElement>('[role="option"]')].map(option => option.textContent))
+      .toEqual([i18n.t('remote.board.allPlans'), i18n.t('remote.board.unscheduled')]);
+    expect(reads.getRemoteTaskOptions).toHaveBeenCalledTimes(2);
+    await click([...document.querySelectorAll<HTMLElement>('[role="option"]')].find(option => option.textContent === i18n.t('remote.board.unscheduled'))!);
+    expect(byId('remote-board-plan').textContent).toContain(i18n.t('remote.board.unscheduled'));
+    expect(reads.getRemoteTaskBoard).toHaveBeenLastCalledWith(expect.objectContaining({ projectId: 'p0', planId: null }));
   });
 });

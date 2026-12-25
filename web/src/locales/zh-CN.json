@@ -3638,6 +3638,8 @@
       "allProjects": "全部项目",
       "plan": "发布计划",
       "allPlans": "全部计划",
+      "searchProjects": "搜索项目",
+      "searchPlans": "搜索发布计划",
       "unscheduled": "未排期",
       "search": "搜索需求编号或标题",
       "filter": {
