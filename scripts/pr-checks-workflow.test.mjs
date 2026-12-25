@@ -52,7 +52,7 @@ test('PR Rust checks exercise formatting, the disallowed-methods lint and all wo
   assert.equal(job.needs, undefined);
   requiredCommand(job, 'cargo fmt --all -- --check');
   requiredCommand(job, 'cargo clippy --workspace --all-targets -- -A clippy::all -D clippy::disallowed_methods');
-  requiredCommand(job, 'cargo test --workspace --all-targets');
+  requiredCommand(job, 'cargo test --workspace --all-targets --no-fail-fast');
 });
 
 test('verify requires success from the PR verification steps', t => {

@@ -736,7 +736,7 @@ fn missing_close_response_does_not_fabricate_a_cancelled_turn() {
     bind(&manager, &conn, &cwd, 1);
     let expected = running_turn(&cwd, 1);
     manager
-        .close_all_connections_bounded(Duration::from_millis(250))
+        .close_all_connections_bounded(CLOSE_BUDGET)
         .unwrap_err();
     assert!(cwd.join("requested-s").exists());
     assert!(conn.is_exited());
@@ -753,8 +753,10 @@ fn draining_provider_does_not_detach_new_connection() {
     let old = spawn(&manager, &cwd, "suspend-close");
     bind(&manager, &old, &cwd, 1);
     let m = Arc::clone(&manager);
+    // The suspended response depends on spawning a replacement process.
+    // Bound this interleaving by the fixture watchdog, not a short close SLA.
     let closing =
-        thread::spawn(move || m.close_provider_connections_bounded("test-lifecycle", CLOSE_BUDGET));
+        thread::spawn(move || m.close_provider_connections_bounded("test-lifecycle", WATCHDOG));
     until(|| cwd.join("close").exists());
     // Publish the replacement before releasing the old response. The new
     // adapter's own startup handshake need not consume the old close budget.
@@ -1224,7 +1226,7 @@ fn close_all_does_not_restart_timeout_for_each_session() {
         );
     }
     let started = Instant::now();
-    let result = manager.close_all_connections_bounded(Duration::from_millis(250));
+    let result = manager.close_all_connections_bounded(CLOSE_BUDGET);
     let manager_elapsed = started.elapsed();
     let exited_on_return = conn.is_exited();
     let requests = fs::read_dir(&cwd)

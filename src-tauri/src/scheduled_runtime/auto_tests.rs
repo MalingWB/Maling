@@ -8,6 +8,10 @@ use gold_band::execution_plan::{ExecutionPlanPayload, compile_auto_workflow, loa
 use gold_band::scheduler::{OverlapPolicy, ScheduleSpec};
 use serde_json::json;
 
+// Launch generations are process-wide. Desktop diagnostic tests probe the
+// catalog ID concurrently while these tests publish a prepared AUTO run.
+const SCHEDULED_AGENT: &str = "fixture-scheduled-auto";
+
 fn auto_app(root: &tempfile::TempDir) -> App {
     // The real AUTO snapshot preparation requires a Git HEAD, but never runs a provider.
     for args in [
@@ -34,7 +38,7 @@ fn auto_app(root: &tempfile::TempDir) -> App {
         );
     }
     let mut config = RuntimeConfig::default();
-    let agent_id = "codex-acp".parse().unwrap();
+    let agent_id = SCHEDULED_AGENT.parse().unwrap();
     let mut agent = catalog_agent_default_config("codex-acp").unwrap();
     agent.executable_path = Some(
         std::env::current_exe()
@@ -57,7 +61,7 @@ fn auto_app(root: &tempfile::TempDir) -> App {
     config.agents.insert(agent_id, agent);
     config
         .provider_diagnostics
-        .insert("codex-acp".into(), diagnostic);
+        .insert(SCHEDULED_AGENT.into(), diagnostic);
     App::with_config_and_path_config(
         Utf8PathBuf::from_path_buf(root.path().to_owned()).unwrap(),
         config,
@@ -93,7 +97,7 @@ fn assert_reused_auto_run(second_model: &str) {
     definition.instruction = "review the workspace".into();
     let configure = |definition: &mut ScheduledTaskDefinition, model: &str, permission: &str| {
         definition.execution_config = json!({"runMode":"auto", "autoConfig":{
-            "agentType":"codex-acp", "modelId":model, "permissionMode":permission
+            "agentType":SCHEDULED_AGENT, "modelId":model, "permissionMode":permission
         }});
         let input = scheduled_create_input(&app, definition).unwrap();
         definition.content_snapshot = scheduled_content_snapshot(&app, &input).unwrap();

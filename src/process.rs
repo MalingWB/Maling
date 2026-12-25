@@ -1252,6 +1252,7 @@ mod tests {
     use std::io::{BufRead, BufReader, Read};
     use std::path::{Path, PathBuf};
     use std::process::Stdio;
+    #[cfg(target_os = "linux")]
     use std::time::Duration;
 
     #[cfg(target_os = "linux")]
@@ -1351,7 +1352,11 @@ mod tests {
         #[cfg(unix)]
         let (program, args): (&str, Vec<&str>) = (
             "/bin/sh",
-            vec!["-c", "(trap '' TERM; while :; do sleep 1; done) & echo $!"],
+            // Report readiness from the descendant after it installs the trap.
+            vec![
+                "-c",
+                r#"sh -c 'trap "" TERM; echo $$; while :; do sleep 1; done' &"#,
+            ],
         );
         #[cfg(windows)]
         let (program, args): (&str, Vec<&str>) = (
@@ -1375,9 +1380,9 @@ mod tests {
         stdout.read_line(&mut descendant_pid).unwrap();
         assert!(descendant_pid.trim().parse::<u32>().is_ok());
 
-        std::thread::sleep(Duration::from_millis(100));
-
-        child.terminate(Duration::from_millis(100)).unwrap();
+        child
+            .terminate(super::PROCESS_GROUP_TERMINATION_GRACE)
+            .unwrap();
         let mut remainder = Vec::new();
         stdout.read_to_end(&mut remainder).unwrap();
         assert!(child.try_wait().unwrap().is_some());

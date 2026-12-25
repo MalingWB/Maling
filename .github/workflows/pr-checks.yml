@@ -71,7 +71,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -A clippy::all -D clippy::disallowed_methods
 
       - name: Test Rust workspace
-        run: cargo test --workspace --all-targets
+        run: cargo test --workspace --all-targets --no-fail-fast
 
   verify-web:
     if: github.event_name == 'pull_request'
