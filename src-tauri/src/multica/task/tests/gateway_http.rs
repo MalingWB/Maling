@@ -81,13 +81,23 @@ fn start_request(
 /// Minimal sequential HTTP/1.1 mock: one request per connection, replies in
 /// order, captures raw request text for assertions.
 fn mock_http(responses: Vec<(u16, String)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    mock_with_reporting(responses, None)
+}
+
+// A reporting batch never consumes a scripted business response. Stop exactly
+// at the last business request, not after a fixed delay or number of batches.
+fn mock_with_reporting(
+    responses: Vec<(u16, String)>,
+    reporting_status: Option<u16>,
+) -> (String, std::thread::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
     let handle = std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut requests = Vec::new();
-        for (status, body) in responses {
+        let mut responses = responses.into_iter();
+        while responses.len() > 0 {
             let mut stream = loop {
                 match listener.accept() {
                     Ok((stream, _)) => break stream,
@@ -128,7 +138,12 @@ fn mock_http(responses: Vec<(u16, String)>) -> (String, std::thread::JoinHandle<
                     Err(_) => break,
                 }
             }
-            requests.push(String::from_utf8_lossy(&raw).to_string());
+            let request = String::from_utf8_lossy(&raw).to_string();
+            let (status, body) = match reporting_status {
+                Some(status) if is_transcript(&request) => (status, "{}".to_owned()),
+                _ => responses.next().unwrap(),
+            };
+            requests.push(request);
             let response = format!(
                 "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -138,6 +153,11 @@ fn mock_http(responses: Vec<(u16, String)>) -> (String, std::thread::JoinHandle<
         requests
     });
     (format!("http://{address}"), handle)
+}
+
+fn is_transcript(request: &str) -> bool {
+    request.starts_with("POST /api/daemon/tasks/remote-task/messages ")
+        || request.starts_with("POST /api/daemon/tasks/remote-task/usage ")
 }
 
 fn header<'a>(request: &'a str, name: &str) -> Option<&'a str> {
@@ -152,6 +172,99 @@ fn request_body(request: &str) -> &str {
         .split_once("\r\n\r\n")
         .map(|(_, body)| body)
         .unwrap_or("")
+}
+
+#[test]
+fn managed_transcript_limits_tool_data_and_closes_a_paused_run() {
+    use gold_band::app::AcpLiveEventContext;
+    use gold_band::provider::AcpLiveTimelinePosition;
+    let Some(home) = isolated_home() else { return };
+    let (base, server) = mock_with_reporting(vec![(200, "{}".into())], Some(200));
+    let adapter = offline_adapter(&home);
+    let (app, project, target) = configured_desktop(home, adapter, base);
+    let desktop = app.state::<DesktopState>();
+    let worker = desktop.app().unwrap();
+    let client = crate::multica::bridge::multica_client(&desktop.context().unwrap()).unwrap();
+    let sender = client.clone();
+    let registry = app.state::<transcript::TranscriptRegistry>();
+    let (_local, prepared) = worker.prepare_conversation_run(&command()).unwrap();
+    let run = prepared.run();
+    let report = registry
+        .managed(
+            target.generation,
+            REMOTE,
+            Arc::new(move || Some(sender.clone())),
+            INPUT,
+            worker.paths.run_dir(&run.task_id, &run.id),
+        )
+        .unwrap();
+    let (worker, drain) = report.attach(worker, run);
+    let mut context = AcpLiveEventContext {
+        task_id: run.task_id.clone(),
+        task_uuid: run.task_uuid.clone(),
+        run_id: run.id.clone(),
+        round_id: run.current_round.clone().unwrap(),
+        node_id: run.current_node.clone().unwrap(),
+        attempt_id: run.current_attempt.clone().unwrap(),
+        outer_node_id: None,
+        outer_attempt_id: None,
+    };
+    let mut event = gold_band::acp::events::normalize_session_update(
+        1,
+        None,
+        &json!({"sessionUpdate":"tool_call", "toolCallId":"tool", "kind":"edit", "status":"completed", "title":"Write result.json", "rawInput":{"file_path":"private/result.json", "content":"unapproved draft"}, "rawOutput":"unapproved draft"}),
+    );
+    event.kind = "toolCall".into();
+    event.status = Some("completed".into());
+    let emit = |ctx, event: &gold_band::acp::events::AcpUiEvent| {
+        worker.acp_live_update_for(ctx).unwrap()(event, AcpLiveTimelinePosition::transient(1))
+            .unwrap()
+    };
+    emit(context.clone(), &event);
+    // Same display IDs, but the task's UUID no longer belongs to this producer.
+    context.task_uuid = Some("different".into());
+    event.kind = "textDelta".into();
+    event.content = Some("unrelated run".into());
+    emit(context.clone(), &event);
+    worker.emit_lifecycle_event(RuntimeLifecycleEvent::RunPaused {
+        event_id: "pause".into(),
+        occurred_at: run.started_at.clone(),
+        scheduled_occurrence_id: None,
+        project_id: project,
+        task_id: context.task_id,
+        task_uuid: run.task_uuid.clone(),
+        run_id: context.run_id,
+        round_id: context.round_id,
+        node_id: context.node_id,
+        attempt_id: context.attempt_id,
+        node_label: "fixture-node".into(),
+        pause_reason: gold_band::domain::PauseReason::RuntimeAbnormal,
+        task_title: None,
+    });
+    drop(drain);
+    // End the loopback server after the actual drain without an idle timeout.
+    tauri::async_runtime::block_on(client.daemon_complete_task(REMOTE));
+    let requests = server.join().unwrap();
+    let messages: Vec<_> = requests
+        .iter()
+        .filter(|r| r.contains("/messages "))
+        .flat_map(|r| {
+            let body: serde_json::Value = serde_json::from_str(request_body(r)).unwrap();
+            body["messages"].as_array().unwrap().clone()
+        })
+        .collect();
+    let serial = json!(messages).to_string();
+    assert!(!serial.contains("unrelated run"), "{serial}");
+    assert!(
+        !serial.contains("result.json") && !serial.contains("unapproved draft"),
+        "{serial}"
+    );
+    assert!(messages.iter().any(|m| m["type"] == "tool_use"), "{serial}");
+    assert!(
+        messages.iter().any(|m| m["type"] == "tool_result"),
+        "{serial}"
+    );
+    assert!(messages.iter().any(|m| m["type"] == "error"), "{serial}");
 }
 
 fn claim_response(content: &str) -> String {
@@ -187,13 +300,20 @@ async fn http_gateway_claims_starts_executes_and_submits_pass_over_contract_http
         config_dir_name: "repo/fixture-home",
         ..active_storage_path_config()
     });
-    let (base, server) = mock_http(vec![
-        (200, claim_response("direct fixture request")),
-        (200, "{}".into()),
-        (200, "{}".into()),
-    ]);
-    let (app, project, target) =
-        configured_desktop(home, fixture_adapter(exe, "direct-delivery"), base);
+    // Even an unavailable reporting service must not change the result of delivery.
+    let (base, server) = mock_with_reporting(
+        vec![
+            (200, claim_response("direct fixture request")),
+            (200, "{}".into()),
+            (200, "{}".into()),
+        ],
+        Some(503),
+    );
+    let (app, project, target) = configured_desktop(
+        home,
+        fixture_adapter(exe, "direct-delivery-transcript"),
+        base,
+    );
     let desktop = app.state::<DesktopState>();
     let paths = desktop.app().unwrap().paths.clone();
     let shared = app.state::<SharedMulticaState>().inner().clone();
@@ -212,12 +332,13 @@ async fn http_gateway_claims_starts_executes_and_submits_pass_over_contract_http
                 let _ = events.try_send(event);
             }
         }));
-    let request = start_request(
+    let mut request = start_request(
         &target,
         &registration_id,
         &project,
         "direct fixture request",
     );
+    request.supplement = "extra context".into();
     let result = start_remote_queued_task(app.handle().clone(), request).await;
 
     let mut task_id = None;
@@ -244,7 +365,39 @@ async fn http_gateway_claims_starts_executes_and_submits_pass_over_contract_http
     assert_eq!(vm["delivery"]["confirmed"], false);
     assert_eq!(vm["delivery"]["submission"], json!({"state": "accepted"}));
 
-    let requests = server.join().unwrap();
+    let mut requests = server.join().unwrap();
+    assert!(requests[1].starts_with("POST /api/daemon/tasks/remote-task/start "));
+    let mut messages = Vec::new();
+    let mut usage = Vec::new();
+    for request in requests.iter().filter(|r| is_transcript(r)) {
+        assert_eq!(
+            header(request, "authorization"),
+            Some("Bearer fixture-only")
+        );
+        assert!(!request.contains("mat_http_fixture"));
+        assert!(!request.contains("Gold Band remote task delivery"));
+        assert!(!request.contains("result.json"));
+        let body: serde_json::Value = serde_json::from_str(request_body(request)).unwrap();
+        if request.starts_with("POST /api/daemon/tasks/remote-task/messages ") {
+            messages.extend_from_slice(body["messages"].as_array().unwrap());
+        } else {
+            usage.extend_from_slice(body["usage"].as_array().unwrap());
+        }
+    }
+    assert_eq!(
+        messages,
+        [
+            json!({"seq":1,"type":"user","content":"direct fixture request\n\nextra context"}),
+            json!({"seq":2,"type":"text","content":"fixture answer"}),
+        ],
+        "expected the public input and agent answer before conclusion"
+    );
+    assert!(!usage.is_empty(), "missing real ACP journal usage");
+    for row in usage {
+        assert_eq!(row["input_tokens"], 13, "{row}");
+        assert_eq!(row["output_tokens"], 7, "{row}");
+    }
+    requests.retain(|r| !is_transcript(r));
     assert_eq!(requests.len(), 3, "{requests:?}");
     assert!(
         requests[0]

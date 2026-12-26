@@ -12723,6 +12723,7 @@ mod tests {
                     | "direct-delivery-follow-up"
                     | "direct-delivery-error"
                     | "direct-delivery-long"
+                    | "direct-delivery-transcript"
             ) && frame["method"] == "session/prompt"
             {
                 let prompt = &frame["params"]["prompt"];
@@ -12734,6 +12735,7 @@ mod tests {
                         | "direct-delivery-fail-defects"
                         | "direct-delivery-blocked"
                         | "direct-delivery-long"
+                        | "direct-delivery-transcript"
                 );
                 let retry = stall_method == "direct-delivery-retry";
                 let follow_up = stall_method == "direct-delivery-follow-up";
@@ -12813,6 +12815,16 @@ mod tests {
                         }})
                     );
                     json!({"result":{"stopReason":"error"}})
+                } else if stall_method == "direct-delivery-transcript" {
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","method":"session/update","params":{
+                            "sessionId":frame["params"]["sessionId"],
+                            "update":{"sessionUpdate":"agent_message_chunk","messageId":"answer",
+                                "content":{"type":"text","text":"fixture answer"}}
+                        }})
+                    );
+                    json!({"result":{"stopReason":"end_turn","usage":{"inputTokens":13,"outputTokens":7,"totalTokens":20}}})
                 } else if stall_method == "direct-delivery-error" {
                     // The Agent itself breaks off: no draft and no business conclusion.
                     json!({"error":{"code":-32603,"message":"fixture execution failure"}})

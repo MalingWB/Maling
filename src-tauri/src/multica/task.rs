@@ -89,6 +89,7 @@ pub(crate) async fn run<R: Runtime>(
             binding,
             gateway,
             delivery: worker.lifecycle_bus.transcript_delivery(),
+            claim_read: Default::default(),
         });
         // The guard belongs to the blocking operation, not to its async waiter
         // or to any App clones retained by provider callbacks.
@@ -102,6 +103,41 @@ pub(crate) async fn run<R: Runtime>(
             command,
             supplement.as_deref(),
             gateway.clone(),
+            |worker, run, task, content, schema| {
+                // Pin daemon credentials now, never resolve them from the active
+                // account at flush time. Admission failure only suppresses reporting.
+                let Some(registry) = app.try_state::<transcript::TranscriptRegistry>() else {
+                    return (worker, None);
+                };
+                let Some(client) = bridge::desktop_context(&app)
+                    .filter(|ctx| {
+                        transcript::origin(&ctx.config).as_ref() == Some(&task.owner.origin)
+                    })
+                    .and_then(|ctx| bridge::multica_client(&ctx))
+                else {
+                    return (worker, None);
+                };
+                let target = &gateway.binding.target;
+                let active = Arc::downgrade(&gateway);
+                let owner = task.clone();
+                let schema = schema.map(<[u8]>::to_vec);
+                let sender = Arc::new(move || {
+                    let gateway = active.upgrade()?;
+                    gateway
+                        .live(&gateway.binding.target, &owner, schema.as_deref())
+                        .then(|| client.clone())
+                });
+                match registry.managed(
+                    target.generation,
+                    &target.remote_task_id,
+                    sender,
+                    content,
+                    worker.paths.run_dir(&run.task_id, &run.id),
+                ) {
+                    Some(report) => report.attach(worker, run),
+                    None => (worker, None),
+                }
+            },
         )?;
         guard.completed = outcome.run.status == RunStatus::Completed;
         Ok(outcome)
@@ -222,6 +258,10 @@ struct DesktopGateway<R: Runtime> {
     binding: Arc<Binding>,
     gateway: Arc<dyn Gateway>,
     delivery: TranscriptDelivery,
+    // The reporter and producer must not race one another for the same
+    // fail-closed try_lock probes. Only local reads, never I/O or callbacks
+    // into ACP, are serialized for this single execution.
+    claim_read: std::sync::Mutex<()>,
 }
 
 impl<R: Runtime> DesktopGateway<R> {
@@ -292,6 +332,9 @@ impl<R: Runtime> Gateway for DesktopGateway<R> {
     }
 
     fn live(&self, target: &Target, task: &DeliveryTask, schema: Option<&[u8]>) -> bool {
+        let Ok(_reading) = self.claim_read.lock() else {
+            return false;
+        };
         self.binding.active(&self.app, &self.shared)
             && self.gateway.live(target, task, schema)
             && self.binding.active(&self.app, &self.shared)

@@ -168,12 +168,15 @@ impl Drop for ReleaseGuard {
 /// The command is the trusted local configuration for the previewed content,
 /// not a command supplied by the remote task. Never displace a desktop queue
 /// owner or rebind another remote execution.
-pub fn run(
+/// The desktop may attach observers only after start and binding succeed.
+/// Their guard lives through the foreground drive, never through submission.
+pub fn run<Guard>(
     app: &App,
     target: Target,
     mut command: CreateConversationTaskCommand,
     supplement: Option<&str>,
     gateway: Arc<dyn Gateway>,
+    on_started: impl FnOnce(App, &RunState, &DeliveryTask, &str, Option<&[u8]>) -> (App, Guard),
 ) -> Result<Outcome> {
     ensure!(
         matches!(
@@ -291,7 +294,16 @@ pub fn run(
             return Err(error);
         }
     };
-    let run = match run_prepared_run_foreground(&worker, &task_id, accepted) {
+    let (worker, observer) = on_started(
+        worker,
+        initial,
+        &task,
+        &command.content,
+        claim.output_schema.as_deref(),
+    );
+    let result = run_prepared_run_foreground(&worker, &task_id, accepted);
+    drop(observer);
+    let run = match result {
         Ok(run) => run,
         Err(error) => {
             report("execution did not finish", "agent_error");

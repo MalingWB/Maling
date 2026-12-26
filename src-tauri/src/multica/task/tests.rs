@@ -359,6 +359,7 @@ async fn exercise(case: Case) {
             .unwrap()
             .clone(),
         delivery: active.transcript_delivery,
+        claim_read: Default::default(),
     };
     assert!(gateway.live(&target, task, None));
     deliver_test_event(app.handle(), event.clone(), || {}).await;
@@ -564,6 +565,12 @@ async fn check_transport(probe: Transport) {
     assert_eq!(remote.sends.load(Ordering::SeqCst), 0);
     if probe == Transport::Transcript {
         assert_eq!(active.transcript_delivery, TranscriptDelivery::LocalOnly);
+        // start returned only after the claim was revoked. Neither the first
+        // message nor the error may leave the machine, even during teardown.
+        assert_eq!(
+            listener.into_std().unwrap().accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+        );
         return;
     }
     // Replay the exact same inputs without delivery ownership. This positive

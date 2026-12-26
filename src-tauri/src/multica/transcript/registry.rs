@@ -240,7 +240,60 @@ fn discard_saved(
         })
 }
 
+// One future owns seq allocation, network sends and usage refresh. Dropping it
+// on timeout freezes the watermark before any successor can be activated.
+async fn drive_reporter(r: &Arc<Reporter>) {
+    tokio::select! { biased;
+        _ = r.cancel.cancelled() => {},
+        _ = async {
+            r.closing.cancelled().await;
+            let deadline = r.lock().deadline.expect("close deadline");
+            tokio::time::sleep_until(deadline).await;
+        } => tracing::warn!(task = %r.remote_task_id, "multica transcript drain timed out; remaining messages dropped"),
+        _ = run_worker(r.clone()) => {},
+    }
+    let dropped = {
+        let mut state = r.lock();
+        state.settled = true;
+        state.project.dropped_messages()
+    };
+    if dropped > 0 {
+        tracing::warn!(task = %r.remote_task_id, dropped, "multica transcript dropped messages");
+    }
+}
+
 impl TranscriptRegistry {
+    /// A managed task owns a fresh local Run and an exclusive claim. Give its
+    /// producer a private handle, never a display-ID route or a follow-up seed.
+    /// Resetting the login cancels its worker like every other producer.
+    pub(in crate::multica) fn managed(
+        &self,
+        generation: u64,
+        remote: &str,
+        client: ClientProvider,
+        initial: &str,
+        root: camino::Utf8PathBuf,
+    ) -> Option<super::reporter::ManagedTranscript> {
+        let cancel = {
+            let state = self.lock();
+            if state.login_pending || state.generation != generation || state.owns_remote(remote) {
+                return None;
+            }
+            state.connection.child_token()
+        };
+        let mut reporter =
+            Reporter::with_run_root(remote.into(), client, Some(initial), None, root);
+        reporter.continuation = cancel.child_token();
+        reporter.cancel = cancel;
+        let reporter = Arc::new(reporter);
+        let worker = reporter.clone();
+        tauri::async_runtime::spawn(async move {
+            drive_reporter(&worker).await;
+            worker.done.cancel();
+        });
+        Some(super::reporter::ManagedTranscript(reporter))
+    }
+
     #[cfg(test)]
     pub(crate) fn discard_invalidated(
         &self,
@@ -574,26 +627,8 @@ impl TranscriptRegistry {
                     return;
                 }
             }
-            // One future owns seq allocation, network sends and usage refresh. Dropping it
-            // on timeout freezes the watermark before any successor can be activated.
-            tokio::select! { biased;
-                _ = r.cancel.cancelled() => {},
-                _ = async {
-                    r.closing.cancelled().await;
-                    let deadline = r.lock().deadline.expect("close deadline");
-                    tokio::time::sleep_until(deadline).await;
-                } => tracing::warn!(task = %r.remote_task_id, "multica transcript drain timed out; remaining messages dropped"),
-                _ = run_worker(r.clone()) => {},
-            }
+            drive_reporter(&r).await;
             if !r.cancel.is_cancelled() {
-                let dropped = {
-                    let mut state = r.lock();
-                    state.settled = true;
-                    state.project.dropped_messages()
-                };
-                if dropped > 0 {
-                    tracing::warn!(task = %r.remote_task_id, dropped, "multica transcript dropped messages");
-                }
                 let seed = capture_continuation(&r);
                 if !r.lock().stopped && !r.continuation.is_cancelled() {
                     let cb = link.persist.clone();

@@ -144,6 +144,7 @@ impl Remote {
             command,
             supplement,
             self.clone(),
+            |worker, _, _, _, _| (worker, ()),
         );
         if let Some((task_id, ..)) = self.registered.get() {
             close_fixture(&self.paths, task_id).unwrap();

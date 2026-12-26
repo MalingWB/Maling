@@ -25,7 +25,6 @@ use tracing::warn;
 use crate::multica::client::MulticaClient;
 use crate::multica::error::MulticaError;
 
-#[cfg(test)]
 use super::model::DRAIN_TIMEOUT;
 use super::model::{FLUSH_INTERVAL, UsageRow};
 use super::projector::Projector;
@@ -464,6 +463,152 @@ pub(crate) fn native_prompt_started<R: Runtime>(
 ) {
     app.state::<TranscriptRegistry>()
         .native_started(&RunKey::new(project, task, run), dir, seq);
+}
+
+/// The foreground worker owns the drain deadline, not an ACP callback clone.
+/// No task token enters this reporter or the global, display-ID based router.
+pub(crate) struct ManagedTranscript(pub(super) Arc<Reporter>);
+
+impl ManagedTranscript {
+    pub(crate) fn attach(
+        self,
+        app: gold_band::app::App,
+        run: &gold_band::runtime::RunState,
+    ) -> (gold_band::app::App, Option<Self>) {
+        use gold_band::app::{RuntimeLifecycleEvent as Event, observability::RuntimeLifecycleBus};
+        let project = app.paths.project_id.clone();
+        let task = run.task_id.clone();
+        let uuid = run.task_uuid.clone();
+        let id = run.id.clone();
+        let reporter = Arc::downgrade(&self.0);
+        let owns =
+            move |project_id: &str, task_id: &str, task_uuid: &Option<String>, run_id: &str| {
+                project_id == project && task_id == task && task_uuid == &uuid && run_id == id
+            };
+        let live = owns.clone();
+        let project = app.paths.project_id.clone();
+        let app = app.with_acp_live_update(Arc::new(move |context, mut event, _| {
+            if is_reported_event(&event)
+                && gold_band::acp::branches::event_branch_id(&event)
+                    == gold_band::acp::branches::ROOT_BRANCH_ID
+                && live(
+                    &project,
+                    &context.task_id,
+                    &context.task_uuid,
+                    &context.run_id,
+                )
+                && let Some(reporter) = reporter.upgrade()
+            {
+                // A tool may be writing or reading the private delivery directory.
+                // Even title and updates may contain a command, path or draft.
+                // Only the ACP operation kind and terminal status are public.
+                if matches!(event.kind.as_str(), "toolCall" | "toolCallUpdate") {
+                    let kind = event.raw.as_ref().and_then(|raw| {
+                        raw.get("kind")
+                            .or_else(|| raw.pointer("/toolCall/kind"))?
+                            .as_str()
+                    });
+                    event.title = Some(
+                        match kind {
+                            Some(
+                                kind @ ("read" | "edit" | "delete" | "move" | "search" | "execute"
+                                | "fetch" | "switch_mode"),
+                            ) => kind,
+                            _ => "tool",
+                        }
+                        .to_owned(),
+                    );
+                    event.raw = event
+                        .status
+                        .as_deref()
+                        .filter(|status| matches!(*status, "completed" | "failed" | "cancelled"))
+                        .map(|status| serde_json::json!({"rawOutput": status}));
+                }
+                let mut state = reporter.lock();
+                if !state.closing && !state.stopped && !state.settled {
+                    state.project.observe_for(&context, &event);
+                }
+            }
+            Ok(())
+        }));
+        // This producer is now authorized to write exportable usage segments.
+        // Only the private subscription handles these; the desktop bridge still
+        // receives local-only events and cannot borrow a route by display IDs.
+        let bus = RuntimeLifecycleBus::new();
+        let paths = app.paths.clone();
+        let desktop = app.lifecycle_bus.local_only_producer();
+        let reporter = Arc::downgrade(&self.0);
+        bus.subscribe_inline(Arc::new(move |event| {
+            if let Some(reporter) = reporter.upgrade() {
+                match &event {
+                    Event::NodeCompleted {
+                        project_id,
+                        task_id,
+                        task_uuid,
+                        run_id,
+                        attempt_dir,
+                        ..
+                    } if owns(project_id, task_id, task_uuid, run_id) => {
+                        reporter.lock().usage_pending.insert(attempt_dir.clone());
+                    }
+                    Event::RunPaused {
+                        project_id,
+                        task_id,
+                        task_uuid,
+                        run_id,
+                        round_id,
+                        node_id,
+                        attempt_id,
+                        node_label,
+                        ..
+                    } if owns(project_id, task_id, task_uuid, run_id) => {
+                        // A managed pause returns to the server as a technical
+                        // failure, so there will be no later RunCompleted event.
+                        let dir = paths.attempt_dir(task_id, run_id, round_id, node_id, attempt_id);
+                        let mut state = reporter.lock();
+                        state.usage_pending.insert(dir.into_string());
+                        state.project.push_error(node_label);
+                    }
+                    Event::RunCompleted {
+                        project_id,
+                        task_id,
+                        task_uuid,
+                        run_id,
+                        outcome,
+                        node_label,
+                        attempt_dir,
+                        ..
+                    } if owns(project_id, task_id, task_uuid, run_id) => {
+                        let mut state = reporter.lock();
+                        state.usage_pending.extend(attempt_dir.iter().cloned());
+                        if *outcome != gold_band::domain::RunOutcome::Success {
+                            state.project.push_error(node_label);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            desktop.emit(event);
+        }));
+        (app.with_lifecycle_bus(bus), Some(self))
+    }
+}
+
+impl Drop for ManagedTranscript {
+    fn drop(&mut self) {
+        let reporter = &self.0;
+        reporter.close(DRAIN_TIMEOUT);
+        // This guard is confined to the blocking execution worker. Never wait
+        // in an IPC callback, under the claim lock or in a SQLite transaction.
+        tauri::async_runtime::block_on(async {
+            if tokio::time::timeout(DRAIN_TIMEOUT, reporter.done.cancelled())
+                .await
+                .is_err()
+            {
+                reporter.cancel.cancel();
+            }
+        });
+    }
 }
 
 pub(crate) fn observe<R: Runtime>(
