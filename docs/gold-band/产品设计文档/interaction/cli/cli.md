@@ -23,8 +23,8 @@ gold-band [--log-level <error|warn|info|debug|trace>] run \
 - `--auto-config` 与 `--workflow` 必须且只能选一个：
   - `--auto-config`：按 `ConversationAutoConfig` 反序列化的 JSON，例如固定 agent、模型与 `configOptions`（如 `{"effort":"max"}`）。
   - `--workflow`：与桌面工作流相同格式的 JSON，即 `{ workflow, modelBindings }`；也可以是 worker 节点直接写 `provider`、`model`、`permission_mode`、`auto_accept`、`config_options` 的裸 workflow，读取时自动迁移为按 execution slot 标识的绑定。入口与节点由文件决定，例如去掉可选入口节点并把 `entry` 指向后继节点。
-  - 运行前，CLI 对绑定涉及的每个 Agent 运行一次 doctor 探测，结果只注入本次运行的内存诊断，再按桌面相同规则校验 Agent、模型、权限模式与选项；不可用或不支持时以结构化错误失败（退出码 3）。
-- 用户级数据目录沿用 `GOLD_BAND_HOME` 与 settings/state 解析规则。
+  - 运行前，CLI 按稳定 Agent ID 去重，每个绑定的 Agent 只执行一次 Doctor。探测使用的有效启动指纹与结果一同注入本次内存诊断。当前内存观测为空、失败或与实际启动指纹不符时，禁止回填磁盘或设置中的旧成功。通过归属校验后，按桌面相同规则校验模型、权限模式及选项。不可用或不支持时返回结构化错误（退出码 3）。
+- 用户级数据目录沿用 `GOLD_BAND_HOME` 与 settings/state 解析规则。`settings.json` 不存在时使用默认配置。已有配置无法读取或解析时，`run` 和 `continue` 在取得执行资格前返回命令失败（退出码 3），避免用默认 Agent 替代当前配置。
 - task 来源标记为 `cli`（桌面为 `conversation-ui`）。
 
 ```bash
@@ -34,7 +34,7 @@ gold-band [--log-level <error|warn|info|debug|trace>] continue \
 
 - 继续当前仓库中一个可显式继续的暂停 run（`process-interrupted` / `runtime-abnormal`），参数取自上次输出的 `RunState` 的 `task_id` 与 `id`；同样前台跑到 run 结束或再次暂停，输出与退出码同 `run`。
 - 继续语义与桌面一致：当前节点是 AI-DYNAMIC 时，每个暂停的内部节点都在自己的 ACP 会话中以 runtime resume 继续，等同于在桌面中逐个点继续：同一 AI-DYNAMIC attempt 只有一个调度 driver，其余节点交给它；完成后 runtime 照常收集 artifact 并继续调度动态图。没有暂停的内部节点时走 run 级 runtime continue。
-- `--recover-interrupted`：调用方担保把 run 留在 `running` 的宿主进程已经不在（例如被强制杀掉），CLI 先按桌面启动恢复的语义把 run 及其内部节点暂停为 `process-interrupted`，再继续。不带该参数时，`running` 的 run 以结构化错误 `runtime.continue-run-still-running` 拒绝（退出码 3）。
+- 仅在原宿主已退出时使用 `--recover-interrupted`。CLI 先核对当前 attempt 和活动动态叶子的执行权。另一宿主持有执行权时返回 `acp.attempt-busy`，保留 Run、轮次、节点及回合原状。存在未完成的日志维护或仅历史限制时拒绝继续。校验通过后，CLI 将中断的 Run 暂停为 `process-interrupted`，再按正常继续流程校验执行计划。缺少工作流快照仍会拒绝执行。对还在运行的 Run 省略该选项时返回 `runtime.continue-run-still-running`，退出码为 3。
 
 ### 终止信号
 `run` 与 `continue` 执行期间收到 SIGINT / SIGTERM（Windows 为 Ctrl+C）时，按桌面退出语义处理：把运行中的会话暂停为 `process-interrupted`，关闭 Agent 连接并终止其进程组。前台流程随即返回被暂停 run 的 `RunState`，以退出码 2 退出，之后可用 `continue` 继续。再次收到信号时立即退出（退出码 3）。

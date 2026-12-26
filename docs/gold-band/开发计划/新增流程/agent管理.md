@@ -17,7 +17,7 @@
 agent管理主要是负责管理支持接入的ACP agent
 当前改为维护构建期精选 ACP Agent Catalog，固定提供 `claude-acp`、`codex-acp`、`cursor`、`gemini`、`codebuddy-code`、`goose`、`qwen-code`、`opencode`、`kimi`、`amp-acp`、`pi-acp` 十一类模板，并支持用户自定义 ACP Agent；GLM 不进入本轮范围
 agent管理页面主要就是agent卡片和新增agent按钮
-agent卡片支持删除、修改、环境诊断操作（检查agent环境是否正常，提供手动检测能力，后台每1分钟自动检测一次agent环境），并显示agent的诊断状态（最好用对应图标）；doctor 失败时在状态旁显示问号帮助入口，该入口使用 shadcn/ui `Popover`，点击后展示 raw 原因（ACP JSON-RPC `message`、有界故障 stderr、启动失败 `osError`）与配置帮助，没有原始原因时才回退本地化错误句；提示参考 ACP Registry 配置命令、参数、环境、网络和认证状态，ACP Registry 链接到 `https://agentclientprotocol.com/get-started/registry`，使用产品链接样式，点击后通过 `openWebTarget` 在内置浏览器打开。Agent 管理页复用当前工作空间的 draft 右侧工作区投影，未打开工作区时右栏保持收起。卡片内容需要有稳定左右内边距；最近检测时间展示为本地系统时区 `YYYY-MM-DD HH:MM:SS`；手动诊断运行中显示圆形加载动效，完成后根据结果显示数秒成功或异常横幅，异常横幅只展示「环境诊断未通过：{{reason}}」，`reason` 为 raw 原因首行，完整原因放到问号入口；成功态横幅与成功状态图标需复用主题 success token，避免页面硬编码颜色；诊断命令 `npx -y @agentclientprotocol/claude-agent-acp@latest` 用于启动 Claude ACP adapter，首次运行可能通过 npm 下载依赖而耗时 1 分钟以上；每个 Agent 每轮诊断的初始化、会话创建、命令发现、清理和周期重试共享 3 分钟预算，结束、失败、超时或客户端关闭都必须退出诊断进程树，不能阻塞客户端
+agent卡片支持删除、修改、环境诊断操作（检查agent环境是否正常，提供手动检测能力，首屏后补齐缺失记录，管理页和实际选用按需复查），并显示agent的诊断状态（最好用对应图标）；doctor 失败时在状态旁显示问号帮助入口，该入口使用 shadcn/ui `Popover`，点击后展示 raw 原因（ACP JSON-RPC `message`、有界故障 stderr、启动失败 `osError`）与配置帮助，没有原始原因时才回退本地化错误句；提示参考 ACP Registry 配置命令、参数、环境、网络和认证状态，ACP Registry 链接到 `https://agentclientprotocol.com/get-started/registry`，使用产品链接样式，点击后通过 `openWebTarget` 在内置浏览器打开。Agent 管理页复用当前工作空间的 draft 右侧工作区投影，未打开工作区时右栏保持收起。卡片内容需要有稳定左右内边距；最近检测时间展示为本地系统时区 `YYYY-MM-DD HH:MM:SS`；手动诊断运行中显示圆形加载动效，完成后根据结果显示数秒成功或异常横幅，异常横幅只展示「环境诊断未通过：{{reason}}」，`reason` 为 raw 原因首行，完整原因放到问号入口；成功态横幅与成功状态图标需复用主题 success token，避免页面硬编码颜色；诊断命令 `npx -y @agentclientprotocol/claude-agent-acp@latest` 用于启动 Claude ACP adapter，首次运行可能通过 npm 下载依赖而耗时 1 分钟以上；每个 Agent 每轮诊断的初始化、会话创建、命令发现和清理共享 3 分钟预算，结束、失败、超时或客户端关闭都必须退出诊断进程树，不能阻塞客户端
 补充诊断环境要求：
 - ACP adapter 与 doctor 必须复用 `process` 模块的跨平台 PATH 解析接口，并以首次出现项为准去重。Windows 优先级固定为“Agent 显式配置 PATH → 当前桌面进程 PATH → 用户注册表 PATH → 系统注册表 PATH → 平台通用目录”；每次创建 ACP 进程前直接通过注册表 API 读取 `HKCU\Environment\Path` 和 `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment\Path`，展开 `%VAR%` 并按大小写不敏感去重，不调用 `reg.exe`。macOS / Linux 优先级固定为“Agent 显式配置 PATH → 用户登录 Shell PATH → 当前桌面进程 PATH → 平台通用目录”；首次使用时从 Unix 账户信息选择默认 Shell，以 `-ilc` 登录交互模式读取环境，设置 2 秒总超时并回收超时进程，成功或失败结果按应用生命周期缓存。Shell profile 噪声通过输出边界隔离，只读取 `PATH`；失败时回退当前进程 PATH。Unix 按大小写敏感语义合并，并补全 `~/.nvm/versions/node/*/bin`、`~/.local/bin`、`~/.cargo/bin`、`~/.volta/bin`、`/opt/homebrew/bin`、`/usr/local/bin` 等通用位置；所有平台都禁止维护 Kimi、Cursor、OpenCode、Scoop、npm 等 Agent 或安装器目录特判。该解析仅位于 doctor / ACP 进程创建边界，不进入会话消息热路径
 - Windows 裸命令 PATH 查找统一限定为 `.exe`、`.com`、`.cmd`、`.bat` 候选，优先原生可执行文件并允许 npm `.cmd` wrapper；忽略 `.ps1` 和无扩展名 Unix shim，避免把 `#!/bin/sh` 文件交给 Win32 `CreateProcess` 后产生 OS error 193。显式带扩展名命令保持原名；PowerShell 脚本必须由用户显式配置 `pwsh` / `powershell -NoProfile -File`
@@ -57,9 +57,10 @@ Agent 实例新增两个独立能力配置：
 
 删除所有 preset 白名单运行门禁。保存、doctor、Provider 构造和 workflow 校验只依赖合法 Agent ID、已持久化实例配置和实时诊断结果；自定义 ACP Agent 必须能走完整运行链路。原 `supported` 产品语义不再用于区分内置与自定义 Agent。
 
-诊断生命周期补充：手动诊断、保存后自动诊断、每分钟周期诊断和命令目录刷新共享统一 doctor 运行边界。同一 Agent 保持 singleflight；不同 Agent 的周期诊断使用各自的 `doctor/acp/<agent-id>` 临时目录和 `provider.pid` 并行执行，禁止跨 Agent 清理诊断资源。配置保存使用独立短时提交锁，不能等待 doctor。诊断完成写入前再次比对配置版本，版本已变化则丢弃旧结果并继续处理最新版；同一 agent 的连续自动诊断请求按版本合并。手动诊断、保存后自动诊断和命令目录刷新不重试；每分钟周期诊断首次失败后重试一次，第二次仍失败才持久化异常与错误原因。工作流编辑器保留已配置但诊断失败的 Agent 及已有节点选择，将其置为不可用并继续阻止保存和运行。接口层单元测试需要固化目录隔离、周期诊断只重试一次、手动诊断不重试、最终错误落盘、保存提交不受运行中 doctor 阻塞、自动诊断请求去重与完成后可再次入队的行为。
+诊断生命周期按 [Agent 按需诊断与命令目录刷新](../acp接入/Agent按需诊断与命令目录刷新技术方案.md) 执行。保存按有效启动身份分类，诊断按 Agent、代次和目标合并。删除周期维护和同轮重试。首屏后仅补齐缺失或指纹不符项。成功复用 60 分钟，失败冷却 5 分钟，手动可绕过。健康与命令终态独立，已持久化的模型和原始命令按启动指纹过滤，Skills 变化仅通知相应消费者。
 
 补充实现约束：
+- MCP 兼容性检查与 Agent 管理页共用单 Agent 结果合并规则。按目标独立结束等待，拒绝旧配置或更早诊断，不能让请求期间其他 Agent 的更新回退。
 - worker 节点中的 `provider` 字段显式声明 agent type，当前不提供默认 claude 兜底
 - 当前 agent type 直接作为 registry key 使用，因此同一类型只能维护一份配置
 - 节点详情页需要展示当前节点声明的 agent type，便于确认执行来源
@@ -223,6 +224,13 @@ Agent 实例新增两个独立能力配置：
 - 验证：`setup_reuses_only_matching_healthy_configured_agent_diagnostics`；`stale_agent_diagnostic_is_not_projected_as_healthy`；`agent-diagnostic-status.test.tsx` 与七语言 catalog contract。
 - 过度设计复核：复用既有诊断快照、fingerprint、Doctor 单 Agent 互斥和卡片组件；不新增持久字段、state machine、缓存或队列。性能只增加每个已配置 Agent 一次有界配置序列化哈希，正常健康快照不增加外部进程。
 
+### 按需诊断的引导接入
+
+- 引导接管启动核对。使用现有 AgentLaunchProbe 和同次有效启动解析，按已配置 Agent 读取单条观测。命中有效健康记录后先激活当前启动身份，再投影模式与模型。旧版 models 不进入选择器，合法 modes 仍可用。
+- 登记和模型检查提交时在配置锁内核验启动输入、实际指纹、代次和取消状态。只使用本次探测的启动结果，避免按默认全局选项另取指纹。已配置失败记录保留原错误，旧成功记录不匹配时进入受控探测。
+- 引导指定模型检查先在相同引导轮次、启动代次和模型内合并，再使用桌面现有执行名额。未获名额时不创建阻塞任务。最后一个等待者离开可撤销未执行请求，已派发任务仍占名额直至返回。引导取消时立即唤醒等候者。
+- 核心回归覆盖非默认启动选项的登记和复用。桌面回归覆盖健康记录首次激活、模式投影及旧版模型排除。复用单条观测读取和现有配置代次，提交阶段不重复搜索 PATH，不引入新的缓存、队列或持久状态。
+
 ## 2026-11-16 Agent 编辑 Sheet 接入说明
 
 - 数据：`AgentCatalogEntryVm` 增加 `connectionRequirements`，由 Catalog 的 `localLaunch`、`installedCommand` 与 npx metadata 派生 `pathCommand`、`pathArgs`、`installedCli`、`npxFallback`、`npxRequiresPreparedPackage`；不新增持久字段或独立健康状态。
@@ -263,3 +271,12 @@ Agent 实例新增两个独立能力配置：
 过度设计复核。复用现有 Catalog、SVG 发布流程和浏览器配色机制，主题变化通过现有颜色模式传递。性能复核。14 份内置 SVG 共约 152 KiB，每个可见图标加载一份本地资源，Catalog 数据和 I/O 路径沿用原实现。
 
 验收覆盖选项中的全部 14 个图标、官方配色和紧凑尺寸。旧资源触发 5 项失败，替换后 29 项前端相关测试、51 项 Catalog 测试、类型检查和生产构建通过。内置浏览器用 1280 与 390 像素宽度验证浅色和深色主题、选中及禁用项，以及 135 字符名称的编辑预览和拉宽恢复。生产产物中的图标逐个与源文件比对一致。
+
+## 命令目录首次使用及诊断通知复验
+
+- 在 [DesktopState](../../../../src-tauri/src/state.rs) 构造阶段保留命令目录路径和配置 ID 集合。首读由标准库 LazyLock 合并，对已有快照执行版本和作用域校验。配置替换前及诊断准备阶段在提交锁外完成首次读取，保留整表原子发布与冲突重算。
+- [观测失效](../../../../src-tauri/src/state/observations.rs)与正常目录写入同样在锁外准备候选。提交时再次校验设置和启动代次，并核对三个域的快照。关闭失败不发布设置。并发更改的保留条件及锁占用实测见[失效测试](../acp接入/Agent按需诊断与命令目录刷新技术方案.md#agent-配置替换时的观测失效)。
+- 探测结果与数据通知分开。首次激活匹配的持久健康记录、失效以及确有提交的健康或模型变化才通知。文件写入失败且无提交、指定模型探测失败，两者均按请求返回错误。已写入的不可用健康仍会通知。
+- [首读与通知测试](../../../../src-tauri/src/state/demand_tests.rs)分别复现构造时提前取得旧快照和未提交健康触发事件。修复后两项和 17 项调度回归在隔离源码测试中通过。256 × 512 条样本的命令加载开销从创建阶段移至首次使用。两轮耗时与测试边界见[测量记录](../acp接入/Agent按需诊断与命令目录刷新技术方案.md#catalog-first-use)。
+
+- [调度器](../../../../src-tauri/src/state/probes.rs)在每个等待者上保留请求优先级。最后的手动请求离开时恢复自动调度。同步取消先于异步命令首次执行时，按请求 ID 短期记住撤销，受理时一次性消费，关闭时清除。

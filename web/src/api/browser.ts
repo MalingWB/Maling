@@ -1063,6 +1063,7 @@ const browserQueuedPromptDrafts = [
 let browserQueuedPromptQueueMode: 'auto' | 'manual' = 'auto';
 let browserQueuedPromptSuspended = false;
 const browserRemovedQueuedPromptIds: string[] = [];
+const browserQueuedEdits = new Map<string, number>();
 let browserQueuedPromptRevision = 5;
 
 /// Browser-demo composer drafts per conversation task, mirroring the desktop
@@ -1176,7 +1177,7 @@ function browserQueuedConversationRun(): ConversationRunVm {
             .filter((item) => browserRemovedQueuedPromptIds.indexOf(item.id) < 0)
             .map((item) => ({
               id: item.id,
-              state: 'queued' as const,
+              state: browserQueuedEdits.has(item.id) ? 'editing' as const : 'queued' as const,
               contentPreview: Array.from(item.content.slice(0, BROWSER_COMPOSER_DRAFT_PREVIEW_CHARS * 2))
                 .slice(0, BROWSER_COMPOSER_DRAFT_PREVIEW_CHARS).join(''),
               attachmentCount: item.attachmentPaths.length,
@@ -1476,6 +1477,17 @@ const browserTerminalSessionMap = new Map<string, TerminalSessionVm>();
 const browserTerminalEventListeners = new Set<(event: TerminalEventVm) => void>();
 function emitBrowserTerminalEvent(event: TerminalEventVm) {
   browserTerminalEventListeners.forEach((listener) => listener(event));
+}
+
+// Keep preview observations separate from the shared immutable test fixtures.
+let previewAgentRegistry = mockAgentRegistry;
+function previewAgentSnapshot(): AgentRegistryVm {
+  const observationRevision = previewAgentRegistry.observationRevision! + 1;
+  previewAgentRegistry = {
+    ...previewAgentRegistry, observationRevision,
+    agents: previewAgentRegistry.agents.map(agent => ({ ...agent, observationRevision })),
+  };
+  return previewAgentRegistry;
 }
 
 export const browserApi: RuntimeApi = {
@@ -2110,7 +2122,7 @@ export const browserApi: RuntimeApi = {
     return normalizeFontCatalogFamilies(browserFontCandidates);
   },
   getAgentRegistry() {
-    return Promise.resolve(mockAgentRegistry);
+    return Promise.resolve(previewAgentSnapshot());
   },
   getPersonalAnalytics() {
     return Promise.resolve(browserPersonalAnalytics);
@@ -2143,7 +2155,7 @@ export const browserApi: RuntimeApi = {
   subscribePersonalAnalyticsUpdates(_listener) {
     return Promise.resolve(() => {});
   },
-  getAgentCommandCatalog(agentType: string, workspacePath: string) {
+  getAgentCommandCatalog(agentType, workspacePath, projectId, includeSkills = true) {
     const commands = agentType === 'codex-acp'
       ? [
         { name: 'review', description: 'Review my current changes and find issues' },
@@ -2171,21 +2183,23 @@ export const browserApi: RuntimeApi = {
       .map(item => ({ ...item, skillSource: `./.${agentType === 'codex-acp' ? 'codex' : 'claude'}/skills/${item.name}` }));
     return Promise.resolve({
       agentType,
-      projectId: workspacePath === '/default' ? 'default' : 'browser-preview',
+      projectId: projectId ?? (workspacePath === '/default' ? 'default' : 'browser-preview'),
       updatedAt: localTimestamp(),
       acpCommands: commands.filter(command => !skillCommands.some(skill => skill.name === command.name)),
-      skillCommands,
-      commands: agentType === 'codex-acp' ? [...commands, ...skillCommands] : commands,
+      skillCommands: includeSkills ? skillCommands : [],
     });
   },
+  async probeAgent() { return { status: 'unchanged' }; },
+  async cancelAgentProbe() {},
+  async startAgentDiagnostics() {},
   createAgent(_agentType: string, _input: ManagedAgentInput) {
-    return Promise.resolve(mockAgentRegistry);
+    return Promise.resolve(previewAgentSnapshot());
   },
   updateAgent(_agentType: string, _input: ManagedAgentInput) {
-    return Promise.resolve(mockAgentRegistry);
+    return Promise.resolve(previewAgentSnapshot());
   },
   deleteAgent(_agentType: string) {
-    return Promise.resolve(mockAgentRegistry);
+    return Promise.resolve(previewAgentSnapshot());
   },
   getAgentBindingUsage(_agentType: string) {
     return Promise.resolve({
@@ -2199,16 +2213,17 @@ export const browserApi: RuntimeApi = {
   previewAgentCacheRepair(_agentType: string): Promise<{ token: string; paths: string[] }> { return Promise.reject({ code: 'npx-cache.unavailable', params: {} }); },
   repairAgentCache(_agentType: string, _token: string): Promise<{ path: string; errorCode: string | null }[]> { return Promise.reject({ code: 'npx-cache.unavailable', params: {} }); },
   doctorAgent(_agentType: string) {
-    return Promise.resolve(mockAgentRegistry);
+    return Promise.resolve(previewAgentSnapshot());
   },
   async fetchAgentModelConfig(agentType: string, modelId: string) {
-    const agent = mockAgentRegistry.agents.find((item) => item.agentType === agentType);
+    const agent = previewAgentSnapshot().agents.find((item) => item.agentType === agentType);
     if (!agent || !agent.supportedModels?.some((model) => model.id === modelId)) {
       throw { code: 'acp.model-config-unavailable', params: {} };
     }
     // Browser preview only: the fixture acts as the Agent's returned model catalog.
     const bound = (agent.configOptions ?? []).filter((option) => option.category === 'thought_level' || option.category === 'model_config');
-    return { ...agent, modelBoundCatalogs: { ...agent.modelBoundCatalogs, [modelId]: bound } };
+    agent.modelBoundCatalogs = { ...agent.modelBoundCatalogs, [modelId]: bound };
+    return agent;
   },
   getTaskList() {
     return Promise.resolve(mockTaskList);
@@ -2821,6 +2836,21 @@ export const browserApi: RuntimeApi = {
     }
     return Promise.resolve(entries);
   },
+  reenterAcpSession() {
+    return Promise.resolve({
+      changed: false, historyOnly: false, maintenancePending: false,
+      rawChanged: false, rawMaintenancePending: false,
+    });
+  },
+  inspectAcpLogDamage() {
+    return Promise.reject({ code: 'acp.log-invalid-scope', params: {} });
+  },
+  cancelAcpLogInspection() {
+    return Promise.resolve();
+  },
+  repairAcpLogTail() {
+    return Promise.reject({ code: 'acp.log-invalid-scope', params: {} });
+  },
   getAcpSession(_projectId, _taskId, runId, _roundId, _nodeId, _attemptId, query, fallback, _outerNodeId, _outerAttemptId) {
     const task = browserConversationTasks.get(previewConversationKey(_projectId, _taskId));
     const direct = task && task.latestRun?.runId === runId ? previewDirectSessions.get(task) : undefined;
@@ -3001,7 +3031,13 @@ export const browserApi: RuntimeApi = {
     if (!item || browserRemovedQueuedPromptIds.indexOf(itemId) >= 0) {
       return Promise.reject({ code: 'conversation.prompt-queue-item-not-found', params: {} });
     }
+    if (browserQueuedEdits.has(itemId)) {
+      return Promise.reject({ code: 'conversation.prompt-queue-item-editing', params: {} });
+    }
+    const editRevision = ++browserQueuedPromptRevision;
+    browserQueuedEdits.set(itemId, editRevision);
     return Promise.resolve({
+      editRevision,
       draft: {
         content: item.content,
         quotes: item.quotes.map((quote) => ({ ...quote })),
@@ -3009,13 +3045,21 @@ export const browserApi: RuntimeApi = {
         ...(item.workspaceFiles?.length ? { workspaceFiles: [...item.workspaceFiles] } : {}),
         ...('role' in item && item.role ? { role: { ...item.role } } : {}),
       },
-      lifecycle: null,
+      lifecycle: browserQueuedPromptQueueLifecycle(),
     });
   },
-  releaseConversationQueuedPromptEdit(_projectId, _taskId, _runId, _roundId, _nodeId, _attemptId, _itemId, _outerNodeId, _outerAttemptId) {
+  releaseConversationQueuedPromptEdit(_projectId, _taskId, _runId, _roundId, _nodeId, _attemptId, itemId, editRevision, _outerNodeId, _outerAttemptId) {
+    if (browserQueuedEdits.get(itemId) === editRevision) {
+      browserQueuedEdits.delete(itemId);
+      browserQueuedPromptRevision += 1;
+    }
     return Promise.resolve({ lifecycle: browserQueuedPromptQueueLifecycle() });
   },
-  deleteConversationQueuedPrompt(_projectId, _taskId, _runId, _roundId, _nodeId, _attemptId, itemId, _outerNodeId, _outerAttemptId) {
+  deleteConversationQueuedPrompt(_projectId, _taskId, _runId, _roundId, _nodeId, _attemptId, itemId, intent, _outerNodeId, _outerAttemptId) {
+    if (intent !== 'user' && browserQueuedEdits.get(itemId) !== intent.confirmEdit) {
+      return Promise.reject({ code: 'conversation.prompt-queue-revision-conflict', params: {} });
+    }
+    browserQueuedEdits.delete(itemId);
     const index = browserRemovedQueuedPromptIds.indexOf(itemId);
     if (index < 0) browserRemovedQueuedPromptIds.push(itemId);
     browserQueuedPromptRevision += 1;
@@ -3029,7 +3073,7 @@ export const browserApi: RuntimeApi = {
   },
   clearConversationQueuedPrompts(_projectId, _taskId, _runId, _roundId, _nodeId, _attemptId, _outerNodeId, _outerAttemptId) {
     for (const draft of browserQueuedPromptDrafts) {
-      if (browserRemovedQueuedPromptIds.indexOf(draft.id) < 0) {
+      if (!browserQueuedEdits.has(draft.id) && browserRemovedQueuedPromptIds.indexOf(draft.id) < 0) {
         browserRemovedQueuedPromptIds.push(draft.id);
       }
     }
@@ -3087,6 +3131,9 @@ export const browserApi: RuntimeApi = {
     return Promise.resolve({ ...browserPromptQueueSettings });
   },
   useConversationQueuedPrompt(_projectId, _taskId, _runId, _roundId, _nodeId, _attemptId, itemId, _interruptActive, _outerNodeId, _outerAttemptId) {
+    if (browserQueuedEdits.has(itemId)) {
+      return Promise.reject({ code: 'conversation.prompt-queue-item-editing', params: {} });
+    }
     const index = browserRemovedQueuedPromptIds.indexOf(itemId);
     if (index < 0) browserRemovedQueuedPromptIds.push(itemId);
     browserQueuedPromptRevision += 1;
@@ -3626,10 +3673,11 @@ export const browserApi: RuntimeApi = {
   },
   checkUpdateManual() {
     return Promise.resolve(browserPreviewState.setUpdateStatus({
+      revision: browserPreviewState.getUpdateStatus().revision + 1,
       status: 'error',
       checkedAt: localTimestamp(),
       update: null,
-      error: { code: 'updater.check-failed', params: { message: 'Browser preview cannot check desktop updates.' } },
+      error: { code: 'updater.check-failed', params: { phase: 'check', detail: 'Browser preview cannot check desktop updates.' } },
       background: false,
     }));
   },
@@ -4779,7 +4827,6 @@ function quoteFontFamily(family: string) {
 void toRoundSelectionInput;
 void mockBootstrap;
 void mockContent;
-void mockAgentRegistry;
 void mockTaskDetail;
 void mockWorkflow;
 void mockRoundDetail;

@@ -18,35 +18,16 @@ import {
   workspaceTabRootForLocation,
   type WorkspaceTabRoot,
 } from '@/lib/workspace-root';
-import type { SessionWorkLocationVm, WorkspaceRootRef } from '@/types';
+import type { AcpAttemptWorkspaceLocator, SessionWorkLocationVm, WorkspaceRootRef } from '@/types';
+export type { AcpAttemptWorkspaceLocator } from '@/types';
 
-export interface AgentTranscriptLocator {
-  projectId: string;
-  taskId: string;
-  taskUuid?: string | null;
-  runId: string;
-  roundId: string;
-  nodeId: string;
-  attemptId: string;
-  outerNodeId?: string | null;
-  outerAttemptId?: string | null;
-  branchId: string;
-}
+export type AgentTranscriptLocator = AcpAttemptWorkspaceLocator;
 
 export interface ConversationRunLocator {
   projectId: string;
   taskId: string;
   taskUuid?: string | null;
   runId: string;
-}
-
-export interface AcpAttemptWorkspaceLocator extends ConversationRunLocator {
-  roundId: string;
-  nodeId: string;
-  attemptId: string;
-  outerNodeId?: string | null;
-  outerAttemptId?: string | null;
-  branchId: string;
 }
 
 export interface HiddenPromptSectionWorkspaceLocator extends AcpAttemptWorkspaceLocator {

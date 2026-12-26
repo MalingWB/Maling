@@ -35,7 +35,7 @@ use crate::channel::current_channel_config;
 use crate::i18n::Translator;
 use crate::metrics::{MetricsSettingsVm, metrics_settings};
 use crate::state::AgentDiagnosticState;
-use crate::updater::{UpdateStatusVm, UpdaterSettingsVm, persisted_update_info, updater_settings};
+use crate::updater::{UpdateStatusVm, UpdaterSettingsVm, updater_settings};
 use crate::window_chrome::{DesktopWindowChromeVm, desktop_window_chrome_vm};
 use gold_band::platform::DesktopPlatform;
 use gold_band::storage::read_json;
@@ -189,6 +189,7 @@ pub struct AppInfoVm {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentRegistryVm {
+    pub observation_revision: u64,
     pub agents: Vec<ManagedAgentVm>,
     pub catalog: Vec<AgentCatalogEntryVm>,
 }
@@ -196,6 +197,8 @@ pub struct AgentRegistryVm {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagedAgentVm {
+    pub observation_revision: u64,
+    pub launch_generation: u64,
     pub cache_repair_available: bool,
     pub agent_type: String,
     pub display_name: String,
@@ -833,6 +836,8 @@ pub struct AcpUsageVm {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpSessionVm {
+    pub history_only: bool,
+    pub maintenance_pending: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_role: Option<gold_band::provider::UserPromptRole>,
     pub branch_id: String,
@@ -1436,15 +1441,9 @@ pub fn bootstrap_vm(
         ),
         updater_settings: updater_settings(&app.config),
         metrics_settings: metrics_settings(&app.config),
-        update_status: UpdateStatusVm {
-            update: update_status.update.clone().or_else(|| {
-                persisted_update_info(
-                    app.config.desktop_available_update.as_ref(),
-                    &client_version_string,
-                )
-            }),
-            ..update_status
-        },
+        update_status: update_status.with_initial_release(&client_version_string, || {
+            app.config.desktop_available_update.clone()
+        }),
         update_badges: update_badge_state_vm(&app.config.desktop_update_badges),
         client_version: client_version_string,
         platform: DESKTOP_PLATFORM.to_string(),
@@ -1467,20 +1466,32 @@ pub fn bootstrap_vm(
 pub fn agent_registry_vm(
     app: &App,
     diagnostics: &std::collections::BTreeMap<ManagedAgentId, AgentDiagnosticState>,
+    observation_revision: u64,
 ) -> AgentRegistryVm {
-    agent_registry_vm_for_platform(app, diagnostics, DesktopPlatform::current())
+    agent_registry_vm_for_platform(
+        app,
+        diagnostics,
+        DesktopPlatform::current(),
+        observation_revision,
+    )
 }
 
 pub fn agent_registry_vm_for_platform(
     app: &App,
     diagnostics: &std::collections::BTreeMap<ManagedAgentId, AgentDiagnosticState>,
     platform: DesktopPlatform,
+    observation_revision: u64,
 ) -> AgentRegistryVm {
     let agents = app
         .managed_agents()
         .iter()
         .map(|(agent_type, config)| {
-            managed_agent_vm(agent_type, config, diagnostics.get(agent_type))
+            managed_agent_vm(
+                agent_type,
+                config,
+                diagnostics.get(agent_type),
+                observation_revision,
+            )
         })
         .collect::<Vec<_>>();
     let catalog = gold_band::agent_catalog::builtin_agent_catalog()
@@ -1523,7 +1534,11 @@ pub fn agent_registry_vm_for_platform(
             }
         })
         .collect();
-    AgentRegistryVm { agents, catalog }
+    AgentRegistryVm {
+        observation_revision,
+        agents,
+        catalog,
+    }
 }
 
 fn agent_connection_requirements(
@@ -1589,10 +1604,20 @@ pub(crate) fn managed_agent_vm(
     agent_id: &ManagedAgentId,
     config: &ManagedAgentConfig,
     diagnostic: Option<&AgentDiagnosticState>,
+    observation_revision: u64,
 ) -> ManagedAgentVm {
+    // A prior check can still explain a stale status, but it cannot grant
+    // capabilities or authorize cache repair for another launch.
+    let (launch_generation, fingerprint_matches) = gold_band::config::agent_launch_projection(
+        agent_id,
+        diagnostic.and_then(|d| d.config_fingerprint.as_deref()),
+    );
+    let current = diagnostic.filter(|_| fingerprint_matches);
     ManagedAgentVm {
+        observation_revision,
+        launch_generation,
         cache_repair_available: gold_band::npx_cache::is_npx(&config.adapter)
-            && diagnostic.is_some_and(|d| {
+            && current.is_some_and(|d| {
                 !d.available
                     && d.error
                         .as_ref()
@@ -1622,13 +1647,6 @@ pub(crate) fn managed_agent_vm(
         external_session_sync_supported: config.external_session_sync_supported,
         external_session_sync_enabled: config.external_session_sync_enabled,
         diagnostic: diagnostic.map(|diagnostic| {
-            let fingerprint_matches =
-                diagnostic
-                    .config_fingerprint
-                    .as_deref()
-                    .is_some_and(|expected| {
-                        config.diagnostic_fingerprint().ok().as_deref() == Some(expected)
-                    });
             let available = diagnostic.available && fingerprint_matches;
             ManagedAgentDiagnosticVm {
                 status: if available {
@@ -1653,7 +1671,7 @@ pub(crate) fn managed_agent_vm(
                 checked_at: diagnostic.checked_at.clone(),
             }
         }),
-        supported_modes: diagnostic.and_then(|diagnostic| {
+        supported_modes: current.and_then(|diagnostic| {
             let modes = supported_modes_from_capabilities(diagnostic.capabilities.as_ref())
                 .into_iter()
                 .map(|mode| AcpModeVm {
@@ -1666,7 +1684,7 @@ pub(crate) fn managed_agent_vm(
                 .collect::<Vec<_>>();
             (!modes.is_empty()).then_some(modes)
         }),
-        supported_models: diagnostic.and_then(|diagnostic| {
+        supported_models: current.and_then(|diagnostic| {
             let models = supported_models_from_capabilities(diagnostic.capabilities.as_ref())
                 .into_iter()
                 .map(|model| AcpModeVm {
@@ -1679,21 +1697,21 @@ pub(crate) fn managed_agent_vm(
                 .collect::<Vec<_>>();
             (!models.is_empty()).then_some(models)
         }),
-        config_options: diagnostic.and_then(|diagnostic| {
+        config_options: current.and_then(|diagnostic| {
             let options = select_config_option_vms(diagnostic.capabilities.as_ref());
             (!options.is_empty()).then_some(options)
         }),
-        model_bound_catalogs: diagnostic.and_then(|diagnostic| {
+        model_bound_catalogs: current.and_then(|diagnostic| {
             let catalogs = model_bound_catalogs_from_capabilities(diagnostic.capabilities.as_ref())
                 .into_iter()
                 .map(|(model_id, options)| (model_id, acp_select_config_option_vms(options)))
                 .collect::<BTreeMap<_, _>>();
             (!catalogs.is_empty()).then_some(catalogs)
         }),
-        mcp_http_supported: diagnostic.and_then(|d| {
+        mcp_http_supported: current.and_then(|d| {
             mcp_capabilities_from_capabilities(d.capabilities.as_ref()).map(|m| m.http)
         }),
-        mcp_sse_supported: diagnostic.and_then(|d| {
+        mcp_sse_supported: current.and_then(|d| {
             mcp_capabilities_from_capabilities(d.capabilities.as_ref()).map(|m| m.sse)
         }),
     }
@@ -4101,11 +4119,20 @@ pub fn dynamic_acp_session_vm(
     );
     let work_location =
         session_work_location(run_worktree.as_ref(), dynamic_graph.as_ref(), Some(node_id));
+    let maintenance = gold_band::acp::timeline::maintenance::status(
+        &attempt_dir,
+        &branch_id,
+        gold_band::acp::timeline::maintenance::LogKind::Timeline,
+    )?;
     let result = AcpSessionVm {
+        history_only: maintenance.history_only,
+        maintenance_pending: maintenance.pending,
         active_role: None,
         branch_id: branch_id.clone(),
         parent_branch_id,
-        read_only: branch_id != gold_band::acp::branches::ROOT_BRANCH_ID
+        read_only: maintenance.history_only
+            || maintenance.pending
+            || branch_id != gold_band::acp::branches::ROOT_BRANCH_ID
             || event_scan.event_page.diagnostic.is_some(),
         branch_execution: branch_record.map(agent_execution_vm),
         session_id: continue_ref
@@ -4524,7 +4551,14 @@ pub fn acp_session_vm(
     let run_worktree = run_worktree_state_optional(app, task_id, run_id)?;
     let work_location = session_work_location(run_worktree.as_ref(), None, None);
 
+    let maintenance = gold_band::acp::timeline::maintenance::status(
+        &attempt_dir,
+        &branch_id,
+        gold_band::acp::timeline::maintenance::LogKind::Timeline,
+    )?;
     let result = AcpSessionVm {
+        history_only: maintenance.history_only,
+        maintenance_pending: maintenance.pending,
         active_role: if branch_id == gold_band::acp::branches::ROOT_BRANCH_ID {
             gold_band::acp::turn_role::read(&attempt_dir)?.and_then(|s| s.role)
         } else {
@@ -4532,7 +4566,9 @@ pub fn acp_session_vm(
         },
         branch_id: branch_id.clone(),
         parent_branch_id,
-        read_only: branch_id != gold_band::acp::branches::ROOT_BRANCH_ID
+        read_only: maintenance.history_only
+            || maintenance.pending
+            || branch_id != gold_band::acp::branches::ROOT_BRANCH_ID
             || event_scan.event_page.diagnostic.is_some(),
         branch_execution: branch_record.map(agent_execution_vm),
         session_id,
@@ -8542,14 +8578,43 @@ mod tests {
             checked_at: "2026-11-12T00:00:00Z".to_string(),
             error: None,
             config_fingerprint: Some("previous-config".to_string()),
-            capabilities: None,
+            capabilities: Some(serde_json::json!({
+                "modes":{"availableModes":[{"id":"obsolete"}]},
+                "configOptions":[{"id":"model","category":"model","type":"select",
+                    "currentValue":"former","options":[{"value":"former","name":"Former"}]}],
+                "mcpCapabilities":{"http": true,"sse": true}
+            })),
         };
 
-        let vm = managed_agent_vm(&id, &config, Some(&diagnostic));
+        let vm = managed_agent_vm(&id, &config, Some(&diagnostic), 1);
         let projected = vm.diagnostic.unwrap();
 
         assert_eq!(projected.status, "stale");
         assert!(!projected.available);
+        assert!(vm.supported_modes.is_none());
+        assert!(vm.supported_models.is_none());
+        assert!(vm.config_options.is_none());
+        assert!(vm.mcp_http_supported.is_none());
+        assert!(vm.mcp_sse_supported.is_none());
+    }
+
+    #[test]
+    fn launch_identity_registry_exposes_invalidation_even_for_an_equal_recreated_agent() {
+        use gold_band::config::activate_agent_launch;
+        let id: ManagedAgentId = "registry-aba-test".parse().unwrap();
+        let config = ManagedAgentConfig::from_catalog(
+            gold_band::agent_catalog::builtin_agent("codebuddy-code").unwrap(),
+        );
+        let project = || managed_agent_vm(&id, &config, None, 1).launch_generation;
+        let first = activate_agent_launch(&id, Some("one"));
+        assert_eq!(project(), first);
+        activate_agent_launch(&id, None);
+        let cleared = project();
+        assert!(cleared > first);
+        let again = activate_agent_launch(&id, Some("one"));
+        assert!(again >= cleared);
+        assert_eq!(project(), again);
+        activate_agent_launch(&id, None);
     }
 
     #[test]
@@ -8562,12 +8627,13 @@ mod tests {
             available: true,
             checked_at: "2026-12-01T00:00:00Z".to_string(),
             error: None,
-            config_fingerprint: Some(config.diagnostic_fingerprint().unwrap()),
+            config_fingerprint: Some("checked-launch".into()),
             capabilities: Some(serde_json::json!({
                 "modelProviderWarnings": [{"code":"dsh.provider-conflict","params":{"provider":"example"}}]
             })),
         };
-        let projected = managed_agent_vm(&id, &config, Some(&diagnostic))
+        gold_band::config::activate_agent_launch(&id, diagnostic.config_fingerprint.as_deref());
+        let projected = managed_agent_vm(&id, &config, Some(&diagnostic), 1)
             .diagnostic
             .unwrap();
         assert!(projected.available);

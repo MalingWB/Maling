@@ -314,9 +314,12 @@ export interface ConversationPromptQueueMutationVm {
 }
 
 export interface ConversationPromptQueueReadVm {
+  editRevision: number;
   draft: ConversationQueuedPromptDraftVm;
   lifecycle?: ConversationAttemptLifecycleVm | null;
 }
+
+export type QueuedPromptDeleteIntent = 'user' | { confirmEdit: number };
 
 export interface AttachmentFileRef {
   path: string;
@@ -519,7 +522,10 @@ export interface RuntimeApi {
   cancelPersonalAnalyticsInsights(operationId: string): Promise<AgentInsightOperationVm>;
   cancelPersonalAnalytics(operationId: string): Promise<PersonalAnalyticsSnapshotVm>;
   subscribePersonalAnalyticsUpdates?(listener: (snapshot: PersonalAnalyticsSnapshotVm) => void): Promise<() => void>;
-  getAgentCommandCatalog(agentType: string, workspacePath: string): Promise<import('../types').AcpCommandCatalogVm | null>;
+  getAgentCommandCatalog(agentType: string, workspacePath: string, projectId?: string, includeSkills?: boolean): Promise<import('../types').AcpCommandCatalogVm>;
+  probeAgent(agentType: string, requestId: string, reason: import('../types').AgentProbeReason, projectId?: string, workspacePath?: string): Promise<import('../types').AgentProbeOutcome>;
+  cancelAgentProbe(requestId: string): Promise<void>;
+  startAgentDiagnostics(): Promise<void>;
   createAgent(agentType: string, input: ManagedAgentInput): Promise<AgentRegistryVm>;
   updateAgent(agentType: string, input: ManagedAgentInput): Promise<AgentRegistryVm>;
   deleteAgent(agentType: string): Promise<AgentRegistryVm>;
@@ -586,6 +592,10 @@ export interface RuntimeApi {
   retryCurrentNode(request: import('../types').RetryCurrentNodeRequest): Promise<import('../types').RetryCurrentNodeAcceptedVm>;
   rerunFailedNode(request: import('../types').RetryCurrentNodeRequest): Promise<import('../types').RetryCurrentNodeAcceptedVm>;
   getLogPage(query: LogQueryInput): Promise<LogPageVm>;
+  reenterAcpSession(input: import('../types').AcpReentryInput): Promise<import('../types').AcpReentryVm>;
+  inspectAcpLogDamage(input: import('../types').AcpLogInspectionInput): Promise<import('../types').AcpLogInspectionVm>;
+  cancelAcpLogInspection(requestId: string): Promise<void>;
+  repairAcpLogTail(input: import('../types').AcpLogRepairInput): Promise<import('../types').AcpLogRepairVm>;
   getAcpSession(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, query?: AcpSessionQueryInput, fallback?: AcpSessionVm | null, outerNodeId?: string | null, outerAttemptId?: string | null): Promise<AcpSessionVm | null>;
   getConversationTurnIndex(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, branchId?: string | null, afterSeq?: number | null, outerNodeId?: string | null, outerAttemptId?: string | null): Promise<import('../types').ConversationTurnIndexEntryVm[]>;
   getAcpActivityDetail(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, query: import('../types').AcpActivityDetailQueryInput, outerNodeId?: string | null, outerAttemptId?: string | null): Promise<import('../types').AcpActivityDetailVm>;
@@ -630,8 +640,8 @@ export interface RuntimeApi {
   submitConversationPrompt(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, input: import('../types').ConversationPromptInput, promptId?: string | null, fallback?: AcpSessionVm | null, outerNodeId?: string | null, outerAttemptId?: string | null, attachmentPaths?: string[]): Promise<ConversationPromptSubmitVm>;
   reorderConversationQueuedPrompts(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, expectedRevision: number, orderedItemIds: string[], outerNodeId?: string | null, outerAttemptId?: string | null): Promise<ConversationPromptQueueMutationVm>;
   getConversationQueuedPrompt(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, itemId: string, outerNodeId?: string | null, outerAttemptId?: string | null): Promise<ConversationPromptQueueReadVm>;
-  releaseConversationQueuedPromptEdit(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, itemId: string, outerNodeId?: string | null, outerAttemptId?: string | null): Promise<ConversationPromptQueueMutationVm>;
-  deleteConversationQueuedPrompt(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, itemId: string, outerNodeId?: string | null, outerAttemptId?: string | null): Promise<ConversationPromptQueueMutationVm>;
+  releaseConversationQueuedPromptEdit(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, itemId: string, editRevision: number, outerNodeId?: string | null, outerAttemptId?: string | null): Promise<ConversationPromptQueueMutationVm>;
+  deleteConversationQueuedPrompt(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, itemId: string, intent: QueuedPromptDeleteIntent, outerNodeId?: string | null, outerAttemptId?: string | null): Promise<ConversationPromptQueueMutationVm>;
   useConversationQueuedPrompt(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, itemId: string, interruptActive?: boolean, outerNodeId?: string | null, outerAttemptId?: string | null): Promise<ConversationPromptSubmitVm>;
   setConversationPromptQueueMode(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, mode: 'auto' | 'manual', outerNodeId?: string | null, outerAttemptId?: string | null): Promise<ConversationPromptQueueMutationVm>;
   clearConversationQueuedPrompts(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, outerNodeId?: string | null, outerAttemptId?: string | null): Promise<ConversationPromptQueueMutationVm>;

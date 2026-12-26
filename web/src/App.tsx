@@ -31,6 +31,7 @@ import {
   forgeItemsDigest,
   forgeFromWorkflow,
   getAgentRegistry,
+  startAgentDiagnostics,
   getConversationRun,
   getConversationRunMode,
   unbindConversationConnection,
@@ -47,6 +48,7 @@ import {
   markSettingsAdvancedUpdateSeen,
   markSettingsUpdateSeen,
   getAppBootstrap,
+  getUpdateStatus,
   getTaskList,
   getWorkflow,
   clearDesktopAvatar,
@@ -417,6 +419,7 @@ const defaultMetricsSettings: MetricsSettingsVm = {
   apiKeySet: false,
 };
 const defaultUpdateStatus: UpdateStatusVm = {
+  revision: 0,
   status: 'idle',
   checkedAt: null,
   update: null,
@@ -1179,6 +1182,8 @@ export function App() {
   );
   const conversationRunMode = conversationRunModeForWorkspace(conversationRunModesByWorkspace, defaultProjectId);
   const [agentRegistry, setAgentRegistry] = useState<AgentRegistryVm | null>(null);
+  const [managementIntent, setManagementIntent] = useState<number>();
+  const diagnosticsStarted = useRef(false);
   const [profiles, setProfiles] = useState<ProfileVm[]>([]);
   const [taskList, setTaskList] = useState<TaskListVm | null>(null);
   const [createTaskDraft, setCreateTaskDraft] = useState<CreateTaskDraftState>(() => createInitialCreateTaskDraft());
@@ -1596,6 +1601,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
       const nextRoute = routeFromPath(window.location.pathname);
       setUiMode(nextRoute.uiMode);
       setPrimaryModule(nextRoute.module);
+      setManagementIntent(undefined);
       setTaskPage(nextRoute.taskPage);
       if (nextRoute.conversationPage.kind === 'conversation-home') composerDraftRef.current?.detachSendingRemote();
       conversationPageRef.current = nextRoute.conversationPage;
@@ -1606,6 +1612,20 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
+  // Update transitions are process-wide. IPC replies and events can arrive in either order.
+  const applyBootstrap = useCallback((snapshot: AppBootstrapVm) => {
+    configureAcpResourceCacheSessionCount(snapshot.appConfig.acpChatResourceCacheSessionCount);
+    setBootstrap(current => current && current.updateStatus.revision >= snapshot.updateStatus.revision
+      ? { ...snapshot, updateStatus: current.updateStatus }
+      : snapshot);
+  }, []);
+
+  const applyUpdateStatus = useCallback((status: UpdateStatusVm) => {
+    setBootstrap(current => !current || current.updateStatus.revision >= status.revision
+      ? current
+      : { ...current, updateStatus: status });
+  }, []);
+
   useEffect(() => {
     let active = true;
     void getAppBootstrap()
@@ -1613,11 +1633,8 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
         const tag = await loadI18nLanguage(bootstrap.preferences.language);
         if (!active) return;
         document.documentElement.lang = tag;
-        configureAcpResourceCacheSessionCount(
-          bootstrap.appConfig.acpChatResourceCacheSessionCount,
-        );
         seedRemoteImageTrust(bootstrap.remoteImageTrust);
-        setBootstrap(bootstrap);
+        applyBootstrap(bootstrap);
         // 静默预取设置页运行时区块，让首次进入「通用」也免加载闪烁。
         void prefetchScheduledRuntimeSettings();
         void prefetchImSettings();
@@ -1631,7 +1648,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     return () => {
       active = false;
     };
-  }, []);
+  }, [applyBootstrap]);
 
   const appSessionReady = bootstrap != null;
   const conversationShellReady = appSessionReady && uiMode === 'conversation';
@@ -1810,10 +1827,26 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     };
   }, [applyConversationLifecycleSnapshotToSidebar, applyConversationTaskActivity, markConversationWorkspaceUsed, conversationShellReady]);
 
+  const agentSummaryReady = agentRegistry !== null;
+  const [agentSummaryFailed, setAgentSummaryFailed] = useState(false);
   useEffect(() => {
-    if (!appSessionReady) return;
-    getAgentRegistry().then(setAgentRegistry).catch(() => {});
-  }, [appSessionReady]);
+    if (!appSessionReady || agentSummaryReady || agentSummaryFailed) return;
+    let active = true;
+    void getAgentRegistry().then(registry => {
+      if (active) setAgentRegistry(previous => previous ?? registry);
+    }).catch(() => {
+      if (!active) return;
+      setAgentSummaryFailed(true);
+      console.warn('Failed to load the Agent registry');
+    });
+    return () => { active = false; };
+  }, [appSessionReady, agentSummaryReady, agentSummaryFailed]);
+
+  useEffect(() => {
+    if (!appSessionReady || !agentSummaryReady || diagnosticsStarted.current || !isTauriRuntime()) return;
+    diagnosticsStarted.current = true;
+    void startAgentDiagnostics().catch(() => console.warn('Agent startup diagnostics interrupted'));
+  }, [appSessionReady, agentSummaryReady]);
 
   useEffect(() => {
     if (!conversationShellReady) return;
@@ -2249,7 +2282,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     let active = true;
     let unlisten: (() => void) | undefined;
     void listen<ManagedAgentVm>(AGENT_REGISTRY_UPDATED_EVENT, ({ payload }) => {
-      if (active) setAgentRegistry(current => applyAgentDiagnosticUpdate(current, payload));
+      if (active) setAgentRegistry(current => applyAgentDiagnosticUpdate(current, payload, 'registry'));
     }).then((dispose) => {
       if (active) {
         unlisten = dispose;
@@ -2281,25 +2314,28 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
   );
 
   useEffect(() => {
-    if (!isTauriRuntime()) return undefined;
+    if (!appSessionReady || !isTauriRuntime()) return undefined;
     let active = true;
     let unlisten: (() => void) | undefined;
-    void listen<UpdateStatusVm>(UPDATE_STATUS_EVENT, (event) => {
+    void listen<UpdateStatusVm>(UPDATE_STATUS_EVENT, ({ payload }) => {
       if (!active) return;
-      if (event.payload.status !== 'downloading') setUpdateDownloadProgress(null);
-      setBootstrap((current) => current ? { ...current, updateStatus: event.payload } : current);
-    }).then((dispose) => {
-      if (active) {
-        unlisten = dispose;
-      } else {
-        dispose();
-      }
-    });
+      applyUpdateStatus(payload);
+    }).then(async (dispose) => {
+      if (!active) return dispose();
+      unlisten = dispose;
+      // Equal revisions preserve the persisted release from the initial idle bootstrap.
+      const status = await getUpdateStatus();
+      if (active) applyUpdateStatus(status);
+    }).catch(() => console.warn('Failed to synchronize the desktop update status'));
     return () => {
       active = false;
       unlisten?.();
     };
-  }, []);
+  }, [appSessionReady, applyUpdateStatus]);
+
+  useEffect(() => {
+    if (updateStatus.status !== 'downloading') setUpdateDownloadProgress(null);
+  }, [updateStatus.status]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return undefined;
@@ -2323,7 +2359,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
 
   const resetWorkspaceViews = () => {
     setTaskPage({ kind: 'task-list' });
-    setAgentRegistry(null);
+    // The registry belongs to the app session and survives workspace changes.
     setTaskList(null);
     setCreateTaskDraft(createInitialCreateTaskDraft());
     setWorkflow(null);
@@ -2331,8 +2367,10 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     setWorkspacePickerOpen(false);
   };
 
-  const hasPageData = primaryModule === 'agent-management'
-    ? agentRegistry !== null
+  const isAgentManagement = primaryModule === 'agent-management';
+  const managementRegistry = isAgentManagement ? agentRegistry : null;
+  const hasPageData = isAgentManagement
+    ? managementRegistry !== null
     : primaryModule === 'knowledge-base'
       ? true
       : taskPage.kind === 'task-list'
@@ -2340,8 +2378,9 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
       : workflow !== null;
 
   const refresh = useCallback(async (mode: RefreshMode = 'manual') => {
-    if (!bootstrap) return;
+    if (!bootstrap || (isAgentManagement && mode !== 'manual')) return;
     if (mode === 'background' && backgroundRefreshInFlightRef.current) return;
+    if (mode === 'manual' && primaryModule === 'task-orchestration') setAgentSummaryFailed(false);
     if (mode === 'background') {
       backgroundRefreshInFlightRef.current = true;
     } else {
@@ -2349,8 +2388,11 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     }
     setError(null);
     try {
-      if (primaryModule === 'agent-management') {
-        setAgentRegistry(await getAgentRegistry());
+      if (isAgentManagement) {
+        const snapshot = await getAgentRegistry();
+        // A diagnostic event or edit may have changed the registry during the read.
+        setAgentRegistry(current => current === managementRegistry ? snapshot : current);
+        setAgentSummaryFailed(false);
       } else if (primaryModule === 'knowledge-base') {
         return;
       } else if (taskPage.kind === 'task-list') {
@@ -2367,15 +2409,15 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
         setLoading(null);
       }
     }
-  }, [bootstrap, primaryModule, t, taskPage]);
+  }, [bootstrap, isAgentManagement, managementRegistry, primaryModule, t, taskPage]);
 
   useEffect(() => {
-    if (uiMode !== 'workbench') return;
+    if (uiMode !== 'workbench' || isAgentManagement) return;
     void refresh(hasPageData ? 'background' : 'initial');
-  }, [hasPageData, refresh, uiMode]);
+  }, [hasPageData, isAgentManagement, refresh, uiMode]);
 
   useEffect(() => {
-    if (!shouldRunWorkbenchBackgroundRefresh({
+    if (isAgentManagement || !shouldRunWorkbenchBackgroundRefresh({
       uiMode,
       bootstrapReady: Boolean(bootstrap),
       hasPageData,
@@ -2394,7 +2436,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
       window.clearInterval(intervalId);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [bootstrap, hasPageData, refresh, uiMode]);
+  }, [bootstrap, hasPageData, isAgentManagement, refresh, uiMode]);
 
   const openProfileManagement = () => {
     setWorkspacePickerOpen(false);
@@ -2539,10 +2581,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
   };
 
   const applyWorkspace = (nextBootstrap: AppBootstrapVm) => {
-    configureAcpResourceCacheSessionCount(
-      nextBootstrap.appConfig.acpChatResourceCacheSessionCount,
-    );
-    setBootstrap(nextBootstrap);
+    applyBootstrap(nextBootstrap);
     resetWorkspaceViews();
     replaceRoute('task-orchestration', { kind: 'task-list' });
   };
@@ -2578,11 +2617,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     setBusy(true);
     setError(null);
     try {
-      const nextBootstrap = await removeRecentWorkspace(workspace);
-      configureAcpResourceCacheSessionCount(
-        nextBootstrap.appConfig.acpChatResourceCacheSessionCount,
-      );
-      setBootstrap(nextBootstrap);
+      applyBootstrap(await removeRecentWorkspace(workspace));
     } catch (err) {
       setError(displayAppError(t, err));
     } finally {
@@ -2827,7 +2862,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     setBusy(true);
     try {
       const status = await checkUpdateManual();
-      setBootstrap((current) => current ? { ...current, updateStatus: status } : current);
+      applyUpdateStatus(status);
       return status;
     } catch (err) {
       setError(displayAppError(t, err));
@@ -2977,6 +3012,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     conversationPageRef.current = page;
     setConversationPage(page);
     if (page.kind === 'agents') {
+      setManagementIntent(current => restoreWindow ? undefined : (current ?? 0) + 1);
       setPrimaryModule('agent-management');
     } else if (page.kind === 'contexts') {
       setPrimaryModule('knowledge-base');
@@ -3113,7 +3149,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
         />
       )
       : primaryModule === 'agent-management'
-        ? <AgentManagementPage vm={agentRegistry} loading={loading !== null} onRefresh={() => void refresh('manual')} onRegistryChange={setAgentRegistry} />
+        ? <AgentManagementPage vm={agentRegistry} managementIntent={managementIntent} loading={loading !== null} onRefresh={() => void refresh('manual')} onRegistryChange={setAgentRegistry} />
         : primaryModule === 'knowledge-base'
           ? <ContextManagementPage agentRegistry={agentRegistry} onAgentRegistryChange={setAgentRegistry} />
           : renderTaskContent();
@@ -3122,6 +3158,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
   const shellCommands = useStableCallbacks<ShellCommands>({
     onSelect: (module) => {
       const nextTaskPage = module === 'task-orchestration' ? taskListPage : taskPage;
+      if (module === 'agent-management') setManagementIntent(current => (current ?? 0) + 1);
       setWorkspacePickerOpen(false);
       setPrimaryModule(module);
       setTaskPage(nextTaskPage);
@@ -3500,7 +3537,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
       />;
     }
     if (conversationPage.kind === 'agents') {
-      return <AgentManagementPage vm={agentRegistry} loading={loading !== null} onRefresh={() => void refresh('manual')} onRegistryChange={setAgentRegistry} />;
+      return <AgentManagementPage vm={agentRegistry} managementIntent={managementIntent} loading={loading !== null} onRefresh={() => void refresh('manual')} onRegistryChange={setAgentRegistry} />;
     }
     if (conversationPage.kind === 'contexts') {
       return <ContextManagementPage tab={conversationPage.tab ?? 'profiles'} onTabChange={tab => onSelectConversation({ kind: 'contexts', tab })}
@@ -3919,6 +3956,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
         <TaskListPage
           dependencyProjects={conversationSidebar.workspaces}
           vm={taskList}
+          agentRegistry={agentRegistry}
           loading={loading}
           breadcrumbs={pageBreadcrumbs}
           onNavigate={navigate}
@@ -3935,6 +3973,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
         <WorkflowPage
           dependencyProjects={conversationSidebar.workspaces}
           vm={workflow}
+          agentRegistry={agentRegistry}
           busy={busy}
           refreshing={loading === 'manual'}
           breadcrumbs={pageBreadcrumbs}

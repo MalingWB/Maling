@@ -10,7 +10,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::acp::timeline::read_indexed_latest_root_agent_output;
+use crate::acp::timeline::{maintenance::MaintenanceError, read_indexed_latest_root_agent_output};
 use crate::{
     acp::{
         elicitation::{
@@ -424,6 +424,13 @@ pub struct InterventionError {
 }
 
 impl InterventionError {
+    fn manual_check(error: anyhow::Error, fallback: InterventionErrorCode) -> Self {
+        match error.downcast_ref::<MaintenanceError>() {
+            Some(cause) => Self::from_command_error(cause.code(), Value::Null),
+            None => Self::new(fallback),
+        }
+    }
+
     pub(crate) fn new(code: InterventionErrorCode) -> Self {
         Self {
             code,
@@ -710,8 +717,11 @@ impl<'a> InterventionCommandService<'a> {
                 &command.locator.node_id,
                 &command.locator.attempt_id,
             )
-            .map_err(|_| {
-                InterventionError::new(InterventionErrorCode::InterventionAlreadyHandled)
+            .map_err(|err| {
+                InterventionError::manual_check(
+                    err,
+                    InterventionErrorCode::InterventionAlreadyHandled,
+                )
             })?;
         Ok(PreparedManualCheck {
             lease,
@@ -767,6 +777,13 @@ impl<'a> InterventionCommandService<'a> {
         if pending.identity.interaction_id != request_id
             || pending.identity.kind != AcpPromptInteractionKind::Permission
             || permission_response_file(&attempt_dir, request_id).exists()
+            || pending
+                .identity
+                .pending_settlement(&attempt_dir)
+                .map_err(|_| {
+                    InterventionError::new(InterventionErrorCode::InterventionStorageUnavailable)
+                })?
+                != AcpInteractionSettlement::Pending
         {
             return Err(InterventionError::new(
                 InterventionErrorCode::InterventionAlreadyHandled,
@@ -799,6 +816,13 @@ impl<'a> InterventionCommandService<'a> {
         if pending.identity.interaction_id != elicitation_id
             || pending.identity.kind != AcpPromptInteractionKind::Elicitation
             || elicitation_response_file(&attempt_dir, elicitation_id).exists()
+            || pending
+                .identity
+                .pending_settlement(&attempt_dir)
+                .map_err(|_| {
+                    InterventionError::new(InterventionErrorCode::InterventionStorageUnavailable)
+                })?
+                != AcpInteractionSettlement::Pending
         {
             return Err(InterventionError::new(
                 InterventionErrorCode::InterventionAlreadyHandled,
@@ -874,8 +898,11 @@ impl<'a> InterventionCommandService<'a> {
             &locator.attempt_id,
         );
         let latest_output = read_indexed_latest_root_agent_output(&timeline_path)
-            .map_err(|_| {
-                InterventionError::new(InterventionErrorCode::InterventionStorageUnavailable)
+            .map_err(|err| {
+                InterventionError::manual_check(
+                    err,
+                    InterventionErrorCode::InterventionStorageUnavailable,
+                )
             })?
             .filter(|output| !output.trim().is_empty());
         let allowed_actions = vec![

@@ -1,5 +1,7 @@
 use super::*;
+use crate::state::DesktopState;
 use serde_json::{Value, json};
+use tauri::Manager;
 
 fn request(action: &str, item: &str, slug: Option<&str>, payload: Value) -> RuntimeAssetsRequest {
     serde_json::from_str(&json!({"action":action,"asset_type":"skill", "item_id":item,"slug":slug,"payload":payload}).to_string()).unwrap()

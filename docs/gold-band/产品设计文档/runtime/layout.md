@@ -303,8 +303,17 @@ attempt-001/
   provider.pid
   acp.snapshot.json
   acp.timeline.jsonl
+  acp.timeline.index.json
   acp.raw.jsonl
-  acp.diagnostics.jsonl
+  acp.maintenance.lock
+  # 显式维护时按日志类别创建
+  acp.timeline.maintenance.json
+  acp.timeline.maintenance.receipts/
+    root.json
+    latest.blake3
+  acp.raw.maintenance.json
+  acp.raw.maintenance.receipts/
+  .acp-maintenance/
   # 旧会话目录可额外存在：
   # acp.session.json
   # acp.events.jsonl
@@ -328,7 +337,7 @@ attempt-001/
 
 - `node.json`
 - `worker-ref.json`
-- `provider.pid`
+- `provider.pid` 只记录本次创建的进程号供诊断。进程退出、重启或编号复用后，这个文件不授权终止进程，也不表示会话活动。
 - `artifacts/`
 - `attachments/`
 
@@ -336,13 +345,16 @@ attempt-001/
 
 - `acp.snapshot.json`：V2 UI runtime snapshot 与恢复锚点
 - `acp.timeline.jsonl`：V2 聚合 UI timeline final item 列表
-- `acp.raw.jsonl`：ACP 原始 frame；超过内置 `acpRawMaxSizeBytes` 2MB 后滚动裁剪到约 `acpRawTargetSizeBytes` 1MB，并优先保留首个 `session/update` 前的初始化握手段
+- `acp.raw.jsonl` 保存 ACP 原始帧。默认超过 `acpRawMaxSizeBytes` 5 MiB 时按整行裁剪到 `acpRawTargetSizeBytes` 4 MiB，保留首个顶层 `frame.method = session/update` 之前的握手。不可裁剪握手上限取 32 MiB 与配置上限的较大值。超出时保留原件，返回写入错误，不影响正常会话。
+  - 调低上限后，已含更新的文件也可能保留超限握手。文件身份、长度及修改时间一致时，可以复用上次完整检查得到的握手长度拒绝无效追加。提高预算后重新判断。实际删除任何记录前仍须完整校验，不能据此提示授权裁剪。
 - `acp.diagnostics.jsonl`：adapter / protocol diagnostics
 - `acp.session.json` / `acp.events.jsonl`：仅历史旧会话可能存在，供 legacy reader 兼容读取
 - permission request / response 文件：文件名中的 `<id>` 必须使用 ACP JSON-RPC `session/request_permission` 的原始 request id。UI timeline 为了展示可使用 `permission-<id>` 这类稳定 item id，但响应文件、pending 文件和 VM `requestId` 都不能使用展示 id，否则 agent runtime 无法消费用户决策。
 - elicitation request / response 文件：`acp.elicitation-request.<id>.json` 与 `acp.elicitation-response.<id>.json` 用于 ACP `elicitation/create` 的阻塞式表单交互。`respond_elicitation` 负责写 durable response signal，并同步 upsert `elicitationResponse` replay 事实；runtime waiter 读取 signal 后先持久化规范终态并发送 JSON-RPC response，成功后再统一清理 request/response 文件。不得依据 snapshot/session 的 completed 状态提前删除 response signal；run 已完成后的同会话追问仍可能处于阻塞等待。elicitation 的 answered / skipped 不等价于真实发送给 agent 的用户 prompt，因此不得额外合成 `userTextDelta` 消息；正常 `AskUserQuestion` tool call timeline card 仍保留。
 - runtime path 的跨平台测试必须使用不会被宿主文件系统解析的虚拟相对 repo root；不能用可能在 Windows 上真实存在的盘符路径断言目录大小写，否则 `canonicalize` 会让测试结果依赖本机磁盘实际 casing，并与 Linux CI 产生差异。
-- 应用关闭、启动恢复和显式 stop 不只收敛 workflow 当前 running run，也必须扫描并收敛所有仍标记为 active 的 ACP attempt。该规则同时覆盖 runtime 执行中的阻塞 elicitation、普通 follow-up ACP 会话以及 AI-DYNAMIC 内层 ACP attempt，统一把 pending permission / elicitation 写成可恢复的 cancelled / declined 事实，并更新 session snapshot。
+- `acp.maintenance.lock` 由同一 attempt 的根会话和分支共用。以操作系统锁的当前持有状态及参与协议的执行版本判定资格。文件存在本身不能证明执行者还在运行或已经退出。
+- 启动恢复按原候选处理运行中的 Run，不扫描已完成 Run 的全部追问。进入指定根会话时核对活动回合的执行身份、操作和版本。仅在排除其他执行者并重新核实归属后结算遗留回合。显式 Stop 沿用目标回合的控制路径，不改变其他会话或已完成 Run 的状态。
+- Timeline 和 Raw 分别持有一份维护主记录、一个存放分支收据的目录和独立的原件副本。目录内 `<branch>.json` 保留各分支的完成证据，`latest.blake3` 固定最近一次终态的 32 字节摘要。主记录缺失、回退或与证据冲突时不恢复写权限。已有证据能支持的历史仍可只读浏览。详见[日志维护契约](../provider/acp-timeline-live-event.md#中断回合和日志维护)。
 
 #### session identity
 

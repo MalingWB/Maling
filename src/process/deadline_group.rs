@@ -6,8 +6,6 @@ use std::io;
 pub(crate) struct DeadlineGroup {
     group: ManagedProcessGroup,
     #[cfg(unix)]
-    drained: bool,
-    #[cfg(unix)]
     reaper: unix::Reservation,
 }
 
@@ -18,46 +16,36 @@ impl DeadlineGroup {
         Ok(Self {
             group: ManagedProcessGroup::spawn(command)?,
             #[cfg(unix)]
-            drained: false,
-            #[cfg(unix)]
             reaper,
         })
     }
     #[cfg(windows)]
     pub(crate) fn request_termination(&mut self) -> io::Result<()> {
-        self.group.child_mut()?.kill()
+        self.group.submit_force(None).map(|_| ())
     }
 
     pub(crate) fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
-        let status = self.group.try_wait()?;
-        #[cfg(unix)]
-        {
-            self.drained = status.is_some();
-        }
-        Ok(status)
+        self.group.try_wait()
     }
 }
 impl Drop for DeadlineGroup {
     fn drop(&mut self) {
+        // Revoke all outstanding signal handles before the leader can be reaped.
+        // A completed group has already released its registry entry.
+        let mut guard = self.group.control.lock();
+        if !matches!(*guard, super::GroupState::Running { .. }) {
+            return;
+        }
+        let super::GroupState::Running { mut tree, .. } =
+            std::mem::replace(&mut *guard, super::GroupState::Unconfirmed)
+        else {
+            unreachable!()
+        };
+        drop(guard);
+        self.group.handle.unregister(&self.group.registry);
+        let _ = tree.kill();
         #[cfg(unix)]
-        if !self.drained {
-            self.group.unregister();
-        }
-        #[cfg(windows)]
-        self.group.unregister();
-        if let Some(mut child) = self.group.child.take() {
-            // The Windows kill-on-close Job owns the tree. Never wait on its
-            // completion port here: an outstanding pipe is not an acknowledgement.
-            #[cfg(windows)]
-            let _ = child.kill();
-            // Once the whole Unix group was reaped its numeric PGID is reusable.
-            #[cfg(unix)]
-            if !self.drained {
-                let _ = child.kill();
-            }
-            #[cfg(unix)]
-            self.reaper.reap(child.into_inner());
-        }
+        self.reaper.reap(tree.into_child());
     }
 }
 

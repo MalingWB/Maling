@@ -110,6 +110,26 @@ impl AcpPromptInteractionIdentity {
         }
     }
 
+    pub(crate) fn pending_settlement(&self, dir: &Utf8Path) -> Result<AcpInteractionSettlement> {
+        Ok(if self.with_owner(dir, || Ok(true))? {
+            AcpInteractionSettlement::Pending
+        } else {
+            AcpInteractionSettlement::Cancelled
+        })
+    }
+
+    pub(super) fn with_owner(
+        &self,
+        dir: &Utf8Path,
+        respond: impl FnOnce() -> Result<bool>,
+    ) -> Result<bool> {
+        match self.turn_id.as_deref() {
+            Some(turn) => super::events::with_interaction_turn(dir, turn, respond),
+            // Direct background interactions outlive an individual prompt.
+            None => respond(),
+        }
+    }
+
     pub(super) fn matches_timeline_event(&self, event: &AcpUiEvent) -> bool {
         if event.kind != self.kind.event_kind() {
             return false;
@@ -179,18 +199,19 @@ where
     write_json(path, &pending)
 }
 
-pub(super) fn commit_prompt_interaction_response<T, R>(
+pub(super) type InteractionFilter<'a> = &'a dyn Fn(&AcpPromptInteractionIdentity) -> bool;
+
+pub(super) fn commit_prompt_interaction_response<T>(
     attempt_dir: &Utf8Path,
     pending_path: &Utf8Path,
     response_path: &Utf8Path,
     pending: &PendingAcpPromptInteractionState<T>,
     timeline: Option<&TimelineItemIdentity>,
-    response: &R,
+    reserve_response: impl Fn() -> Result<bool>,
     project: impl Fn(AcpUiEvent, u64) -> AcpUiEvent,
 ) -> Result<bool>
 where
     T: DeserializeOwned + PartialEq,
-    R: Serialize,
 {
     let branch_id = timeline.map_or(ROOT_BRANCH_ID, |item| item.branch_id.as_str());
     validate_conversation_branch_id(branch_id)?;
@@ -223,8 +244,9 @@ where
             {
                 return Ok(false);
             }
-            write_json(response_path, response)?;
-            Ok(true)
+            // The owner may have changed while waiting for either lock. Let
+            // the caller revalidate and publish inside this same reservation.
+            reserve_response()
         })
     };
     commit_interaction_response(&path, &pending.identity, timeline, reserve, project)

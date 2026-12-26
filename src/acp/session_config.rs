@@ -303,6 +303,14 @@ pub fn reconcile_session_config_overrides(
 /// Context, and never hide Luna Fast just because Doctor current is Grok.
 pub type ModelBoundCatalogs = BTreeMap<String, Value>;
 
+/// Stored model catalogues belong to one effective adapter launch only.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentModelCatalogs {
+    pub config_fingerprint: String,
+    pub catalogs: ModelBoundCatalogs,
+}
+
 /// Successful Doctor: forget models the Agent no longer lists, then record the
 /// probe's current model. Returns `None` when nothing changed.
 pub fn merge_doctor_model_bound_catalogs(
@@ -810,61 +818,22 @@ pub fn restore_session_model_bound_options(
 /// Authoring upsert may only consume a session catalog that this session
 /// actually observed for the live current model. A retargeted leftover table
 /// must not stamp B's Context as A.
-pub fn authoring_upsert_payload_from_session_catalog(
+pub(crate) fn authoring_upsert_payload_from_session_catalog(
     live_config_options: Option<&Value>,
     session_catalogs: &BTreeMap<String, Value>,
     current_model_id: Option<&str>,
 ) -> Option<Value> {
-    let current = current_model_id
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .or_else(|| live_catalog_model_id(live_config_options))?;
-    let bound = session_catalogs.get(&current)?;
-    let mut options = Vec::new();
-    if let Some(live) = live_config_options.and_then(live_config_option_array) {
-        for option in live {
-            if option_category(Some(option)).is_some_and(is_model_bound_config_category) {
-                continue;
-            }
-            let mut option = option.clone();
-            if option.get("id").and_then(Value::as_str) == Some("model")
-                || option.get("category").and_then(Value::as_str) == Some("model")
-            {
-                if let Some(object) = option.as_object_mut() {
-                    object.insert("currentValue".into(), Value::String(current.clone()));
-                }
-            }
-            options.push(option);
-        }
+    let options = live_config_options.and_then(live_config_option_array)?;
+    let current = catalog_model_current_value(options)?;
+    if current_model_id.is_some_and(|id| id.trim() != current) {
+        return None;
     }
-    if options.iter().all(|option| {
-        option.get("id").and_then(Value::as_str) != Some("model")
-            && option.get("category").and_then(Value::as_str) != Some("model")
-    }) {
-        options.insert(
-            0,
-            serde_json::json!({
-                "id": "model",
-                "category": "model",
-                "currentValue": current,
-            }),
-        );
-    }
-    if let Some(bound) = bound.as_array() {
-        let insert_at = options
-            .iter()
-            .position(|option| {
-                option.get("id").and_then(Value::as_str) == Some("model")
-                    || option.get("category").and_then(Value::as_str) == Some("model")
-            })
-            .map(|index| index + 1)
-            .unwrap_or(options.len());
-        for (offset, option) in bound.iter().cloned().enumerate() {
-            options.insert(insert_at + offset, option);
-        }
-    }
-    Some(Value::Array(options))
+    let observed = session_catalogs.get(&current)?.as_array()?;
+    options
+        .iter()
+        .filter(|option| option_category(Some(option)).is_some_and(is_model_bound_config_category))
+        .eq(observed.iter())
+        .then(|| Value::Array(options.to_vec()))
 }
 
 fn replace_live_bound_options(live_config_options: &mut Option<Value>, restored: &Value) -> bool {

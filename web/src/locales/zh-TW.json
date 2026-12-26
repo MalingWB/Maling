@@ -966,9 +966,30 @@
       "unsupported-platform": "Agent {{agentType}} 不支援目前平台（{{os}}/{{arch}}）。",
       "not-configured": "Agent {{agentType}} 尚未設定。",
       "display-name-required": "請填寫 Agent 名稱。",
-      "command-required": "請填寫 Agent 啟動命令。"
+      "command-required": "請填寫 Agent 啟動命令。",
+      "probe-busy": "Agent 檢查忙碌中，請稍後再試。",
+      "probe-failed": "無法檢查 Agent，請再試一次。",
+      "probe-cancelled": "已取消檢查 Agent。",
+      "observation-write-failed": "無法儲存 Agent 檢查結果。",
+      "invalid-request": "Agent 檢查請求無效。",
+      "command-scope-mismatch": "命令清單與目前的 Agent 或專案不符，請重新開啟選單。"
     },
     "acp": {
+      "attempt-busy": "此工作階段仍在執行，請在執行結束後重試。",
+      "attempt-owner-unverified": "暫時無法確認回合是否已結束，請重新核對。",
+      "control-unavailable": "目前無法讀取工作階段控制資訊，請重試。",
+      "log-invalid-scope": "找不到對應的工作階段或記錄檔，請重新開啟工作階段。",
+      "log-invalid-evidence": "無法驗證記錄檔檢查結果，請重新檢查。",
+      "log-unsupported-damage": "記錄檔損毀超出可安全修復的範圍。",
+      "log-index-conflict": "記錄檔和索引不一致，無法安全修復。",
+      "log-recheck-required": "記錄檔已變更或確認已過期，請重新檢查。",
+      "log-maintenance-pending": "記錄檔修復尚未完成，請重試以還原歷史記錄。",
+      "log-history-only": "此工作階段僅供瀏覽，無法繼續傳送。",
+      "log-backup-failed": "無法完整備份並驗證原始記錄檔，已停止修復。",
+      "log-insufficient-space": "磁碟空間不足，請釋放空間後重新檢查。",
+      "log-publish-failed": "記錄檔修復未能完成，請重新開啟工作階段核對結果。",
+      "log-io-failed": "無法讀寫記錄檔，請檢查檔案使用狀態與存取權限。",
+      "log-cancelled": "已取消記錄檔檢查。",
       "model-config-unavailable": "無法取得此模型的設定，可以繼續使用目前設定。",
       "composer-history-stale": "輸入歷史已更新，請清空輸入後重試。",
       "composer-history-not-found": "該條輸入歷史已不可用。",
@@ -990,6 +1011,7 @@
       "adapter-exited": "Agent 程式在 {{method}} 階段退出。請檢查命令、參數、環境變數、網路和認證狀態。",
       "adapter-exited-with-code": "Agent 程式在 {{method}} 階段退出（退出碼 {{exitCode}}）。請檢查命令、參數、環境變數、網路和認證狀態。",
       "adapter-start-failed": "無法啟動 {{command}}：{{osError}}",
+      "invalid-commands": "Agent 傳回的 ACP 命令清單無效。",
       "doctor-timeout": "Agent 環境診斷在 {{method}} 階段逾時。"
     },
     "app": {
@@ -1432,7 +1454,7 @@
     "entries": "項",
     "diagnose": "環境診斷",
     "diagnosing": "診斷中",
-    "savedAndDiagnosing": "設定已儲存，正在背景診斷。",
+    "saved": "設定已儲存。",
     "diagnosticComplete": "環境診斷完成，診斷程式已退出。",
     "connectionGuide": {
       "title": "接入條件",
@@ -2532,6 +2554,25 @@
     "noChangedFiles": "沒有可查看的變更檔案"
   },
   "acp": {
+    "logMaintenance": {
+      "inspect": {
+        "timeline": "檢查對話記錄",
+        "raw": "檢查原始訊框"
+      },
+      "title": {
+        "timeline": "修復對話記錄？",
+        "raw": "修復原始訊框記錄？"
+      },
+      "inspecting": "正在檢查…",
+      "repairing": "正在修復…",
+      "summary": "可保留 {{records}} 筆完整記錄。將移除從位移 {{offset}} 開始的 {{bytes}} 個零位元組。",
+      "lastTrusted": "最後一筆可信記錄的時間為 {{time}}。",
+      "backup": "修復前會完整備份原始檔案。最後一次操作的結果可能遺失，系統不會自動重傳訊息或重新執行工具。",
+      "rawOnly": "僅修復原始訊框，不會變更對話記錄或傳送權限。",
+      "recheck": "修復後將重新確認能否繼續傳送訊息。",
+      "confirm": "備份並修復"
+    },
+    "turnInterrupted": "本次對話回合已中斷。最後一次操作的結果可能遺失，請先核對工作區。",
     "modelConfigNotFetched": "尚未取得此模型的設定",
     "fetchModelConfig": "取得模型設定",
     "fetchingModelConfig": "正在取得…",
@@ -2643,6 +2684,9 @@
     "autoAccept": "自動批准",
     "autoAcceptGroup": "{{appName}}來幫你…",
     "slashAgentGroup": "Agent",
+    "commandChecking": "正在檢查 Agent 命令…",
+    "commandMissing": "未收到 Agent 命令",
+    "commandFailed": "無法載入 Agent 命令",
     "mentionFiles": "檔案",
     "addMenu": "加入對話",
     "addWorkspaceFile": "加入工作空間檔案",

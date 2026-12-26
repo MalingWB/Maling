@@ -46,8 +46,9 @@ export interface SlashCatalogGroup {
   items: SlashCatalogItem[];
   /** Local choices remain accessible through + even when an ACP command owns the slash token. */
   skills?: SlashCatalogItem[];
-  /** Shown in place of items while a group's entries are loading, empty or failed. */
+  /** Loading and error feedback can accompany previously available commands. */
   status?: SlashCatalogGroupStatus;
+  onRetry?: () => void;
 }
 
 export type MentionCategory = 'files' | 'roles';

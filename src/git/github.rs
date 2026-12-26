@@ -1158,6 +1158,53 @@ fn github_operation_cell(operation_id: &str) -> Result<Arc<GitHubOperationCell>>
         })
 }
 
+fn observe_github_process(
+    cell: &GitHubOperationCell,
+    process: ManagedProcessGroup,
+) -> Option<std::process::ExitStatus> {
+    let lock = || {
+        cell.process.lock().map_err(|_| {
+            GitHubServiceError::new("github.operation-process-poisoned", serde_json::json!({}))
+        })
+    };
+    let outcome = (|| -> Result<_> {
+        *lock()? = Some(process);
+        loop {
+            {
+                let mut slot = lock()?;
+                let child = slot.as_mut().context("missing GitHub operation process")?;
+                if cell.cancel_requested.load(Ordering::SeqCst) {
+                    child.terminate(PROCESS_GROUP_TERMINATION_GRACE)?;
+                }
+                if let Some(status) = child.try_wait()? {
+                    return Ok(status);
+                }
+            }
+            thread::sleep(OPERATION_POLL_INTERVAL);
+        }
+    })();
+    // The last owner may have to confirm termination. Do that outside the
+    // registry lock even if the process observation itself was unsuccessful.
+    let ended = cell
+        .process
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    drop(ended);
+    match outcome {
+        Ok(status) => Some(status),
+        Err(error) => {
+            finish_github_operation(
+                cell,
+                GitHubOperationStatus::Failed,
+                Some(anyhow_github_operation_error(&error)),
+                None,
+            );
+            None
+        }
+    }
+}
+
 fn run_github_login(
     executable: PathBuf,
     cwd: camino::Utf8PathBuf,
@@ -1208,40 +1255,9 @@ fn run_github_login(
         );
         return;
     };
-    if let Ok(mut slot) = cell.process.lock() {
-        *slot = Some(process);
-    } else {
-        finish_github_operation(
-            &cell,
-            GitHubOperationStatus::Failed,
-            Some(GitHubOperationError {
-                code: "github.operation-process-poisoned".to_string(),
-                params: serde_json::json!({}),
-            }),
-            None,
-        );
+    let Some(status) = observe_github_process(&cell, process) else {
         return;
-    }
-    let status = loop {
-        if cell.cancel_requested.load(Ordering::SeqCst) {
-            if let Ok(mut slot) = cell.process.lock()
-                && let Some(process) = slot.as_mut()
-            {
-                let _ = process.terminate(PROCESS_GROUP_TERMINATION_GRACE);
-            }
-        }
-        let status = cell.process.lock().ok().and_then(|mut slot| {
-            slot.as_mut()
-                .and_then(|process| process.try_wait().ok().flatten())
-        });
-        if let Some(status) = status {
-            break status;
-        }
-        thread::sleep(OPERATION_POLL_INTERVAL);
     };
-    if let Ok(mut slot) = cell.process.lock() {
-        drop(slot.take());
-    }
     if cell.cancel_requested.load(Ordering::SeqCst) {
         finish_github_operation(&cell, GitHubOperationStatus::Cancelled, None, None);
     } else if status.success() {
@@ -1363,39 +1379,9 @@ fn run_github_pr_create(
     };
     let stdout_reader = thread::spawn(move || read_bounded_output(stdout));
     let stderr_reader = thread::spawn(move || read_bounded_output(stderr));
-    if let Ok(mut slot) = cell.process.lock() {
-        *slot = Some(process);
-    } else {
-        finish_github_operation(
-            &cell,
-            GitHubOperationStatus::Failed,
-            Some(GitHubOperationError {
-                code: "github.operation-process-poisoned".to_string(),
-                params: serde_json::json!({}),
-            }),
-            None,
-        );
+    let Some(status) = observe_github_process(&cell, process) else {
         return;
-    }
-    let status = loop {
-        if cell.cancel_requested.load(Ordering::SeqCst)
-            && let Ok(mut slot) = cell.process.lock()
-            && let Some(process) = slot.as_mut()
-        {
-            let _ = process.terminate(PROCESS_GROUP_TERMINATION_GRACE);
-        }
-        let status = cell.process.lock().ok().and_then(|mut slot| {
-            slot.as_mut()
-                .and_then(|process| process.try_wait().ok().flatten())
-        });
-        if let Some(status) = status {
-            break status;
-        }
-        thread::sleep(OPERATION_POLL_INTERVAL);
     };
-    if let Ok(mut slot) = cell.process.lock() {
-        drop(slot.take());
-    }
     let stdout = stdout_reader
         .join()
         .ok()
@@ -2029,6 +2015,73 @@ mod tests {
                 "nameWithOwner,defaultBranchRef",
             ]
         );
+    }
+
+    #[test]
+    fn operation_observation_error_ends_login() {
+        assert_observation_fails(GitHubOperationKind::Login);
+    }
+
+    #[test]
+    fn operation_observation_error_ends_pr_creation() {
+        assert_observation_fails(GitHubOperationKind::PrCreate);
+    }
+
+    fn assert_observation_fails(kind: GitHubOperationKind) {
+        let dir = tempfile::tempdir().unwrap();
+        let (fake, _, _) = create_fake_gh(dir.path());
+        let cwd = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
+        let host = "github.com".to_owned();
+        let cell = Arc::new(GitHubOperationCell {
+            state: Mutex::new(GitHubOperation {
+                operation_id: "isolated".to_owned(),
+                kind,
+                host: host.clone(),
+                status: GitHubOperationStatus::Queued,
+                cancelable: true,
+                started_at: None,
+                completed_at: None,
+                error: None,
+                result_url: None,
+            }),
+            process: Mutex::new(None),
+            cancel_requested: AtomicBool::new(false),
+            update_sink: None,
+        });
+        // Bound the failing fixture even if the caller repeatedly loses the
+        // error. The fake command would otherwise complete successfully.
+        crate::process::FIXTURE_OBSERVATION_ERRORS.set(1);
+        match kind {
+            GitHubOperationKind::Login => run_github_login(fake, cwd, host, cell.clone()),
+            GitHubOperationKind::PrCreate => run_github_pr_create(
+                fake,
+                cwd,
+                GitHubPullRequestCreateInput {
+                    host,
+                    repository: "acme/widgets".into(),
+                    head: "feature".into(),
+                    base: "main".into(),
+                    title: "fixture".into(),
+                    body: "test".into(),
+                    draft: true,
+                },
+                cell.clone(),
+            ),
+        }
+        crate::process::FIXTURE_OBSERVATION_ERRORS.set(0);
+        assert!(cell.process.lock().unwrap().is_none());
+        let operation = cell.state.lock().unwrap();
+        assert_eq!(
+            operation.status,
+            GitHubOperationStatus::Failed,
+            "{operation:?}"
+        );
+        assert_eq!(
+            operation.error.as_ref().unwrap().code,
+            "github.operation-failed"
+        );
+        assert!(operation.completed_at.is_some());
+        assert!(!operation.cancelable);
     }
 
     #[test]

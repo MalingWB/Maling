@@ -703,6 +703,7 @@ function UpdateStatusInline({ status, busy, onCheckUpdate, onInstallUpdate }: { 
   const { t } = useTranslation();
   const update = status.update ?? null;
   const action = updateActionState(status);
+  const checkDisabled = busy || status.status === 'checking' || status.status === 'downloading' || status.status === 'ready';
   const statusClass = action === 'failed' || status.status === 'error'
     ? 'text-destructive'
     : action
@@ -713,7 +714,7 @@ function UpdateStatusInline({ status, busy, onCheckUpdate, onInstallUpdate }: { 
   return (
     <div className="min-w-0 flex-1 space-y-1.5">
       <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-sm">
-        <Button size="sm" variant="secondary" onClick={() => void onCheckUpdate()} disabled={busy || status.status === 'checking'}>{status.status === 'checking' ? <Loader2 className="mr-1.5 size-3.5 animate-spin" /> : null}{t('settings.updater.checkNow')}</Button>
+        <Button size="sm" variant="secondary" onClick={() => void onCheckUpdate()} disabled={checkDisabled}>{status.status === 'checking' ? <Loader2 className="mr-1.5 size-3.5 animate-spin" /> : null}{t('settings.updater.checkNow')}</Button>
         {status.checkedAt ? <span className="text-xs text-muted-foreground">{t('settings.updater.lastCheckedAt', { time: formatCheckedAt(status.checkedAt) })}</span> : null}
       </div>
       {hasResultRow ? (

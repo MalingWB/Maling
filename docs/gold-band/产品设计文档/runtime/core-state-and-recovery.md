@@ -64,7 +64,9 @@ run 持久化为 `Paused / Completed` 后，使用该 run 中的 token 条件删
 - `Accepting`：恢复完成后接受新 run；scheduler 才能注册未被隔离的工作空间。
 - `ShuttingDown`：先关闭 run admission，再停止并等待 scheduler，最后只暂停 `ActiveRuntimeRegistry` 快照中的真实活跃 locator。
 
-退出流程不扫描工作空间或历史 run。候选已登记但没有进入当前进程 active registry 时，不会被正常退出误当作活跃 run；它由下次启动按 canonical state 校验。
+退出和重启从 Cleaning 起共用一次 15 秒预算。先关闭创建和发布准入，再按活跃候选暂停运行，依靠本进程的连接、会话代次和可撤销进程实例控制权回收资源。预留 2 秒给全部实例共同确认，未确认项明确记录。上次运行遗留的 PID 不能授权任何终止请求。退出流程不扫描工作空间或历史 run。候选已登记但没有进入当前进程 active registry 时，不会被正常退出误当作活跃 run；它由下次启动按 canonical state 校验。
+
+同步捕获输出的 Git 调用也在执行前取得进程创建预约。关闭准入后，底层新调用返回 `Interrupted`，工作区身份查询透传该错误，版本探测等服务仍按原有契约显示能力不可用。已取得预约的同步调用沿用标准库输出收集和自然完成语义，返回或报错时释放预约。到共同截止时间仍未返回时必须报告未确认。预约不提供终止仓库写操作或任意进程的权限。
 
 ## 6. 一致性、锁与失败隔离
 
@@ -89,3 +91,15 @@ run 持久化为 `Paused / Completed` 后，使用该 run 中的 token 条件删
 持久化与启动清理必须使用生产入口做进程边界等价测试：第一个 `DesktopState` 将候选写入隔离的物理 `core.db` 并持久化 token 匹配的 Running `run.json` 后销毁；第二个 `DesktopState` 重新打开同一路径，只通过 `recover_interrupted_conversation_workspaces` 将 run 收敛为 `Paused + ProcessInterrupted` 并删除候选；第三个 `DesktopState` 再次打开时必须读取到零候选，且不得再次改写 run。该测试同时固定“SQLite durable、启动消费、用完即删、后续启动 no-op”四个接口不变量，不使用进程内 mock 表替代数据库。
 
 并发 admission 必须覆盖 Continue 先提交、retry 先提交和迟到 completed recovery：失败请求被拒绝后，canonical Run token、物理 `core.db` 候选及退出时 active registry 快照仍须指向同一已接受执行。两个并发 retry 只能创建一个新 attempt、启动一次 provider，并返回同一 accepted identity。
+
+固定 Run 继续在发布 Running 前取得 attempt writer。前台驱动、后台线程创建、准备 Provider 和终态提交期间须连续保有跨进程所有权。线程创建失败也须在释放前收敛。另一宿主在交接中尝试恢复时应收到 `acp.attempt-busy`，Run、Round、节点和回合快照均保持原值。
+
+从 Paused 状态前台继续时，先核对输入与 worker 引用，取得写入资格并重新核对状态和目标 attempt，然后才发布第一次进度。进度存储暂时阻塞时也不能让维护取得独占。
+
+首个节点准备、同轮与跨轮后继派发均在发布目标状态前取得目标 attempt 的写入资格。人工验收从预约到前台或后台完成状态转换都由同一提交租约持有写入资格。维护已独占时拒绝预约，预约未移交时也不能开始维护。取消预约或完成状态转换后释放相应资格。
+
+待发送消息被取回编辑后，写入资格随编辑交接保留到删除、显式释放或超时。重入时必须先独占 attempt，再确认回合空闲、队列版本未变，才可恢复失主编辑。恢复投递还需要可核验的接收凭据。恢复结果和自动暂停在同一队列版本提交。
+
+新 Run 先持有入口 attempt 写入资格，完成执行计划、工作流快照、Round 和入口节点写入，再发布 Running 的 run.json。准备失败或调用方未接受时，撤销恢复候选，释放写入资格并移除本次预留目录。
+
+编辑预订由 attempt、队列项和取回时的队列版本共同标识，只有持有该预订的回调可确认删除或释放。恢复自动投递时按 admission 的同一生命周期来源识别已终结的回合，核验接收记录后一次提交队列项、模式和暂停状态。先持久化恢复结果，再解除进程内门禁。

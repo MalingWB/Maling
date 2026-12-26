@@ -1637,8 +1637,10 @@ mod tests {
 
     #[test]
     fn migrator_repairs_real_linked_worktree_registration_after_runtime_move() {
+        // The legacy project id repeats the entire absolute workspace path.
+        // Keep the fixture names short enough for Git for Windows' worktree metadata.
         let directory = tempdir().unwrap();
-        let workspace = Utf8PathBuf::from_path_buf(directory.path().join("workspace")).unwrap();
+        let workspace = Utf8PathBuf::from_path_buf(directory.path().join("w")).unwrap();
         std::fs::create_dir_all(workspace.as_std_path()).unwrap();
         let runner = GitCommandRunner::default();
         assert!(runner.run(&workspace, &["init"]).unwrap().success);
@@ -1668,10 +1670,10 @@ mod tests {
                 .success
         );
 
-        let test_home = directory.path().join("user-home");
+        let test_home = directory.path().join("h");
         let path_config = StoragePathConfig {
             app_key: "gold-band-identity-git-repair-test",
-            config_dir_name: ".gold-band-identity-git-repair-test",
+            config_dir_name: ".gb",
             home_env_var: "GOLD_BAND_IDENTITY_GIT_REPAIR_TEST_HOME",
         };
         unsafe { std::env::set_var(path_config.home_env_var, &test_home) };

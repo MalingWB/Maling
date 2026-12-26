@@ -65,8 +65,20 @@ export function subscribePersonalAnalyticsUpdates(listener: Parameters<NonNullab
   return getRuntimeApi().subscribePersonalAnalyticsUpdates?.(listener) ?? Promise.resolve(() => {});
 }
 
-export function getAgentCommandCatalog(agentType: string, workspacePath: string) {
-  return getRuntimeApi().getAgentCommandCatalog(agentType, workspacePath);
+export function getAgentCommandCatalog(agentType: string, workspacePath: string, projectId?: string, includeSkills?: boolean) {
+  return getRuntimeApi().getAgentCommandCatalog(agentType, workspacePath, projectId, includeSkills);
+}
+
+export function probeAgent(...args: Parameters<ReturnType<typeof getRuntimeApi>['probeAgent']>) {
+  return getRuntimeApi().probeAgent(...args);
+}
+
+export function cancelAgentProbe(requestId: string) {
+  return getRuntimeApi().cancelAgentProbe(requestId);
+}
+
+export function startAgentDiagnostics() {
+  return getRuntimeApi().startAgentDiagnostics();
 }
 
 
@@ -91,10 +103,12 @@ export function doctorAgent(agentType: string) {
 }
 
 const pendingModelConfig = new Map<string, Promise<import('./types').ManagedAgentVm>>();
-export function fetchAgentModelConfig(agentType: string, modelId: string) {
-  const key = JSON.stringify([agentType, modelId]);
+export function fetchAgentModelConfig(...target: [agentType: string, modelId: string, launchGeneration?: number]) {
+  const key = JSON.stringify(target);
   const pending = pendingModelConfig.get(key);
   if (pending) return pending;
+  // The desktop resolves the live launch. The generation only scopes local waiters.
+  const [agentType, modelId] = target;
   const request = getRuntimeApi().fetchAgentModelConfig(agentType, modelId).then((agent) => {
     if (!Object.prototype.hasOwnProperty.call(agent.modelBoundCatalogs ?? {}, modelId)) {
       throw { code: 'acp.model-config-unavailable', params: {} };
@@ -350,6 +364,22 @@ export function rerunFailedNode(request: Parameters<ReturnType<typeof getRuntime
 
 export function getLogPage(query: Parameters<ReturnType<typeof getRuntimeApi>['getLogPage']>[0]) {
   return getRuntimeApi().getLogPage(query);
+}
+
+export function reenterAcpSession(input: import('./types').AcpReentryInput) {
+  return getRuntimeApi().reenterAcpSession(input);
+}
+
+export function inspectAcpLogDamage(input: import('./types').AcpLogInspectionInput) {
+  return getRuntimeApi().inspectAcpLogDamage(input);
+}
+
+export function cancelAcpLogInspection(requestId: string) {
+  return getRuntimeApi().cancelAcpLogInspection(requestId);
+}
+
+export function repairAcpLogTail(input: import('./types').AcpLogRepairInput) {
+  return getRuntimeApi().repairAcpLogTail(input);
 }
 
 export function getAcpSession(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, query?: Parameters<ReturnType<typeof getRuntimeApi>['getAcpSession']>[6], fallback?: Parameters<ReturnType<typeof getRuntimeApi>['getAcpSession']>[7], outerNodeId?: string | null, outerAttemptId?: string | null) {
@@ -645,12 +675,12 @@ export function getConversationQueuedPrompt(projectId: string | null | undefined
   return getRuntimeApi().getConversationQueuedPrompt(projectId, taskId, runId, roundId, nodeId, attemptId, itemId, outerNodeId, outerAttemptId);
 }
 
-export function releaseConversationQueuedPromptEdit(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, itemId: string, outerNodeId?: string | null, outerAttemptId?: string | null) {
-  return getRuntimeApi().releaseConversationQueuedPromptEdit(projectId, taskId, runId, roundId, nodeId, attemptId, itemId, outerNodeId, outerAttemptId);
+export function releaseConversationQueuedPromptEdit(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, itemId: string, editRevision: number, outerNodeId?: string | null, outerAttemptId?: string | null) {
+  return getRuntimeApi().releaseConversationQueuedPromptEdit(projectId, taskId, runId, roundId, nodeId, attemptId, itemId, editRevision, outerNodeId, outerAttemptId);
 }
 
-export function deleteConversationQueuedPrompt(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, itemId: string, outerNodeId?: string | null, outerAttemptId?: string | null) {
-  return getRuntimeApi().deleteConversationQueuedPrompt(projectId, taskId, runId, roundId, nodeId, attemptId, itemId, outerNodeId, outerAttemptId);
+export function deleteConversationQueuedPrompt(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, itemId: string, intent: import('./api/client').QueuedPromptDeleteIntent, outerNodeId?: string | null, outerAttemptId?: string | null) {
+  return getRuntimeApi().deleteConversationQueuedPrompt(projectId, taskId, runId, roundId, nodeId, attemptId, itemId, intent, outerNodeId, outerAttemptId);
 }
 
 export function useConversationQueuedPrompt(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, itemId: string, interruptActive?: boolean, outerNodeId?: string | null, outerAttemptId?: string | null) {

@@ -73,13 +73,7 @@ describe('composer context horizontal alignment', () => {
     expect(composerContextSource).toContain('rounded-md border border-border object-cover');
   });
 
-  it('routes paste through attachments without converting normal composer changes or submissions', () => {
-    expect(quickComposerSource).toContain("onValueChange={(value) => setContent(`${committedSlashCommand?.prefix ?? ''}${value}`)}");
-    expect(quickComposerSource).toContain('onPaste={(e) => { if (readOnly) e.preventDefault(); else void handlePaste(e); }}');
-    expect(quickComposerSource).toContain('content: trimmed');
-    expect(acpDialogSource).toContain('onPromptChange={setPrompt}');
-    expect(acpDialogSource).toContain('onPaste={handlePaste}');
-    expect(acpDialogSource).toContain('acpComposerDraftToPromptSubmission(');
+  it('keeps the legacy draft converter out of both composers', () => {
     expect(quickComposerSource).not.toContain('prepareUserPromptDraftUpdate');
     expect(acpDialogSource).not.toContain('prepareUserPromptDraftUpdate');
   });

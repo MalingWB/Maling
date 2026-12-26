@@ -4419,9 +4419,9 @@
     "zh": "诊断中"
   },
   {
-    "path": "agentManagement.savedAndDiagnosing",
-    "en": "Configuration saved. Diagnosing in the background.",
-    "zh": "配置已保存，正在后台诊断。"
+    "path": "agentManagement.saved",
+    "en": "Configuration saved.",
+    "zh": "配置已保存。"
   },
   {
     "path": "agentManagement.diagnosticComplete",

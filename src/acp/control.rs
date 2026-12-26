@@ -11,6 +11,7 @@ use crate::acp::events::{
     current_timestamp, load_verified_timeline_items, patch_session_runtime_control,
     read_session_metadata_value,
 };
+use crate::acp::ownership::AttemptLease;
 use crate::domain::{TurnControlMode, TurnControlTransitionCause};
 
 const SNAPSHOT_FILE: &str = "acp.snapshot.json";
@@ -38,6 +39,7 @@ fn cursor_lock(attempt_dir: &Utf8Path) -> &'static Mutex<()> {
 }
 
 pub fn mark_runtime_interrupted(attempt_dir: &Utf8Path) -> Result<AcpRuntimeControlCursor> {
+    let _lease = AttemptLease::try_write(attempt_dir)?;
     let lock = cursor_lock(attempt_dir);
     let _guard = lock
         .lock()
@@ -57,6 +59,7 @@ pub fn mark_runtime_interrupted(attempt_dir: &Utf8Path) -> Result<AcpRuntimeCont
 pub fn prepare_manual_follow_up(
     attempt_dir: &Utf8Path,
 ) -> Result<Option<(Option<String>, String)>> {
+    let _lease = AttemptLease::try_write(attempt_dir)?;
     let lock = cursor_lock(attempt_dir);
     let _guard = lock
         .lock()
@@ -79,6 +82,7 @@ pub fn commit_manual_follow_up(
     source_transition_id: Option<&str>,
     transition_id: &str,
 ) -> Result<bool> {
+    let _lease = AttemptLease::try_write(attempt_dir)?;
     let lock = cursor_lock(attempt_dir);
     let _guard = lock
         .lock()
@@ -108,6 +112,7 @@ pub fn commit_manual_follow_up(
 }
 
 pub fn prepare_workflow_continued(attempt_dir: &Utf8Path) -> Result<Option<(String, String)>> {
+    let _lease = AttemptLease::try_write(attempt_dir)?;
     let lock = cursor_lock(attempt_dir);
     let _guard = lock
         .lock()
@@ -129,6 +134,7 @@ pub fn commit_workflow_continued(
     source_transition_id: &str,
     transition_id: &str,
 ) -> Result<bool> {
+    let _lease = AttemptLease::try_write(attempt_dir)?;
     let lock = cursor_lock(attempt_dir);
     let _guard = lock
         .lock()
@@ -153,9 +159,21 @@ pub fn commit_workflow_continued(
     Ok(true)
 }
 
+/// Read fixed metadata only. Recovering a legacy cursor may scan the
+/// Timeline and publish a migration, and is reserved for mutating callers.
+pub fn read_runtime_control_cursor(
+    attempt_dir: &Utf8Path,
+) -> Result<Option<AcpRuntimeControlCursor>> {
+    let _guard = cursor_lock(attempt_dir)
+        .lock()
+        .map_err(|_| anyhow!("runtime control cursor lock poisoned"))?;
+    Ok(load_persisted_cursor_unlocked(attempt_dir)?.0)
+}
+
 pub fn load_runtime_control_cursor(
     attempt_dir: &Utf8Path,
 ) -> Result<Option<AcpRuntimeControlCursor>> {
+    let _lease = AttemptLease::try_write(attempt_dir)?;
     let lock = cursor_lock(attempt_dir);
     let _guard = lock
         .lock()
@@ -582,6 +600,12 @@ mod tests {
         crate::storage::append_jsonl(&path, &serde_json::json!({"item":{
             "id":"late-event","seq":2,"timestamp":"2Z","kind":"userPrompt","raw":{"runtimeControl":cursor}
         }})).unwrap();
+        assert!(
+            super::read_runtime_control_cursor(attempt)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!attempt.join("acp.maintenance.lock").exists());
         let error = load_runtime_control_cursor(attempt).unwrap_err();
         assert_eq!(error.to_string(), "acp.timeline-record-corrupt");
         assert!(!attempt.join(SNAPSHOT_FILE).exists());

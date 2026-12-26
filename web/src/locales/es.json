@@ -966,9 +966,30 @@
       "unsupported-platform": "Agent {{agentType}} no es compatible con la plataforma actual ({{os}}/{{arch}}).",
       "not-configured": "El Agent {{agentType}} no está configurado.",
       "display-name-required": "Introduzca un nombre de Agent.",
-      "command-required": "Introduzca un comando de inicio del Agent."
+      "command-required": "Introduzca un comando de inicio del Agent.",
+      "probe-busy": "Hay demasiadas comprobaciones de Agent en curso. Inténtelo de nuevo más tarde.",
+      "probe-failed": "No se pudo comprobar el Agent. Inténtelo de nuevo.",
+      "probe-cancelled": "Se canceló la comprobación del Agent.",
+      "observation-write-failed": "No se pudieron guardar los resultados de la comprobación del Agent.",
+      "invalid-request": "La solicitud de comprobación del Agent no es válida.",
+      "command-scope-mismatch": "La lista de comandos pertenece a otro Agent o proyecto. Vuelva a abrir el menú."
     },
     "acp": {
+      "attempt-busy": "La sesión sigue en ejecución. Inténtalo de nuevo cuando termine.",
+      "attempt-owner-unverified": "No se pudo confirmar si el turno terminó. Vuelve a comprobarlo.",
+      "control-unavailable": "Los controles de la sesión no están disponibles. Inténtalo de nuevo.",
+      "log-invalid-scope": "No se encontró la sesión o el registro. Vuelve a abrir la sesión.",
+      "log-invalid-evidence": "No se pudo validar el resultado. Vuelve a inspeccionar el registro.",
+      "log-unsupported-damage": "Los daños superan el límite de reparación segura.",
+      "log-index-conflict": "El registro y el índice no coinciden. No es seguro repararlos.",
+      "log-recheck-required": "El registro cambió o la confirmación caducó. Vuelve a inspeccionarlo.",
+      "log-maintenance-pending": "La reparación está incompleta. Vuelve a intentarlo para recuperar el historial.",
+      "log-history-only": "Solo puedes consultar el historial de esta sesión. No puedes enviar más mensajes.",
+      "log-backup-failed": "La reparación se detuvo porque no se pudo crear y verificar la copia del registro original.",
+      "log-insufficient-space": "Falta espacio en disco. Libera espacio y vuelve a inspeccionar el registro.",
+      "log-publish-failed": "No se pudo completar la reparación. Vuelve a abrir la sesión para comprobar el resultado.",
+      "log-io-failed": "No se puede acceder al registro. Comprueba el uso del archivo y los permisos.",
+      "log-cancelled": "Se canceló la inspección del registro.",
       "model-config-unavailable": "No se pudo obtener la configuración de este modelo. Puedes continuar con los ajustes actuales.",
       "composer-history-stale": "El historial de entrada ha cambiado. Borre la entrada e inténtelo de nuevo.",
       "composer-history-not-found": "Esta entrada del historial ya no está disponible.",
@@ -990,6 +1011,7 @@
       "adapter-exited": "El proceso del Agent finalizó durante {{method}}. Compruebe el comando, los argumentos, las variables de entorno, la red y la autenticación.",
       "adapter-exited-with-code": "El proceso del Agent finalizó durante {{method}} (código de salida {{exitCode}}). Compruebe el comando, los argumentos, las variables de entorno, la red y la autenticación.",
       "adapter-start-failed": "No se pudo iniciar {{command}}: {{osError}}",
+      "invalid-commands": "El Agent devolvió una lista de comandos ACP no válida.",
       "doctor-timeout": "La comprobación del entorno del Agent agotó el tiempo de espera durante {{method}}."
     },
     "app": {
@@ -1432,7 +1454,7 @@
     "entries": "entradas",
     "diagnose": "Diagnosticar",
     "diagnosing": "Diagnosticando",
-    "savedAndDiagnosing": "Configuración guardada. Diagnosticando en segundo plano.",
+    "saved": "Configuración guardada.",
     "diagnosticComplete": "Comprobación del entorno completada y el proceso de diagnóstico ha finalizado.",
     "connectionGuide": {
       "title": "Requisitos de conexión",
@@ -2532,6 +2554,25 @@
     "noChangedFiles": "No hay archivos modificados disponibles"
   },
   "acp": {
+    "logMaintenance": {
+      "inspect": {
+        "timeline": "Revisar registro de sesión",
+        "raw": "Revisar tramas sin procesar"
+      },
+      "title": {
+        "timeline": "¿Reparar el registro de sesión?",
+        "raw": "¿Reparar el registro de tramas sin procesar?"
+      },
+      "inspecting": "Revisando…",
+      "repairing": "Reparando…",
+      "summary": "Se conservarán {{records}} registros completos y se eliminarán {{bytes}} bytes de valor cero a partir de la posición {{offset}}.",
+      "lastTrusted": "Último registro verificado el {{time}}.",
+      "backup": "Primero se guardará una copia de seguridad completa. Es posible que falte el resultado de la última acción. No se reenviarán mensajes ni se volverán a ejecutar herramientas.",
+      "rawOnly": "Solo se repararán las tramas sin procesar. Se conservarán el historial y los permisos de envío.",
+      "recheck": "Los permisos de envío se volverán a comprobar después de la reparación.",
+      "confirm": "Guardar copia y reparar"
+    },
+    "turnInterrupted": "Este turno se interrumpió. Es posible que falte el resultado de la última acción. Revisa el espacio de trabajo antes de continuar.",
     "modelConfigNotFetched": "Aún no se ha obtenido la configuración de este modelo",
     "fetchModelConfig": "Obtener configuración del modelo",
     "fetchingModelConfig": "Obteniendo…",
@@ -2643,6 +2684,9 @@
     "autoAccept": "Aceptación automática",
     "autoAcceptGroup": "{{appName}} te ayudará…",
     "slashAgentGroup": "Agent",
+    "commandChecking": "Comprobando comandos del Agent…",
+    "commandMissing": "El Agent no envió comandos",
+    "commandFailed": "No se pudieron cargar los comandos del Agent",
     "mentionFiles": "Archivos",
     "addMenu": "Añadir a la conversación",
     "addWorkspaceFile": "Añadir archivo del espacio de trabajo",

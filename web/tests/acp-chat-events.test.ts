@@ -1,3 +1,4 @@
+import i18n from 'i18next';
 import { describe, expect, it } from 'vitest';
 import {
   admitAcpSessionProjection,
@@ -91,6 +92,29 @@ function session(partial: Partial<AcpSessionVm>): AcpSessionVm {
 }
 
 describe('ACP chat event handling', () => {
+  it('keeps an interrupted turn distinct from a real provider failure and a subsequent retry failure', () => {
+    const placeholder = {
+      code: { domain: 'internal', code: 'acp.turn-execution-failed' },
+      domain: 'internal', recovery: 'manual' as const,
+      params: {}, diagnostic: 'interrupted turn diagnostic',
+    };
+    const detail = { ...session({ status: 'failed' }), turnError: placeholder, stopReason: 'process-interrupted' };
+    const interrupted = i18n.t('acp.turnInterrupted');
+    expect(visibleAcpBannerError(null, detail, [])).toBe(interrupted);
+    expect(visibleAcpBannerError(null, detail, [], null, 'failed', null, 'process-interrupted')).toBe(interrupted);
+    const failure = {
+      code: { domain: 'provider', code: 'acp.session-request-failed' },
+      domain: 'provider', recovery: 'manual' as const,
+      params: {}, diagnostic: 'specific provider failure',
+    };
+    const reason = visibleAcpBannerError(null, detail, [], null, 'failed', failure, 'process-interrupted');
+    expect(reason).toContain(failure.diagnostic);
+    expect(reason).not.toContain(interrupted);
+    const retry = visibleAcpBannerError(null, detail, [], null, 'failed', placeholder, null);
+    expect(retry).toContain(i18n.t('errors.acp.turn-execution-failed'));
+    expect(retry).not.toContain(interrupted);
+  });
+
   it('shows the mapped config-unavailable reason instead of the generic retry banner', () => {
     const error = {
       code: { domain: 'config', code: 'acp.session-config-value-unavailable' },

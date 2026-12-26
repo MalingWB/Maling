@@ -113,6 +113,7 @@ type ThoughtLevelProps = Omit<AcpSelectConfigOptionVm, "options"> & {
 type Props = {
   /** Enables on-demand model config discovery for this Agent. */
   agentType?: string;
+  launchGeneration?: number;
   /** Callers projecting compositeSections supply this; otherwise derived from configOptions/modelBoundCatalogs. */
   modelConfigObserved?: boolean;
   models: Array<AcpModeVm & { available?: boolean }>;
@@ -143,7 +144,7 @@ export function AcpModelThoughtSelects(props: Props) {
   const { agentType, modelValue, configOptions, modelBoundCatalogs, modelConfigObserved } = props;
   // Owned here so the menu stays open when a fetched catalog switches single -> composite mode.
   const [menuOpen, setMenuOpen] = useState(false);
-  const discovery = useAcpModelConfigDiscovery(agentType, modelValue);
+  const discovery = useAcpModelConfigDiscovery(agentType, modelValue, props.launchGeneration);
   const observed = modelConfigObserved
     ?? hasObservedAuthoringModel(configOptions, modelBoundCatalogs, modelValue);
   const showDiscovery = Boolean(agentType && modelValue && !observed);

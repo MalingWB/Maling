@@ -6330,6 +6330,9 @@ mod tests {
 
     #[test]
     fn bootstrap_returns_capability_without_an_overview_outside_a_repository() {
+        if crate::git_environment::rerun_if_needed() {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let service = GitSourceControlService::default();

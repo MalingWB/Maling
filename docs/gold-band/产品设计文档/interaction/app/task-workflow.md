@@ -1,5 +1,17 @@
 # 任务编排：任务工作流页
 
+## Agent 诊断与绑定生效条件（2026-12-14）
+
+普通草稿可以保存未绑定节点。只有本次启动身份一致且健康的能力记录可以归一化选项。缺失、失败或过期配置的观测不能改写已选模型、参数和模型偏好。
+
+检查 Continue 边的声明能力和 AI-DYNAMIC 提案中的 Agent 是否存在时，只读取已配置的 Agent。缺少可执行文件不会把已配置的 Agent 误报为未知。实际执行仍须通过启动配置和有效指纹校验。
+
+内置模板绑定保存、执行计划生成、从任务或编辑结果启动以及失败节点重跑，均要求每个待注入的 Agent 已配置，健康且具有匹配的非空有效启动指纹。模型目录须独立证明归属于同一指纹。桌面实时来源即便返回空或读取失败也不回填旧记录。校验失败时保留原选择并返回对应绑定错误。
+
+执行时按 Agent 去重。仅检查时间超过复用期的匹配成功记录仍可通过，同时向后台提出按需复查请求。业务启动不等待另一次 Doctor。启动版本在准备与提交之间发生变化时拒绝旧结果，配置改回原值也不能恢复旧请求的资格。
+
+普通追问和 AI-DYNAMIC 内层追问在受理时固定 Agent、解析后的启动参数和配置代次。执行前复核节点仍引用同一个 Agent，连接池按受理版本校验，目录观察沿用该连接的启动版本。显示偏好和未生效的本地 Claude 选项不会触发工作区连接关闭。
+
 ## 1. 一句话定义
 任务工作流页用于展示单个 task 的工作流生命周期入口，以及该 task 下按 run -> round 展开的执行历史。
 
@@ -158,6 +170,12 @@
 - 读取旧版 Task `authoring/workflow.json` 时，必须先在内存中完成槽位补齐、旧 Worker 本机字段抽取和 revision 规范化，再将完整新聚合一次性写回；不能因已识别为旧格式而跳过迁移。迁移后的实体必须能直接通过同一运行解析入口，重复读取保持幂等。
 - 聚合保存必须以已持久化的作者态实体为 revision 基线：规范化后模型绑定 payload 真正变化时，`bindingRevision` 只递增一次；相同内容重复保存以及仅修改工作流定义时保持不变。`definitionRevision` 始终由最终 `WorkflowDsl` 重算，另存模板必须先生成最终 workflow ID，再迁移、计算 revision 和原子写入，保证接口返回值与立即重读完全一致。客户端提交的 revision 不是权威序列。
 - 会话 Run 中的工作流编辑按该 Run 的 `project_id` 打开对应 conversation workspace，不使用桌面进程当前仓库。读取两个事实：当前 Run 的 execution plan，以及 Task 作者态。读取结果带上当前 round、node 和 attempt。保存时客户端把这三个值连同 plan revision、authoring revision 和 Run 状态一并提交；任一不一致都拒绝发布。未分裂时默认编辑下一次 Run，保存目标可以是仅当前 Run、仅下一次 Run，或两者一起。保存完成后按两侧事实是否不同决定是否分成两个 Tab：工作流比较注入后的下一次 Run 与当前 Run 执行快照，AUTO 比较两份配置。相同则保持一份草稿；不同才分开，并停在本次写入的那一侧。两个 Tab 各自持有草稿。切换前先把编辑器里尚未写入会话的内容放回离开的一侧，再载入进入一侧。恢复未完成的保存后，用返回的 revision 和已提交目标更新对应 baseline。当前 Attempt、已完成历史和 `resolved_config` 不回写。已发生且仍能通过 `session=continue` 回到的节点，不能更换 Agent/provider identity。节点完成后，同一 drive 的后继 Attempt 使用本次分发读到的最新 execution plan；当前 Attempt 的调用不切换。
+- 保存执行计划时，操作 ID 与项目、任务 UUID、Run 和原请求绑定。先写入暂存结果及目标修订号，再发布当前 Run 和任务作者态。两个目标共用同一份规范化草稿，重试沿用首次分配的 Worker 槽位。中断后，重投同一请求或显式恢复都只补完尚未提交的部分。当前 Run 已经发布时，不因 Agent 随后变更而再次执行准入。未发布的计划须重新预检。目标版本或内容与其他保存冲突时，保留现有内容并报告冲突。
+- 首次选用 Agent 时不占用任务目录内的操作文件。写暂存、变更操作阶段、发布 Current 和发布 Next 时，各自在与删除互斥的锁内复核项目、任务编号与 UUID、Run 归属。同编号任务重建后，旧请求不能在新目录创建操作记录或更新任何定义。并发提交同一操作时，锁内重读的操作结果优先。
+- Next 首次发布前，在操作记录中保留最终模型绑定以及作者态写前内容的摘要。恢复使用原暂存的 Workflow 或 AUTO 和这份绑定，不再依据新的模型目录调整选项。只补齐仍与原内容一致的文件，已写入的目标保持不动。即使修订号还没变，其他操作写入的不同内容也会阻止恢复。
+- 工作台从任务启动 AUTO 时与会话重跑共用同一配置来源。即使中断使 Workflow 投影落后，也按已保存的 AUTO 权限生成执行快照。旧 Run 只留 Workflow 时，只有重新编译的 Next 与执行快照相符才能显示为 Current。无法确认时禁用 Current 和合并操作，保留 Next 编辑。
+- 旧工作流首次读取需要补齐 Worker 槽位时，先取得该任务的作者态写锁，再重读并按需迁移。竞争者使用已持久化的槽位。普通读取不写盘，启动前的定义复核只读。
+- 前台继续已修正产物的 Invalid 节点时，先取得原 attempt 写入权并核验根日志和已修复分支的水位。重评只生成候选结果。发布前核对 Run 身份、执行修订、位置和节点输入。拒绝时不改变节点、Round、Run、日志或进度。成功时沿用已完成节点的后继转换，不再调用一次原 Provider。
 - 同一 Task 的下一次 Run 只有一份作者态。工作流写在该任务的 `authoring/workflow.json`。AUTO 写在该任务的 `authoring/auto.json`。两者都不回写项目运行模式，也不回写模板库。创建 AUTO 任务时把当时的具体配置抄进 `authoring/auto.json`，并去掉模板身份。还没有这份文件的旧任务，下一次仍先读项目 AUTO，第一次保存下一次 Run 之后只走任务文件。各 Run 的当前执行计划彼此独立。
 - AUTO Run 在会话头部打开右侧工作区 Tab，复用运行模式页里的 AUTO 表单，不离开当前会话，也不切到运行模式导航。Tab 使用同一套 Current/Next、预检和 CAS 保存。表单以该 Run 的 execution plan 为准，不从空的页面级 run mode 回填。会话里的当前 Run 和下一次 Run 只编辑具体配置，不显示模板选择、模板名称或「另存模板」，保存时也不写入模板身份。模板库仍只在运行模式页。无 Run locator 的 `/chat/run-modes` 仍管理项目级运行模式和模板。
 - 执行计划保存条在右侧工作区变窄时，Run 切换和保存操作分成两行，两行都从左侧对齐。保存目标选择器随剩余宽度收缩，保存按钮不溢出面板。
@@ -171,6 +189,7 @@
 - 新建 Run 前，runtime 按 `executionSlotId` 严格校验并把 Task 绑定注入普通 Worker 的 provider、model、permission 与 config options，然后发布 execution plan revision 1。Workflow Run 保存可执行工作流；AUTO Run 保存本次提交的 AUTO 配置。`workflow.snapshot.json` 只留下创建时的迁移副本。校验失败不得产生部分 Run。
 - 创建 Run 的结构化绑定错误携带 `workflowTemplateId`、`nodeId` 和 `executionSlotId`；修复入口打开对应模板并聚焦第一个失效普通 Worker，不自动重试原启动动作。
 - workflow snapshot 中的 `AI-DYNAMIC` allowed workflows 会在进入节点时冻结为 `allowed-workflow-snapshots.json`；内部 workflow invocation 只引用本次冻结快照，不读取 live 模板。
+- 冻结前汇总候选模板实际绑定的 Agent，按当前启动身份逐个核对。可执行文件已移除或有效指纹发生变化时，保留原模板并拒绝生成快照。仅作为候选不会调度 Doctor。
 - 已存在 Run / Round 的展示和继续执行只读取运行时快照，不被后续模板、Task、Agent 能力或应用升级回写。ACP session 建立后的模型与权限 override 只属于当前 session，不反向修改 Task 或模板绑定。
 - 删除仍被引用的 Managed Agent 时允许二次确认删除，并展示受影响的模板、Task 与定时任务数量；模板按用户级 store 统计一次，Task 与定时任务必须聚合全部 `conversation_workspaces` 以及当前 Workbench workspace，并按稳定 `projectId` 去重。统计属于按需文件/数据库扫描，必须在 blocking pool 执行；单个 Task authoring、定时定义或 Workflow 快照损坏时继续统计其他实体，并分别返回“无法确认的 Task / 定时任务”数量，确认框必须明确提示这些 unknown 引用，用户仍可显式确认删除。只有任务目录或数据库整体无法枚举/查询时才返回命令级错误；统计整体失败或尚未完成时删除动作保持禁用，并在弹窗原位提供重新统计入口。绑定保留失效 Agent ID。已建立的活动 session 可继续，尚未启动的 Worker、停止后恢复和未来定时触发在无法解析 Agent 时进入结构化 `error-blocked`。运行快照不复制 Agent 环境变量等敏感启动配置。
 
@@ -344,6 +363,12 @@ MVP 中任务工作流页由 Tauri command `get_workflow` 提供 view model，�
 
 当前实现规则：
 - 工作流校验分为 authoring definition 与 executable snapshot 两层：模板、Task 和编辑器图投影只校验节点、边、可达性、输出契约等定义结构，不要求普通 Worker 在 `WorkflowDsl` 内持有 provider/model/permission/config；创建 Run 前必须先按 `executionSlotId` 注入 Task 模型绑定，再对完整 executable workflow 严格校验 provider、model、权限与 session capability。不得在绑定注入前使用 executable 校验阻断合法 authoring 数据。
+- 新建任务和已有任务的工作流编辑器都使用当前工作区的 Agent 注册表。模板和注册表分别加载一次。能力观测更新时保留正在编辑的图与绑定，未配置的 Agent 保持禁用。
+- 准备 AUTO、生成执行计划和重跑时，同时核对 Worker 绑定与 AI-DYNAMIC 节点的固定 Agent、引导 Agent 和候选 Agent。即使没有 Worker 绑定，当前能力已明确不支持的权限也必须拒绝。仅列为候选不会触发诊断或启动。
+- 从任务定义启动或重跑时，一起读取任务 UUID、修订号、原始 Workflow 和模型绑定。选用 Agent 后、写入解析结果前，再核对同一份定义。即使保存中断使修订号尚未递增，内容变化也会阻止发布。冲突时保留原解析结果，不创建 Run 或初始执行计划。失败节点重跑在受理新请求时还要重读来源 Run，核对编号和 UUID，冲突时不封存来源 Run。恢复已受理的重跑时沿用已冻结的快照。
+- AUTO 重跑在 Git 预检后优先读取任务配置。文件损坏时报告校验失败，仅在文件缺失时读取所属项目的默认 AUTO 配置。提交前分别核对任务修订号和实际采用的项目默认修订号，并确认配置来源和内容未变。采用项目默认时，分配 Run 目录前和首次发布 Current 前均复核该来源，最后一次复核与写入 Run 共享配置锁。调用方显式指定配置时，无关的项目默认变更不影响本次运行。
+- 定时 AUTO 首次创建任务及复用任务启动新 Run 时，均使用本次触发核准的定时定义中的 AUTO 配置。能力检查、当前执行计划和工作流快照采用同一份配置。只修改模型或降低权限时可复用任务，新 Run 采用新设置，已有 Run 及任务的下次运行配置保持原值。
+- 首次执行、当前计划保存、失败节点重跑和动态工作流冻结在提交前核对所用 Agent 的启动代次和已取得的指纹。固定 Agent 或引导 Agent 即使未能解析可执行文件，也要核对本次选用时的启动代次。换代后拒绝旧请求，当前计划版本保持不变。仅列为候选的 Agent 不视为已选用。
 - 原始 workflow 图读取 task authoring workflow，并以真实节点-边画布展示；节点为 UML 风格卡片，边以箭头、流动虚线和 label 表达 success/failure 分支。
 - 原始 workflow 图在任务工作流页保持只读，不提供右键操作或节点编辑能力；用户展开后只通过缩放和平移查看全貌。
 - 页面布局对齐原型：顶部使用统一 Page Header 承载面包屑、任务标题、低强调 requirement 摘要和 task 稳定指标，不展示无效 Tabs；新建 Run 操作归入运行记录 Header；工作流由指标条中的“工作流”卡片承载状态与生命周期动作，下方优先展示 run / round execution history。

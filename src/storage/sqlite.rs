@@ -3153,26 +3153,24 @@ mod tests {
         let attempt_dir = run_dir.join("attempt-1");
         std::fs::create_dir_all(attempt_dir.as_std_path()).unwrap();
         let snapshot_path = attempt_dir.join("acp.snapshot.json");
-        crate::acp::events::begin_session_turn(
-            &snapshot_path,
-            &crate::acp::events::AcpPromptSubmission {
-                turn_id: "turn-stale".to_string(),
-                operation_id: "operation-stale".to_string(),
-                adapter_id: "test".to_string(),
-                adapter_display_name: "Test".to_string(),
-                cwd: attempt_dir.to_string(),
-                input: crate::provider::ConversationPromptInput {
-                    context_connections: Vec::new(),
-                    display_text: "stale prompt".to_string(),
-                    quotes: Vec::new(),
-                    role: None,
-                    workspace_files: Vec::new(),
-                },
-                attachment_paths: Vec::new(),
-                admitted_at: "2026-08-27T00:00:00Z".to_string(),
+        let submission = crate::acp::events::AcpPromptSubmission {
+            turn_id: "turn-stale".to_string(),
+            operation_id: "operation-stale".to_string(),
+            adapter_id: "test".to_string(),
+            adapter_display_name: "Test".to_string(),
+            cwd: attempt_dir.to_string(),
+            input: crate::provider::ConversationPromptInput {
+                context_connections: Vec::new(),
+                display_text: "stale prompt".to_string(),
+                quotes: Vec::new(),
+                role: None,
+                workspace_files: Vec::new(),
             },
-        )
-        .unwrap();
+            attachment_paths: Vec::new(),
+            admitted_at: "2026-08-27T00:00:00Z".to_string(),
+        };
+        let admission =
+            crate::acp::events::begin_session_turn(&snapshot_path, &submission).unwrap();
         crate::acp::events::write_timeline_items(
             &attempt_dir.join("acp.timeline.jsonl"),
             &[crate::acp::events::user_prompt_event(
@@ -3197,6 +3195,15 @@ mod tests {
         let candidate = load_session_index_candidate(&attempt_dir, &context);
         assert_eq!(candidate.prompts.len(), 1);
 
+        let owner = crate::acp::events::AcpLifecycleOwner {
+            turn_id: submission.turn_id,
+            operation_id: submission.operation_id,
+            revision: admission.header().revision,
+        };
+        assert!(crate::acp::events::release_session_admission(
+            &snapshot_path,
+            &owner
+        ));
         std::fs::remove_dir_all(task_dir.as_std_path()).unwrap();
         index.delete_task(&task_dir).unwrap();
         index.commit_session_index_candidate(candidate).unwrap();

@@ -81,12 +81,26 @@ impl Drop for PlanWriteGuard {
 /// Dispatch readers wait only while a publish is inside its short critical section.
 /// A publish fails immediately when a dispatch reader is already active.
 pub fn acquire_dispatch_read(key: &str) -> PlanResult<DispatchReadGuard> {
+    read_dispatch(key, true)
+}
+
+pub fn try_acquire_dispatch_read(key: &str) -> PlanResult<DispatchReadGuard> {
+    read_dispatch(key, false)
+}
+
+fn read_dispatch(key: &str, wait: bool) -> PlanResult<DispatchReadGuard> {
     let shard = shard(key)?;
     let mut inner = shard
         .inner
         .lock()
         .map_err(|_| poisoned("execution-plan-lock"))?;
     while inner.writer {
+        if !wait {
+            return Err(ExecutionPlanError::new(
+                error::REVISION_CONFLICT,
+                serde_json::json!({ "reason": "publish-in-progress" }),
+            ));
+        }
         inner = shard
             .cv
             .wait(inner)

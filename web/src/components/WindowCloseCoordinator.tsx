@@ -112,6 +112,7 @@ export function WindowCloseCoordinator({ platform }: { platform?: DesktopPlatfor
     let disposed = false;
     const unlisten: (() => void)[] = [];
     let active: ActiveWindowClose | null = null;
+    let lastCancelledRequestId: string | undefined;
     let exiting = false;
 
     const cancel = (close: ActiveWindowClose) => {
@@ -199,6 +200,7 @@ export function WindowCloseCoordinator({ platform }: { platform?: DesktopPlatfor
 
     const startClose = (requestId?: string): Promise<void> => {
       if (disposed || exiting) return Promise.resolve();
+      if (requestId && requestId === lastCancelledRequestId) return Promise.resolve();
       if (requestId && active?.exit?.requestId === requestId) return active.done;
       if (requestId && active && (active.phase === 'finishing' || active.exit)) {
         return active.done.then(() => startClose(requestId));
@@ -228,6 +230,7 @@ export function WindowCloseCoordinator({ platform }: { platform?: DesktopPlatfor
       return startClose();
     }).then(track);
     void subscribeAppExitCancelled(({ requestId }) => {
+      lastCancelledRequestId = requestId;
       if (active?.exit?.requestId === requestId) cancel(active);
     }).then(async (stop) => {
       track(stop);

@@ -1,6 +1,20 @@
+#[cfg(test)]
+use gold_band::acp::commands::merge_command_sources;
+#[cfg(test)]
+use std::str::FromStr;
+mod diagnostics;
+mod observations;
+mod probes;
+pub(crate) use diagnostics::launch_inputs_equal;
+use gold_band::acp::{commands::AcpCommandCatalogVm, session_config::AgentModelCatalogs};
+use gold_band::config::{
+    ResolvedAgentLaunch, activate_agent_launch, current_agent_launch_generation,
+};
+pub(crate) use observations::AgentCommandUpdate;
+use observations::{CommandCatalogs, LiveQueue};
+pub(crate) use probes::{Outcome, Reason, Scope, Target};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    str::FromStr,
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -11,8 +25,7 @@ use anyhow::{Context, Result};
 use camino::{Utf8Path, Utf8PathBuf};
 use gold_band::acp::client::DoctorDeadline;
 use gold_band::acp::commands::{
-    AcpCommandCatalog, AcpCommandItem, catalog_key, merge_command_sources, project_id,
-    scan_native_skill_commands,
+    AcpCommandCatalog, AcpCommandItem, catalog_key, project_id, scan_native_skill_commands,
 };
 use gold_band::acp::events::current_timestamp;
 use gold_band::acp::session_config::{
@@ -29,7 +42,6 @@ use gold_band::config::{
     ManagedAgentConfig, ManagedAgentId, ProviderDiagnosticSnapshot, RuntimeConfig, SettingsConfig,
     StateConfig,
 };
-use gold_band::process::recover_persisted_process_group;
 use gold_band::provider::DoctorResult;
 use gold_band::storage::{GoldBandPaths, active_storage_path_config, read_json, write_json};
 use serde::{Deserialize, Serialize};
@@ -37,7 +49,10 @@ use tracing::{debug, warn};
 
 use crate::avatar::{complete_legacy_avatar_personalization, legacy_avatar_personalization};
 use crate::conversation_workspace::WorkspaceIdentityMigrator;
-use crate::updater::{PendingUpdate, UpdateInfoVm, UpdateStatusVm, initial_update_status};
+use crate::updater::{
+    PendingUpdate, PendingUpdateSource, UpdateCheckStatus, UpdateInfoVm, UpdateStatusVm,
+    initial_update_status,
+};
 use crate::wallpaper::reconcile_wallpaper_personalization;
 use crate::window_chrome::MainWindowPresence;
 
@@ -159,12 +174,6 @@ pub struct ConversationWorkspaceRecoveryFailure {
     pub message: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DoctorRetryPolicy {
-    NoRetry,
-    RetryOnce,
-}
-
 #[derive(Debug, Clone, Copy)]
 pub enum UpdateBadgeSeenTarget {
     SettingsEntry,
@@ -252,47 +261,49 @@ const MAX_CONCURRENT_AGENT_DIAGNOSTICS: usize = 4;
 
 #[derive(Default)]
 struct AgentDiagnosticRuns {
-    active: Mutex<BTreeSet<ManagedAgentId>>,
+    book: Mutex<probes::Book>,
     available: Condvar,
 }
 
 pub(crate) struct AgentDiagnosticGuard<'a> {
-    runs: &'a AgentDiagnosticRuns,
+    runs: &'a Arc<AgentDiagnosticRuns>,
     agent_id: ManagedAgentId,
 }
 
 impl AgentDiagnosticRuns {
-    fn acquire(&self, agent_id: &ManagedAgentId) -> Result<AgentDiagnosticGuard<'_>> {
+    fn acquire(self: &Arc<Self>, agent_id: &ManagedAgentId) -> Result<AgentDiagnosticGuard<'_>> {
         self.acquire_cancellable(agent_id, &AtomicBool::new(false))
     }
 
     fn acquire_cancellable(
-        &self,
+        self: &Arc<Self>,
         agent_id: &ManagedAgentId,
         cancelled: &AtomicBool,
     ) -> Result<AgentDiagnosticGuard<'_>> {
-        let mut active = self
-            .active
+        let mut book = self
+            .book
             .lock()
             .map_err(|_| anyhow::anyhow!("agent diagnostic lock poisoned"))?;
-        while active.contains(agent_id) || active.len() >= MAX_CONCURRENT_AGENT_DIAGNOSTICS {
-            if cancelled.load(Ordering::Acquire) {
+        while book.active.contains(agent_id)
+            || book.active.len() >= MAX_CONCURRENT_AGENT_DIAGNOSTICS
+        {
+            if book.closed || cancelled.load(Ordering::Acquire) {
                 anyhow::bail!(gold_band::onboarding::model::SetupError::new(
                     "setup.probe-cancelled"
                 ));
             }
-            active = self
+            book = self
                 .available
-                .wait_timeout(active, std::time::Duration::from_millis(100))
+                .wait_timeout(book, std::time::Duration::from_millis(100))
                 .map_err(|_| anyhow::anyhow!("agent diagnostic lock poisoned"))?
                 .0;
         }
-        if cancelled.load(Ordering::Acquire) {
+        if book.closed || cancelled.load(Ordering::Acquire) {
             anyhow::bail!(gold_band::onboarding::model::SetupError::new(
                 "setup.probe-cancelled"
             ));
         }
-        active.insert(agent_id.clone());
+        book.active.insert(agent_id.clone());
         Ok(AgentDiagnosticGuard {
             runs: self,
             agent_id: agent_id.clone(),
@@ -302,13 +313,15 @@ impl AgentDiagnosticRuns {
 
 impl Drop for AgentDiagnosticGuard<'_> {
     fn drop(&mut self) {
-        let mut active = self
+        let mut book = self
             .runs
-            .active
+            .book
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        active.remove(&self.agent_id);
+        book.active.remove(&self.agent_id);
+        drop(book);
         self.runs.available.notify_all();
+        self.runs.dispatch();
     }
 }
 
@@ -359,7 +372,15 @@ pub struct TerminalHistoryStore(
     pub Arc<Mutex<std::collections::HashMap<String, gold_band::app::BoundedTerminalHistory>>>,
 );
 
+struct DesktopUpdateState {
+    status: Arc<UpdateStatusVm>,
+    pending: Option<PendingUpdate>,
+    // At most one background poll can join the current manual manifest check.
+    poll: Option<tokio::sync::oneshot::Sender<crate::updater::UpdateCheckOutcome>>,
+}
+
 pub struct DesktopState {
+    pub(crate) agent_selection: std::sync::OnceLock<Arc<gold_band::app::AgentSelection>>,
     pub(crate) setup_active: AtomicBool,
     pub(crate) business_runtime_started: AtomicBool,
     context: Mutex<DesktopContext>,
@@ -381,14 +402,16 @@ pub struct DesktopState {
     /// Doctor health snapshots; replaced by every probe.
     agent_diagnostics: Arc<Mutex<BTreeMap<ManagedAgentId, AgentDiagnosticState>>>,
     /// Observed model-bound catalogs; owned by the Agent config, not by Doctor health.
-    agent_model_catalogs: Arc<Mutex<BTreeMap<ManagedAgentId, ModelBoundCatalogs>>>,
-    agent_diagnostic_runs: AgentDiagnosticRuns,
-    agent_config_diagnostic_commit_lock: Mutex<()>,
-    scheduled_agent_diagnostics: Mutex<BTreeMap<ManagedAgentId, u64>>,
-    agent_command_catalogs: Mutex<BTreeMap<String, AcpCommandCatalog>>,
-    agent_command_update: Mutex<Option<Arc<dyn Fn(&AcpCommandCatalog) + Send + Sync>>>,
-    update_status: Mutex<UpdateStatusVm>,
-    pending_update: Mutex<Option<PendingUpdate>>,
+    agent_model_catalogs: Arc<Mutex<BTreeMap<ManagedAgentId, AgentModelCatalogs>>>,
+    agent_diagnostic_runs: Arc<AgentDiagnosticRuns>,
+    // One in-process order for commits and snapshots of settings, health and
+    // model catalogs. A wall clock or the launch generation cannot order these.
+    agent_config_diagnostic_commit_lock: Mutex<u64>,
+    diagnostics_started: AtomicBool,
+    live_observations: Mutex<LiveQueue>,
+    agent_command_catalogs: CommandCatalogs,
+    agent_command_update: Mutex<Option<Arc<dyn Fn(AgentCommandUpdate<'_>) + Send + Sync>>>,
+    updater: Mutex<DesktopUpdateState>,
     notification_attention: Mutex<NotificationAttentionState>,
     conversation_attention_write_lock: Arc<Mutex<()>>,
     /// 干预通知去重表（弹窗层统一管理，路径 A/B 共享同一实例）。
@@ -410,7 +433,7 @@ impl DesktopState {
     pub fn new(context: DesktopContext) -> Self {
         let persisted_diagnostics = load_persisted_agent_diagnostics(&context);
         let persisted_model_catalogs = load_persisted_agent_model_catalogs(&context);
-        let persisted_command_catalogs = load_persisted_agent_command_catalogs(&context);
+        let agent_command_catalogs = observations::command_catalogs(&context);
         let updater_last_checked_at = context.config.desktop_updater_last_checked_at.clone();
         let runtime_recovery = RuntimeRecoveryCoordinator::new(
             GoldBandPaths::new(context.repo_root.clone()).core_db_path(),
@@ -422,6 +445,7 @@ impl DesktopState {
             scheduled_service: Mutex::new(None),
             upstream_output_resolver: Mutex::new(None),
             completion_protocol_section_resolver: Mutex::new(None),
+            agent_selection: std::sync::OnceLock::new(),
             scheduler_coordinator: Mutex::new(None),
             scheduled_power: Mutex::new(
                 crate::scheduled_runtime::power::ScheduledPowerManager::new(
@@ -430,13 +454,17 @@ impl DesktopState {
             ),
             agent_diagnostics: Arc::new(Mutex::new(persisted_diagnostics)),
             agent_model_catalogs: Arc::new(Mutex::new(persisted_model_catalogs)),
-            agent_diagnostic_runs: AgentDiagnosticRuns::default(),
-            agent_config_diagnostic_commit_lock: Mutex::new(()),
-            scheduled_agent_diagnostics: Mutex::new(BTreeMap::new()),
-            agent_command_catalogs: Mutex::new(persisted_command_catalogs),
+            agent_diagnostic_runs: Arc::default(),
+            agent_config_diagnostic_commit_lock: Mutex::new(0),
+            diagnostics_started: AtomicBool::new(false),
+            live_observations: Mutex::default(),
+            agent_command_catalogs,
             agent_command_update: Mutex::new(None),
-            update_status: Mutex::new(initial_update_status(updater_last_checked_at)),
-            pending_update: Mutex::new(None),
+            updater: Mutex::new(DesktopUpdateState {
+                status: Arc::new(initial_update_status(updater_last_checked_at)),
+                pending: None,
+                poll: None,
+            }),
             notification_attention: Mutex::new(NotificationAttentionState::default()),
             conversation_attention_write_lock: Arc::new(Mutex::new(())),
             notification_dedup: Arc::new(NotificationDedup::new()),
@@ -630,6 +658,10 @@ impl DesktopState {
             Some(resolver) => app.with_completion_protocol_section_resolver(resolver),
             None => app,
         };
+        let app = match self.agent_selection.get() {
+            Some(on_selected) => app.with_agent_selection(Arc::clone(on_selected)),
+            None => app,
+        };
         Ok(app.with_provider_diagnostics_source(Arc::new(move || {
             Ok(project_agent_diagnostics(&diagnostics, &model_catalogs)?
                 .into_iter()
@@ -707,7 +739,7 @@ impl DesktopState {
                 self.consume_runtime_recovery_candidate(&candidate, &mut report);
                 continue;
             }
-            match workspace_app.run_status(&candidate.task_id, &candidate.run_id) {
+            match workspace_app.read_run_status(&candidate.task_id, &candidate.run_id) {
                 Ok(run) if run.status != gold_band::domain::RunStatus::Running => {
                     self.consume_runtime_recovery_candidate(&candidate, &mut report);
                 }
@@ -785,18 +817,6 @@ impl DesktopState {
                 });
             }
         }
-    }
-
-    pub fn provider_diagnostic_snapshots(
-        &self,
-    ) -> Result<BTreeMap<String, ProviderDiagnosticSnapshot>> {
-        Ok(self
-            .agent_diagnostics
-            .lock()
-            .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))?
-            .iter()
-            .map(|(agent_type, diagnostic)| (agent_type.as_str().to_string(), diagnostic.clone()))
-            .collect())
     }
 
     pub fn configured_agents(&self) -> Result<BTreeMap<ManagedAgentId, ManagedAgentConfig>> {
@@ -975,155 +995,172 @@ impl DesktopState {
             .apply_settings(settings)
             .apply_state(&state);
         drop(guard);
-        self.prune_agent_diagnostics()?;
         if let Ok(coordinator) = self.scheduler_coordinator() {
             let _ = coordinator.send(crate::scheduled_runtime::SchedulerCommand::SettingsChanged);
         }
         Ok(())
     }
 
-    /// Session live catalogs feed the Agent's model catalog cache and retarget
-    /// the authoring current table. Returns whether anything changed.
-    pub fn upsert_agent_authoring_model_bound_catalog(
-        &self,
-        agent_id: &ManagedAgentId,
-        live_config_options: &serde_json::Value,
-    ) -> Result<bool> {
-        let _commit_guard = self.agent_config_diagnostic_commit_guard()?;
-        self.record_model_bound_observation(agent_id, live_config_options)
-    }
-
-    /// Caller holds the config/diagnostic commit guard.
-    fn record_model_bound_observation(
-        &self,
-        agent_id: &ManagedAgentId,
-        live_config_options: &serde_json::Value,
-    ) -> Result<bool> {
-        let catalogs = {
-            let mut catalogs = self
-                .agent_model_catalogs
-                .lock()
-                .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))?;
-            let previous = catalogs.get(agent_id).cloned().unwrap_or_default();
-            upsert_session_model_bound_catalog(&previous, live_config_options).map(|next| {
-                catalogs.insert(agent_id.clone(), next);
-                catalogs.clone()
-            })
-        };
-        if let Some(catalogs) = &catalogs {
-            self.persist_agent_model_catalogs(catalogs)?;
-        }
-        let diagnostics = {
-            let mut diagnostics = self
-                .agent_diagnostics
-                .lock()
-                .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))?;
-            let next = diagnostics.get(agent_id).and_then(|current| {
-                retarget_authoring_config_options(
-                    current.capabilities.as_ref(),
-                    live_config_options,
-                )
-                .map(|capabilities| ProviderDiagnosticSnapshot {
-                    capabilities: Some(capabilities),
-                    ..current.clone()
-                })
-            });
-            next.map(|next| {
-                diagnostics.insert(agent_id.clone(), next);
-                diagnostics.clone()
-            })
-        };
-        if let Some(diagnostics) = &diagnostics {
-            self.persist_agent_diagnostics(diagnostics)?;
-        }
-        Ok(catalogs.is_some() || diagnostics.is_some())
-    }
-
-    fn has_model_bound_catalog(&self, agent_id: &ManagedAgentId, model: &str) -> Result<bool> {
-        Ok(self
-            .agent_model_catalogs
-            .lock()
-            .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))?
-            .get(agent_id)
-            .is_some_and(|catalogs| catalogs.contains_key(model)))
-    }
-
-    /// Health snapshots with the Agent's model catalogs projected into
-    /// `capabilities` for authoring consumers. Never persisted back.
     pub fn agent_diagnostics(&self) -> Result<BTreeMap<ManagedAgentId, AgentDiagnosticState>> {
         project_agent_diagnostics(&self.agent_diagnostics, &self.agent_model_catalogs)
     }
 
-    pub fn fetch_agent_model_config(&self, agent_id: &ManagedAgentId, model: &str) -> Result<()> {
-        // Reuse Doctor's bounded per-Agent exclusion; no lock is held over the probe I/O.
-        let _run_guard = self.agent_diagnostic_guard(agent_id)?;
-        let expected_config = self.managed_agent_config_revision(agent_id)?;
-        if self.has_model_bound_catalog(agent_id, model)? {
-            return Ok(());
+    /// Onboarding resolves each candidate outside the state lock. Snapshot
+    /// only these two inputs, independent of the number of configured Agents.
+    pub(crate) fn agent_launch_options(&self) -> Result<(bool, bool)> {
+        let context = self
+            .context
+            .lock()
+            .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))?;
+        Ok((
+            context.config.use_local_claude,
+            context.config.require_local_claude_executable,
+        ))
+    }
+
+    /// Collect one coherent registry event without cloning unrelated launch
+    /// arguments, health snapshots or model catalogs for every startup probe.
+    pub(crate) fn agent_observation(
+        &self,
+        id: &ManagedAgentId,
+    ) -> Result<Option<(ManagedAgentConfig, Option<AgentDiagnosticState>)>> {
+        let _guard = self.agent_config_diagnostic_commit_guard()?;
+        self.agent_observation_locked(id)
+    }
+
+    pub(crate) fn agent_observation_locked(
+        &self,
+        id: &ManagedAgentId,
+    ) -> Result<Option<(ManagedAgentConfig, Option<AgentDiagnosticState>)>> {
+        let Some(config) = self
+            .context
+            .lock()
+            .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))?
+            .config
+            .agents
+            .get(id)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let mut diagnostic = self
+            .agent_diagnostics
+            .lock()
+            .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))?
+            .get(id)
+            .cloned();
+        if let Some(value) = &mut diagnostic {
+            let models = self
+                .agent_model_catalogs
+                .lock()
+                .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))?;
+            project_agent_capabilities(value, models.get(id));
         }
-        let app = self.app()?;
-        let live = app.provider_model_config(agent_id.as_str(), model)?;
-        let _commit_guard = self.agent_config_diagnostic_commit_guard()?;
-        if self.managed_agent_config_revision(agent_id)? != expected_config {
-            return Err(gold_band::acp::client::ModelConfigUnavailable.into());
-        }
-        // A live session may have observed this model during the probe. Keep that newer fact.
-        if self.has_model_bound_catalog(agent_id, model)? {
-            return Ok(());
-        }
-        self.record_model_bound_observation(agent_id, &live)?;
-        if !self.has_model_bound_catalog(agent_id, model)? {
-            return Err(gold_band::acp::client::ModelConfigUnavailable.into());
-        }
-        Ok(())
+        Ok(Some((config, diagnostic)))
     }
 
     pub fn update_status(&self) -> Result<UpdateStatusVm> {
+        Ok(self.update_snapshot()?.as_ref().clone())
+    }
+
+    pub(crate) fn update_snapshot(&self) -> Result<Arc<UpdateStatusVm>> {
         Ok(self
-            .update_status
+            .updater
             .lock()
             .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))?
+            .status
             .clone())
     }
 
-    pub fn set_update_status(&self, status: UpdateStatusVm) -> Result<()> {
-        *self
-            .update_status
-            .lock()
-            .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))? = status;
-        Ok(())
-    }
-
-    /// Applies a status transition atomically; `None` from `next` leaves the status untouched.
-    pub fn transition_update_status(
+    /// Ready and the corresponding package can only be committed together.
+    pub(crate) fn transition_update_status(
         &self,
-        next: impl FnOnce(&UpdateStatusVm) -> Option<UpdateStatusVm>,
-    ) -> Option<UpdateStatusVm> {
-        let mut guard = self.update_status.lock().ok()?;
-        let status = next(&guard)?;
-        *guard = status.clone();
-        Some(status)
+        next: impl FnOnce(&Arc<UpdateStatusVm>) -> Option<UpdateStatusVm>,
+    ) -> Option<Arc<UpdateStatusVm>> {
+        self.transition_update_check(|status, _| next(status))
     }
 
-    pub fn store_pending_update(&self, pending: PendingUpdate) -> Result<()> {
-        self.pending_update
+    pub(crate) fn transition_update_check(
+        &self,
+        next: impl FnOnce(
+            &Arc<UpdateStatusVm>,
+            &mut Option<tokio::sync::oneshot::Sender<crate::updater::UpdateCheckOutcome>>,
+        ) -> Option<UpdateStatusVm>,
+    ) -> Option<Arc<UpdateStatusVm>> {
+        let mut guard = self.updater.lock().ok()?;
+        if guard.status.status == UpdateCheckStatus::Ready {
+            return None;
+        }
+        let DesktopUpdateState {
+            status: current,
+            poll,
+            ..
+        } = &mut *guard;
+        let mut status = next(current, poll)?;
+        if status.status == UpdateCheckStatus::Ready {
+            return None;
+        }
+        status.revision = current.revision + 1;
+        // A download can supersede a check and release its waiting poll.
+        *poll = None;
+        guard.status = Arc::new(status);
+        Some(guard.status.clone())
+    }
+
+    pub(crate) fn unpublish_startup_update(
+        &self,
+        revision: u64,
+        unpublish: impl FnOnce() -> Result<(), crate::updater::UpdaterError>,
+    ) -> Result<bool, crate::updater::UpdaterError> {
+        let guard = self
+            .updater
             .lock()
-            .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))?
-            .replace(pending);
-        Ok(())
+            .map_err(|_| crate::updater::UpdaterError::ContextUnavailable)?;
+        if !PendingUpdateSource::Startup(revision).permits(&guard.status) {
+            return Ok(false);
+        }
+        unpublish()?;
+        Ok(true)
+    }
+
+    pub(crate) fn commit_pending_update(
+        &self,
+        pending: PendingUpdate,
+        running_version: &str,
+        source: PendingUpdateSource,
+    ) -> Result<Option<Arc<UpdateStatusVm>>> {
+        let mut guard = self
+            .updater
+            .lock()
+            .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))?;
+        let current = &guard.status;
+        if !source.permits(current) {
+            return Ok(None);
+        }
+        guard.status = Arc::new(UpdateStatusVm {
+            revision: current.revision + 1,
+            status: UpdateCheckStatus::Ready,
+            checked_at: current.checked_at.clone(),
+            update: Some(pending.info(running_version)),
+            error: None,
+            background: matches!(source, PendingUpdateSource::Startup(_)) || current.background,
+        });
+        guard.pending = Some(pending);
+        guard.poll = None;
+        Ok(Some(guard.status.clone()))
     }
 
     pub fn has_pending_update(&self) -> bool {
-        self.pending_update
+        self.updater
             .lock()
-            .is_ok_and(|guard| guard.is_some())
+            .is_ok_and(|guard| guard.pending.is_some())
     }
 
     pub fn take_pending_update(&self) -> Option<PendingUpdate> {
-        self.pending_update
+        self.updater
             .lock()
             .ok()
-            .and_then(|mut guard| guard.take())
+            .and_then(|mut guard| guard.pending.take())
     }
 
     pub fn persist_updater_last_checked_at(&self, checked_at: Option<String>) -> Result<()> {
@@ -1178,81 +1215,22 @@ impl DesktopState {
         Ok(guard.config.clone())
     }
 
-    /// Agent config changed: health and model catalogs both described the old config.
-    pub fn reset_agent_observations(&self, agent_id: &ManagedAgentId) -> Result<()> {
-        let snapshot = {
-            let mut diagnostics = self
-                .agent_diagnostics
-                .lock()
-                .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))?;
-            diagnostics.remove(agent_id);
-            diagnostics.clone()
-        };
-        self.persist_agent_diagnostics(&snapshot)?;
-        let catalogs = {
-            let mut catalogs = self
-                .agent_model_catalogs
-                .lock()
-                .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))?;
-            catalogs.remove(agent_id);
-            catalogs.clone()
-        };
-        self.persist_agent_model_catalogs(&catalogs)
-    }
-
-    pub fn prune_agent_diagnostics(&self) -> Result<()> {
-        let managed_agent_ids = self
-            .app()?
-            .managed_agents()
-            .keys()
-            .cloned()
-            .collect::<std::collections::BTreeSet<_>>();
-        let snapshot = {
-            let mut diagnostics = self
-                .agent_diagnostics
-                .lock()
-                .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))?;
-            diagnostics.retain(|agent_id, _| managed_agent_ids.contains(agent_id));
-            diagnostics.clone()
-        };
-        self.persist_agent_diagnostics(&snapshot)?;
-        let model_catalogs = {
-            let mut catalogs = self
-                .agent_model_catalogs
-                .lock()
-                .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))?;
-            catalogs.retain(|agent_id, _| managed_agent_ids.contains(agent_id));
-            catalogs.clone()
-        };
-        self.persist_agent_model_catalogs(&model_catalogs)?;
-        let catalogs = {
-            let mut catalogs = self
-                .agent_command_catalogs
-                .lock()
-                .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))?;
-            catalogs.retain(|_, catalog| {
-                ManagedAgentId::from_str(&catalog.agent_type)
-                    .ok()
-                    .is_some_and(|agent_id| managed_agent_ids.contains(&agent_id))
-            });
-            catalogs.clone()
-        };
-        self.persist_agent_command_catalogs(&catalogs)
-    }
-
-    pub fn cleanup_agent_diagnostic_processes(&self) -> Result<()> {
-        let repo_root = self.context()?.repo_root;
-        let doctor_acp_root = GoldBandPaths::new(repo_root).doctor_acp_root_dir();
-        for pid_path in doctor_provider_pid_files(&doctor_acp_root) {
-            if let Some(pid) = std::fs::read_to_string(pid_path.as_std_path())
-                .ok()
-                .and_then(|value| value.trim().parse::<u32>().ok())
-            {
-                let _ = recover_persisted_process_group(pid);
-            }
-            let _ = std::fs::remove_file(pid_path.as_std_path());
+    pub(crate) fn ensure_diagnostic_admission(&self) -> Result<()> {
+        let book = self
+            .agent_diagnostic_runs
+            .book
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if book.closed {
+            anyhow::bail!(gold_band::onboarding::model::SetupError::new(
+                "setup.probe-cancelled"
+            ));
         }
         Ok(())
+    }
+
+    pub(crate) fn stop_diagnostics(&self) {
+        self.agent_diagnostic_runs.begin_shutdown();
     }
 
     pub(crate) fn agent_diagnostic_guard(
@@ -1262,28 +1240,27 @@ impl DesktopState {
         self.agent_diagnostic_runs.acquire(agent_id)
     }
 
-    pub(crate) fn setup_diagnostic_guard(
-        &self,
-        agent_id: &ManagedAgentId,
-        cancelled: &AtomicBool,
-    ) -> Result<AgentDiagnosticGuard<'_>> {
-        self.agent_diagnostic_runs
-            .acquire_cancellable(agent_id, cancelled)
-    }
-
     pub(crate) fn persist_setup_success(
         &self,
         candidate: &gold_band::onboarding::discovery::SetupCandidate,
+        launch: &ResolvedAgentLaunch,
         diagnostic: AgentDiagnosticState,
         cancelled: &AtomicBool,
     ) -> Result<()> {
         let app = self.app()?;
         let settings = gold_band::onboarding::discovery::register_success(
-            &app.paths,
+            &app,
             candidate,
+            launch,
             &diagnostic,
             cancelled,
         )?;
+        if activate_agent_launch(&candidate.id, Some(&launch.fingerprint)) == 0 {
+            return Err(gold_band::onboarding::model::SetupError::new(
+                "setup.configuration-conflict",
+            )
+            .into());
+        }
         // The persisted snapshot already exists before any in-memory/UI publication.
         self.agent_diagnostics
             .lock()
@@ -1297,405 +1274,28 @@ impl DesktopState {
         agent_id: &ManagedAgentId,
         options: &serde_json::Value,
     ) -> Result<()> {
-        self.record_model_bound_observation(agent_id, options)
+        let fingerprint = self
+            .agent_diagnostics
+            .lock()
+            .unwrap()
+            .get(agent_id)
+            .and_then(|d| d.config_fingerprint.clone())
+            .context("agent.not-configured")?;
+        self.record_model_bound_observation(agent_id, &fingerprint, options)
             .map(|_| ())
     }
 
-    pub fn agent_config_diagnostic_commit_guard(&self) -> Result<MutexGuard<'_, ()>> {
-        self.agent_config_diagnostic_commit_lock
+    pub fn agent_config_diagnostic_commit_guard(&self) -> Result<MutexGuard<'_, u64>> {
+        let mut revision = self
+            .agent_config_diagnostic_commit_lock
             .lock()
-            .map_err(|_| anyhow::anyhow!("agent config/diagnostic commit lock poisoned"))
-    }
-
-    pub fn queue_agent_diagnostic(&self, agent_id: &ManagedAgentId) -> Result<bool> {
-        let mut scheduled = self
-            .scheduled_agent_diagnostics
-            .lock()
-            .map_err(|_| anyhow::anyhow!("agent diagnostic schedule lock poisoned"))?;
-        if let Some(generation) = scheduled.get_mut(agent_id) {
-            *generation = generation.saturating_add(1);
-            Ok(false)
-        } else {
-            scheduled.insert(agent_id.clone(), 1);
-            Ok(true)
-        }
-    }
-
-    pub fn cancel_queued_agent_diagnostic(&self, agent_id: &ManagedAgentId) -> Result<()> {
-        self.scheduled_agent_diagnostics
-            .lock()
-            .map_err(|_| anyhow::anyhow!("agent diagnostic schedule lock poisoned"))?
-            .remove(agent_id);
-        Ok(())
-    }
-
-    pub fn run_queued_agent_diagnostic(
-        &self,
-        agent_id: &ManagedAgentId,
-    ) -> Result<AgentDiagnosticState> {
-        loop {
-            let requested_generation = self
-                .scheduled_agent_diagnostics
-                .lock()
-                .map_err(|_| anyhow::anyhow!("agent diagnostic schedule lock poisoned"))?
-                .get(agent_id)
-                .copied()
-                .ok_or_else(|| anyhow::anyhow!("agent diagnostic request was cancelled"))?;
-            let result = self.refresh_agent_diagnostic(agent_id);
-            let should_retry = {
-                let mut scheduled = self
-                    .scheduled_agent_diagnostics
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("agent diagnostic schedule lock poisoned"))?;
-                match scheduled.get(agent_id).copied() {
-                    Some(current_generation) if current_generation != requested_generation => true,
-                    Some(_) => {
-                        scheduled.remove(agent_id);
-                        false
-                    }
-                    None => false,
-                }
-            };
-            if should_retry {
-                continue;
-            }
-            return result;
-        }
-    }
-
-    pub fn refresh_agent_diagnostic(
-        &self,
-        agent_id: &ManagedAgentId,
-    ) -> Result<AgentDiagnosticState> {
-        self.refresh_agent_diagnostic_with_probe(agent_id, |app, agent_id| {
-            doctor_probe_with_retry(DoctorRetryPolicy::NoRetry, |deadline| {
-                app.provider_doctor_probe_with_deadline(agent_id.as_str(), deadline)
-            })
-        })
-    }
-
-    fn refresh_background_agent_diagnostic(
-        &self,
-        agent_id: &ManagedAgentId,
-    ) -> Result<AgentDiagnosticState> {
-        self.refresh_agent_diagnostic_with_probe(agent_id, |app, agent_id| {
-            doctor_probe_with_retry(DoctorRetryPolicy::RetryOnce, |deadline| {
-                app.provider_doctor_probe_with_deadline(agent_id.as_str(), deadline)
-            })
-        })
-    }
-
-    fn refresh_agent_diagnostic_with_probe(
-        &self,
-        agent_id: &ManagedAgentId,
-        probe: impl FnOnce(&App, &ManagedAgentId) -> Result<ProviderDoctorProbe>,
-    ) -> Result<AgentDiagnosticState> {
-        let _run_guard = self.agent_diagnostic_guard(agent_id)?;
-        let expected_config = self.managed_agent_config_revision(agent_id)?;
-        let app = self.app()?;
-        let probe = probe(&app, agent_id)?;
-        let _commit_guard = self.agent_config_diagnostic_commit_guard()?;
-        if self.managed_agent_config_revision(agent_id)? != expected_config {
-            anyhow::bail!("agent configuration changed during diagnostic");
-        }
-        if probe.doctor.available {
-            self.record_agent_commands(agent_id, &app.paths.repo_root, probe.commands.clone())?;
-        }
-        let mut diagnostic = diagnostic_state_from_result(probe.doctor);
-        diagnostic.config_fingerprint = app
-            .managed_agents()
-            .get(agent_id)
-            .map(gold_band::config::ManagedAgentConfig::diagnostic_fingerprint)
-            .transpose()?;
-        // Only a successful probe can prove a model is gone; failures leave the catalogs alone.
-        let catalogs = match diagnostic.capabilities.as_ref() {
-            Some(capabilities) if diagnostic.available => {
-                let mut catalogs = self
-                    .agent_model_catalogs
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))?;
-                let previous = catalogs.get(agent_id).cloned().unwrap_or_default();
-                merge_doctor_model_bound_catalogs(&previous, capabilities).map(|next| {
-                    catalogs.insert(agent_id.clone(), next);
-                    catalogs.clone()
-                })
-            }
-            _ => None,
-        };
-        if let Some(catalogs) = &catalogs {
-            self.persist_agent_model_catalogs(catalogs)?;
-        }
-        let snapshot = {
-            let mut diagnostics = self
-                .agent_diagnostics
-                .lock()
-                .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))?;
-            diagnostics.insert(agent_id.clone(), diagnostic);
-            diagnostics.clone()
-        };
-        self.persist_agent_diagnostics(&snapshot)?;
-        self.agent_diagnostics()?
-            .remove(agent_id)
-            .ok_or_else(|| anyhow::anyhow!("agent diagnostic snapshot missing after persist"))
-    }
-
-    pub fn refresh_all_agent_diagnostics(
-        &self,
-        on_completed: impl Fn(&ManagedAgentId) + Sync,
-    ) -> Result<()> {
-        if self.setup_active.load(Ordering::Acquire)
-            || matches!(
-                self.context()?.config.onboarding,
-                Some(gold_band::onboarding::model::OnboardingState::Pending { .. })
-            )
-        {
-            return Ok(());
-        }
-        let app = self.app()?;
-        let agent_ids = app.managed_agents().keys().cloned().collect::<Vec<_>>();
-        let scheduled = self
-            .scheduled_agent_diagnostics
-            .lock()
-            .map_err(|_| anyhow::anyhow!("agent diagnostic schedule lock poisoned"))?
-            .keys()
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        let to_probe = agent_ids
-            .into_iter()
-            .filter(|agent_id| !scheduled.contains(agent_id))
-            .collect::<Vec<_>>();
-        debug!(
-            agent_count = to_probe.len(),
-            scheduled_count = scheduled.len(),
-            "periodic agent diagnostics started"
-        );
-        if to_probe.is_empty() {
-            let _commit_guard = self.agent_config_diagnostic_commit_guard()?;
-            return self.prune_agent_diagnostics();
-        }
-        for_each_diagnostic_agent(&to_probe, |agent_id| {
-            match self.refresh_background_agent_diagnostic(agent_id) {
-                Ok(diagnostic) => {
-                    on_completed(agent_id);
-                    debug!(
-                        agent_type = agent_id.as_str(),
-                        available = diagnostic.available,
-                        "periodic agent diagnostic completed"
-                    );
-                }
-                Err(error) => warn!(
-                    agent_type = agent_id.as_str(),
-                    %error,
-                    "periodic agent diagnostic infrastructure failed"
-                ),
-            }
-        });
-        let _commit_guard = self.agent_config_diagnostic_commit_guard()?;
-        self.prune_agent_diagnostics()
-    }
-
-    fn managed_agent_config_revision(&self, agent_id: &ManagedAgentId) -> Result<Option<Vec<u8>>> {
-        self.context()?
-            .config
-            .agents
-            .get(agent_id)
-            .map(serde_json::to_vec)
-            .transpose()
-            .map_err(Into::into)
-    }
-
-    pub fn agent_command_catalog(
-        &self,
-        agent_id: &ManagedAgentId,
-        workspace: &Utf8Path,
-    ) -> Result<Option<AcpCommandCatalog>> {
-        let project_id = project_id(workspace);
-        let key = catalog_key(agent_id.as_str(), &project_id);
-        let agents = self.context()?.config.agents;
-        let policy = agents
-            .get(agent_id)
-            .map(ManagedAgentConfig::skill_directory_policy);
-        // The persisted catalog is an ACP-command cache, not the authority for
-        // filesystem-visible Skills. A provider can run in a fresh worktree
-        // that has never been probed, so a cache miss must still project the
-        // Skills visible from that physical workspace. Clone under the lock
-        // and perform the directory scan after releasing it.
-        let cached = self
-            .agent_command_catalogs
-            .lock()
-            .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))?
-            .get(&key)
-            .cloned();
-        let raw_commands = cached
-            .as_ref()
-            .map(|catalog| {
-                // Old persisted catalogs without acp_commands can only use the
-                // merged command list until the next Doctor refresh.
-                catalog
-                    .acp_commands
-                    .as_ref()
-                    .unwrap_or(&catalog.commands)
-                    .clone()
-            })
-            .unwrap_or_default();
-        if policy.is_none() && cached.is_none() {
-            return Ok(None);
-        }
-        let skill_commands = policy
-            .as_ref()
-            .map(|policy| scan_native_skill_commands(policy, workspace, &agents))
-            .unwrap_or_default();
-        let commands = merge_command_sources(raw_commands.clone(), skill_commands.clone());
-        let catalog = AcpCommandCatalog {
-            agent_type: agent_id.as_str().to_string(),
-            project_id,
-            acp_commands: Some(raw_commands),
-            skill_commands: Some(skill_commands),
-            commands,
-            updated_at: cached
-                .map(|catalog| catalog.updated_at)
-                .unwrap_or_else(current_timestamp),
-        };
-        Ok(Some(catalog))
-    }
-
-    pub fn set_agent_command_update(
-        &self,
-        callback: impl Fn(&AcpCommandCatalog) + Send + Sync + 'static,
-    ) {
-        *self.agent_command_update.lock().unwrap() = Some(Arc::new(callback));
-    }
-
-    pub fn record_agent_commands(
-        &self,
-        agent_id: &ManagedAgentId,
-        workspace: &Utf8Path,
-        commands: Vec<AcpCommandItem>,
-    ) -> Result<AcpCommandCatalog> {
-        let acp_commands = commands;
-        let agents = self.context()?.config.agents;
-        let skill_commands = agents
-            .get(agent_id)
-            .map(|config| {
-                scan_native_skill_commands(&config.skill_directory_policy(), workspace, &agents)
-            })
-            .unwrap_or_default();
-        let commands = merge_command_sources(acp_commands.clone(), skill_commands.clone());
-        let project_id = project_id(workspace);
-        let catalog = AcpCommandCatalog {
-            agent_type: agent_id.as_str().to_string(),
-            project_id: project_id.clone(),
-            acp_commands: Some(acp_commands),
-            skill_commands: Some(skill_commands),
-            commands,
-            updated_at: current_timestamp(),
-        };
-        let mut catalogs = self
-            .agent_command_catalogs
-            .lock()
-            .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))?;
-        let key = catalog_key(agent_id.as_str(), &project_id);
-        if let Some(previous) = catalogs.get(&key)
-            && previous.acp_commands == catalog.acp_commands
-            && previous.skill_commands == catalog.skill_commands
-            && previous.commands == catalog.commands
-        {
-            return Ok(previous.clone());
-        }
-        let mut next = catalogs.clone();
-        next.insert(key, catalog.clone());
-        while next.len() > 256 {
-            let oldest = next
-                .iter()
-                .min_by_key(|(_, catalog)| catalog.updated_at.as_str())
-                .map(|(key, _)| key.clone());
-            let Some(oldest) = oldest else {
-                break;
-            };
-            next.remove(&oldest);
-        }
-        self.persist_agent_command_catalogs(&next)?;
-        *catalogs = next;
-        drop(catalogs);
-        let callback = self.agent_command_update.lock().unwrap().clone();
-        if let Some(callback) = callback {
-            callback(&catalog);
-        }
-        Ok(catalog)
-    }
-
-    pub fn refresh_agent_command_catalog_for_workspace(
-        &self,
-        agent_id: &ManagedAgentId,
-        workspace: Utf8PathBuf,
-    ) -> Result<()> {
-        let _run_guard = self.agent_diagnostic_guard(agent_id)?;
-        let expected_config = self.managed_agent_config_revision(agent_id)?;
-        let config = self.context()?.config;
-        let app = App::with_config(workspace, config);
-        let probe = app.provider_doctor_probe(agent_id.as_str())?;
-        let _commit_guard = self.agent_config_diagnostic_commit_guard()?;
-        if self.managed_agent_config_revision(agent_id)? != expected_config {
-            anyhow::bail!("agent configuration changed during command catalog refresh");
-        }
-        if probe.doctor.available {
-            self.record_agent_commands(agent_id, &app.paths.repo_root, probe.commands)?;
-        }
-        Ok(())
-    }
-
-    pub fn refresh_all_agent_command_catalogs_for_workspace(
-        &self,
-        workspace: Utf8PathBuf,
-    ) -> Result<()> {
-        let config = self.context()?.config;
-        let app = App::with_config(workspace.clone(), config);
-        let agent_ids = app.managed_agents().keys().cloned().collect::<Vec<_>>();
-        for_each_diagnostic_agent(&agent_ids, |agent_id| {
-            if let Err(error) =
-                self.refresh_agent_command_catalog_for_workspace(agent_id, workspace.clone())
-            {
-                warn!(
-                    agent_type = agent_id.as_str(),
-                    %workspace,
-                    %error,
-                    "periodic agent command catalog refresh failed"
-                );
-            }
-        });
-        Ok(())
-    }
-
-    pub fn refresh_agent_command_catalogs_for_active_workspaces(&self) -> Result<()> {
-        if self.setup_active.load(Ordering::Acquire)
-            || matches!(
-                self.context()?.config.onboarding,
-                Some(gold_band::onboarding::model::OnboardingState::Pending { .. })
-            )
-        {
-            return Ok(());
-        }
-        let context = self.context()?;
-        let app = context.app();
-        let persisted_state = app.load_state()?;
-        let current_project_id = project_id(&context.repo_root);
-        let mut workspaces = std::collections::BTreeSet::new();
-        if let Some(active_project_id) = persisted_state.last_conversation_workspace.as_deref() {
-            if let Some(active_workspace) = persisted_state
-                .conversation_workspaces
-                .iter()
-                .find(|workspace| workspace.project_id == active_project_id)
-            {
-                let active_workspace = Utf8PathBuf::from(&active_workspace.workspace_path);
-                if project_id(&active_workspace) != current_project_id {
-                    workspaces.insert(active_workspace);
-                }
-            }
-        }
-        for workspace in workspaces {
-            self.refresh_all_agent_command_catalogs_for_workspace(workspace)?;
-        }
-        Ok(())
+            .map_err(|_| anyhow::anyhow!("agent config/diagnostic commit lock poisoned"))?;
+        // Allocate before observing or mutating any field, while the same lock
+        // excludes every publisher. Gaps do not imply a missed notification.
+        *revision = revision
+            .checked_add(1)
+            .context("agent.observation-revision-exhausted")?;
+        Ok(revision)
     }
 
     pub fn set_workspace(&self, repo_root: Utf8PathBuf) -> Result<DesktopContext> {
@@ -1718,11 +1318,6 @@ impl DesktopState {
             guard.needs_workspace = false;
             guard.clone()
         };
-        let persisted_diagnostics = load_persisted_agent_diagnostics(&next_context);
-        *self
-            .agent_diagnostics
-            .lock()
-            .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))? = persisted_diagnostics;
         Ok(next_context)
     }
 
@@ -1753,28 +1348,11 @@ impl DesktopState {
 
     fn persist_agent_model_catalogs(
         &self,
-        catalogs: &BTreeMap<ManagedAgentId, ModelBoundCatalogs>,
+        catalogs: &BTreeMap<ManagedAgentId, AgentModelCatalogs>,
     ) -> Result<()> {
         let repo_root = self.context()?.repo_root;
         let path = GoldBandPaths::new(repo_root).agent_model_catalogs_file();
         write_json(&path, catalogs)
-    }
-
-    fn persist_agent_command_catalogs(
-        &self,
-        catalogs: &BTreeMap<String, AcpCommandCatalog>,
-    ) -> Result<()> {
-        let repo_root = self.context()?.repo_root;
-        let path = GoldBandPaths::new(repo_root).agent_command_catalogs_file();
-        let persisted = catalogs
-            .values()
-            .map(|catalog| {
-                let mut catalog = catalog.clone();
-                catalog.skill_commands = None;
-                catalog
-            })
-            .collect::<Vec<_>>();
-        write_json(&path, &persisted)
     }
 }
 
@@ -1788,48 +1366,6 @@ fn diagnostic_state_from_result(result: DoctorResult) -> AgentDiagnosticState {
     }
 }
 
-fn doctor_probe_with_retry(
-    retry_policy: DoctorRetryPolicy,
-    probe: impl FnMut(DoctorDeadline) -> Result<ProviderDoctorProbe>,
-) -> Result<ProviderDoctorProbe> {
-    doctor_probe_with_retry_until(retry_policy, DoctorDeadline::default(), probe)
-}
-
-fn doctor_probe_with_retry_until(
-    retry_policy: DoctorRetryPolicy,
-    deadline: DoctorDeadline,
-    mut probe: impl FnMut(DoctorDeadline) -> Result<ProviderDoctorProbe>,
-) -> Result<ProviderDoctorProbe> {
-    let first = probe(deadline)?;
-    if first.doctor.available || retry_policy == DoctorRetryPolicy::NoRetry || deadline.is_expired()
-    {
-        return Ok(first);
-    }
-    probe(deadline)
-}
-
-fn doctor_provider_pid_files(doctor_acp_root: &Utf8Path) -> Vec<Utf8PathBuf> {
-    let mut pid_files = Vec::new();
-    let legacy_pid = doctor_acp_root.join("provider.pid");
-    if legacy_pid.is_file() {
-        pid_files.push(legacy_pid);
-    }
-    let Ok(entries) = std::fs::read_dir(doctor_acp_root.as_std_path()) else {
-        return pid_files;
-    };
-    for entry in entries.flatten() {
-        let Ok(path) = Utf8PathBuf::from_path_buf(entry.path()) else {
-            continue;
-        };
-        let pid_path = path.join("provider.pid");
-        if pid_path.is_file() {
-            pid_files.push(pid_path);
-        }
-    }
-    pid_files.sort();
-    pid_files
-}
-
 fn load_persisted_agent_diagnostics(
     context: &DesktopContext,
 ) -> BTreeMap<ManagedAgentId, AgentDiagnosticState> {
@@ -1839,14 +1375,14 @@ fn load_persisted_agent_diagnostics(
 
 fn load_persisted_agent_model_catalogs(
     context: &DesktopContext,
-) -> BTreeMap<ManagedAgentId, ModelBoundCatalogs> {
+) -> BTreeMap<ManagedAgentId, AgentModelCatalogs> {
     read_json(&GoldBandPaths::new(context.repo_root.clone()).agent_model_catalogs_file())
         .unwrap_or_default()
 }
 
 fn project_agent_diagnostics(
     diagnostics: &Mutex<BTreeMap<ManagedAgentId, AgentDiagnosticState>>,
-    model_catalogs: &Mutex<BTreeMap<ManagedAgentId, ModelBoundCatalogs>>,
+    model_catalogs: &Mutex<BTreeMap<ManagedAgentId, AgentModelCatalogs>>,
 ) -> Result<BTreeMap<ManagedAgentId, AgentDiagnosticState>> {
     let mut diagnostics = diagnostics
         .lock()
@@ -1856,29 +1392,21 @@ fn project_agent_diagnostics(
         .lock()
         .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))?;
     for (agent_id, diagnostic) in &mut diagnostics {
-        diagnostic.capabilities = project_authoring_capabilities(
-            diagnostic.capabilities.take(),
-            model_catalogs.get(agent_id),
-        );
+        project_agent_capabilities(diagnostic, model_catalogs.get(agent_id));
     }
     Ok(diagnostics)
 }
 
-fn load_persisted_agent_command_catalogs(
-    context: &DesktopContext,
-) -> BTreeMap<String, AcpCommandCatalog> {
-    read_json::<Vec<AcpCommandCatalog>>(
-        &GoldBandPaths::new(context.repo_root.clone()).agent_command_catalogs_file(),
-    )
-    .unwrap_or_default()
-    .into_iter()
-    .map(|catalog| {
-        (
-            catalog_key(&catalog.agent_type, &catalog.project_id),
-            catalog,
-        )
-    })
-    .collect()
+fn project_agent_capabilities(
+    diagnostic: &mut AgentDiagnosticState,
+    models: Option<&AgentModelCatalogs>,
+) {
+    diagnostic.capabilities = project_authoring_capabilities(
+        diagnostic.capabilities.take(),
+        models
+            .filter(|m| diagnostic.config_fingerprint.as_ref() == Some(&m.config_fingerprint))
+            .map(|m| &m.catalogs),
+    );
 }
 
 fn resolve_initial_workspace(cwd: &Utf8Path) -> Utf8PathBuf {
@@ -1944,7 +1472,7 @@ fn recent_workspaces(state: &StateConfig, repo_root: &Utf8Path) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use gold_band::config::DiagnosticError;
     use gold_band::domain::{NodeOutcome, NodeType, PauseReason, RoundTrigger, RunStatus, VERSION};
@@ -1957,7 +1485,7 @@ mod tests {
     use std::time::Duration;
 
     // Use a child process so neither channel's home override leaks to parallel tests.
-    fn with_daemon_startup_home(test: impl FnOnce(&GoldBandPaths)) {
+    pub(crate) fn with_isolated_home(test: impl FnOnce(&GoldBandPaths)) {
         const CHILD: &str = "GB_TEST_DAEMON_STARTUP_HOME";
         if std::env::var_os(CHILD).is_none() {
             let root = tempfile::tempdir().unwrap();
@@ -1965,6 +1493,7 @@ mod tests {
             let output = gold_band::process::background_command(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
+                    "--include-ignored",
                     std::thread::current().name().unwrap(),
                     "--nocapture",
                 ])
@@ -1974,6 +1503,7 @@ mod tests {
                 .env("MALING_HOME", &home)
                 .output()
                 .unwrap();
+            eprint!("{}", String::from_utf8_lossy(&output.stderr));
             assert!(
                 output.status.success(),
                 "{}",
@@ -1994,7 +1524,7 @@ mod tests {
 
     #[test]
     fn delayed_unrelated_settings_publication_cannot_change_new_task_marker() {
-        with_daemon_startup_home(|paths| {
+        with_isolated_home(|paths| {
             let state = DesktopState::new(DesktopContext {
                 repo_root: paths.repo_root.clone(),
                 config: RuntimeConfig::default(),
@@ -2053,7 +1583,7 @@ mod tests {
 
     #[test]
     fn daemon_startup_fresh_and_logged_in_legacy_ids_survive_restart() {
-        with_daemon_startup_home(|paths| {
+        with_isolated_home(|paths| {
             let mut ids = BTreeSet::new();
             for (id, pat) in [
                 (None, None),
@@ -2086,7 +1616,7 @@ mod tests {
 
     #[test]
     fn daemon_startup_keeps_existing_id_verbatim_without_rewriting_settings() {
-        with_daemon_startup_home(|paths| {
+        with_isolated_home(|paths| {
             let id = "  legacy-id  ";
             seed_daemon_settings(paths, Some(id), Some("fixture"));
             let before = std::fs::read(paths.user_settings_file()).unwrap();
@@ -2101,7 +1631,7 @@ mod tests {
 
     #[test]
     fn daemon_startup_changes_only_identity_in_persisted_document() {
-        with_daemon_startup_home(|paths| {
+        with_isolated_home(|paths| {
             seed_daemon_settings(paths, None, Some("fixture"));
             let file = paths.user_settings_file();
             let mut expected: serde_json::Value = read_json(&file).unwrap();
@@ -2127,7 +1657,7 @@ mod tests {
     #[test]
     fn daemon_startup_write_failure_leaves_no_registerable_id() {
         use std::os::windows::fs::OpenOptionsExt;
-        with_daemon_startup_home(|paths| {
+        with_isolated_home(|paths| {
             seed_daemon_settings(paths, Some(" \t"), Some("fixture"));
             // Allow reads but not atomic replacement of settings.json.
             let held = std::fs::OpenOptions::new()
@@ -2159,7 +1689,7 @@ mod tests {
 
     #[test]
     fn concurrent_first_starts_observe_one_committed_workspace_identity() {
-        with_daemon_startup_home(|paths| {
+        with_isolated_home(|paths| {
             let first = paths.repo_root.join("first");
             let second = paths.repo_root.join("second");
             for workspace in [&first, &second] {
@@ -2189,7 +1719,7 @@ mod tests {
 
     #[test]
     fn daemon_startup_concurrent_initializers_agree_and_stale_config_edit_conflicts() {
-        with_daemon_startup_home(|paths| {
+        with_isolated_home(|paths| {
             seed_daemon_settings(paths, None, Some("fixture"));
             let mut stale = load_settings_file(&paths.user_settings_file()).unwrap();
             let barrier = std::sync::Barrier::new(2);
@@ -2227,7 +1757,8 @@ mod tests {
                 }),
                 capabilities: None,
             },
-            commands: Vec::new(),
+            commands: Ok(None),
+            config_fingerprint: None,
         }
     }
 
@@ -2253,14 +1784,17 @@ mod tests {
     fn desktop_state() -> (tempfile::TempDir, DesktopState) {
         let root = tempfile::tempdir().unwrap();
         let repo_root = Utf8PathBuf::from_path_buf(root.path().to_path_buf()).unwrap();
-        let context = DesktopContext {
+        (root, desktop_state_at(repo_root))
+    }
+
+    fn desktop_state_at(repo_root: Utf8PathBuf) -> DesktopState {
+        DesktopState::new(DesktopContext {
             repo_root,
             config: RuntimeConfig::default(),
             recent_workspaces: Vec::new(),
             needs_workspace: false,
             connection_mcp_endpoint: None,
-        };
-        (root, DesktopState::new(context))
+        })
     }
 
     #[test]
@@ -2298,12 +1832,17 @@ mod tests {
     fn pending_update_is_installed_at_most_once() {
         let (_root, state) = desktop_state();
         state
-            .store_pending_update(crate::updater::PendingUpdate {
-                version: "0.13.2".to_string(),
-                package: Utf8PathBuf::from("D:/Temp/gold-band-update/update-0.13.2.pkg"),
-                signature: "signature".to_string(),
-                update: None,
-            })
+            .commit_pending_update(
+                crate::updater::PendingUpdate {
+                    version: "0.13.2".to_string(),
+                    package: Utf8PathBuf::from("D:/Temp/gold-band-update/update-0.13.2.pkg"),
+                    signature: "signature".to_string(),
+                    update: None,
+                },
+                "0.13.1",
+                PendingUpdateSource::Startup(state.update_status().unwrap().revision),
+            )
+            .unwrap()
             .unwrap();
 
         assert!(state.has_pending_update());
@@ -2316,10 +1855,10 @@ mod tests {
     fn update_status_transitions_are_single_flight() {
         use crate::updater::UpdateCheckStatus;
         let (_root, state) = desktop_state();
-        let downloading = |current: &UpdateStatusVm| {
+        let downloading = |current: &Arc<UpdateStatusVm>| {
             (current.status != UpdateCheckStatus::Downloading).then(|| UpdateStatusVm {
                 status: UpdateCheckStatus::Downloading,
-                ..current.clone()
+                ..current.as_ref().clone()
             })
         };
 
@@ -2343,7 +1882,7 @@ mod tests {
         )
         .unwrap();
         let agent_id = ManagedAgentId::from_str("claude-acp").unwrap();
-        let key = catalog_key(agent_id.as_str(), &project_id(&workspace));
+        let key = Scope::new(&project_id(&workspace), &workspace).catalog_key(&agent_id);
         assert!(
             !state
                 .agent_command_catalogs
@@ -2357,10 +1896,11 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        assert!(catalog.commands.iter().any(|command| {
+        assert!(catalog.skill_commands.iter().any(|command| {
             command.name == "worktree-skill" && command.description == "Visible from the worktree"
         }));
-        assert!(catalog.acp_commands.as_ref().unwrap().is_empty());
+        assert!(catalog.acp_commands.is_none());
+        assert!(catalog.updated_at.is_none());
         assert!(
             !state
                 .agent_command_catalogs
@@ -2372,94 +1912,103 @@ mod tests {
 
     #[test]
     fn command_catalog_keeps_acp_commands_ahead_of_same_named_worktree_skills() {
-        let (root, state) = desktop_state();
-        let workspace = Utf8PathBuf::from_path_buf(root.path().join("active-worktree")).unwrap();
-        let skill_dir = workspace.join(".claude/skills/review");
-        std::fs::create_dir_all(skill_dir.as_std_path()).unwrap();
-        std::fs::write(
-            skill_dir.join("SKILL.md").as_std_path(),
-            "---\nname: review\ndescription: Skill metadata\n---\n",
-        )
-        .unwrap();
-        let agent_id = ManagedAgentId::from_str("claude-acp").unwrap();
-        state
-            .record_agent_commands(
-                &agent_id,
-                &workspace,
-                vec![AcpCommandItem {
-                    name: "review".to_string(),
-                    description: "ACP metadata".to_string(),
-                    input_hint: Some("target".to_string()),
-                    skill_source: None,
-                }],
+        with_isolated_home(|paths| {
+            let root = paths.repo_root.clone();
+            let state = desktop_state_at(root.clone());
+            let workspace =
+                Utf8PathBuf::from_path_buf(root.as_std_path().join("active-worktree")).unwrap();
+            let skill_dir = workspace.join(".claude/skills/review");
+            std::fs::create_dir_all(skill_dir.as_std_path()).unwrap();
+            std::fs::write(
+                skill_dir.join("SKILL.md").as_std_path(),
+                "---\nname: review\ndescription: Skill metadata\n---\n",
             )
             .unwrap();
+            let agent_id = ManagedAgentId::from_str("claude-acp").unwrap();
+            state
+                .record_agent_commands(
+                    &agent_id,
+                    &workspace,
+                    vec![AcpCommandItem {
+                        name: "review".to_string(),
+                        description: "ACP metadata".to_string(),
+                        input_hint: Some("target".to_string()),
+                        skill_source: None,
+                    }],
+                )
+                .unwrap();
 
-        let catalog = state
-            .agent_command_catalog(&agent_id, &workspace)
-            .unwrap()
-            .unwrap();
+            let catalog = state
+                .agent_command_catalog(&agent_id, &workspace)
+                .unwrap()
+                .unwrap();
 
-        let review_commands = catalog
-            .commands
-            .iter()
-            .filter(|command| command.name == "review")
-            .collect::<Vec<_>>();
-        assert_eq!(review_commands.len(), 1);
-        assert_eq!(review_commands[0].description, "ACP metadata");
-        assert_eq!(review_commands[0].input_hint.as_deref(), Some("target"));
-        let skill_review = catalog
-            .skill_commands
-            .as_ref()
-            .unwrap()
-            .iter()
-            .find(|command| command.name == "review")
-            .unwrap();
-        assert_eq!(skill_review.description, "Skill metadata");
-        assert_eq!(
-            skill_review.skill_source.as_deref(),
-            Some("./.claude/skills/review")
-        );
+            let merged = merge_command_sources(
+                catalog.acp_commands.clone().unwrap(),
+                catalog.skill_commands.clone(),
+            );
+            let review_commands = merged
+                .iter()
+                .filter(|command| command.name == "review")
+                .collect::<Vec<_>>();
+            assert_eq!(review_commands.len(), 1);
+            assert_eq!(review_commands[0].description, "ACP metadata");
+            assert_eq!(review_commands[0].input_hint.as_deref(), Some("target"));
+            let skill_review = catalog
+                .skill_commands
+                .iter()
+                .find(|command| command.name == "review")
+                .unwrap();
+            assert_eq!(skill_review.description, "Skill metadata");
+            assert_eq!(
+                skill_review.skill_source.as_deref(),
+                Some("./.claude/skills/review")
+            );
+        });
     }
 
     #[test]
     fn command_catalog_emits_only_for_changed_content_in_its_project() {
-        let (root, state) = desktop_state();
-        let workspace = Utf8PathBuf::from_path_buf(root.path().join("command-events")).unwrap();
-        std::fs::create_dir_all(&workspace).unwrap();
-        let notifications = Arc::new(Mutex::new(Vec::new()));
-        let received = notifications.clone();
-        state.set_agent_command_update(move |catalog| {
-            received
-                .lock()
-                .unwrap()
-                .push((catalog.agent_type.clone(), catalog.project_id.clone()));
+        with_isolated_home(|paths| {
+            let root = paths.repo_root.clone();
+            let state = desktop_state_at(root.clone());
+            let workspace =
+                Utf8PathBuf::from_path_buf(root.as_std_path().join("command-events")).unwrap();
+            std::fs::create_dir_all(&workspace).unwrap();
+            let notifications = Arc::new(Mutex::new(Vec::new()));
+            let received = notifications.clone();
+            state.set_agent_command_update(move |catalog| {
+                received
+                    .lock()
+                    .unwrap()
+                    .push((catalog.agent_type.to_owned(), catalog.project_id.to_owned()));
+            });
+            let agent_id = ManagedAgentId::from_str("claude-acp").unwrap();
+            let first = state
+                .record_agent_commands(&agent_id, &workspace, vec![])
+                .unwrap();
+            let second = state
+                .record_agent_commands(&agent_id, &workspace, vec![])
+                .unwrap();
+            assert_eq!(first.updated_at, second.updated_at);
+            assert_eq!(
+                *notifications.lock().unwrap(),
+                vec![(agent_id.as_str().to_string(), project_id(&workspace))]
+            );
+            state
+                .record_agent_commands(
+                    &agent_id,
+                    &workspace,
+                    vec![AcpCommandItem {
+                        name: "changed".into(),
+                        description: "changed".into(),
+                        input_hint: None,
+                        skill_source: None,
+                    }],
+                )
+                .unwrap();
+            assert_eq!(notifications.lock().unwrap().len(), 2);
         });
-        let agent_id = ManagedAgentId::from_str("claude-acp").unwrap();
-        let first = state
-            .record_agent_commands(&agent_id, &workspace, vec![])
-            .unwrap();
-        let second = state
-            .record_agent_commands(&agent_id, &workspace, vec![])
-            .unwrap();
-        assert_eq!(first.updated_at, second.updated_at);
-        assert_eq!(
-            *notifications.lock().unwrap(),
-            vec![(agent_id.as_str().to_string(), project_id(&workspace))]
-        );
-        state
-            .record_agent_commands(
-                &agent_id,
-                &workspace,
-                vec![AcpCommandItem {
-                    name: "changed".into(),
-                    description: "changed".into(),
-                    input_hint: None,
-                    skill_source: None,
-                }],
-            )
-            .unwrap();
-        assert_eq!(notifications.lock().unwrap().len(), 2);
     }
 
     #[test]
@@ -2475,11 +2024,9 @@ mod tests {
                 .is_err()
         );
         assert!(
-            !state
-                .agent_command_catalogs
-                .lock()
-                .unwrap()
-                .contains_key(&catalog_key(agent_id.as_str(), &project_id(&workspace)))
+            !state.agent_command_catalogs.lock().unwrap().contains_key(
+                &Scope::new(&project_id(&workspace), &workspace).catalog_key(&agent_id)
+            )
         );
         std::fs::remove_dir(&path).unwrap();
         state
@@ -2489,33 +2036,46 @@ mod tests {
     }
 
     #[test]
-    fn command_catalog_notifies_when_shadowed_skill_metadata_changes() {
-        let (root, state) = desktop_state();
-        let workspace = Utf8PathBuf::from_path_buf(root.path().join("skill-change")).unwrap();
-        let skill = workspace.join(".claude/skills/review/SKILL.md");
-        std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
-        std::fs::write(&skill, "---\nname: review\ndescription: first\n---\n").unwrap();
-        let notifications = Arc::new(AtomicUsize::new(0));
-        let received = notifications.clone();
-        state.set_agent_command_update(move |_| {
-            received.fetch_add(1, Ordering::SeqCst);
+    fn command_catalog_only_projects_shadowed_skill_metadata_changes() {
+        with_isolated_home(|paths| {
+            let root = paths.repo_root.clone();
+            let state = desktop_state_at(root.clone());
+            let workspace =
+                Utf8PathBuf::from_path_buf(root.as_std_path().join("skill-change")).unwrap();
+            let skill = workspace.join(".claude/skills/review/SKILL.md");
+            std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+            std::fs::write(&skill, "---\nname: review\ndescription: first\n---\n").unwrap();
+            let notifications = Arc::new(AtomicUsize::new(0));
+            let received = notifications.clone();
+            state.set_agent_command_update(move |_| {
+                received.fetch_add(1, Ordering::SeqCst);
+            });
+            let agent_id = ManagedAgentId::from_str("claude-acp").unwrap();
+            let commands = vec![AcpCommandItem {
+                name: "review".into(),
+                description: "ACP wins".into(),
+                input_hint: None,
+                skill_source: None,
+            }];
+            let first = state
+                .record_agent_commands(&agent_id, &workspace, commands.clone())
+                .unwrap();
+            std::fs::write(&skill, "---\nname: review\ndescription: updated\n---\n").unwrap();
+            let second = state
+                .record_agent_commands(&agent_id, &workspace, commands)
+                .unwrap();
+            assert_eq!(first, second);
+            assert_eq!(notifications.load(Ordering::SeqCst), 1);
+            let vm = state
+                .agent_command_catalog(&agent_id, &workspace)
+                .unwrap()
+                .unwrap();
+            assert!(
+                vm.skill_commands
+                    .iter()
+                    .any(|s| s.name == "review" && s.description == "updated")
+            );
         });
-        let agent_id = ManagedAgentId::from_str("claude-acp").unwrap();
-        let commands = vec![AcpCommandItem {
-            name: "review".into(),
-            description: "ACP wins".into(),
-            input_hint: None,
-            skill_source: None,
-        }];
-        let first = state
-            .record_agent_commands(&agent_id, &workspace, commands.clone())
-            .unwrap();
-        std::fs::write(&skill, "---\nname: review\ndescription: updated\n---\n").unwrap();
-        let second = state
-            .record_agent_commands(&agent_id, &workspace, commands)
-            .unwrap();
-        assert_eq!(first.commands, second.commands);
-        assert_eq!(notifications.load(Ordering::SeqCst), 2);
     }
 
     fn write_completed_attempt_with_running_run(app: &App, candidate_token: Option<String>) {
@@ -2975,18 +2535,6 @@ mod tests {
     }
 
     #[test]
-    fn agent_diagnostic_queue_coalesces_duplicate_save_requests() {
-        let (_root, state) = desktop_state();
-        let agent_id = ManagedAgentId::from_str("claude-acp").unwrap();
-
-        assert!(state.queue_agent_diagnostic(&agent_id).unwrap());
-        assert!(!state.queue_agent_diagnostic(&agent_id).unwrap());
-
-        state.cancel_queued_agent_diagnostic(&agent_id).unwrap();
-        assert!(state.queue_agent_diagnostic(&agent_id).unwrap());
-    }
-
-    #[test]
     fn session_live_catalog_upserts_authoring_cache_and_skips_unchanged() {
         let (_root, state) = desktop_state();
         let agent_id = ManagedAgentId::from_str("claude-acp").unwrap();
@@ -2995,7 +2543,7 @@ mod tests {
             diagnostics.insert(
                 agent_id.clone(),
                 ProviderDiagnosticSnapshot {
-                    config_fingerprint: None,
+                    config_fingerprint: Some("live-fixture".into()),
                     available: true,
                     error: None,
                     checked_at: "100Z".into(),
@@ -3018,14 +2566,17 @@ mod tests {
             );
             state.agent_model_catalogs.lock().unwrap().insert(
                 agent_id.clone(),
-                ModelBoundCatalogs::from([(
-                    "grok-4.6".to_string(),
-                    serde_json::json!([{
-                        "id": "fast",
-                        "category": "model_config",
-                        "options": [{ "value": "false" }, { "value": "true" }]
-                    }]),
-                )]),
+                AgentModelCatalogs {
+                    config_fingerprint: "live-fixture".into(),
+                    catalogs: ModelBoundCatalogs::from([(
+                        "grok-4.6".to_string(),
+                        serde_json::json!([{
+                            "id": "fast",
+                            "category": "model_config",
+                            "options": [{ "value": "false" }, { "value": "true" }]
+                        }]),
+                    )]),
+                },
             );
         }
 
@@ -3042,12 +2593,12 @@ mod tests {
         }]);
         assert!(
             state
-                .upsert_agent_authoring_model_bound_catalog(&agent_id, &luna)
+                .record_model_bound_observation(&agent_id, "live-fixture", &luna)
                 .unwrap()
         );
         assert!(
             !state
-                .upsert_agent_authoring_model_bound_catalog(&agent_id, &luna)
+                .record_model_bound_observation(&agent_id, "live-fixture", &luna)
                 .unwrap()
         );
 
@@ -3083,10 +2634,14 @@ mod tests {
         let codex = ManagedAgentId::from_str("codex-acp").unwrap();
         assert!(
             state
-                .upsert_agent_authoring_model_bound_catalog(&codex, &luna)
+                .record_model_bound_observation(&codex, "live-fixture", &luna)
                 .unwrap()
         );
-        assert!(state.agent_model_catalogs.lock().unwrap()[&codex].contains_key("gpt-5.6-luna"));
+        assert!(
+            state.agent_model_catalogs.lock().unwrap()[&codex]
+                .catalogs
+                .contains_key("gpt-5.6-luna")
+        );
         assert!(!state.agent_diagnostics().unwrap().contains_key(&codex));
     }
 
@@ -3126,7 +2681,16 @@ mod tests {
         }]);
         assert!(
             state
-                .upsert_agent_authoring_model_bound_catalog(&agent_id, &luna)
+                .record_model_bound_observation(
+                    &agent_id,
+                    &state
+                        .app()
+                        .unwrap()
+                        .resolve_agent_launch(agent_id.as_str())
+                        .unwrap()
+                        .fingerprint,
+                    &luna
+                )
                 .unwrap()
         );
 
@@ -3151,186 +2715,97 @@ mod tests {
 
     #[test]
     fn model_catalogs_persist_apart_from_health_and_reset_with_agent_config() {
-        let (root, state) = desktop_state();
-        let agent_id = ManagedAgentId::from_str("claude-acp").unwrap();
-        let luna = serde_json::json!([{
-            "id": "model",
-            "category": "model",
-            "currentValue": "gpt-5.6-luna",
-            "options": [{ "value": "gpt-5.6-luna" }]
-        }, {
-            "id": "context",
-            "category": "model_config",
-            "options": [{ "value": "1m" }]
-        }]);
-        state
-            .refresh_agent_diagnostic_with_probe(&agent_id, |_, _| {
-                let mut probe = doctor_probe(true, None);
-                probe.doctor.capabilities = Some(serde_json::json!({ "configOptions": luna }));
-                Ok(probe)
-            })
-            .unwrap();
+        with_isolated_home(|paths| {
+            let root = paths.repo_root.clone();
+            let state = desktop_state_at(root.clone());
+            let agent_id = ManagedAgentId::from_str("claude-acp").unwrap();
+            let luna = serde_json::json!([{
+                "id": "model",
+                "category": "model",
+                "currentValue": "gpt-5.6-luna",
+                "options": [{ "value": "gpt-5.6-luna" }]
+            }, {
+                "id": "context",
+                "category": "model_config",
+                "options": [{ "value": "1m" }]
+            }]);
+            state
+                .refresh_agent_diagnostic_with_probe(&agent_id, |_, _| {
+                    let mut probe = doctor_probe(true, None);
+                    probe.doctor.capabilities = Some(serde_json::json!({ "configOptions": luna }));
+                    Ok(probe)
+                })
+                .unwrap();
 
-        let paths = state.app().unwrap().paths;
-        let health: serde_json::Value = read_json(&paths.agent_diagnostics_file()).unwrap();
-        assert!(
-            health["claude-acp"]["capabilities"]
-                .get("modelBoundCatalogs")
-                .is_none()
-        );
-        let reloaded = DesktopState::new(DesktopContext {
-            connection_mcp_endpoint: None,
-            repo_root: Utf8PathBuf::from_path_buf(root.path().to_path_buf()).unwrap(),
-            config: RuntimeConfig::default(),
-            recent_workspaces: Vec::new(),
-            needs_workspace: false,
+            let paths = state.app().unwrap().paths;
+            let health: serde_json::Value = read_json(&paths.agent_diagnostics_file()).unwrap();
+            assert!(
+                health["claude-acp"]["capabilities"]
+                    .get("modelBoundCatalogs")
+                    .is_none()
+            );
+            let reloaded = DesktopState::new(DesktopContext {
+                connection_mcp_endpoint: None,
+                repo_root: Utf8PathBuf::from_path_buf(root.as_std_path().to_path_buf()).unwrap(),
+                config: RuntimeConfig::default(),
+                recent_workspaces: Vec::new(),
+                needs_workspace: false,
+            });
+            assert!(
+                reloaded.model_known(
+                    &agent_id,
+                    &state
+                        .app()
+                        .unwrap()
+                        .resolve_agent_launch(agent_id.as_str())
+                        .unwrap()
+                        .fingerprint,
+                    "gpt-5.6-luna"
+                )
+            );
+            let projected = reloaded.app().unwrap().provider_diagnostics();
+            assert_eq!(
+                projected["claude-acp"].capabilities.as_ref().unwrap()["modelBoundCatalogs"]["gpt-5.6-luna"]
+                    [0]["id"],
+                serde_json::json!("context")
+            );
+
+            reloaded.reset_agent_observations(&agent_id).unwrap();
+            assert!(
+                !reloaded.model_known(
+                    &agent_id,
+                    &state
+                        .app()
+                        .unwrap()
+                        .resolve_agent_launch(agent_id.as_str())
+                        .unwrap()
+                        .fingerprint,
+                    "gpt-5.6-luna"
+                )
+            );
+            let persisted: BTreeMap<ManagedAgentId, AgentModelCatalogs> =
+                read_json(&paths.agent_model_catalogs_file()).unwrap();
+            assert!(!persisted.contains_key(&agent_id));
         });
-        assert!(
-            reloaded
-                .has_model_bound_catalog(&agent_id, "gpt-5.6-luna")
-                .unwrap()
-        );
-        let projected = reloaded.app().unwrap().provider_diagnostics();
+    }
+
+    #[test]
+    fn lifecycle_tests_doctor_cleanup_does_not_trust_a_stale_pid() {
+        let (_root, state) = desktop_state();
+        let paths = GoldBandPaths::new(state.context().unwrap().repo_root);
+        let dir = paths.doctor_acp_root_dir().join("synthetic");
+        std::fs::create_dir_all(&dir).unwrap();
+        let hint = dir.join("provider.pid");
+        std::fs::write(&hint, u32::MAX.to_string()).unwrap();
+        // Startup and shutdown must leave the unowned hint untouched. The
+        // production API for signalling a raw PID no longer exists.
+        let restarted = DesktopState::new(state.context().unwrap());
+        restarted.ensure_diagnostic_admission().unwrap();
+        restarted.stop_diagnostics();
+        assert!(restarted.ensure_diagnostic_admission().is_err());
         assert_eq!(
-            projected["claude-acp"].capabilities.as_ref().unwrap()["modelBoundCatalogs"]["gpt-5.6-luna"]
-                [0]["id"],
-            serde_json::json!("context")
-        );
-
-        reloaded.reset_agent_observations(&agent_id).unwrap();
-        assert!(
-            !reloaded
-                .has_model_bound_catalog(&agent_id, "gpt-5.6-luna")
-                .unwrap()
-        );
-        let persisted: BTreeMap<ManagedAgentId, ModelBoundCatalogs> =
-            read_json(&paths.agent_model_catalogs_file()).unwrap();
-        assert!(!persisted.contains_key(&agent_id));
-    }
-
-    #[test]
-    fn background_doctor_retries_once_after_an_unavailable_result() {
-        let mut attempts = 0;
-        let result = doctor_probe_with_retry(DoctorRetryPolicy::RetryOnce, |_| {
-            attempts += 1;
-            Ok(if attempts == 1 {
-                doctor_probe(false, Some("transient failure"))
-            } else {
-                doctor_probe(true, None)
-            })
-        })
-        .unwrap();
-
-        assert_eq!(attempts, 2);
-        assert!(result.doctor.available);
-    }
-
-    #[test]
-    fn background_doctor_retry_reuses_deadline_and_does_not_retry_expired_budget() {
-        let deadline = DoctorDeadline::default();
-        let mut deadlines = Vec::new();
-        doctor_probe_with_retry_until(DoctorRetryPolicy::RetryOnce, deadline, |observed| {
-            deadlines.push(observed);
-            Ok(doctor_probe(false, Some("unavailable")))
-        })
-        .unwrap();
-        assert_eq!(deadlines, vec![deadline, deadline]);
-        let mut calls = 0;
-        let result = doctor_probe_with_retry_until(
-            DoctorRetryPolicy::RetryOnce,
-            DoctorDeadline::new(std::time::Duration::ZERO),
-            |_| {
-                calls += 1;
-                Ok(doctor_probe(false, Some("deadline expired")))
-            },
-        )
-        .unwrap();
-        assert_eq!(calls, 1);
-        assert_eq!(
-            result
-                .doctor
-                .error
-                .as_ref()
-                .map(|error| error.code.as_str()),
-            Some("deadline expired")
-        );
-    }
-
-    #[test]
-    fn background_doctor_persists_the_second_failure_without_more_retries() {
-        let mut attempts = 0;
-        let result = doctor_probe_with_retry(DoctorRetryPolicy::RetryOnce, |_| {
-            attempts += 1;
-            Ok(doctor_probe(
-                false,
-                Some(if attempts == 1 { "first" } else { "second" }),
-            ))
-        })
-        .unwrap();
-
-        assert_eq!(attempts, 2);
-        assert!(!result.doctor.available);
-        assert_eq!(
-            result
-                .doctor
-                .error
-                .as_ref()
-                .map(|error| error.code.as_str()),
-            Some("second")
-        );
-    }
-
-    #[test]
-    fn background_doctor_does_not_retry_a_successful_result() {
-        let mut attempts = 0;
-        let result = doctor_probe_with_retry(DoctorRetryPolicy::RetryOnce, |_| {
-            attempts += 1;
-            Ok(doctor_probe(true, None))
-        })
-        .unwrap();
-
-        assert_eq!(attempts, 1);
-        assert!(result.doctor.available);
-    }
-
-    #[test]
-    fn manual_doctor_does_not_retry_an_unavailable_result() {
-        let mut attempts = 0;
-        let result = doctor_probe_with_retry(DoctorRetryPolicy::NoRetry, |_| {
-            attempts += 1;
-            Ok(doctor_probe(false, Some("manual failure")))
-        })
-        .unwrap();
-
-        assert_eq!(attempts, 1);
-        assert!(!result.doctor.available);
-        assert_eq!(
-            result
-                .doctor
-                .error
-                .as_ref()
-                .map(|error| error.code.as_str()),
-            Some("manual failure")
-        );
-    }
-
-    #[test]
-    fn doctor_process_cleanup_discovers_each_agent_pid_file() {
-        let root = tempfile::tempdir().unwrap();
-        let doctor_root = Utf8PathBuf::from_path_buf(root.path().join("doctor/acp")).unwrap();
-        let cursor_dir = doctor_root.join("cursor");
-        let opencode_dir = doctor_root.join("opencode");
-        std::fs::create_dir_all(cursor_dir.as_std_path()).unwrap();
-        std::fs::create_dir_all(opencode_dir.as_std_path()).unwrap();
-        std::fs::write(cursor_dir.join("provider.pid").as_std_path(), "101").unwrap();
-        std::fs::write(opencode_dir.join("provider.pid").as_std_path(), "202").unwrap();
-
-        assert_eq!(
-            doctor_provider_pid_files(&doctor_root),
-            vec![
-                cursor_dir.join("provider.pid"),
-                opencode_dir.join("provider.pid"),
-            ]
+            std::fs::read_to_string(&hint).unwrap(),
+            u32::MAX.to_string()
         );
     }
 
@@ -3415,12 +2890,12 @@ mod tests {
         started_rx.recv().unwrap();
         let duplicate_started = acquired_rx.recv_timeout(Duration::from_millis(100)).is_ok();
         let independent = runs.acquire(&"codebuddy-code".parse().unwrap()).unwrap();
-        assert_eq!(runs.active.lock().unwrap().len(), 2);
+        assert_eq!(runs.book.lock().unwrap().active.len(), 2);
         drop(first);
         second.join().unwrap();
         drop(independent);
         assert!(!duplicate_started);
-        assert!(runs.active.lock().unwrap().is_empty());
+        assert!(runs.book.lock().unwrap().active.is_empty());
     }
 
     #[test]
@@ -3443,7 +2918,7 @@ mod tests {
         waiting.join().unwrap();
         drop(guards);
         assert!(!exceeded_limit);
-        assert!(runs.active.lock().unwrap().is_empty());
+        assert!(runs.book.lock().unwrap().active.is_empty());
     }
 
     #[test]
@@ -3476,6 +2951,12 @@ mod tests {
     #[test]
     fn agent_diagnostic_probe_commits_other_agent_while_first_is_stalled() {
         let (_root, state) = desktop_state();
+        for name in ["codex-acp", "codebuddy-code"] {
+            let mut config = state.context.lock().unwrap();
+            let mut agent = config.config.agents.values().next().unwrap().clone();
+            agent.adapter.command = "node".into();
+            config.config.agents.insert(name.parse().unwrap(), agent);
+        }
         let state = Arc::new(state);
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
@@ -3533,3 +3014,6 @@ mod tests {
         assert!(observed.1.len() <= MAX_CONCURRENT_AGENT_DIAGNOSTICS);
     }
 }
+
+#[cfg(test)]
+mod demand_tests;

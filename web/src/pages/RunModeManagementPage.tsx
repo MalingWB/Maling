@@ -31,6 +31,7 @@ import { createBlankWorkflowDraft, hasWorkflowBindingDraftChanges, hasWorkflowDr
 import { cn } from '@/lib/utils';
 import { AgentIdentityLabel } from '@/components/AgentIdentityLabel';
 import { useReadOnlyExperience } from '@/components/ReadOnlyExperience';
+import { useProbeSelectedAgent } from '@/hooks/useAgentHealth';
 import { RunContextExecutionPlanController, type RunExecutionPlanDraft } from '@/components/conversation/RunContextExecutionPlanController';
 import { useWorkflowProfileCatalog } from '@/lib/workflow-profile-catalog';
 
@@ -1038,7 +1039,9 @@ export function RunModeManagementPage({
     }
   };
 
+  const probeSelection = useProbeSelectedAgent();
   const toggleAvailableAgent = (agentType: string) => {
+    if (!availableAgentMap.has(agentType)) probeSelection(agentType);
     setAvailableAgents((current) => {
       if (current.some((item) => item.provider === agentType)) return current.filter((item) => item.provider !== agentType);
       return [...current, { provider: agentType }];
@@ -1228,7 +1231,7 @@ export function RunModeManagementPage({
 
               {agentStrategy === 'fixed' ? (
                 <Field label={t('runMode.agent')} required help={t('workflowEditor.dynamicFixedAgentHelp')}>
-                  <Select value={agent} onValueChange={(value) => { setAgent(value); setModel(''); setPermissionMode(''); setAutoAccept(false); setConfigOptions({}); setModelBoundOverrides({}); }}>
+                  <Select value={agent} onValueChange={(value) => { probeSelection(value); setAgent(value); setModel(''); setPermissionMode(''); setAutoAccept(false); setConfigOptions({}); setModelBoundOverrides({}); }}>
                     <SelectTrigger className="h-9 w-[180px]"><SelectValue placeholder={t('conversation.home.selectAgent')} /></SelectTrigger>
                     <SelectContent>
                       {agentOptions.map(({ agent: item, selectable, reason }) => (
@@ -1244,7 +1247,7 @@ export function RunModeManagementPage({
                 </Field>
               ) : (
                 <Field label={t('workflowEditor.dynamicBootstrapAgent')} required help={t('workflowEditor.dynamicBootstrapAgentHelp')}>
-                  <Select value={bootstrapAgent} onValueChange={(value) => { setBootstrapAgent(value); setBootstrapModel(''); setPermissionMode(''); setAutoAccept(false); setBootstrapConfigOptions({}); setAcceptanceModel(''); setAcceptanceConfigOptions({}); }}>
+                  <Select value={bootstrapAgent} onValueChange={(value) => { probeSelection(value); setBootstrapAgent(value); setBootstrapModel(''); setPermissionMode(''); setAutoAccept(false); setBootstrapConfigOptions({}); setAcceptanceModel(''); setAcceptanceConfigOptions({}); }}>
                     <SelectTrigger className="h-9 w-[180px]"><SelectValue placeholder={t('conversation.home.selectAgent')} /></SelectTrigger>
                     <SelectContent>
                       {agentOptions.map(({ agent: item, selectable, reason }) => (
@@ -1267,6 +1270,7 @@ export function RunModeManagementPage({
                       models={fixedModels}
                       modelValue={model}
                       agentType={selectedAgent?.agentType}
+                      launchGeneration={selectedAgent?.launchGeneration}
                       configOptions={selectedAgent?.configOptions}
                       modelBoundCatalogs={selectedAgent?.modelBoundCatalogs}
                       configOptionValues={configOptions}
@@ -1320,6 +1324,7 @@ export function RunModeManagementPage({
                     models={bootstrapModels}
                     modelValue={bootstrapModel}
                     agentType={selectedBootstrapAgent?.agentType}
+                    launchGeneration={selectedBootstrapAgent?.launchGeneration}
                     configOptions={selectedBootstrapAgent?.configOptions}
                     modelBoundCatalogs={selectedBootstrapAgent?.modelBoundCatalogs}
                     configOptionValues={bootstrapConfigOptions}
@@ -1358,6 +1363,7 @@ export function RunModeManagementPage({
                     models={acceptanceModels}
                     modelValue={acceptanceModel}
                     agentType={selectedBootstrapAgent?.agentType}
+                    launchGeneration={selectedBootstrapAgent?.launchGeneration}
                     configOptions={selectedBootstrapAgent?.configOptions}
                     modelBoundCatalogs={selectedBootstrapAgent?.modelBoundCatalogs}
                     configOptionValues={acceptanceConfigOptions}
@@ -1432,6 +1438,7 @@ export function RunModeManagementPage({
                                 models={item.supportedModels ?? []}
                                 modelValue={selectedModel}
                                 agentType={item.agentType}
+                                launchGeneration={item.launchGeneration}
                                 configOptions={item.configOptions}
                                 modelBoundCatalogs={item.modelBoundCatalogs}
                                 configOptionValues={availableAgentMap.get(item.agentType)?.configOptions}

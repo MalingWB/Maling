@@ -1,25 +1,26 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::time::Duration;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::ownership::AttemptLease;
+use super::timeline::maintenance::{self, LogKind, MaintenanceError};
 use crate::provider::{
     ConversationPromptInput, UserPromptQuote, UserPromptRole, conversation_prompt_has_payload,
 };
 use crate::storage::{read_json, write_json};
 
 pub const PROMPT_QUEUE_FILE_NAME: &str = "acp.prompt-queue.json";
+pub const QUEUED_PROMPT_ID_PREFIX: &str = "turn-queued-";
 pub const MAX_QUEUED_PROMPTS: usize = 10;
 pub const AUTO_DISPATCH_USER_PRIORITY_GRACE_MS: u64 = 600;
 const PROMPT_QUEUE_VERSION: u32 = 4;
 
-static PROMPT_QUEUE_LOCKS: LazyLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static ACTIVE_DISPATCHES: LazyLock<Mutex<HashMap<String, ActiveDispatch>>> =
+static ACTIVE_DISPATCHES: LazyLock<Mutex<HashMap<String, Arc<ActiveDispatch>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static ACTIVE_EDIT_RESERVATIONS: LazyLock<Mutex<HashMap<String, EditReservation>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -28,10 +29,44 @@ static AUTO_DISPATCH_SUSPENSIONS: LazyLock<Mutex<HashSet<String>>> =
 static AUTO_DISPATCH_REPLY_BATCHES: LazyLock<Mutex<HashMap<String, u32>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-#[derive(Debug, Clone, PartialEq, Eq)]
 struct ActiveDispatch {
+    // Hold execution ownership across the claim -> admission handoff.
+    _lease: AttemptLease,
     queue_path: String,
     item_id: String,
+}
+
+/// A retry can reuse both durable IDs. Pin only the identity of the
+/// registration, never its writer lease, across asynchronous handoffs.
+#[derive(Debug)]
+pub struct ClaimedPrompt {
+    item: QueuedPrompt,
+    owner: Weak<ActiveDispatch>,
+}
+
+impl std::ops::Deref for ClaimedPrompt {
+    type Target = QueuedPrompt;
+
+    fn deref(&self) -> &Self::Target {
+        &self.item
+    }
+}
+
+impl PartialEq for ClaimedPrompt {
+    fn eq(&self, other: &Self) -> bool {
+        self.owner.ptr_eq(&other.owner) && self.item == other.item
+    }
+}
+
+impl Eq for ClaimedPrompt {}
+
+impl ClaimedPrompt {
+    pub fn settle(&self, attempt_dir: &Utf8Path) -> Result<bool> {
+        let Some(owner) = self.owner.upgrade() else {
+            return Ok(false);
+        };
+        settle_dispatch(attempt_dir, &self.prompt_id, Some(owner))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,12 +86,19 @@ pub enum QueuedPromptState {
 /// instead of hiding it until an app restart.
 const EDIT_RESERVATION_TTL: Duration = Duration::from_secs(120);
 
-#[derive(Debug)]
-enum EditReservation {
-    Active(Instant),
-    /// Test-only marker that simulates an owner whose TTL already elapsed.
-    #[cfg(test)]
-    Expired,
+struct EditReservation {
+    _lease: AttemptLease,
+    revision: u64,
+    deadline: tokio::time::Instant,
+    expiry: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for EditReservation {
+    fn drop(&mut self) {
+        if let Some(task) = &self.expiry {
+            task.abort();
+        }
+    }
 }
 
 /// User's durable choice of how queued prompts leave the queue.
@@ -133,6 +175,19 @@ impl Default for PromptQueue {
 }
 
 impl QueuedPrompt {
+    fn renew_turn(&mut self) {
+        self.prompt_id = format!("{QUEUED_PROMPT_ID_PREFIX}{}", Uuid::new_v4().simple());
+    }
+
+    // Only the canonical user prompt receipt proves acceptance. A turn that
+    // started or reached a terminal state alone does not prove delivery.
+    fn restore_if_unaccepted(&mut self, accepted: bool) -> bool {
+        if !accepted {
+            self.state = QueuedPromptState::Queued;
+        }
+        !accepted
+    }
+
     /// Projects the complete durable authoring payload into a prompt input.
     ///
     /// All queue consumers must use this conversion so newly added structured
@@ -169,9 +224,9 @@ pub enum PromptQueueError {
     Storage,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum AutoClaimResult {
-    Claimed(QueuedPrompt),
+    Claimed(ClaimedPrompt),
     Empty,
     Preempted,
     Suspended,
@@ -182,9 +237,9 @@ pub enum AutoClaimResult {
 /// A prompt present in the timeline is accepted and must leave the queue;
 /// otherwise it receives a fresh execution identity while retaining the
 /// user's durable queue item and payload.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum TerminalDispatchRecovery {
-    Reclaimed(QueuedPrompt),
+    Reclaimed(ClaimedPrompt),
     AlreadyAccepted,
     Missing,
 }
@@ -193,8 +248,114 @@ pub fn queue_path(attempt_dir: &Utf8Path) -> Utf8PathBuf {
     attempt_dir.join(PROMPT_QUEUE_FILE_NAME)
 }
 
+/// Project the last durable queue atomically. A viewer cannot expire another
+/// process's edit or dispatch, migrate items, or infer acceptance.
+pub fn read_prompt_queue_snapshot(attempt_dir: &Utf8Path) -> Result<PromptQueue> {
+    load_queue_unlocked(attempt_dir)
+}
+
+/// Explicit reentry only. Expire local edit owners before attempting the
+/// exclusive lease, including when the original runtime no longer exists.
+/// The durable snapshot stays untouched until the caller owns that lease.
+pub fn idle_queue_recovery_revision(attempt_dir: &Utf8Path) -> Result<Option<u64>> {
+    let queue = read_prompt_queue_snapshot(attempt_dir)?;
+    let mut needs_recovery = false;
+    for item in &queue.items {
+        match item.state {
+            QueuedPromptState::Editing if edit_is_active(attempt_dir, &item.id) => return Ok(None),
+            QueuedPromptState::Editing | QueuedPromptState::Dispatching => needs_recovery = true,
+            QueuedPromptState::Queued => {}
+        }
+    }
+    Ok(needs_recovery.then_some(queue.revision))
+}
+
+/// Explicit reentry only. The caller fences the workflow and verifies idle
+/// under this same exclusive lease. Both kinds of active handoff retain a
+/// writer, so the exclusive owner can only encounter abandoned reservations.
+pub fn reconcile_idle_queue_under_lease(
+    lease: &AttemptLease,
+    observed_revision: u64,
+) -> Result<bool> {
+    if !lease.is_maintenance() {
+        return Err(super::ownership::unverified());
+    }
+    let dir = lease.attempt_dir();
+    let mut queue = load_queue_unlocked(dir)?;
+    if queue.revision != observed_revision || has_dispatch_in_progress(dir)? {
+        return Ok(false);
+    }
+    let dispatching = queue
+        .items
+        .iter()
+        .any(|item| item.state == QueuedPromptState::Dispatching);
+    if dispatching {
+        let ids = queue
+            .items
+            .iter()
+            .filter(|item| item.state == QueuedPromptState::Dispatching)
+            .map(|item| item.prompt_id.as_str());
+        let accepted = maintenance::verified_dispatch_receipts(lease, ids)?;
+        queue.items.retain_mut(|item| {
+            item.state != QueuedPromptState::Dispatching
+                || item.restore_if_unaccepted(accepted.contains(&item.prompt_id))
+        });
+    }
+    let mut changed = dispatching;
+    for item in &mut queue.items {
+        if item.state == QueuedPromptState::Editing {
+            item.state = QueuedPromptState::Queued;
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(false);
+    }
+    suspend_interrupted_queue(&mut queue);
+    persist_mutation_unlocked(dir, &mut queue)?;
+    Ok(true)
+}
+
+pub fn has_dispatch_in_progress(attempt_dir: &Utf8Path) -> Result<bool> {
+    let path = queue_path(attempt_dir);
+    Ok(ACTIVE_DISPATCHES
+        .lock()
+        .map_err(|_| anyhow!("active prompt dispatch registry poisoned"))?
+        .values()
+        .any(|dispatch| dispatch.queue_path == path.as_str()))
+}
+
+/// Caller holds exclusive ownership, including against local queue mutations.
+/// Never infer delivery from a damaged timeline or consume a pending item.
+pub(crate) fn suspend_interrupted_turn_under_lease(lease: &AttemptLease) -> Result<()> {
+    let dir = lease.attempt_dir();
+    let mut queue = load_queue_unlocked(dir)?;
+    if suspend_interrupted_queue(&mut queue) {
+        persist_mutation_unlocked(dir, &mut queue)?;
+    }
+    Ok(())
+}
+
+fn suspend_interrupted_queue(queue: &mut PromptQueue) -> bool {
+    if queue.items.is_empty()
+        || queue.dispatch_mode == DispatchMode::Manual
+        || queue.auto_dispatch_suspended
+    {
+        return false;
+    }
+    queue.auto_dispatch_suspended = true;
+    queue.suspension_reason = Some(SuspensionReason::Failed);
+    true
+}
+
+fn queue_writer(attempt_dir: &Utf8Path) -> Result<AttemptLease> {
+    let lease = AttemptLease::try_write(attempt_dir)?;
+    maintenance::check_write_under_lease(&lease, LogKind::Timeline)?;
+    Ok(lease)
+}
+
 pub fn load_prompt_queue(attempt_dir: &Utf8Path) -> Result<PromptQueue> {
-    with_queue_lock(attempt_dir, || load_and_reconcile_unlocked(attempt_dir))
+    with_queue_lock(attempt_dir, |_| load_and_reconcile_unlocked(attempt_dir))
 }
 
 pub fn enqueue_prompt(
@@ -211,10 +372,16 @@ pub fn enqueue_prompt(
     ) {
         return Err(PromptQueueError::Empty);
     }
-    with_typed_queue_lock(attempt_dir, || {
-        let mut queue =
-            load_and_reconcile_unlocked(attempt_dir).map_err(|_| PromptQueueError::Storage)?;
+    with_typed_queue_lock(attempt_dir, |lease| {
+        let mut queue = load_queue_unlocked(attempt_dir).map_err(|_| PromptQueueError::Storage)?;
+        let changed =
+            reconcile_queue_unlocked(attempt_dir, &mut queue, QueueAction::Enqueue(lease))
+                .map_err(|_| PromptQueueError::Storage)?;
         if queue.items.len() >= MAX_QUEUED_PROMPTS {
+            if changed {
+                persist_mutation_unlocked(attempt_dir, &mut queue)
+                    .map_err(|_| PromptQueueError::Storage)?;
+            }
             return Err(PromptQueueError::Full);
         }
         let id = format!("queued-{}", Uuid::new_v4().simple());
@@ -241,7 +408,7 @@ pub fn reorder_queued_prompts(
     expected_revision: u64,
     ordered_item_ids: Vec<String>,
 ) -> Result<PromptQueue, PromptQueueError> {
-    with_typed_queue_lock(attempt_dir, || {
+    with_typed_queue_lock(attempt_dir, |_| {
         let mut queue =
             load_and_reconcile_unlocked(attempt_dir).map_err(|_| PromptQueueError::Storage)?;
         if queue.revision != expected_revision {
@@ -301,37 +468,51 @@ pub fn reorder_queued_prompts(
     })
 }
 
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum QueuedPromptDeleteIntent {
+    User,
+    ConfirmEdit(u64),
+}
+
 pub fn delete_queued_prompt(
     attempt_dir: &Utf8Path,
     item_id: &str,
+    intent: QueuedPromptDeleteIntent,
 ) -> Result<PromptQueue, PromptQueueError> {
-    let result = with_typed_queue_lock(attempt_dir, || {
-        let mut queue =
-            load_and_reconcile_unlocked(attempt_dir).map_err(|_| PromptQueueError::Storage)?;
+    with_typed_queue_lock(attempt_dir, |_| {
+        let mut queue = match intent {
+            QueuedPromptDeleteIntent::User => load_and_reconcile_unlocked(attempt_dir),
+            QueuedPromptDeleteIntent::ConfirmEdit(_) => load_queue_unlocked(attempt_dir),
+        }
+        .map_err(|_| PromptQueueError::Storage)?;
         let index = queue
             .items
             .iter()
             .position(|item| item.id == item_id)
             .ok_or(PromptQueueError::NotFound)?;
+        if let QueuedPromptDeleteIntent::ConfirmEdit(revision) = intent
+            && (queue.items[index].state != QueuedPromptState::Editing
+                || !owns_edit(attempt_dir, item_id, revision)?)
+        {
+            return Err(PromptQueueError::RevisionConflict);
+        }
         if queue.items[index].state == QueuedPromptState::Dispatching {
             return Err(PromptQueueError::Dispatching);
         }
         queue.items.remove(index);
         persist_mutation_unlocked(attempt_dir, &mut queue)
             .map_err(|_| PromptQueueError::Storage)?;
-        Ok(queue)
-    });
-    if result.is_ok() {
         clear_edit_active(attempt_dir, item_id).map_err(|_| PromptQueueError::Storage)?;
-    }
-    result
+        Ok(queue)
+    })
 }
 
 pub fn take_queued_prompt(
     attempt_dir: &Utf8Path,
     item_id: &str,
 ) -> Result<(QueuedPrompt, PromptQueue), PromptQueueError> {
-    with_typed_queue_lock(attempt_dir, || {
+    with_typed_queue_lock(attempt_dir, |_| {
         let mut queue =
             load_and_reconcile_unlocked(attempt_dir).map_err(|_| PromptQueueError::Storage)?;
         let index = queue
@@ -361,7 +542,7 @@ pub fn read_queued_prompt(
     attempt_dir: &Utf8Path,
     item_id: &str,
 ) -> Result<(QueuedPrompt, PromptQueue), PromptQueueError> {
-    let result = with_typed_queue_lock(attempt_dir, || {
+    with_typed_queue_lock(attempt_dir, |lease| {
         let mut queue =
             load_and_reconcile_unlocked(attempt_dir).map_err(|_| PromptQueueError::Storage)?;
         let item = queue
@@ -380,14 +561,18 @@ pub fn read_queued_prompt(
         // Otherwise a concurrent lifecycle read could see an apparently
         // orphaned `editing` item and restore it to `queued` before the
         // handoff owns it.
-        mark_edit_active(attempt_dir, &read.id).map_err(|_| PromptQueueError::Storage)?;
+        let revision = queue
+            .revision
+            .checked_add(1)
+            .ok_or(PromptQueueError::Storage)?;
+        mark_edit_active(lease, attempt_dir, &read.id, revision)
+            .map_err(|_| PromptQueueError::Storage)?;
         if persist_mutation_unlocked(attempt_dir, &mut queue).is_err() {
             let _ = clear_edit_active(attempt_dir, &read.id);
             return Err(PromptQueueError::Storage);
         }
         Ok((read, queue))
-    });
-    result
+    })
 }
 
 /// Releases an edit reservation without consuming the queued item.
@@ -395,37 +580,32 @@ pub fn read_queued_prompt(
 pub fn release_queued_prompt_edit(
     attempt_dir: &Utf8Path,
     item_id: &str,
+    edit_revision: u64,
 ) -> Result<PromptQueue, PromptQueueError> {
-    let result = with_typed_queue_lock(attempt_dir, || {
-        let mut queue =
-            load_and_reconcile_unlocked(attempt_dir).map_err(|_| PromptQueueError::Storage)?;
+    with_typed_queue_lock(attempt_dir, |_| {
+        let mut queue = load_queue_unlocked(attempt_dir).map_err(|_| PromptQueueError::Storage)?;
         let Some(item) = queue.items.iter_mut().find(|item| item.id == item_id) else {
             return Ok(queue);
         };
-        if item.state != QueuedPromptState::Editing {
+        if item.state != QueuedPromptState::Editing
+            || !owns_edit(attempt_dir, item_id, edit_revision)?
+        {
             return Ok(queue);
         }
         item.state = QueuedPromptState::Queued;
         persist_mutation_unlocked(attempt_dir, &mut queue)
             .map_err(|_| PromptQueueError::Storage)?;
-        Ok(queue)
-    });
-    if result.is_ok() {
+        // A new editor may reserve this same ID as soon as the mutex opens.
         clear_edit_active(attempt_dir, item_id).map_err(|_| PromptQueueError::Storage)?;
-    }
-    result
+        Ok(queue)
+    })
 }
 
 /// Records a real user submission so a pending automatic claim can observe
 /// the revision change and yield. Transient suspension is cleared; the user's
 /// dispatch-mode choice is intentionally preserved.
 pub fn mark_user_priority(attempt_dir: &Utf8Path) -> Result<u64> {
-    with_queue_lock(attempt_dir, || {
-        let mut queue = load_and_reconcile_unlocked(attempt_dir)?;
-        lift_suspension_unlocked(attempt_dir, &mut queue)?;
-        persist_mutation_unlocked(attempt_dir, &mut queue)?;
-        Ok(queue.revision)
-    })
+    resume_queue(attempt_dir, true)
 }
 
 /// Clears a transient suspension without creating queue storage. Ordinary
@@ -433,18 +613,34 @@ pub fn mark_user_priority(attempt_dir: &Utf8Path) -> Result<u64> {
 /// created" contract, so this only writes when a suspension actually exists.
 /// The dispatch mode is left untouched: resuming is not a mode choice.
 pub fn resume_auto_dispatch(attempt_dir: &Utf8Path) -> Result<()> {
-    clear_auto_dispatch_suspension(attempt_dir)?;
-    if !queue_path(attempt_dir).exists() {
-        return Ok(());
+    resume_queue(attempt_dir, false).map(drop)
+}
+
+fn resume_queue(attempt_dir: &Utf8Path, user_submission: bool) -> Result<u64> {
+    if !queue_path(attempt_dir).try_exists()? {
+        clear_auto_dispatch_suspension(attempt_dir)?;
+        return Ok(0);
     }
-    with_queue_lock(attempt_dir, || {
-        let mut queue = load_and_reconcile_unlocked(attempt_dir)?;
-        if !queue.auto_dispatch_suspended && queue.suspension_reason.is_none() {
-            return clear_auto_dispatch_suspension(attempt_dir);
+    with_queue_lock(attempt_dir, |lease| {
+        let mut queue = load_queue_unlocked(attempt_dir)?;
+        // A direct submission may replace the last admission even in manual mode.
+        let retry = user_submission || queue.dispatch_mode == DispatchMode::Auto;
+        let action = if retry {
+            QueueAction::Retry(lease)
+        } else {
+            QueueAction::Reconcile
+        };
+        let changed = reconcile_queue_unlocked(attempt_dir, &mut queue, action)?;
+        if changed
+            || (user_submission && !queue.items.is_empty())
+            || queue.auto_dispatch_suspended
+            || queue.suspension_reason.is_some()
+        {
+            persist_and_resume_unlocked(attempt_dir, &mut queue)?;
+        } else {
+            clear_auto_dispatch_suspension(attempt_dir)?;
         }
-        lift_suspension_unlocked(attempt_dir, &mut queue)?;
-        persist_mutation_unlocked(attempt_dir, &mut queue)?;
-        Ok(())
+        Ok(queue.revision)
     })
 }
 
@@ -454,7 +650,7 @@ pub fn resume_auto_dispatch(attempt_dir: &Utf8Path) -> Result<()> {
 /// so manual mode records none and the gate is withdrawn again.
 pub fn suspend_auto_dispatch(attempt_dir: &Utf8Path, reason: SuspensionReason) -> Result<u64> {
     request_auto_dispatch_suspension(attempt_dir)?;
-    with_queue_lock(attempt_dir, || {
+    with_queue_lock(attempt_dir, |_| {
         let mut queue = load_and_reconcile_unlocked(attempt_dir)?;
         if queue.dispatch_mode == DispatchMode::Manual {
             clear_auto_dispatch_suspension(attempt_dir)?;
@@ -479,9 +675,10 @@ fn apply_suspension_unlocked(
     request_auto_dispatch_suspension(attempt_dir)
 }
 
-fn lift_suspension_unlocked(attempt_dir: &Utf8Path, queue: &mut PromptQueue) -> Result<()> {
+fn persist_and_resume_unlocked(attempt_dir: &Utf8Path, queue: &mut PromptQueue) -> Result<()> {
     queue.auto_dispatch_suspended = false;
     queue.suspension_reason = None;
+    persist_mutation_unlocked(attempt_dir, queue)?;
     clear_auto_dispatch_suspension(attempt_dir)
 }
 
@@ -502,7 +699,7 @@ pub fn suspend_after_failed_turn(
     }
     // The gate is only set once both fences pass and under the same lock as
     // claims, so a rejected late failure leaves no invisible pause behind.
-    with_queue_lock(attempt_dir, || {
+    with_queue_lock(attempt_dir, |_| {
         let mut queue = load_and_reconcile_unlocked(attempt_dir)?;
         if queue.revision != expected_revision
             || queue.dispatch_mode == DispatchMode::Manual
@@ -524,20 +721,87 @@ pub fn suspend_after_failed_turn(
 /// suspension: switching modes is itself an explicit user resumption of
 /// control, so no stale stopped/failed pause may survive the toggle.
 pub fn set_dispatch_mode(attempt_dir: &Utf8Path, mode: DispatchMode) -> Result<PromptQueue> {
-    with_queue_lock(attempt_dir, || {
-        let mut queue = load_and_reconcile_unlocked(attempt_dir)?;
+    with_queue_lock(attempt_dir, |lease| {
+        let mut queue = load_queue_unlocked(attempt_dir)?;
+        let action = match mode {
+            DispatchMode::Auto => QueueAction::Retry(lease),
+            DispatchMode::Manual => QueueAction::Reconcile,
+        };
+        reconcile_queue_unlocked(attempt_dir, &mut queue, action)?;
         queue.dispatch_mode = mode;
-        lift_suspension_unlocked(attempt_dir, &mut queue)?;
-        persist_mutation_unlocked(attempt_dir, &mut queue)?;
+        persist_and_resume_unlocked(attempt_dir, &mut queue)?;
         Ok(queue)
     })
+}
+
+// Every admission, including a scheduled continuation, shares the queue lock
+// until its snapshot is durable. Before displacing a matching pending turn,
+// resolve its receipt without resuming a paused queue or changing Manual mode.
+pub(super) fn verify_admission_under_queue_lock(
+    lease: &AttemptLease,
+    path: &Utf8Path,
+    incoming: &str,
+) -> Result<()> {
+    use super::events::{lifecycle_is_terminal, read_admission_header};
+    let dir = path.parent().ok_or_else(super::ownership::unverified)?;
+    let mut queue = load_queue_unlocked(dir)?;
+    if queue
+        .items
+        .iter()
+        .any(|item| item.state != QueuedPromptState::Dispatching)
+        && let Some(header) = read_admission_header(path)?
+        && let Some(id) = header.turn_id.as_deref()
+        && id != incoming
+        && let Some(item) = queue
+            .items
+            .iter()
+            .find(|item| item.prompt_id == id && item.state != QueuedPromptState::Dispatching)
+    {
+        anyhow::ensure!(lifecycle_is_terminal(&header), "acp.prompt-session-busy");
+        anyhow::ensure!(
+            item.state != QueuedPromptState::Editing || !edit_is_active(dir, &item.id),
+            MaintenanceError::RecheckRequired
+        );
+        if reconcile_queue_unlocked(dir, &mut queue, QueueAction::Retry(lease))? {
+            persist_mutation_unlocked(dir, &mut queue)?;
+        }
+        return Ok(());
+    }
+    super::events::verify_prompt_timeline(lease)
+}
+
+// Fresh queue items need no Timeline lookup.
+fn pending_terminal_turn(dir: &Utf8Path, queue: &PromptQueue) -> Result<Option<String>> {
+    use super::events::{AcpAttemptPaths, lifecycle_is_terminal, read_admission_header};
+    if !queue
+        .items
+        .iter()
+        .any(|item| item.state == QueuedPromptState::Queued)
+    {
+        return Ok(None);
+    }
+    let paths = AcpAttemptPaths::from_attempt_dir(dir.to_owned());
+    if let Some(header) =
+        read_admission_header(&paths.snapshot).context(MaintenanceError::InvalidEvidence)?
+        && queue.items.iter().any(|item| {
+            item.state == QueuedPromptState::Queued
+                && header.turn_id.as_deref() == Some(item.prompt_id.as_str())
+        })
+    {
+        anyhow::ensure!(
+            lifecycle_is_terminal(&header),
+            MaintenanceError::RecheckRequired
+        );
+        return Ok(header.turn_id);
+    }
+    Ok(None)
 }
 
 /// Removes every queued item while keeping in-flight dispatches. Clearing is
 /// the user declaring the pending batch void, so a stale suspension flag
 /// must not linger to block future enqueues from auto-dispatching.
 pub fn clear_queued_prompts(attempt_dir: &Utf8Path) -> Result<PromptQueue, PromptQueueError> {
-    with_typed_queue_lock(attempt_dir, || {
+    with_typed_queue_lock(attempt_dir, |_| {
         let mut queue =
             load_and_reconcile_unlocked(attempt_dir).map_err(|_| PromptQueueError::Storage)?;
         let has_queued = queue
@@ -551,8 +815,7 @@ pub fn clear_queued_prompts(attempt_dir: &Utf8Path) -> Result<PromptQueue, Promp
         queue
             .items
             .retain(|item| item.state != QueuedPromptState::Queued);
-        lift_suspension_unlocked(attempt_dir, &mut queue).map_err(|_| PromptQueueError::Storage)?;
-        persist_mutation_unlocked(attempt_dir, &mut queue)
+        persist_and_resume_unlocked(attempt_dir, &mut queue)
             .map_err(|_| PromptQueueError::Storage)?;
         Ok(queue)
     })
@@ -622,8 +885,8 @@ pub fn claim_next_for_auto_dispatch(
     attempt_dir: &Utf8Path,
     expected_revision: u64,
 ) -> Result<AutoClaimResult> {
-    with_queue_lock(attempt_dir, || {
-        let mut queue = load_and_reconcile_unlocked(attempt_dir)?;
+    with_queue_lock(attempt_dir, |lease| {
+        let mut queue = load_queue_unlocked(attempt_dir)?;
         if queue.revision != expected_revision {
             return Ok(AutoClaimResult::Preempted);
         }
@@ -635,33 +898,50 @@ pub fn claim_next_for_auto_dispatch(
         if queue.dispatch_mode == DispatchMode::Manual {
             return Ok(AutoClaimResult::ManualMode);
         }
+        let changed = reconcile_queue_unlocked(attempt_dir, &mut queue, QueueAction::Retry(lease))?;
+        // An abandoned dispatch requires explicit resumption. A stop may
+        // also have arrived while checking the previous admission.
+        if queue.auto_dispatch_suspended || auto_dispatch_is_suspended(attempt_dir) {
+            if changed {
+                persist_mutation_unlocked(attempt_dir, &mut queue)?;
+            }
+            return Ok(AutoClaimResult::Suspended);
+        }
         let Some(item) = queue
             .items
             .iter_mut()
             .find(|item| item.state == QueuedPromptState::Queued)
         else {
+            if changed {
+                persist_mutation_unlocked(attempt_dir, &mut queue)?;
+            }
             return Ok(AutoClaimResult::Empty);
         };
         item.state = QueuedPromptState::Dispatching;
         let claimed = item.clone();
         persist_mutation_unlocked(attempt_dir, &mut queue)?;
-        mark_dispatch_active(attempt_dir, &claimed)?;
-        Ok(AutoClaimResult::Claimed(claimed))
+        mark_dispatch_active(lease, attempt_dir, claimed).map(AutoClaimResult::Claimed)
     })
 }
 
 pub fn claim_queued_prompt(
     attempt_dir: &Utf8Path,
     item_id: &str,
-) -> Result<QueuedPrompt, PromptQueueError> {
-    with_typed_queue_lock(attempt_dir, || {
-        let mut queue =
-            load_and_reconcile_unlocked(attempt_dir).map_err(|_| PromptQueueError::Storage)?;
-        let item = queue
-            .items
-            .iter_mut()
-            .find(|item| item.id == item_id)
-            .ok_or(PromptQueueError::NotFound)?;
+) -> Result<ClaimedPrompt, PromptQueueError> {
+    with_typed_queue_lock(attempt_dir, |lease| {
+        let mut queue = load_queue_unlocked(attempt_dir).map_err(|_| PromptQueueError::Storage)?;
+        if !queue.items.iter().any(|item| item.id == item_id) {
+            return Err(PromptQueueError::NotFound);
+        }
+        reconcile_queue_unlocked(attempt_dir, &mut queue, QueueAction::Retry(lease))
+            .map_err(|_| PromptQueueError::Storage)?;
+        let Some(item) = queue.items.iter_mut().find(|item| item.id == item_id) else {
+            // The requested item had already been accepted. Retire it without
+            // opening the gates or implicitly selecting its successor.
+            persist_mutation_unlocked(attempt_dir, &mut queue)
+                .map_err(|_| PromptQueueError::Storage)?;
+            return Err(PromptQueueError::NotFound);
+        };
         match item.state {
             // An `editing` item is mid-handoff to the composer: immediate
             // dispatch must not steal the payload the composer is receiving.
@@ -671,25 +951,10 @@ pub fn claim_queued_prompt(
         }
         item.state = QueuedPromptState::Dispatching;
         let claimed = item.clone();
-        lift_suspension_unlocked(attempt_dir, &mut queue).map_err(|_| PromptQueueError::Storage)?;
-        persist_mutation_unlocked(attempt_dir, &mut queue)
+        persist_and_resume_unlocked(attempt_dir, &mut queue)
             .map_err(|_| PromptQueueError::Storage)?;
-        mark_dispatch_active(attempt_dir, &claimed).map_err(|_| PromptQueueError::Storage)?;
-        Ok(claimed)
+        mark_dispatch_active(lease, attempt_dir, claimed).map_err(|_| PromptQueueError::Storage)
     })
-}
-
-pub fn release_queued_prompt(attempt_dir: &Utf8Path, item_id: &str) -> Result<PromptQueue> {
-    let result = with_queue_lock(attempt_dir, || {
-        let mut queue = load_and_reconcile_unlocked(attempt_dir)?;
-        if let Some(item) = queue.items.iter_mut().find(|item| item.id == item_id) {
-            item.state = QueuedPromptState::Queued;
-        }
-        persist_mutation_unlocked(attempt_dir, &mut queue)?;
-        Ok(queue)
-    });
-    clear_dispatch_active(attempt_dir, item_id)?;
-    result
 }
 
 /// Recovers one claimed item after its previous turn was found terminal.
@@ -700,34 +965,36 @@ pub fn release_queued_prompt(attempt_dir: &Utf8Path, item_id: &str) -> Result<Pr
 /// was never accepted, so it is assigned a new turn ID before being retried.
 pub fn recover_terminal_dispatch(
     attempt_dir: &Utf8Path,
-    item_id: &str,
+    claim: &ClaimedPrompt,
 ) -> Result<TerminalDispatchRecovery> {
-    let recovery = with_queue_lock(attempt_dir, || {
-        let mut queue = load_queue_unlocked(attempt_dir)?;
-        let Some(index) = queue.items.iter().position(|item| item.id == item_id) else {
-            return Ok(TerminalDispatchRecovery::Missing);
-        };
-        if queue.items[index].state != QueuedPromptState::Dispatching {
-            return Ok(TerminalDispatchRecovery::Missing);
-        }
-        if accepted_prompt_ids(attempt_dir).contains(&queue.items[index].prompt_id) {
-            queue.items.remove(index);
+    finish_dispatch(
+        attempt_dir,
+        &claim.prompt_id,
+        claim.owner.upgrade(),
+        TerminalDispatchRecovery::Missing,
+        |owner| {
+            let mut queue = load_queue_unlocked(attempt_dir)?;
+            let Some(index) = queue.items.iter().position(|item| {
+                item.id == claim.id
+                    && item.prompt_id == claim.prompt_id
+                    && item.state == QueuedPromptState::Dispatching
+            }) else {
+                return Ok(TerminalDispatchRecovery::Missing);
+            };
+            let accepted =
+                maintenance::verified_dispatch_receipts(&owner._lease, [claim.prompt_id.as_str()])?;
+            if accepted.contains(&claim.prompt_id) {
+                queue.items.remove(index);
+                persist_mutation_unlocked(attempt_dir, &mut queue)?;
+                return Ok(TerminalDispatchRecovery::AlreadyAccepted);
+            }
+            queue.items[index].renew_turn();
             persist_mutation_unlocked(attempt_dir, &mut queue)?;
-            return Ok(TerminalDispatchRecovery::AlreadyAccepted);
-        }
-
-        let item = &mut queue.items[index];
-        item.prompt_id = format!("turn-{}", Uuid::new_v4().simple());
-        let reclaimed = item.clone();
-        persist_mutation_unlocked(attempt_dir, &mut queue)?;
-        Ok(TerminalDispatchRecovery::Reclaimed(reclaimed))
-    })?;
-
-    clear_dispatch_active(attempt_dir, item_id)?;
-    if let TerminalDispatchRecovery::Reclaimed(item) = &recovery {
-        mark_dispatch_active(attempt_dir, item)?;
-    }
-    Ok(recovery)
+            let reclaimed = queue.items[index].clone();
+            mark_dispatch_active(&owner._lease, attempt_dir, reclaimed)
+                .map(TerminalDispatchRecovery::Reclaimed)
+        },
+    )
 }
 
 /// Settles every in-process dispatch against the durable timeline.
@@ -736,7 +1003,7 @@ pub fn recover_terminal_dispatch(
 /// if its provider turn later fails or is cancelled. Only dispatches that were
 /// never accepted are restored for a future send.
 pub fn settle_dispatching_prompts(attempt_dir: &Utf8Path) -> Result<PromptQueue> {
-    let result = with_queue_lock(attempt_dir, || {
+    with_queue_lock(attempt_dir, |_| {
         let mut queue = load_queue_unlocked(attempt_dir)?;
         let needs_version_reconciliation = queue.version < PROMPT_QUEUE_VERSION;
         let has_orphaned_edit = queue.items.iter().any(|item| {
@@ -749,9 +1016,23 @@ pub fn settle_dispatching_prompts(attempt_dir: &Utf8Path) -> Result<PromptQueue>
             .map(|item| item.id.clone())
             .collect::<Vec<_>>();
         if settled_ids.is_empty() && !needs_version_reconciliation && !has_orphaned_edit {
-            return Ok((queue, settled_ids));
+            return Ok(queue);
         }
-        let accepted_prompt_ids = accepted_prompt_ids(attempt_dir);
+        for item_id in &settled_ids {
+            clear_dispatch_active(attempt_dir, item_id)?;
+        }
+        let accepted_prompt_ids = if needs_version_reconciliation || !settled_ids.is_empty() {
+            let ids = queue
+                .items
+                .iter()
+                .filter(|item| {
+                    needs_version_reconciliation || item.state == QueuedPromptState::Dispatching
+                })
+                .map(|item| item.prompt_id.as_str());
+            maintenance::dispatch_receipts_under_writer(attempt_dir, ids)?
+        } else {
+            HashSet::new()
+        };
         let mut restored_edit_ids = Vec::new();
         queue.items.retain_mut(|item| {
             if item.state == QueuedPromptState::Editing {
@@ -768,24 +1049,15 @@ pub fn settle_dispatching_prompts(attempt_dir: &Utf8Path) -> Result<PromptQueue>
                 }
                 return true;
             }
-            if accepted_prompt_ids.contains(&item.prompt_id) {
-                return false;
-            }
-            item.state = QueuedPromptState::Queued;
-            true
+            item.restore_if_unaccepted(accepted_prompt_ids.contains(&item.prompt_id))
         });
         queue.version = PROMPT_QUEUE_VERSION;
         persist_mutation_unlocked(attempt_dir, &mut queue)?;
         for item_id in &restored_edit_ids {
             clear_edit_active(attempt_dir, item_id)?;
         }
-        Ok((queue, settled_ids))
-    });
-    let (queue, settled_ids) = result?;
-    for item_id in settled_ids {
-        clear_dispatch_active(attempt_dir, &item_id)?;
-    }
-    Ok(queue)
+        Ok(queue)
+    })
 }
 
 /// Settles only the dispatch that owns `prompt_id`.
@@ -794,40 +1066,36 @@ pub fn settle_dispatching_prompts(attempt_dir: &Utf8Path) -> Result<PromptQueue>
 /// broad reconciliation here could release a different prompt that is still
 /// between admission and its canonical acceptance event.
 pub fn settle_dispatching_prompt(attempt_dir: &Utf8Path, prompt_id: &str) -> Result<bool> {
-    let Some(item_id) = ACTIVE_DISPATCHES
-        .lock()
-        .map_err(|_| anyhow!("active prompt dispatch registry poisoned"))?
-        .get(&dispatch_prompt_key(attempt_dir, prompt_id))
-        .map(|dispatch| dispatch.item_id.clone())
-    else {
-        return Ok(false);
-    };
-    let result = with_queue_lock(attempt_dir, || {
-        if !dispatch_prompt_is_active(attempt_dir, prompt_id) {
-            return Ok(false);
-        }
+    settle_dispatch(
+        attempt_dir,
+        prompt_id,
+        active_dispatch(attempt_dir, prompt_id)?,
+    )
+}
+
+fn settle_dispatch(
+    attempt_dir: &Utf8Path,
+    prompt_id: &str,
+    owner: Option<Arc<ActiveDispatch>>,
+) -> Result<bool> {
+    finish_dispatch(attempt_dir, prompt_id, owner, false, |owner| {
         let mut queue = load_queue_unlocked(attempt_dir)?;
         let Some(index) = queue.items.iter().position(|item| {
-            item.id == item_id
+            item.id == owner.item_id
                 && item.prompt_id == prompt_id
                 && item.state == QueuedPromptState::Dispatching
         }) else {
             return Ok(false);
         };
-        let accepted = accepted_prompt_ids(attempt_dir).contains(prompt_id);
-        if accepted {
+        let accepted = maintenance::dispatch_receipts_under_writer(attempt_dir, [prompt_id])?;
+        if accepted.contains(prompt_id) {
             queue.items.remove(index);
         } else {
             queue.items[index].state = QueuedPromptState::Queued;
         }
         persist_mutation_unlocked(attempt_dir, &mut queue)?;
         Ok(true)
-    });
-    let settled = result?;
-    if settled {
-        clear_dispatch_active(attempt_dir, &item_id)?;
-    }
-    Ok(settled)
+    })
 }
 
 /// Removes one active queue dispatch at the durable acceptance boundary.
@@ -835,128 +1103,198 @@ pub fn settle_dispatching_prompt(attempt_dir: &Utf8Path, prompt_id: &str) -> Res
 /// The in-memory lookup is the hot-path guard: ordinary prompts return without
 /// reading either the queue or timeline files.
 pub fn complete_accepted_prompt(attempt_dir: &Utf8Path, prompt_id: &str) -> Result<bool> {
-    if !dispatch_prompt_is_active(attempt_dir, prompt_id) {
+    finish_dispatch(
+        attempt_dir,
+        prompt_id,
+        active_dispatch(attempt_dir, prompt_id)?,
+        false,
+        |owner| {
+            let mut queue = load_queue_unlocked(attempt_dir)?;
+            let before = queue.items.len();
+            queue.items.retain(|item| {
+                item.id != owner.item_id
+                    || item.prompt_id != prompt_id
+                    || item.state != QueuedPromptState::Dispatching
+            });
+            let completed = queue.items.len() != before;
+            if completed {
+                persist_mutation_unlocked(attempt_dir, &mut queue)?;
+            }
+            Ok(completed)
+        },
+    )
+}
+
+fn active_dispatch(dir: &Utf8Path, prompt_id: &str) -> Result<Option<Arc<ActiveDispatch>>> {
+    let key = dispatch_prompt_key(dir, prompt_id);
+    Ok(ACTIVE_DISPATCHES
+        .lock()
+        .map_err(|_| anyhow!("active prompt dispatch registry poisoned"))?
+        .get(&key)
+        .cloned())
+}
+
+fn take_dispatch(key: &str, owner: &Arc<ActiveDispatch>) -> Result<bool> {
+    let mut active = ACTIVE_DISPATCHES
+        .lock()
+        .map_err(|_| anyhow!("active prompt dispatch registry poisoned"))?;
+    if !active
+        .get(key)
+        .is_some_and(|current| Arc::ptr_eq(current, owner))
+    {
         return Ok(false);
     }
-    let result = with_queue_lock(attempt_dir, || {
-        if !dispatch_prompt_is_active(attempt_dir, prompt_id) {
-            return Ok(false);
-        }
-        let mut queue = load_queue_unlocked(attempt_dir)?;
-        let before = queue.items.len();
-        queue.items.retain(|item| {
-            item.prompt_id != prompt_id || item.state != QueuedPromptState::Dispatching
-        });
-        let completed = queue.items.len() != before;
-        if completed {
-            persist_mutation_unlocked(attempt_dir, &mut queue)?;
-        }
-        Ok(completed)
-    });
-    let completed = result?;
-    clear_dispatch_active_prompt(attempt_dir, prompt_id)?;
-    Ok(completed)
+    active.remove(key);
+    Ok(true)
+}
+
+// Consume exactly the caller's generation under the queue lock, even on
+// I/O failure. Keep its lease through the last persistence operation.
+fn finish_dispatch<T>(
+    attempt_dir: &Utf8Path,
+    prompt_id: &str,
+    owner: Option<Arc<ActiveDispatch>>,
+    missing: T,
+    finish: impl FnOnce(&ActiveDispatch) -> Result<T>,
+) -> Result<T> {
+    let Some(dispatch) = owner else {
+        return Ok(missing);
+    };
+    let _guard = dispatch._lease.lock_prompt_queue()?;
+    if !active_dispatch(attempt_dir, prompt_id)?
+        .is_some_and(|current| Arc::ptr_eq(&current, &dispatch))
+    {
+        return Ok(missing);
+    }
+    let result = maintenance::check_write_under_lease(&dispatch._lease, LogKind::Timeline)
+        .and_then(|_| finish(&dispatch));
+    take_dispatch(&dispatch_prompt_key(attempt_dir, prompt_id), &dispatch)?;
+    result
 }
 
 fn load_and_reconcile_unlocked(attempt_dir: &Utf8Path) -> Result<PromptQueue> {
     let mut queue = load_queue_unlocked(attempt_dir)?;
-    let needs_version_reconciliation = queue.version < PROMPT_QUEUE_VERSION;
-    let has_orphaned_dispatch = queue.items.iter().any(|item| {
-        item.state == QueuedPromptState::Dispatching && !dispatch_is_active(attempt_dir, item)
-    });
-    let has_orphaned_edit = queue.items.iter().any(|item| {
-        item.state == QueuedPromptState::Editing && !edit_is_active(attempt_dir, &item.id)
-    });
-    // Suspensions persisted before reasons existed can only originate from a
-    // user stop; infer that instead of presenting an unexplained pause.
-    let has_legacy_suspension = queue.auto_dispatch_suspended && queue.suspension_reason.is_none();
-    if !needs_version_reconciliation
-        && !has_orphaned_dispatch
-        && !has_orphaned_edit
-        && !has_legacy_suspension
-    {
-        return Ok(queue);
-    }
-    let accepted_prompt_ids = accepted_prompt_ids(attempt_dir);
-    let mut changed = needs_version_reconciliation;
-    if has_legacy_suspension {
-        queue.suspension_reason = Some(SuspensionReason::Stopped);
-        changed = true;
-    }
-    if needs_version_reconciliation {
-        for item in &mut queue.items {
-            item.quotes.retain(|quote| !quote.text.trim().is_empty());
-        }
-    }
-    let mut restored_edit_ids = Vec::new();
-    queue.items.retain_mut(|item| {
-        let accepted = accepted_prompt_ids.contains(&item.prompt_id);
-        if accepted && item.state != QueuedPromptState::Dispatching {
-            changed = true;
-            return false;
-        }
-        if item.state == QueuedPromptState::Editing {
-            if edit_is_active(attempt_dir, &item.id) {
-                return true;
-            }
-            changed = true;
-            item.state = QueuedPromptState::Queued;
-            restored_edit_ids.push(item.id.clone());
-            return true;
-        }
-        if item.state != QueuedPromptState::Dispatching {
-            return true;
-        }
-        if dispatch_is_active(attempt_dir, item) {
-            return true;
-        }
-        changed = true;
-        if accepted {
-            false
-        } else {
-            item.state = QueuedPromptState::Queued;
-            true
-        }
-    });
-    queue.version = PROMPT_QUEUE_VERSION;
-    if changed {
+    if reconcile_queue_unlocked(attempt_dir, &mut queue, QueueAction::Reconcile)? {
         persist_mutation_unlocked(attempt_dir, &mut queue)?;
-    }
-    for item_id in &restored_edit_ids {
-        clear_edit_active(attempt_dir, item_id)?;
     }
     Ok(queue)
 }
 
+enum QueueAction<'a> {
+    Reconcile,
+    Enqueue(&'a AttemptLease),
+    Retry(&'a AttemptLease),
+}
+
+// Check repaired branches and any required receipts together. Replaying a
+// missing checkpoint before this decision would read the same journal twice.
+// Only a prospective dispatch may change a pending turn identity.
+fn reconcile_queue_unlocked(
+    attempt_dir: &Utf8Path,
+    queue: &mut PromptQueue,
+    action: QueueAction<'_>,
+) -> Result<bool> {
+    let needs_version_reconciliation = queue.version < PROMPT_QUEUE_VERSION;
+    let mut has_orphaned_dispatch = false;
+    let mut changed = needs_version_reconciliation;
+    // Suspensions persisted before reasons existed can only originate from a
+    // user stop; infer that instead of presenting an unexplained pause.
+    if queue.auto_dispatch_suspended && queue.suspension_reason.is_none() {
+        queue.suspension_reason = Some(SuspensionReason::Stopped);
+        changed = true;
+    }
+    for item in &mut queue.items {
+        if needs_version_reconciliation {
+            item.quotes.retain(|quote| !quote.text.trim().is_empty());
+        }
+        match item.state {
+            QueuedPromptState::Dispatching if !dispatch_is_active(attempt_dir, item) => {
+                has_orphaned_dispatch = true;
+            }
+            QueuedPromptState::Editing if !edit_is_active(attempt_dir, &item.id) => {}
+            _ => continue,
+        }
+        item.state = QueuedPromptState::Queued;
+        changed = true;
+    }
+    let terminal = if matches!(action, QueueAction::Retry(_)) {
+        pending_terminal_turn(attempt_dir, queue)?
+    } else {
+        None
+    };
+    // Reconcile stranded and legacy items together. An ordinary retry only
+    // looks up the matching turn, never every unsent successor.
+    let check_all = has_orphaned_dispatch || needs_version_reconciliation;
+    if check_all || terminal.is_some() {
+        let ids = queue
+            .items
+            .iter()
+            .filter(|item| {
+                item.state == QueuedPromptState::Queued
+                    && (check_all || terminal.as_ref() == Some(&item.prompt_id))
+            })
+            .map(|item| item.prompt_id.as_str());
+        let accepted = match action {
+            QueueAction::Enqueue(lease) | QueueAction::Retry(lease) => {
+                maintenance::verified_dispatch_receipts(lease, ids)?
+            }
+            QueueAction::Reconcile => {
+                maintenance::dispatch_receipts_under_writer(attempt_dir, ids)?
+            }
+        };
+        if terminal.is_some() {
+            anyhow::ensure!(
+                pending_terminal_turn(attempt_dir, queue)? == terminal,
+                MaintenanceError::RecheckRequired
+            );
+        }
+        queue.items.retain_mut(|item| {
+            if item.state != QueuedPromptState::Queued {
+                return true;
+            }
+            if accepted.contains(&item.prompt_id) {
+                return false;
+            }
+            if terminal.as_ref() == Some(&item.prompt_id) {
+                item.renew_turn();
+            }
+            true
+        });
+        changed = true;
+    } else if let QueueAction::Enqueue(lease) | QueueAction::Retry(lease) = action {
+        maintenance::verify_repaired_execution(lease)?;
+    }
+    if has_orphaned_dispatch {
+        suspend_interrupted_queue(queue);
+    }
+    Ok(changed)
+}
+
 fn load_queue_unlocked(attempt_dir: &Utf8Path) -> Result<PromptQueue> {
     let path = queue_path(attempt_dir);
-    if path.exists() {
+    if path.try_exists()? {
         read_json::<PromptQueue>(&path)
     } else {
         Ok(PromptQueue::default())
     }
 }
 
-fn accepted_prompt_ids(attempt_dir: &Utf8Path) -> HashSet<String> {
-    let timeline_path = attempt_dir.join("acp.timeline.jsonl");
-    if !timeline_path.exists() {
-        return HashSet::new();
-    }
-    crate::acp::timeline::read_indexed_accepted_prompt_ids(&timeline_path).unwrap_or_default()
-}
-
-fn mark_dispatch_active(attempt_dir: &Utf8Path, item: &QueuedPrompt) -> Result<()> {
+fn mark_dispatch_active(
+    lease: &AttemptLease,
+    attempt_dir: &Utf8Path,
+    item: QueuedPrompt,
+) -> Result<ClaimedPrompt> {
+    let dispatch = Arc::new(ActiveDispatch {
+        _lease: lease.share_writer(),
+        queue_path: queue_path(attempt_dir).to_string(),
+        item_id: item.id.clone(),
+    });
+    let owner = Arc::downgrade(&dispatch);
     ACTIVE_DISPATCHES
         .lock()
         .map_err(|_| anyhow!("active prompt dispatch registry poisoned"))?
-        .insert(
-            dispatch_prompt_key(attempt_dir, &item.prompt_id),
-            ActiveDispatch {
-                queue_path: queue_path(attempt_dir).to_string(),
-                item_id: item.id.clone(),
-            },
-        );
-    Ok(())
+        .insert(dispatch_prompt_key(attempt_dir, &item.prompt_id), dispatch);
+    Ok(ClaimedPrompt { item, owner })
 }
 
 fn clear_dispatch_active(attempt_dir: &Utf8Path, item_id: &str) -> Result<()> {
@@ -968,64 +1306,90 @@ fn clear_dispatch_active(attempt_dir: &Utf8Path, item_id: &str) -> Result<()> {
     Ok(())
 }
 
-fn clear_dispatch_active_prompt(attempt_dir: &Utf8Path, prompt_id: &str) -> Result<()> {
-    ACTIVE_DISPATCHES
-        .lock()
-        .map_err(|_| anyhow!("active prompt dispatch registry poisoned"))?
-        .remove(&dispatch_prompt_key(attempt_dir, prompt_id));
-    Ok(())
-}
-
-fn mark_edit_active(attempt_dir: &Utf8Path, item_id: &str) -> Result<()> {
-    ACTIVE_EDIT_RESERVATIONS
+fn mark_edit_active(
+    lease: &AttemptLease,
+    attempt_dir: &Utf8Path,
+    item_id: &str,
+    revision: u64,
+) -> Result<()> {
+    let key = edit_item_key(attempt_dir, item_id);
+    let deadline = tokio::time::Instant::now() + EDIT_RESERVATION_TTL;
+    // Desktop IPC runs on the existing Tokio runtime. Release a lost handoff
+    // even if no more IPC calls arrive. Never mutate the queue from a timer.
+    let expiry = tokio::runtime::Handle::try_current().ok().map(|runtime| {
+        let key = key.clone();
+        runtime.spawn(async move {
+            tokio::time::sleep_until(deadline).await;
+            edit_active_by_key(&key);
+        })
+    });
+    let previous = ACTIVE_EDIT_RESERVATIONS
         .lock()
         .map_err(|_| anyhow!("active prompt edit registry poisoned"))?
         .insert(
-            edit_item_key(attempt_dir, item_id),
-            EditReservation::Active(Instant::now()),
+            key,
+            EditReservation {
+                _lease: lease.share_writer(),
+                revision,
+                deadline,
+                expiry,
+            },
         );
+    drop(previous);
     Ok(())
 }
 
 fn clear_edit_active(attempt_dir: &Utf8Path, item_id: &str) -> Result<()> {
-    ACTIVE_EDIT_RESERVATIONS
+    let removed = ACTIVE_EDIT_RESERVATIONS
         .lock()
         .map_err(|_| anyhow!("active prompt edit registry poisoned"))?
         .remove(&edit_item_key(attempt_dir, item_id));
+    drop(removed);
     Ok(())
 }
 
 fn edit_is_active(attempt_dir: &Utf8Path, item_id: &str) -> bool {
-    let key = edit_item_key(attempt_dir, item_id);
-    let Ok(reservations) = ACTIVE_EDIT_RESERVATIONS.lock() else {
-        return false;
-    };
-    match reservations.get(&key) {
-        Some(EditReservation::Active(reserved_at)) => reserved_at.elapsed() < EDIT_RESERVATION_TTL,
-        #[cfg(test)]
-        Some(EditReservation::Expired) => false,
-        _ => false,
-    }
+    edit_active_by_key(&edit_item_key(attempt_dir, item_id))
 }
 
-#[cfg(test)]
-fn force_expire_edit_reservation(attempt_dir: &Utf8Path, item_id: &str) {
-    if let Ok(mut reservations) = ACTIVE_EDIT_RESERVATIONS.lock() {
-        reservations.insert(
-            edit_item_key(attempt_dir, item_id),
-            EditReservation::Expired,
-        );
+// Called under the queue lock. Unrelated queue mutations may advance the
+// durable revision while this exact reservation still owns its handoff.
+fn owns_edit(
+    attempt_dir: &Utf8Path,
+    item_id: &str,
+    revision: u64,
+) -> Result<bool, PromptQueueError> {
+    let edits = ACTIVE_EDIT_RESERVATIONS
+        .lock()
+        .map_err(|_| PromptQueueError::Storage)?;
+    Ok(edits
+        .get(&edit_item_key(attempt_dir, item_id))
+        .is_some_and(|edit| {
+            edit.revision == revision && edit.deadline > tokio::time::Instant::now()
+        }))
+}
+
+// Recheck the current reservation: an earlier timer must never release a
+// newer handoff of the same item. Synchronous queue users also expire lazily.
+fn edit_active_by_key(key: &str) -> bool {
+    let Ok(mut reservations) = ACTIVE_EDIT_RESERVATIONS.lock() else {
+        return true;
+    };
+    if reservations
+        .get(key)
+        .is_some_and(|edit| edit.deadline > tokio::time::Instant::now())
+    {
+        return true;
     }
+    // Closing the last writer may schedule pending maintenance.
+    let expired = reservations.remove(key);
+    drop(reservations);
+    drop(expired);
+    false
 }
 
 fn edit_item_key(attempt_dir: &Utf8Path, item_id: &str) -> String {
     format!("{}::{item_id}", queue_path(attempt_dir))
-}
-
-fn dispatch_prompt_is_active(attempt_dir: &Utf8Path, prompt_id: &str) -> bool {
-    ACTIVE_DISPATCHES.lock().is_ok_and(|dispatches| {
-        dispatches.contains_key(&dispatch_prompt_key(attempt_dir, prompt_id))
-    })
 }
 
 fn dispatch_is_active(attempt_dir: &Utf8Path, item: &QueuedPrompt) -> bool {
@@ -1046,32 +1410,24 @@ fn persist_mutation_unlocked(attempt_dir: &Utf8Path, queue: &mut PromptQueue) ->
     write_json(&queue_path(attempt_dir), queue)
 }
 
-fn queue_lock(attempt_dir: &Utf8Path) -> Result<Arc<Mutex<()>>> {
-    let key = queue_path(attempt_dir).to_string();
-    let mut locks = PROMPT_QUEUE_LOCKS
-        .lock()
-        .map_err(|_| anyhow!("prompt queue lock registry poisoned"))?;
-    Ok(locks
-        .entry(key)
-        .or_insert_with(|| Arc::new(Mutex::new(())))
-        .clone())
-}
-
-fn with_queue_lock<T>(attempt_dir: &Utf8Path, operation: impl FnOnce() -> Result<T>) -> Result<T> {
-    let lock = queue_lock(attempt_dir)?;
-    let _guard = lock
-        .lock()
-        .map_err(|_| anyhow!("prompt queue lock poisoned"))?;
-    operation()
+fn with_queue_lock<T>(
+    attempt_dir: &Utf8Path,
+    operation: impl FnOnce(&AttemptLease) -> Result<T>,
+) -> Result<T> {
+    let lease = queue_writer(attempt_dir)?;
+    let _guard = lease.lock_prompt_queue()?;
+    operation(&lease)
 }
 
 fn with_typed_queue_lock<T>(
     attempt_dir: &Utf8Path,
-    operation: impl FnOnce() -> Result<T, PromptQueueError>,
+    operation: impl FnOnce(&AttemptLease) -> Result<T, PromptQueueError>,
 ) -> Result<T, PromptQueueError> {
-    let lock = queue_lock(attempt_dir).map_err(|_| PromptQueueError::Storage)?;
-    let _guard = lock.lock().map_err(|_| PromptQueueError::Storage)?;
-    operation()
+    let lease = queue_writer(attempt_dir).map_err(|_| PromptQueueError::Storage)?;
+    let _guard = lease
+        .lock_prompt_queue()
+        .map_err(|_| PromptQueueError::Storage)?;
+    operation(&lease)
 }
 
 #[cfg(test)]
@@ -1323,11 +1679,11 @@ mod tests {
             PromptQueueError::Editing
         );
 
-        let released = release_queued_prompt_edit(&dir, &queued.id).unwrap();
+        let released = release_queued_prompt_edit(&dir, &queued.id, queue.revision).unwrap();
         assert_eq!(released.items[0].state, QueuedPromptState::Queued);
         let (read_again, _) = read_queued_prompt(&dir, &queued.id).unwrap();
         assert_eq!(read_again.content, queued.content);
-        delete_queued_prompt(&dir, &queued.id).unwrap();
+        delete_queued_prompt(&dir, &queued.id, QueuedPromptDeleteIntent::User).unwrap();
         assert_eq!(
             read_queued_prompt(&dir, "queued-missing").unwrap_err(),
             PromptQueueError::NotFound
@@ -1339,7 +1695,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let dir = attempt_dir(&temp);
         let queued = enqueue_prompt(&dir, "handoff in progress".to_string(), Vec::new()).unwrap();
-        read_queued_prompt(&dir, &queued.id).unwrap();
+        let (_, editing) = read_queued_prompt(&dir, &queued.id).unwrap();
 
         // A competing editor must not be told the item is being dispatched.
         assert_eq!(
@@ -1352,7 +1708,7 @@ mod tests {
             PromptQueueError::Editing
         );
 
-        release_queued_prompt_edit(&dir, &queued.id).unwrap();
+        release_queued_prompt_edit(&dir, &queued.id, editing.revision).unwrap();
         let claimed = claim_queued_prompt(&dir, &queued.id).unwrap();
         assert_eq!(claimed.state, QueuedPromptState::Dispatching);
     }
@@ -1368,15 +1724,51 @@ mod tests {
 
         assert_eq!(queue.items[0].state, QueuedPromptState::Editing);
         assert!(edit_is_active(&dir, &queued.id));
+        release_queued_prompt_edit(&dir, &queued.id, queue.revision).unwrap();
     }
 
-    #[test]
-    fn an_expired_edit_reservation_is_reconciled_back_to_queued() {
+    #[tokio::test(start_paused = true)]
+    async fn active_edit_holds_ownership_until_release_or_expiry() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = attempt_dir(&temp);
+        let queued = enqueue_prompt(&dir, "handoff".to_owned(), vec![]).unwrap();
+        let (_, active) = read_queued_prompt(&dir, &queued.id).unwrap();
+        assert!(AttemptLease::try_maintenance(&dir).is_err());
+        release_queued_prompt_edit(&dir, &queued.id, active.revision).unwrap();
+        assert!(AttemptLease::try_maintenance(&dir).is_ok());
+        let (_, later) = read_queued_prompt(&dir, &queued.id).unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(EDIT_RESERVATION_TTL).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            delete_queued_prompt(
+                &dir,
+                &queued.id,
+                QueuedPromptDeleteIntent::ConfirmEdit(later.revision)
+            ),
+            Err(PromptQueueError::RevisionConflict)
+        );
+        release_queued_prompt_edit(&dir, &queued.id, later.revision).unwrap();
+        assert_eq!(read_prompt_queue_snapshot(&dir).unwrap(), later);
+        let lease = AttemptLease::try_maintenance(&dir).unwrap();
+        assert!(!reconcile_idle_queue_under_lease(&lease, active.revision).unwrap());
+        assert_eq!(read_prompt_queue_snapshot(&dir).unwrap(), later);
+        // An edit needs no proof of delivery. Even unreadable timeline bytes
+        // must not turn this into a history repair or an automatic send.
+        std::fs::write(dir.join("acp.timeline.jsonl"), b"{").unwrap();
+        assert!(reconcile_idle_queue_under_lease(&lease, later.revision).unwrap());
+        let restored = read_prompt_queue_snapshot(&dir).unwrap();
+        assert_eq!(restored.items, vec![queued]);
+        assert!(restored.auto_dispatch_suspended);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_edit_reservation_is_reconciled_back_to_queued() {
         let temp = tempfile::tempdir().unwrap();
         let dir = attempt_dir(&temp);
         let queued = enqueue_prompt(&dir, "orphaned handoff".to_string(), Vec::new()).unwrap();
         read_queued_prompt(&dir, &queued.id).unwrap();
-        force_expire_edit_reservation(&dir, &queued.id);
+        tokio::time::advance(EDIT_RESERVATION_TTL).await;
 
         let queue = load_prompt_queue(&dir).unwrap();
 
@@ -1696,11 +2088,11 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let dir = attempt_dir(&temp);
         let item = enqueue_prompt(&dir, "queued".to_string(), Vec::new()).unwrap();
-        claim_queued_prompt(&dir, &item.id).unwrap();
+        let claimed = claim_queued_prompt(&dir, &item.id).unwrap();
 
         let queue = load_prompt_queue(&dir).unwrap();
         assert_eq!(queue.items[0].state, QueuedPromptState::Dispatching);
-        release_queued_prompt(&dir, &item.id).unwrap();
+        assert!(claimed.settle(&dir).unwrap());
         assert_eq!(
             load_prompt_queue(&dir).unwrap().items[0].state,
             QueuedPromptState::Queued
@@ -1719,6 +2111,59 @@ mod tests {
         assert_eq!(queue.items.len(), 1);
         assert_eq!(queue.items[0].content, "survives restart");
         assert_eq!(queue.items[0].state, QueuedPromptState::Queued);
+        assert_eq!(
+            claim_next_for_auto_dispatch(&dir, queue.revision).unwrap(),
+            AutoClaimResult::Suspended
+        );
+    }
+
+    #[test]
+    fn orphaned_dispatch_distinguishes_empty_history_from_a_missing_journal() {
+        for accepted in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = attempt_dir(&temp);
+            let item = enqueue_prompt(&dir, "first".to_string(), vec![]).unwrap();
+            claim_queued_prompt(&dir, &item.id).unwrap();
+            clear_dispatch_active(&dir, &item.id).unwrap();
+            let log = dir.join("acp.timeline.jsonl");
+            if accepted {
+                let event = user_prompt_event(
+                    1,
+                    "session-001".into(),
+                    item.content.clone(),
+                    Some(item.prompt_id.clone()),
+                    false,
+                    vec![],
+                );
+                append_timeline_patch(&log, event.id.clone(), event.seq, &event).unwrap();
+            }
+            let page = crate::acp::timeline::read_indexed_timeline_page(&log, None, None, None, 10)
+                .unwrap();
+            assert_eq!(page.events.len(), usize::from(accepted));
+            let index = log.with_extension("index.json");
+            let original = std::fs::read(&index).unwrap();
+            if accepted {
+                std::fs::remove_file(&log).unwrap();
+            }
+            assert!(!log.exists());
+            let before = read_prompt_queue_snapshot(&dir).unwrap();
+            let lease = AttemptLease::try_maintenance(&dir).unwrap();
+            let result = reconcile_idle_queue_under_lease(&lease, before.revision);
+            let after = read_prompt_queue_snapshot(&dir).unwrap();
+            if accepted {
+                assert_eq!(
+                    result.unwrap_err().downcast_ref(),
+                    Some(&maintenance::MaintenanceError::InvalidEvidence)
+                );
+                assert_eq!(after, before);
+            } else {
+                assert!(result.unwrap());
+                assert_eq!(after.items, [item]);
+                assert!(after.auto_dispatch_suspended);
+            }
+            assert!(!log.exists());
+            assert_eq!(std::fs::read(&index).unwrap(), original);
+        }
     }
 
     #[test]
@@ -1748,7 +2193,7 @@ mod tests {
         assert!(queue.items.is_empty());
         assert!(load_prompt_queue(&dir).unwrap().items.is_empty());
         assert_eq!(
-            delete_queued_prompt(&dir, &item.id),
+            delete_queued_prompt(&dir, &item.id, QueuedPromptDeleteIntent::User),
             Err(PromptQueueError::NotFound)
         );
     }
@@ -1768,6 +2213,31 @@ mod tests {
     }
 
     #[test]
+    fn a_late_cleanup_or_terminal_retry_cannot_replace_a_new_dispatch() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = attempt_dir(&temp);
+        let item = enqueue_prompt(&dir, "retry".to_string(), Vec::new()).unwrap();
+        let first = claim_queued_prompt(&dir, &item.id).unwrap();
+        // Another completion can have taken a snapshot just before locking.
+        let snapshot = first.owner.upgrade().unwrap();
+        assert!(first.settle(&dir).unwrap());
+        let second = claim_queued_prompt(&dir, &item.id).unwrap();
+        assert!(first.owner.upgrade().is_some());
+        assert!(!first.settle(&dir).unwrap());
+        assert_eq!(
+            recover_terminal_dispatch(&dir, &first).unwrap(),
+            TerminalDispatchRecovery::Missing
+        );
+        drop(snapshot);
+        assert_eq!(
+            read_prompt_queue_snapshot(&dir).unwrap().items,
+            [(*second).clone()]
+        );
+        assert!(second.settle(&dir).unwrap());
+        drop(AttemptLease::try_maintenance(&dir).unwrap());
+    }
+
+    #[test]
     fn terminal_unaccepted_dispatch_receives_a_fresh_turn_identity() {
         let temp = tempfile::tempdir().unwrap();
         let dir = attempt_dir(&temp);
@@ -1776,12 +2246,13 @@ mod tests {
         let claimed = claim_queued_prompt(&dir, &item.id).unwrap();
 
         let TerminalDispatchRecovery::Reclaimed(reclaimed) =
-            recover_terminal_dispatch(&dir, &claimed.id).unwrap()
+            recover_terminal_dispatch(&dir, &claimed).unwrap()
         else {
             panic!("unaccepted terminal dispatch must be reclaimed");
         };
         assert_eq!(reclaimed.id, claimed.id);
         assert_ne!(reclaimed.prompt_id, claimed.prompt_id);
+        assert!(reclaimed.prompt_id.starts_with(QUEUED_PROMPT_ID_PREFIX));
         assert_eq!(reclaimed.state, QueuedPromptState::Dispatching);
         assert!(complete_accepted_prompt(&dir, &reclaimed.prompt_id).unwrap());
         assert!(load_prompt_queue(&dir).unwrap().items.is_empty());
@@ -1810,7 +2281,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            recover_terminal_dispatch(&dir, &claimed.id).unwrap(),
+            recover_terminal_dispatch(&dir, &claimed).unwrap(),
             TerminalDispatchRecovery::AlreadyAccepted
         );
         assert!(load_prompt_queue(&dir).unwrap().items.is_empty());
@@ -1945,7 +2416,7 @@ mod tests {
         assert!(!queue.auto_dispatch_suspended);
         assert_eq!(queue.suspension_reason, None);
         assert_eq!(
-            delete_queued_prompt(&dir, &queued.id),
+            delete_queued_prompt(&dir, &queued.id, QueuedPromptDeleteIntent::User),
             Err(PromptQueueError::NotFound)
         );
     }
@@ -1987,6 +2458,357 @@ mod tests {
         let queue = load_prompt_queue(&dir).unwrap();
         assert!(!queue.auto_dispatch_suspended);
         assert_eq!(queue.suspension_reason, None);
+    }
+
+    #[test]
+    fn resume_keeps_both_gates_closed_until_receipts_are_verifiable() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = attempt_dir(&temp);
+        let item = enqueue_prompt(&dir, "retry".to_owned(), vec![]).unwrap();
+        write_json(
+            &dir.join("acp.snapshot.json"),
+            &serde_json::json!({
+                "turnId": item.prompt_id,
+                "latestTurnStatus": "failed",
+                "liveTurnActivity": "idle"
+            }),
+        )
+        .unwrap();
+        suspend_auto_dispatch(&dir, SuspensionReason::Failed).unwrap();
+        let paused = read_prompt_queue_snapshot(&dir).unwrap();
+        let index = dir.join("acp.timeline.index.json");
+        std::fs::write(&index, b"{").unwrap();
+        let error = resume_auto_dispatch(&dir).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<MaintenanceError>(),
+            Some(&MaintenanceError::InvalidEvidence)
+        );
+        assert_eq!(read_prompt_queue_snapshot(&dir).unwrap(), paused);
+        assert!(auto_dispatch_is_suspended(&dir));
+
+        std::fs::remove_file(index).unwrap();
+        resume_auto_dispatch(&dir).unwrap();
+        let resumed = read_prompt_queue_snapshot(&dir).unwrap();
+        assert_eq!(resumed.revision, paused.revision + 1);
+        assert!(!resumed.auto_dispatch_suspended);
+        assert!(!auto_dispatch_is_suspended(&dir));
+        assert_eq!(resumed.items[0].id, item.id);
+        assert_ne!(resumed.items[0].prompt_id, item.prompt_id);
+        assert!(
+            resumed.items[0]
+                .prompt_id
+                .starts_with(QUEUED_PROMPT_ID_PREFIX)
+        );
+        resume_auto_dispatch(&dir).unwrap();
+        assert_eq!(read_prompt_queue_snapshot(&dir).unwrap(), resumed);
+    }
+
+    fn terminal_queue_with_receipt(dir: &Utf8Path, accepted: bool) -> (QueuedPrompt, QueuedPrompt) {
+        let item = enqueue_prompt(dir, "first".to_owned(), vec![]).unwrap();
+        let next = enqueue_prompt(dir, "next".to_owned(), vec![]).unwrap();
+        set_dispatch_mode(dir, DispatchMode::Manual).unwrap();
+        // The first admission after reentry can be seeded from session metadata.
+        write_json(
+            &dir.join("acp.session.json"),
+            &serde_json::json!({
+                "turnId": item.prompt_id,
+                "latestTurnStatus": "failed",
+                "liveTurnActivity": "idle"
+            }),
+        )
+        .unwrap();
+        let event = user_prompt_event(
+            1,
+            "session-001".into(),
+            item.content.clone(),
+            Some(if accepted {
+                item.prompt_id.clone()
+            } else {
+                "unrelated".into()
+            }),
+            false,
+            vec![],
+        );
+        let log = dir.join("acp.timeline.jsonl");
+        append_timeline_patch(&log, event.id.clone(), event.seq, &event).unwrap();
+        let ids = crate::acp::timeline::read_indexed_accepted_prompt_ids(&log).unwrap();
+        assert_eq!(ids.contains(&item.prompt_id), accepted);
+        (item, next)
+    }
+
+    fn admit_follow_up(dir: &Utf8Path, id: &str, accepted: Option<&QueuedPrompt>) -> Result<()> {
+        use crate::acp::events::{
+            self, AcpLatestTurnStatus, AcpPromptSubmission, AcpTurnExecutionClaim,
+        };
+        let path = dir.join("acp.snapshot.json");
+        let submission = AcpPromptSubmission {
+            turn_id: id.to_owned(),
+            operation_id: format!("op-{id}"),
+            adapter_id: "fixture".into(),
+            adapter_display_name: "Fixture".into(),
+            cwd: dir.to_string(),
+            input: accepted
+                .map(QueuedPrompt::to_conversation_prompt_input)
+                .unwrap_or_else(|| "follow up".to_owned().into()),
+            attachment_paths: vec![],
+            admitted_at: events::current_timestamp(),
+        };
+        let AcpTurnExecutionClaim::Claimed(owner) =
+            events::admit_session_turn_for_execution(&path, &submission)?
+        else {
+            panic!("missing execution for {id}");
+        };
+        if let Some(item) = accepted {
+            let event = user_prompt_event(
+                1,
+                "session".into(),
+                item.content.clone(),
+                Some(id.to_owned()),
+                false,
+                vec![],
+            );
+            append_timeline_patch(
+                &dir.join("acp.timeline.jsonl"),
+                event.id.clone(),
+                event.seq,
+                &event,
+            )?;
+            complete_accepted_prompt(dir, id)?;
+        }
+        events::persist_session_turn_terminal_owned(
+            &path,
+            id,
+            Some(&owner.operation_id),
+            owner.revision,
+            if accepted.is_some() {
+                AcpLatestTurnStatus::Failed
+            } else {
+                AcpLatestTurnStatus::Completed
+            },
+            "end_turn",
+            &events::current_timestamp(),
+        )?
+        .unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn frozen_scheduled_admission_cannot_hide_a_terminal_queue_receipt() {
+        for (accepted, composer) in [(true, false), (false, false), (true, true)] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = attempt_dir(&temp);
+            let (first, next) = terminal_queue_with_receipt(&dir, accepted);
+            let log = dir.join("acp.timeline.jsonl");
+            let journal = std::fs::read(&log).unwrap();
+            if composer {
+                mark_user_priority(&dir).unwrap();
+            }
+            admit_follow_up(&dir, "intervening", None).unwrap();
+            assert_eq!(
+                load_prompt_queue(&dir).unwrap().dispatch_mode,
+                DispatchMode::Manual
+            );
+            let resumed = set_dispatch_mode(&dir, DispatchMode::Auto).unwrap();
+            let AutoClaimResult::Claimed(claim) =
+                claim_next_for_auto_dispatch(&dir, resumed.revision).unwrap()
+            else {
+                panic!("missing pending message");
+            };
+            claim.settle(&dir).unwrap();
+            assert_eq!(std::fs::read(&log).unwrap(), journal);
+            if accepted {
+                assert_eq!(claim.id, next.id, "accepted item was reclaimed");
+                assert_eq!(read_prompt_queue_snapshot(&dir).unwrap().items, [next]);
+            } else {
+                assert_eq!(claim.id, first.id);
+                assert_ne!(claim.prompt_id, first.prompt_id);
+            }
+        }
+    }
+
+    #[test]
+    fn frozen_scheduled_admission_verifies_unclaimed_turn_before_replacing_snapshot() {
+        for claimed in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = attempt_dir(&temp);
+            let first = enqueue_prompt(&dir, "A".to_owned(), vec![]).unwrap();
+            let next = enqueue_prompt(&dir, "C".to_owned(), vec![]).unwrap();
+            set_dispatch_mode(&dir, DispatchMode::Manual).unwrap();
+            let _claim = claimed.then(|| claim_queued_prompt(&dir, &first.id).unwrap());
+            mark_user_priority(&dir).unwrap();
+            admit_follow_up(&dir, &first.prompt_id, Some(&first)).unwrap();
+            assert!(!settle_dispatching_prompt(&dir, &first.prompt_id).unwrap());
+            assert_eq!(
+                read_prompt_queue_snapshot(&dir).unwrap().items.len(),
+                if claimed { 1 } else { 2 }
+            );
+            if !claimed {
+                let snapshot = dir.join("acp.snapshot.json");
+                let log = dir.join("acp.timeline.jsonl");
+                let previous = std::fs::read(&snapshot).unwrap();
+                let queue = std::fs::read(queue_path(&dir)).unwrap();
+                let evidence = std::fs::read(&log).unwrap();
+                std::fs::write(&log, []).unwrap();
+                assert!(admit_follow_up(&dir, "B", None).is_err());
+                assert_eq!(std::fs::read(&snapshot).unwrap(), previous);
+                assert_eq!(std::fs::read(queue_path(&dir)).unwrap(), queue);
+                std::fs::write(&log, &evidence).unwrap();
+            }
+            admit_follow_up(&dir, "B", None).unwrap();
+            let queue = set_dispatch_mode(&dir, DispatchMode::Auto).unwrap();
+            let AutoClaimResult::Claimed(claim) =
+                claim_next_for_auto_dispatch(&dir, queue.revision).unwrap()
+            else {
+                panic!("pending C should be claimable")
+            };
+            assert_eq!(claim.id, next.id);
+            assert!(claim.settle(&dir).unwrap());
+            assert_eq!(read_prompt_queue_snapshot(&dir).unwrap().items, [next]);
+            assert!(!has_dispatch_in_progress(&dir).unwrap());
+        }
+    }
+
+    #[test]
+    fn frozen_scheduled_admission_and_manual_claim_share_the_terminal_receipt() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = attempt_dir(&temp);
+        let (first, next) = terminal_queue_with_receipt(&dir, true);
+        let (_, reserved) = read_queued_prompt(&dir, &first.id).unwrap();
+        let blocked = admit_follow_up(&dir, "B", None).unwrap_err();
+        assert!(matches!(
+            blocked.downcast_ref::<MaintenanceError>(),
+            Some(MaintenanceError::RecheckRequired)
+        ));
+        assert!(!dir.join("acp.snapshot.json").exists());
+        assert_eq!(
+            read_prompt_queue_snapshot(&dir).unwrap().items,
+            reserved.items
+        );
+        release_queued_prompt_edit(&dir, &first.id, reserved.revision).unwrap();
+
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|threads| {
+            let admission = threads.spawn(|| {
+                barrier.wait();
+                admit_follow_up(&dir, "B", None)
+            });
+            barrier.wait();
+            assert!(matches!(
+                claim_queued_prompt(&dir, &first.id),
+                Err(PromptQueueError::NotFound)
+            ));
+            admission.join().unwrap().unwrap();
+        });
+        let queue = read_prompt_queue_snapshot(&dir).unwrap();
+        assert_eq!(queue.items, [next]);
+        assert_eq!(queue.dispatch_mode, DispatchMode::Manual);
+        assert!(!has_dispatch_in_progress(&dir).unwrap());
+    }
+
+    #[test]
+    fn switching_to_auto_skips_a_terminal_item_with_a_durable_receipt() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = attempt_dir(&temp);
+        let (_, next) = terminal_queue_with_receipt(&dir, true);
+
+        let resumed = set_dispatch_mode(&dir, DispatchMode::Auto).unwrap();
+        assert_eq!(resumed.items, [next.clone()]);
+        let AutoClaimResult::Claimed(claim) =
+            claim_next_for_auto_dispatch(&dir, resumed.revision).unwrap()
+        else {
+            panic!("the next queued item should still be dispatched");
+        };
+        assert_eq!(claim.id, next.id);
+        claim.settle(&dir).unwrap();
+    }
+
+    #[test]
+    fn queue_recovery_uses_journal_receipts_even_when_index_omits_them() {
+        for ids in [
+            None,
+            Some(serde_json::json!([])),
+            Some(serde_json::json!(["other"])),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = attempt_dir(&temp);
+            let (_, next) = terminal_queue_with_receipt(&dir, true);
+            let path = dir.join("acp.timeline.index.json");
+            let mut index: serde_json::Value = read_json(&path).unwrap();
+            index
+                .as_object_mut()
+                .unwrap()
+                .remove("acceptedPromptIds")
+                .unwrap();
+            if let Some(ids) = ids {
+                index["acceptedPromptIds"] = ids;
+            } else {
+                // No positive locator either. Only the journal can prove delivery.
+                index["itemLocators"] = serde_json::json!({});
+            }
+            write_json(&path, &index).unwrap();
+            let resumed = set_dispatch_mode(&dir, DispatchMode::Auto).unwrap();
+            assert_eq!(resumed.items, [next.clone()]);
+            let AutoClaimResult::Claimed(claim) =
+                claim_next_for_auto_dispatch(&dir, resumed.revision).unwrap()
+            else {
+                panic!("missing successor");
+            };
+            assert_eq!(claim.id, next.id);
+            claim.settle(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn queue_recovery_ignores_a_fabricated_index_receipt() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = attempt_dir(&temp);
+        let (first, next) = terminal_queue_with_receipt(&dir, false);
+        let path = dir.join("acp.timeline.index.json");
+        let mut index: serde_json::Value = read_json(&path).unwrap();
+        index["acceptedPromptIds"] = serde_json::json!([first.prompt_id]);
+        // Even agreement between the two projections cannot replace the actual event.
+        for locator in index["itemLocators"].as_object_mut().unwrap().values_mut() {
+            locator["promptId"] = serde_json::json!(first.prompt_id);
+        }
+        write_json(&path, &index).unwrap();
+        let resumed = set_dispatch_mode(&dir, DispatchMode::Auto).unwrap();
+        assert_eq!(resumed.items.len(), 2);
+        assert_eq!(resumed.items[0].id, first.id);
+        assert_ne!(resumed.items[0].prompt_id, first.prompt_id);
+        assert_eq!(resumed.items[1], next);
+    }
+
+    #[test]
+    fn queue_recovery_cannot_infer_non_delivery_from_an_interrupted_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = attempt_dir(&temp);
+        let _ = terminal_queue_with_receipt(&dir, false);
+        let before = std::fs::read(queue_path(&dir)).unwrap();
+        let log = dir.join("acp.timeline.jsonl");
+        let mut bytes = std::fs::read(&log).unwrap();
+        bytes.extend_from_slice(br#"{"type":"timelinePatch","item":"#);
+        std::fs::write(&log, &bytes).unwrap();
+        assert!(set_dispatch_mode(&dir, DispatchMode::Auto).is_err());
+        assert_eq!(std::fs::read(queue_path(&dir)).unwrap(), before);
+        assert_eq!(std::fs::read(&log).unwrap(), bytes);
+    }
+
+    #[test]
+    fn queue_recovery_keeps_the_longer_checkpoint_across_history_reads() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = attempt_dir(&temp);
+        let _ = terminal_queue_with_receipt(&dir, true);
+        let log = dir.join("acp.timeline.jsonl");
+        let index = log.with_extension("index.json");
+        let checkpoint = std::fs::read(&index).unwrap();
+        let before = std::fs::read(queue_path(&dir)).unwrap();
+        std::fs::write(&log, b"").unwrap();
+        let page =
+            crate::acp::timeline::read_indexed_timeline_page(&log, None, None, None, 10).unwrap();
+        assert!(page.events.is_empty());
+        assert!(set_dispatch_mode(&dir, DispatchMode::Auto).is_err());
+        assert_eq!(std::fs::read(queue_path(&dir)).unwrap(), before);
+        assert_eq!(std::fs::read(index).unwrap(), checkpoint);
     }
 
     #[test]

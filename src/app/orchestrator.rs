@@ -18,7 +18,9 @@ use walkdir::WalkDir;
 
 use crate::acp::elicitation::cancel_pending_elicitation_requests;
 use crate::acp::events::annotate_runtime_control_output;
+use crate::acp::ownership::AttemptLease;
 use crate::acp::permission::cancel_pending_permission_requests;
+use crate::acp::timeline::maintenance::{MaintenanceError, verify_repaired_execution};
 use crate::artifacts::parse_json_artifact;
 use crate::config::DesktopLanguage;
 use crate::control::{ControlDecision, decide_runtime_step};
@@ -121,11 +123,12 @@ pub(super) struct PreparedRunData {
     pub(super) run: RunState,
     pub(super) round: RoundState,
     pub(super) node: NodeState,
+    pub(super) writer: Arc<AttemptLease>,
 }
 
 pub struct PreparedRun {
     data: Option<PreparedRunData>,
-    run_dir: Utf8PathBuf,
+    run_dir: Option<Utf8PathBuf>,
     runtime_candidate: Option<super::RuntimeCandidateRegistration>,
 }
 
@@ -146,6 +149,7 @@ impl PreparedRun {
         if let Some(runtime_candidate) = self.runtime_candidate.take() {
             runtime_candidate.commit();
         }
+        self.run_dir.take();
         AcceptedRun {
             data: self.data.take().expect("prepared run data exists"),
         }
@@ -157,8 +161,10 @@ impl Drop for PreparedRun {
         if let Some(runtime_candidate) = self.runtime_candidate.take() {
             let _ = runtime_candidate.abort();
         }
-        if self.data.is_some() {
-            let _ = std::fs::remove_dir_all(self.run_dir.as_std_path());
+        // Windows cannot remove a directory with our writer still open.
+        drop(self.data.take());
+        if let Some(dir) = self.run_dir.take() {
+            let _ = std::fs::remove_dir_all(dir.as_std_path());
         }
     }
 }
@@ -175,6 +181,7 @@ impl AcceptedRun {
 
 struct NextExecution {
     node: NodeState,
+    writer: Arc<AttemptLease>,
     session_mode: SessionMode,
     continue_ref: Option<serde_json::Value>,
 }
@@ -260,8 +267,26 @@ struct FixedRunContinueLease {
     key: String,
 }
 
+// The in-process startup reservation ends at launch acknowledgement. The
+// attempt writer must outlive it, including failed launch convergence.
+pub(crate) struct FixedRunCommit {
+    execution_id: String,
+    metrics: RuntimeResumeMetricsContext,
+    writer: Option<Arc<crate::acp::ownership::AttemptLease>>,
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for FixedRunCommit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FixedRunCommit")
+            .field("execution_id", &self.execution_id)
+            .finish_non_exhaustive()
+    }
+}
+
 pub struct ManualCheckSubmissionLease {
     _continue_lease: FixedRunContinueLease,
+    writer: Arc<AttemptLease>,
 }
 
 #[derive(Clone)]
@@ -417,13 +442,16 @@ fn dynamic_runtime_continue_was_cancelled(error: &anyhow::Error) -> bool {
     )
 }
 
-pub(crate) fn fixed_run_continue_is_starting(app: &App, task_id: &str, run_id: &str) -> bool {
-    FIXED_RUN_CONTINUE_STARTING
-        .get()
-        .and_then(|starting| starting.lock().ok())
-        .is_some_and(|starting| {
-            starting.contains(&format!("{}/{task_id}/{run_id}", app.paths.runtime_root))
+pub(crate) fn fixed_run_continue_is_starting(
+    runtime_root: &Utf8Path,
+    task_id: &str,
+    run_id: &str,
+) -> bool {
+    FIXED_RUN_CONTINUE_STARTING.get().is_some_and(|registry| {
+        registry.lock().map_or(true, |starting| {
+            starting.contains(&format!("{runtime_root}/{task_id}/{run_id}"))
         })
+    })
 }
 
 impl FixedRunContinueLease {
@@ -753,7 +781,8 @@ pub(crate) fn run_start(
         resolved_profiles,
         mut run,
         mut round,
-        node,
+        mut node,
+        writer,
     } = prepare_run(app, task_id, workflow_override)?.accept().data;
     drive_from_node(
         app,
@@ -762,7 +791,8 @@ pub(crate) fn run_start(
         &resolved_profiles,
         &mut run,
         &mut round,
-        node,
+        &mut node,
+        &mut Some(writer),
     )?;
     Ok(run)
 }
@@ -1092,7 +1122,9 @@ pub(super) fn drive_committed_run(app: &App, task_id: &str, data: PreparedRunDat
         mut run,
         mut round,
         mut node,
+        writer,
     } = data;
+    let mut writer = Some(writer);
     // 用 catch_unwind 包裹 drive_from_node：panic 也走 terminalize_background_drive_error，
     // 否则后台线程 panic 会跳过终止事件，导致订阅 scheduled_occurrence 的 occurrence 永久卡 running。
     let drive_result = catch_unwind(AssertUnwindSafe(|| {
@@ -1100,7 +1132,7 @@ pub(super) fn drive_committed_run(app: &App, task_id: &str, data: PreparedRunDat
             if !ready || app.run_status(task_id, &run.id)?.is_sealed() {
                 return Ok(());
             }
-            drive_from_node_with_runtime_candidate(
+            drive_from_node(
                 app,
                 task_id,
                 &validated,
@@ -1108,7 +1140,7 @@ pub(super) fn drive_committed_run(app: &App, task_id: &str, data: PreparedRunDat
                 &mut run,
                 &mut round,
                 &mut node,
-                None,
+                &mut writer,
             )
         })
     }));
@@ -1153,6 +1185,32 @@ impl App {
         let prepared = prepare_task_run(self, task_id, None, Some(task_uuid))?.accept();
         launch_prepared_run_background(self, task_id, prepared)
     }
+
+    /// The accepted occurrence owns its execution settings. Reusing a task
+    /// does not make the task's next-run settings the source of this Run.
+    pub fn prepare_scheduled_auto_run(
+        &self,
+        task_id: &str,
+        config: crate::config::ConversationAutoConfig,
+    ) -> Result<PreparedRun> {
+        prepare_run_snapshot(
+            self,
+            task_id,
+            RunWorkflowInput::ScheduledAuto(config),
+            None,
+            RunSnapshotScope::Task(None),
+        )
+    }
+}
+
+enum RunWorkflowInput {
+    Task,
+    Authoring(TaskAuthoringWorkflow),
+    // New tasks supply an explicit config. Reruns read the authoritative task
+    // settings and revision together, after the optional Git preflight.
+    Auto(Option<crate::config::ConversationAutoConfig>),
+    ScheduledAuto(crate::config::ConversationAutoConfig),
+    Snapshot(WorkflowDsl),
 }
 
 fn prepare_task_run(
@@ -1161,43 +1219,14 @@ fn prepare_task_run(
     workflow_override: Option<&Utf8Path>,
     trial_uuid: Option<&str>,
 ) -> Result<PreparedRun> {
-    let (workflow, model_bindings) = match workflow_override {
-        Some(path) => (
-            read_json::<WorkflowDsl>(path)?,
-            WorkflowModelBindings::default(),
-        ),
-        None => {
-            let authoring = if let Some(uuid) = trial_uuid {
-                let key = crate::execution_plan::authoring_lock_key(&app.paths.project_id, task_id);
-                let _guard = crate::execution_plan::acquire_dispatch_read(&key)?;
-                let (_, task) = app
-                    .checked_task_locator(task_id)
-                    .map_err(|_| super::ConversationTaskNotFound)?;
-                anyhow::ensure!(
-                    !uuid.trim().is_empty()
-                        && task.uuid.as_deref() == Some(uuid)
-                        && task.origin == Some(crate::runtime::TaskOrigin::ForgeTrial),
-                    super::ConversationTaskNotFound
-                );
-                app.task_authoring_workflow(task_id)?
-            } else {
-                app.task_authoring_workflow(task_id)?
-            };
-            let workflow = validate_and_inject(
-                &authoring.workflow,
-                &authoring.model_bindings,
-                &app.config.agents,
-                &app.provider_diagnostics(),
-            )?;
-            (workflow, authoring.model_bindings)
-        }
+    let workflow = match workflow_override {
+        Some(path) => RunWorkflowInput::Snapshot(read_json(path)?),
+        None => RunWorkflowInput::Task,
     };
     prepare_run_snapshot(
         app,
         task_id,
         workflow,
-        None,
-        model_bindings,
         None,
         RunSnapshotScope::Task(trial_uuid),
     )
@@ -1208,22 +1237,11 @@ pub(crate) fn prepare_run_in_worktree(
     task_id: &str,
     workflow_override: Option<&Utf8Path>,
 ) -> Result<PreparedRun> {
-    let workflow: WorkflowDsl = match workflow_override {
-        Some(path) => read_json(path)?,
-        None => app.executable_task_workflow(task_id)?,
-    };
     let fork_commit = GitRepositoryService::default()
         .require_worktree(&app.paths.repo_root)?
         .head
         .ok_or_else(|| anyhow!("Git preflight returned no HEAD"))?;
-    prepare_run_from_workflow(
-        app,
-        task_id,
-        workflow,
-        Some(fork_commit),
-        WorkflowModelBindings::default(),
-        None,
-    )
+    prepare_run_in_worktree_at(app, task_id, workflow_override, fork_commit)
 }
 
 pub(crate) fn prepare_run_in_worktree_at(
@@ -1232,17 +1250,16 @@ pub(crate) fn prepare_run_in_worktree_at(
     workflow_override: Option<&Utf8Path>,
     fork_commit: String,
 ) -> Result<PreparedRun> {
-    let workflow: WorkflowDsl = match workflow_override {
-        Some(path) => read_json(path)?,
-        None => app.executable_task_workflow(task_id)?,
+    let workflow = match workflow_override {
+        Some(path) => RunWorkflowInput::Snapshot(read_json(path)?),
+        None => RunWorkflowInput::Task,
     };
-    prepare_run_from_workflow(
+    prepare_run_snapshot(
         app,
         task_id,
         workflow,
         Some(fork_commit),
-        WorkflowModelBindings::default(),
-        None,
+        RunSnapshotScope::Task(None),
     )
 }
 
@@ -1252,32 +1269,36 @@ pub(crate) fn prepare_run_with_authoring(
     authoring: &TaskAuthoringWorkflow,
 ) -> Result<PreparedRun> {
     let validated_authoring = validate_authoring_workflow(authoring.workflow.clone())?;
-    let workflow = validate_and_inject(
-        &validated_authoring.raw,
-        &authoring.model_bindings,
-        &app.config.agents,
-        &app.provider_diagnostics(),
-    )?;
-    prepare_run_from_workflow(
+    prepare_run_snapshot(
         app,
         task_id,
-        workflow,
+        RunWorkflowInput::Authoring(TaskAuthoringWorkflow {
+            workflow: validated_authoring.raw,
+            model_bindings: authoring.model_bindings.clone(),
+        }),
         None,
-        authoring.model_bindings.clone(),
-        None,
+        RunSnapshotScope::Task(None),
     )
 }
 
-pub(crate) fn prepare_auto_run_in_worktree(
-    app: &App,
-    task_id: &str,
-    auto_config: crate::config::ConversationAutoConfig,
-) -> Result<PreparedRun> {
-    let fork_commit = GitRepositoryService::default()
-        .require_worktree(&app.paths.repo_root)?
-        .head
-        .ok_or_else(|| anyhow!("Git preflight returned no HEAD"))?;
-    prepare_auto_run_in_worktree_at(app, task_id, auto_config, fork_commit)
+pub(crate) fn prepare_auto_rerun(app: &App, task_id: &str, worktree: bool) -> Result<PreparedRun> {
+    let fork_commit = if worktree {
+        Some(
+            GitRepositoryService::default()
+                .require_worktree(&app.paths.repo_root)?
+                .head
+                .ok_or_else(|| anyhow!("Git preflight returned no HEAD"))?,
+        )
+    } else {
+        None
+    };
+    prepare_run_snapshot(
+        app,
+        task_id,
+        RunWorkflowInput::Auto(None),
+        fork_commit,
+        RunSnapshotScope::Task(None),
+    )
 }
 
 pub(crate) fn prepare_auto_run(
@@ -1285,14 +1306,12 @@ pub(crate) fn prepare_auto_run(
     task_id: &str,
     auto_config: crate::config::ConversationAutoConfig,
 ) -> Result<PreparedRun> {
-    let workflow = app.executable_task_workflow(task_id)?;
-    prepare_run_from_workflow(
+    prepare_run_snapshot(
         app,
         task_id,
-        workflow,
+        RunWorkflowInput::Auto(Some(auto_config)),
         None,
-        WorkflowModelBindings::default(),
-        Some(auto_config),
+        RunSnapshotScope::Task(None),
     )
 }
 
@@ -1302,32 +1321,11 @@ pub(crate) fn prepare_auto_run_in_worktree_at(
     auto_config: crate::config::ConversationAutoConfig,
     fork_commit: String,
 ) -> Result<PreparedRun> {
-    let workflow = app.executable_task_workflow(task_id)?;
-    prepare_run_from_workflow(
-        app,
-        task_id,
-        workflow,
-        Some(fork_commit),
-        WorkflowModelBindings::default(),
-        Some(auto_config),
-    )
-}
-
-fn prepare_run_from_workflow(
-    app: &App,
-    task_id: &str,
-    workflow: WorkflowDsl,
-    worktree_fork_commit: Option<String>,
-    model_bindings: WorkflowModelBindings,
-    auto_config: Option<crate::config::ConversationAutoConfig>,
-) -> Result<PreparedRun> {
     prepare_run_snapshot(
         app,
         task_id,
-        workflow,
-        worktree_fork_commit,
-        model_bindings,
-        auto_config,
+        RunWorkflowInput::Auto(Some(auto_config)),
+        Some(fork_commit),
         RunSnapshotScope::Task(None),
     )
 }
@@ -1341,15 +1339,70 @@ enum RunSnapshotScope<'a> {
 fn prepare_run_snapshot(
     app: &App,
     task_id: &str,
-    workflow: WorkflowDsl,
+    input: RunWorkflowInput,
     worktree_fork_commit: Option<String>,
-    model_bindings: WorkflowModelBindings,
-    auto_config: Option<crate::config::ConversationAutoConfig>,
     scope: RunSnapshotScope<'_>,
 ) -> Result<PreparedRun> {
+    let key = crate::execution_plan::authoring_lock_key(&app.paths.project_id, task_id);
+    use super::execution_plan_service::AutoSource;
+    let read = crate::execution_plan::acquire_dispatch_read(&key)?;
     let task_uuid = match &scope {
-        RunSnapshotScope::Task(Some(uuid)) => Some((*uuid).to_owned()),
+        RunSnapshotScope::Task(Some(uuid)) => {
+            let (_, task) = app
+                .checked_task_locator(task_id)
+                .map_err(|_| super::ConversationTaskNotFound)?;
+            anyhow::ensure!(
+                !uuid.trim().is_empty()
+                    && task.uuid.as_deref() == Some(*uuid)
+                    && task.origin == Some(crate::runtime::TaskOrigin::ForgeTrial),
+                super::ConversationTaskNotFound
+            );
+            task.uuid
+        }
         _ => app.task_show(task_id)?.uuid,
+    };
+    let revision = crate::execution_plan::read_authoring_revision(&app.paths, task_id);
+    let input = match input {
+        RunWorkflowInput::Task if app.conversation_is_auto(task_id) => RunWorkflowInput::Auto(None),
+        other => other,
+    };
+    // Never upgrade a held reader during the first migration of a legacy
+    // workflow. Admission checks the UUID, revision and definition again.
+    let from_task = matches!(input, RunWorkflowInput::Task);
+    let read = (!from_task).then_some(read);
+    let (workflow, model_bindings, auto) = match input {
+        RunWorkflowInput::Task => {
+            let authoring = app.task_authoring_workflow(task_id)?;
+            (authoring.workflow, Some(authoring.model_bindings), None)
+        }
+        RunWorkflowInput::Authoring(authoring) => {
+            (authoring.workflow, Some(authoring.model_bindings), None)
+        }
+        RunWorkflowInput::Auto(config) => {
+            let auto = app.auto_for_run(task_id, config)?;
+            (
+                crate::execution_plan::compile_auto_workflow(Some(&auto.0)),
+                None,
+                Some(auto),
+            )
+        }
+        RunWorkflowInput::ScheduledAuto(config) => (
+            crate::execution_plan::compile_auto_workflow(Some(&config)),
+            None,
+            Some((config, AutoSource::Scheduled)),
+        ),
+        RunWorkflowInput::Snapshot(workflow) => (workflow, None, None),
+    };
+    drop(read);
+    let bindings = model_bindings.as_ref();
+    let empty = WorkflowModelBindings::default();
+    let diagnostics = app.workflow_diagnostics([(&workflow, bindings.unwrap_or(&empty))], true);
+    let (workflow, original) = match bindings {
+        Some(bindings) => (
+            validate_and_inject(&workflow, bindings, &app.config.agents, &diagnostics)?,
+            from_task.then_some(workflow),
+        ),
+        None => (workflow, None),
     };
     let validated = validate_workflow_snapshot(workflow)?;
     if worktree_fork_commit.is_none()
@@ -1357,7 +1410,7 @@ fn prepare_run_snapshot(
     {
         GitRepositoryService::default().require_worktree(&app.paths.repo_root)?;
     }
-    app.validate_workflow_agents(&validated)?;
+    app.validate_agents_with_diagnostics(&validated, &diagnostics)?;
     let dynamic_source = match &scope {
         RunSnapshotScope::Dynamic(source) => Some(*source),
         _ => None,
@@ -1374,7 +1427,6 @@ fn prepare_run_snapshot(
     let resolved_profiles =
         resolve_workflow_profiles(&app.paths, &validated.raw, app.config.desktop_language)?;
     // No deletion/replacement between the first write and publication of the running run.
-    let key = crate::execution_plan::authoring_lock_key(&app.paths.project_id, task_id);
     let admission = crate::execution_plan::acquire_dispatch_read(&key)?;
     anyhow::ensure!(
         app.task_show(task_id)
@@ -1383,25 +1435,27 @@ fn prepare_run_snapshot(
             == task_uuid,
         super::ConversationTaskNotFound
     );
-    if matches!(scope, RunSnapshotScope::Task(_)) {
-        write_json(
-            &app.paths.task_workflow_resolved_file(task_id),
-            &validated.raw,
-        )?;
-        write_json(&app.paths.task_provenance_file(task_id), &resolved_profiles)?;
-    }
+    let project_default = matches!(&auto, Some((_, AutoSource::Project(_))));
+    app.check_run_authoring(
+        task_id,
+        revision,
+        original.as_ref().zip(bindings),
+        auto.as_ref(),
+    )?;
+    super::execution_plan_service::ensure_execution_launches(&diagnostics)?;
 
     let (run_id, run_dir) = reserve_next_run_dir(&app.paths.runs_dir(task_id))?;
     let run_uuid = generate_uuid();
     let mut prepared = PreparedRun {
         data: None,
-        run_dir,
+        run_dir: Some(run_dir),
         runtime_candidate: None,
     };
     let round_id = super::ids::round_id_for_index(1);
     let attempt_id = "attempt-001".to_string();
     let now = now_rfc3339_like();
     let creating_worktree = worktree_fork_commit.is_some();
+    let publish_task = matches!(&scope, RunSnapshotScope::Task(_));
     let worktree = if let RunSnapshotScope::Branch(worktree) = scope {
         Some(worktree)
     } else if let Some(fork_commit) = worktree_fork_commit {
@@ -1458,24 +1512,43 @@ fn prepare_run_snapshot(
         run.execution.recovery_candidate_token = Some(runtime_candidate.token().to_string());
     }
     validate_run_state(&run)?;
-    write_json(&app.paths.run_file(task_id, &run_id), &run)?;
-    drop(admission);
+    let writer = Arc::new(AttemptLease::try_write(&app.paths.attempt_dir(
+        task_id,
+        &run_id,
+        &round_id,
+        &validated.raw.entry,
+        &attempt_id,
+    ))?);
     prepared.runtime_candidate = runtime_candidate;
     if let Some(source) = dynamic_source
         && dependency_execution::has_executables(&validated.raw)
     {
         crate::workflow_dependency::runner::bind_dynamic(app, &run, source, &validated.raw)?;
     }
-    if let Some(auto_config) = auto_config {
-        crate::execution_plan::publish_initial_auto(&app.paths, task_id, &run_id, auto_config)
-            .map_err(|error| anyhow!(error))?;
+    // Current is readable before run.json. Fence the project default before
+    // the first plan write, after candidate registration and workspace I/O.
+    let project_guard = project_default.then(|| app.state_config_lock().lock().unwrap());
+    if project_default {
+        app.check_run_authoring(task_id, revision, None, auto.as_ref())?;
+    }
+    super::execution_plan_service::ensure_execution_launches(&diagnostics)?;
+    if let Some((auto_config, _)) = &auto {
+        crate::execution_plan::publish_initial_auto_at_revision(
+            &app.paths,
+            task_id,
+            &run_id,
+            auto_config.clone(),
+            revision,
+        )
+        .map_err(|error| anyhow!(error))?;
     } else {
-        crate::execution_plan::publish_initial_workflow(
+        crate::execution_plan::publish_initial_workflow_at_revision(
             &app.paths,
             task_id,
             &run_id,
             validated.raw.clone(),
-            model_bindings,
+            model_bindings.unwrap_or_default(),
+            revision,
         )
         .map_err(|error| anyhow!(error))?;
     }
@@ -1525,6 +1598,17 @@ fn prepare_run_snapshot(
             .node_file(task_id, &run_id, &round_id, &node.node_id, &node.attempt_id),
         &node,
     )?;
+    super::execution_plan_service::ensure_execution_launches(&diagnostics)?;
+    if publish_task {
+        write_json(
+            &app.paths.task_workflow_resolved_file(task_id),
+            &validated.raw,
+        )?;
+        write_json(&app.paths.task_provenance_file(task_id), &resolved_profiles)?;
+    }
+    write_json(&app.paths.run_file(task_id, &run_id), &run)?;
+    drop(project_guard);
+    drop(admission);
     let ctx = ExecutionContext::for_run(task_id, &run.id)
         .with_round(round.id.clone())
         .with_node(node.node_id.clone())
@@ -1585,6 +1669,7 @@ fn prepare_run_snapshot(
         run,
         round,
         node,
+        writer,
     });
     Ok(prepared)
 }
@@ -1795,6 +1880,8 @@ struct DynamicResumeOverride {
 
 #[derive(Clone)]
 struct DynamicResumeLease {
+    // The coordinator already owns launch through the driver handoff.
+    _writer: Option<Arc<crate::acp::ownership::AttemptLease>>,
     expected: Option<super::runtime_resume::RuntimeResumeOffer>,
     request_id: String,
     execution_id: String,
@@ -1806,6 +1893,7 @@ struct DynamicResumeLease {
 impl From<&DynamicResumeOverride> for DynamicResumeLease {
     fn from(resume: &DynamicResumeOverride) -> Self {
         Self {
+            _writer: None,
             expected: resume
                 .expected
                 .as_ref()
@@ -2219,7 +2307,6 @@ pub(crate) fn run_continue(
         permission_mode_override,
         None,
         None,
-        None,
     )
 }
 
@@ -2234,8 +2321,7 @@ fn run_continue_with_launch_signal(
     model_override: Option<String>,
     permission_mode_override: Option<String>,
     launch: Option<mpsc::Sender<FixedRunAcknowledgement>>,
-    expected_execution_id: Option<String>,
-    resume_metrics_context: Option<RuntimeResumeMetricsContext>,
+    committed: Option<&mut FixedRunCommit>,
 ) -> Result<RunState> {
     let mut run = app.run_for_continue(task_id, run_id)?;
     let workflow = load_run_workflow(app, task_id, run_id)?;
@@ -2248,47 +2334,47 @@ fn run_continue_with_launch_signal(
         resolve_workflow_profiles(&app.paths, &validated.raw, app.config.desktop_language)?;
     let current = current_attempt_state(app, task_id, &run)?;
     let (mut round, mut node) = current;
-    let gated = check_resume_dependencies(app, &validated, &run, &round, &node)?;
-    let (expected_execution_id, mut resume_metrics_context) = if expected_execution_id.is_none()
-        && node.node_type == crate::domain::NodeType::ParallelGroup
-        && is_run_continuable(&run)
+    check_resume_dependencies(app, &validated, &run, &round, &node)?;
+    crate::acp::timeline::maintenance::check_write(
+        &app.paths
+            .attempt_dir(task_id, run_id, &round.id, &node.node_id, &node.attempt_id),
+        crate::acp::timeline::maintenance::LogKind::Timeline,
+    )?;
+    let mut local_commit;
+    let committed = if committed.is_none()
+        && (has_pending_control_transition(&node)
+            || has_invalid_output(&node)
+            || (node.node_type == crate::domain::NodeType::ParallelGroup
+                && is_run_continuable(&run)))
     {
+        let source =
+            has_invalid_output(&node).then_some(FixedContinueSource::CorrectedOutput(&run));
         let id = resume_execution_id(&node);
-        let metrics =
-            commit_fixed_run_continue(app, task_id, run_id, &round, &mut node, &id, None)?;
+        local_commit =
+            commit_fixed_run_continue(app, task_id, run_id, &round, &mut node, &id, source)?;
         run = app.run_status(task_id, run_id)?;
-        (Some(id), Some(metrics))
+        Some(&mut local_commit)
     } else {
-        (expected_execution_id, resume_metrics_context)
+        committed
     };
-    if let Some(expected_execution_id) = expected_execution_id.as_deref() {
+    if let Some(commit) = committed.as_ref() {
         ensure!(
-            node.runtime_execution_id.as_deref() == Some(expected_execution_id),
+            node.runtime_execution_id.as_deref() == Some(commit.execution_id.as_str()),
             "runtime continue execution was superseded before launch"
         );
-    }
-    if gated && node.status == RunStatus::Completed && node.outcome == Some(NodeOutcome::Invalid) {
-        // Re-evaluation checks the existing artifact and host receipt. It
-        // must never reissue a side effect to repair a missing artifact.
-        node = re_evaluate_attempt(app, &validated, &run, &round, node)?;
-        if node.outcome == Some(NodeOutcome::Invalid) {
-            return Ok(run);
-        }
     }
     if has_pending_control_transition(&node) {
         // A crash or stop between the durable ALL result and the outer cursor
         // advance must deliver the pending transition, not restart the group.
-        if expected_execution_id.is_none() {
-            let id = resume_execution_id(&node);
-            commit_fixed_run_continue(app, task_id, run_id, &round, &mut node, &id, None)?;
-        }
-        run = app.run_status(task_id, run_id)?;
         round.status = RunStatus::Running;
         let (next, workflow, profiles) =
             dispatch_completed_node(app, task_id, &mut run, &mut round, &node)?;
         let mut launch = launch;
         acknowledge_fixed_run(&mut launch, &run);
         if let Some(mut next) = next {
+            if let Some(commit) = committed {
+                commit.writer = None;
+            }
             let prompt = AcpInvocationPromptState::workflow_transition(
                 app.config.desktop_language,
                 next.session_mode,
@@ -2314,6 +2400,7 @@ fn run_continue_with_launch_signal(
                 None,
                 None,
                 None,
+                &mut Some(next.writer),
                 prompt.model_override,
                 prompt.permission_mode_override,
                 None,
@@ -2328,44 +2415,12 @@ fn run_continue_with_launch_signal(
         }
         return app.run_status(task_id, run_id);
     }
-    let claimed_runtime_resume = expected_execution_id.is_some()
+    let claimed_runtime_resume = committed.is_some()
         && run.status == RunStatus::Running
         && matches!(
             run.execution.phase,
             RuntimeExecutionPhase::StartingNode | RuntimeExecutionPhase::FinalizingArtifact
         );
-    let ctx = ExecutionContext::for_run(task_id, &run.id)
-        .with_round(round.id.clone())
-        .with_node(node.node_id.clone())
-        .with_attempt(node.attempt_id.clone());
-    let summary = format!(
-        "continuing run {} at {}/{}/{}",
-        run.id, round.id, node.node_id, node.attempt_id
-    );
-    progress(&summary);
-    write_run_progress_best_effort(
-        &app.paths,
-        task_id,
-        &run,
-        Some(node.node_type),
-        ProgressStage::Starting,
-        summary.clone(),
-    );
-    append_run_event_best_effort(
-        &app.paths,
-        task_id,
-        &run.id,
-        "run_continue_requested",
-        run.updated_at.clone(),
-        run_event_data(
-            &ctx,
-            Some(ProgressStage::Starting),
-            Some(run.status),
-            Some(summary),
-            run.pause_reason,
-        ),
-    );
-
     let (
         initial_session_mode,
         initial_continue_ref,
@@ -2463,44 +2518,61 @@ fn run_continue_with_launch_signal(
                 None => unreachable!("validated workflow contains the current node"),
             }
         }
-        RunStatus::Completed if node.outcome == Some(NodeOutcome::Invalid) => {
-            node = re_evaluate_attempt(app, &validated, &run, &round, node)?;
-            (
-                SessionMode::New,
-                None,
-                None,
-                None,
-                None,
-                UserPromptRenderMode::RequirementTask,
-                RuntimeControlIntent::Unchanged,
-                Vec::new(),
-                None,
-                None,
-                None,
-                None,
-            )
-        }
         _ => bail!("current attempt is not continuable"),
     };
 
-    if gated && expected_execution_id.is_none() {
-        // Claim only after continuation input has been validated. A missing
-        // session must not publish Running or repeat an earlier invocation.
-        let id = next_runtime_execution_id();
-        resume_metrics_context = Some(commit_fixed_run_continue(
-            app, task_id, run_id, &round, &mut node, &id, None,
-        )?);
-        run = app.run_status(task_id, run_id)?;
-    }
-    let runtime_candidate = if !claimed_runtime_resume && run.status != RunStatus::Running {
-        let runtime_candidate = app.begin_runtime_candidate(task_id, run_id)?;
-        if let Some(runtime_candidate) = runtime_candidate.as_ref() {
-            run.execution.recovery_candidate_token = Some(runtime_candidate.token().to_string());
-        }
-        runtime_candidate
+    // Validate the continuation input (especially the worker reference)
+    // before publishing Running. The foreground driver needs the same
+    // locator check and uninterrupted ownership as a background launch.
+    let mut foreground;
+    let committed = if let Some(commit) = committed {
+        commit
     } else {
-        None
+        foreground = commit_fixed_run_continue(
+            app,
+            task_id,
+            run_id,
+            &round,
+            &mut node,
+            &next_runtime_execution_id(),
+            None,
+        )?;
+        run = app.run_status(task_id, run_id)?;
+        &mut foreground
     };
+
+    let ctx = ExecutionContext::for_run(task_id, &run.id)
+        .with_round(round.id.clone())
+        .with_node(node.node_id.clone())
+        .with_attempt(node.attempt_id.clone());
+    let summary = format!(
+        "continuing run {} at {}/{}/{}",
+        run.id, round.id, node.node_id, node.attempt_id
+    );
+    progress(&summary);
+    write_run_progress_best_effort(
+        &app.paths,
+        task_id,
+        &run,
+        Some(node.node_type),
+        ProgressStage::Starting,
+        summary.clone(),
+    );
+    append_run_event_best_effort(
+        &app.paths,
+        task_id,
+        &run.id,
+        "run_continue_requested",
+        run.updated_at.clone(),
+        run_event_data(
+            &ctx,
+            Some(ProgressStage::Starting),
+            Some(run.status),
+            Some(summary),
+            run.pause_reason,
+        ),
+    );
+
     drive_from_node_with_initial_session(
         app,
         task_id,
@@ -2520,11 +2592,12 @@ fn run_continue_with_launch_signal(
         initial_parent_continue_input,
         initial_parent_continue_prompt_id,
         None,
-        resume_metrics_context,
+        Some(committed.metrics.clone()),
+        &mut committed.writer,
         initial_model_override,
         initial_permission_mode_override,
         launch,
-        runtime_candidate,
+        None,
     )?;
     Ok(run)
 }
@@ -2767,6 +2840,7 @@ fn run_continue_dynamic_inner(
         None,
         Some(resume_override),
         None,
+        &mut None,
         prompt_state.model_override,
         prompt_state.permission_mode_override,
         None,
@@ -2973,6 +3047,28 @@ pub(crate) fn run_continue_dynamic_inner_background_checked(
     };
     let (launch_sender, launch_receiver) = mpsc::channel();
     let launch_failure_sender = launch_sender.clone();
+    let resolve_leaf = || -> Result<DynamicGraphState> {
+        let graph = app.read_resume_graph(&app.paths.dynamic_graph_file(
+            task_id,
+            run_id,
+            round_id,
+            outer_node_id,
+            outer_attempt_id,
+        ))?;
+        ensure!(
+            graph.nodes.iter().any(|n| {
+                n.id == dynamic_node_id && self::dynamic_attempt_id(n) == dynamic_attempt_id
+            }),
+            "dynamic attempt does not match target node"
+        );
+        Ok(graph)
+    };
+    // Offers already resolved the locator. Direct callers must do so before
+    // touching a leaf directory. Never replay a journal under the graph lock.
+    if expected.is_none() {
+        resolve_leaf()?;
+    }
+    let writer = target.begin_write(app)?;
     let resume_key = {
         let lock = dynamic_state_lock_for(
             &app.paths.runtime_root,
@@ -2983,21 +3079,12 @@ pub(crate) fn run_continue_dynamic_inner_background_checked(
             outer_attempt_id,
         )?;
         let _guard = lock.lock();
+        let graph = resolve_leaf()?;
         if let Some(expected) = expected.as_ref() {
-            let run = app.run_status(task_id, run_id)?;
-            let graph = load_dynamic_graph(
-                &app.paths.dynamic_graph_file(
-                    task_id,
-                    run_id,
-                    round_id,
-                    outer_node_id,
-                    outer_attempt_id,
-                ),
-                &app.paths.repo_root,
-            )?;
+            let run = app.run_for_continue(task_id, run_id)?;
             app.validate_runtime_resume_source(expected, &run, Some(&graph))?;
         }
-        target.reserve(app, Some(launch_sender.clone()))?
+        target.reserve(app, writer, Some(launch_sender.clone()))?
     };
     let background_app = app.clone_for_background();
     let spawn_result = thread::Builder::new()
@@ -3103,9 +3190,22 @@ struct DynamicInnerContinueTarget {
 }
 
 impl DynamicInnerContinueTarget {
+    fn begin_write(&self, app: &App) -> Result<Option<AttemptLease>> {
+        begin_resume_write(&app.paths.dynamic_node_attempt_dir(
+            &self.task_id,
+            &self.run_id,
+            &self.round_id,
+            &self.outer_node_id,
+            &self.outer_attempt_id,
+            &self.dynamic_node_id,
+            &self.dynamic_attempt_id,
+        ))
+    }
+
     fn reserve(
         &self,
         app: &App,
+        writer: Option<AttemptLease>,
         launch_signal: Option<mpsc::Sender<RuntimeContinueLaunch>>,
     ) -> Result<String> {
         reserve_dynamic_resume_request(
@@ -3116,6 +3216,7 @@ impl DynamicInnerContinueTarget {
             &self.outer_node_id,
             &self.outer_attempt_id,
             DynamicResumeLease {
+                _writer: writer.map(Arc::new),
                 expected: self
                     .expected
                     .as_ref()
@@ -3308,9 +3409,8 @@ fn drive_accepted_dynamic_inner_continue(
 /// resumes in place, as continuing each of them in the desktop does; otherwise
 /// the regular runtime continue applies.
 ///
-/// `recover_interrupted` is the caller's assertion that the host that left the
-/// run `Running` is gone: the run is first paused as `ProcessInterrupted`, the
-/// same recovery the desktop applies to its runs at startup.
+/// Recovery requires exclusive cross-process access to the current attempt
+/// and active leaves before the caller can pause an interrupted Run.
 pub(crate) fn run_continue_foreground(
     app: &App,
     task_id: &str,
@@ -3327,7 +3427,13 @@ pub(crate) fn run_continue_foreground(
                 serde_json::json!({ "taskId": task_id, "runId": run_id }),
             )));
         }
-        run = app.run_pause(task_id, run_id, PauseReason::ProcessInterrupted)?;
+        run = app.run_pause_with_descendants(
+            task_id,
+            run_id,
+            PauseReason::ProcessInterrupted,
+            true,
+            true,
+        )?;
     }
     ensure!(
         is_run_continuable(&run),
@@ -3350,7 +3456,7 @@ pub(crate) fn run_continue_foreground(
     if !graph_path.exists() {
         return run_continue(app, task_id, run_id, None, None, Vec::new(), None, None);
     }
-    let graph = load_dynamic_graph(&graph_path, &app.paths.repo_root)?;
+    let graph = app.read_resume_graph(&graph_path)?;
     let paused = graph
         .nodes
         .iter()
@@ -3384,8 +3490,20 @@ pub(crate) fn run_continue_foreground(
             outer_execution_id: outer_execution_id.clone(),
         })
         .collect::<Vec<_>>();
+    let mut reserved = Vec::new();
     for target in &targets {
-        target.reserve(app, None)?;
+        match target
+            .begin_write(app)
+            .and_then(|writer| target.reserve(app, writer, None))
+        {
+            Ok(key) => reserved.push((key, target.request_id.as_str())),
+            Err(error) => {
+                for (key, id) in reserved {
+                    complete_dynamic_resume_request(&key, id, None);
+                }
+                return Err(error);
+            }
+        }
     }
     // One continue drives the AI-DYNAMIC graph; the dynamic resume coordinator
     // hands the other leaves to that driver, and their calls return at once.
@@ -3437,6 +3555,42 @@ fn has_pending_control_transition(node: &NodeState) -> bool {
         )
 }
 
+// Recovery can commit a completed node without ever entering its provider.
+// Check the published Timeline while the writer fences maintenance, before
+// taking a runtime state lock or advancing any part of the workflow.
+pub(super) fn verify_resume_history(lease: &AttemptLease) -> Result<()> {
+    verify_repaired_execution(lease).map_err(|err| {
+        if err.is::<MaintenanceError>() {
+            err
+        } else {
+            err.context(MaintenanceError::IoFailed)
+        }
+    })
+}
+
+// A new leaf without a directory has no previous log or maintenance record.
+// Its provider owns first creation.
+fn begin_resume_write(dir: &Utf8Path) -> Result<Option<AttemptLease>> {
+    if !dir.try_exists()? {
+        return Ok(None);
+    }
+    let lease = AttemptLease::try_write(dir)?;
+    verify_resume_history(&lease)?;
+    Ok(Some(lease))
+}
+
+fn has_invalid_output(node: &NodeState) -> bool {
+    node.status == RunStatus::Completed
+        && node.outcome == Some(NodeOutcome::Invalid)
+        && !node.manual_check_pending
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum FixedContinueSource<'a> {
+    Runtime(&'a super::runtime_resume::RuntimeResumeAdmission),
+    CorrectedOutput(&'a RunState),
+}
+
 fn check_resume_dependencies(
     app: &App,
     workflow: &ValidatedWorkflow,
@@ -3447,7 +3601,7 @@ fn check_resume_dependencies(
     let gated = dependency_execution::needs_receipts(workflow, &node.node_id);
     if gated {
         dependency_execution::ensure_resumable(app, workflow, run, round, node)?;
-        if node.outcome == Some(NodeOutcome::Success) {
+        if node.outcome == Some(NodeOutcome::Success) || has_invalid_output(node) {
             dependency_execution::verify(app, workflow, run, round, node)?;
         }
     }
@@ -3457,7 +3611,7 @@ fn check_resume_dependencies(
 // Recovering an already committed outcome only advances the cursor. It does
 // not run the worker again and must not replace its execution identity.
 fn resume_execution_id(node: &NodeState) -> String {
-    if has_pending_control_transition(node)
+    if (has_pending_control_transition(node) || has_invalid_output(node))
         && let Some(id) = &node.runtime_execution_id
     {
         return id.clone();
@@ -3472,11 +3626,27 @@ pub(crate) fn commit_fixed_run_continue(
     round: &RoundState,
     node: &mut NodeState,
     execution_id: &str,
-    expected: Option<&super::runtime_resume::RuntimeResumeAdmission>,
-) -> Result<RuntimeResumeMetricsContext> {
+    source: Option<FixedContinueSource<'_>>,
+) -> Result<FixedRunCommit> {
     let runtime_candidate;
     let resume_metrics_context;
+    let writer;
     {
+        let attempt_dir =
+            app.paths
+                .attempt_dir(task_id, run_id, &round.id, &node.node_id, &node.attempt_id);
+        writer = begin_resume_write(&attempt_dir)?.map(Arc::new);
+        // Artifact I/O runs under the original attempt writer and outside
+        // the runtime state lock. Revalidate its inputs before publishing.
+        let corrected = if let Some(FixedContinueSource::CorrectedOutput(run)) = source {
+            ensure!(
+                is_run_continuable(run) && writer.is_some() && has_invalid_output(node),
+                "current run is not resumable by continue"
+            );
+            Some(re_evaluate_attempt(app, task_id, run_id, &round.id, node)?)
+        } else {
+            None
+        };
         let state_lock = super::attempt_runtime_state_lock(
             app,
             task_id,
@@ -3489,7 +3659,7 @@ pub(crate) fn commit_fixed_run_continue(
             .lock()
             .map_err(|_| anyhow!("attempt runtime state lock poisoned"))?;
         let mut current_run = app.run_for_continue(task_id, run_id)?;
-        if let Some(expected) = expected {
+        if let Some(FixedContinueSource::Runtime(expected)) = source {
             app.validate_runtime_resume_source(expected, &current_run, None)?;
         }
         let node_path =
@@ -3499,6 +3669,10 @@ pub(crate) fn commit_fixed_run_continue(
         ensure!(
             (is_run_continuable(&current_run)
                 || super::is_completed_attempt_recoverable(&current_run, &admitted_node))
+                && !matches!(source, Some(FixedContinueSource::CorrectedOutput(run))
+                    if run.execution.revision != current_run.execution.revision
+                        || run.uuid != current_run.uuid
+                        || run.task_uuid != current_run.task_uuid)
                 && current_run.current_round.as_deref() == Some(round.id.as_str())
                 && current_run.current_node.as_deref() == Some(node.node_id.as_str())
                 && current_run.current_attempt.as_deref() == Some(node.attempt_id.as_str()),
@@ -3515,6 +3689,25 @@ pub(crate) fn commit_fixed_run_continue(
                 }),
             ))
         );
+        let original = if let Some(outcome) = corrected {
+            ensure!(
+                has_invalid_output(&admitted_node)
+                    && admitted_node.run_id == run_id
+                    && admitted_node.round_id == round.id
+                    && admitted_node.node_id == node.node_id
+                    && admitted_node.attempt_id == node.attempt_id
+                    && node.uuid == admitted_node.uuid
+                    && node.runtime_execution_id == admitted_node.runtime_execution_id
+                    && node.resolved_config == admitted_node.resolved_config,
+                "invalid attempt was superseded before admission"
+            );
+            let original = admitted_node.clone();
+            admitted_node.outcome = Some(outcome);
+            admitted_node.finished_at = Some(now_rfc3339_like());
+            Some(original)
+        } else {
+            None
+        };
         let pending_transition = has_pending_control_transition(&admitted_node);
         ensure!(
             (admitted_node.status == RunStatus::Paused && admitted_node.outcome.is_none()
@@ -3529,9 +3722,6 @@ pub(crate) fn commit_fixed_run_continue(
             .pause_reason
             .ok_or_else(|| anyhow!("continuable run is missing its pause reason"))?;
         let resumed_at = now_rfc3339_like();
-        let attempt_dir =
-            app.paths
-                .attempt_dir(task_id, run_id, &round.id, &node.node_id, &node.attempt_id);
         let resume_phase = if pending_transition {
             RuntimeExecutionPhase::Transitioning
         } else if crate::provider::post_turn_projection_checkpoint_is_finalizing(&attempt_dir)? {
@@ -3558,27 +3748,32 @@ pub(crate) fn commit_fixed_run_continue(
         validate_run_state(&current_run)?;
         // A completed attempt already owns its signed execution ID. Leave its
         // node untouched, including when publication of the run fails.
-        let changed = previous_execution_id != admitted_node.runtime_execution_id;
+        let changed =
+            original.is_some() || previous_execution_id != admitted_node.runtime_execution_id;
         if changed {
             write_node_state(&node_path, &admitted_node)?;
         }
         if let Err(error) = write_json(&app.paths.run_file(task_id, run_id), &current_run) {
             if changed {
                 admitted_node.runtime_execution_id = previous_execution_id;
-                write_node_state(&node_path, &admitted_node)
+                write_node_state(&node_path, original.as_ref().unwrap_or(&admitted_node))
                     .with_context(|| format!("failed to roll back continue after: {error:#}"))?;
             }
             return Err(error);
         }
         *node = admitted_node;
-        if let Some(expected) = expected {
+        if let Some(FixedContinueSource::Runtime(expected)) = source {
             expected.mark_committed(current_run.execution.revision);
         }
     }
     if let Some(runtime_candidate) = runtime_candidate {
         runtime_candidate.commit();
     }
-    Ok(resume_metrics_context)
+    Ok(FixedRunCommit {
+        execution_id: execution_id.to_owned(),
+        metrics: resume_metrics_context,
+        writer,
+    })
 }
 
 pub(crate) fn run_continue_background(
@@ -3661,17 +3856,17 @@ pub(crate) fn run_continue_background_checked(
         check_resume_dependencies(app, &validated, &initial_run, &round, &node)?;
     }
     let execution_id = resume_execution_id(&node);
-    let resume_metrics_context = commit_fixed_run_continue(
+    let mut committed = commit_fixed_run_continue(
         app,
         task_id,
         run_id,
         &round,
         &mut node,
         &execution_id,
-        expected,
+        expected.map(FixedContinueSource::Runtime),
     )?;
     let completed_revision =
-        has_pending_control_transition(&node).then_some(resume_metrics_context.transition_revision);
+        has_pending_control_transition(&node).then_some(committed.metrics.transition_revision);
     let background_app = app.clone_for_background();
     let task_uuid = initial_run.task_uuid.clone();
     let task_id = task_id.to_string();
@@ -3695,6 +3890,9 @@ pub(crate) fn run_continue_background_checked(
     let (launch_sender, launch_receiver) = mpsc::channel();
     let launch_failure_sender = launch_sender.clone();
 
+    // If spawn fails the closure is dropped before control returns here.
+    // Keep the same writer through the conditional pause in that case.
+    let spawn_writer = committed.writer.clone();
     let spawn_result = thread::Builder::new()
         .name("gold-band-runtime-continue".to_string())
         .spawn(move || {
@@ -3709,8 +3907,7 @@ pub(crate) fn run_continue_background_checked(
                 model_override,
                 permission_mode_override,
                 Some(launch_sender),
-                Some(background_execution_id.clone()),
-                Some(resume_metrics_context),
+                Some(&mut committed),
             ) {
                 let info = runtime_continue_launch_error(&err);
                 tracing::warn!(
@@ -3779,8 +3976,18 @@ pub(crate) fn run_continue_background_checked(
             %error,
             "failed to start conversation runtime continue worker"
         );
+        app.pause_attempt_runtime_state_if_active_execution(
+            &log_task_id,
+            &log_run_id,
+            &log_round_id,
+            &log_node_id,
+            &log_attempt_id,
+            &log_execution_id,
+            PauseReason::RuntimeAbnormal,
+        )?;
         return Err(runtime_error(info));
     }
+    drop(spawn_writer);
 
     drop(initial_run);
     let launched_run = wait_for_fixed_run_acknowledgement(launch_receiver);
@@ -3828,7 +4035,7 @@ pub(crate) fn run_recover_completed_background_checked(
     expected: Option<&super::runtime_resume::RuntimeResumeAdmission>,
 ) -> Result<RunState> {
     let _continue_lease = FixedRunContinueLease::acquire(app, task_id, run_id)?;
-    app.run_for_continue(task_id, run_id)?;
+    let initial_run = app.run_for_continue(task_id, run_id)?;
     let workflow = load_run_workflow(app, task_id, run_id)?;
     let validated = validate_workflow_snapshot(workflow)?;
     if crate::dsl::workflow_requires_branch_workspaces(&validated.raw) {
@@ -3837,6 +4044,26 @@ pub(crate) fn run_recover_completed_background_checked(
     app.validate_workflow_agents(&validated)?;
     resolve_workflow_profiles(&app.paths, &validated.raw, app.config.desktop_language)?;
 
+    let check_boundary = |run: &RunState| -> Result<()> {
+        ensure!(
+            run.current_round.as_deref() == Some(round_id)
+                && run.current_node.as_deref() == Some(node_id)
+                && run.current_attempt.as_deref() == Some(attempt_id),
+            "runtime recovery locator is no longer current"
+        );
+        ensure!(
+            run.execution.revision == expected_revision,
+            "runtime recovery revision is stale"
+        );
+        Ok(())
+    };
+    if expected.is_none() {
+        check_boundary(&initial_run)?;
+    }
+    let _writer = begin_resume_write(
+        &app.paths
+            .attempt_dir(task_id, run_id, round_id, node_id, attempt_id),
+    )?;
     let runtime_candidate;
     let state_lock =
         super::attempt_runtime_state_lock(app, task_id, run_id, round_id, node_id, attempt_id);
@@ -3851,16 +4078,7 @@ pub(crate) fn run_recover_completed_background_checked(
         if let Some(expected) = expected {
             app.validate_runtime_resume_source(expected, &run, None)?;
         }
-        ensure!(
-            run.current_round.as_deref() == Some(round_id)
-                && run.current_node.as_deref() == Some(node_id)
-                && run.current_attempt.as_deref() == Some(attempt_id),
-            "runtime recovery locator is no longer current"
-        );
-        ensure!(
-            run.execution.revision == expected_revision,
-            "runtime recovery revision is stale"
-        );
+        check_boundary(&run)?;
         (round, node) = current_attempt_state(app, task_id, &run)?;
         ensure!(
             super::is_completed_attempt_recoverable(&run, &node),
@@ -3915,6 +4133,7 @@ pub(crate) fn run_recover_completed_background_checked(
 
     let initial_run = run.clone();
     let mut current_node = next.node;
+    let mut writer = Some(next.writer);
     let prompt_state = AcpInvocationPromptState::workflow_transition(
         app.config.desktop_language,
         next.session_mode,
@@ -3946,6 +4165,7 @@ pub(crate) fn run_recover_completed_background_checked(
                 None,
                 None,
                 None,
+                &mut writer,
                 prompt_state.model_override,
                 prompt_state.permission_mode_override,
                 None,
@@ -3975,11 +4195,18 @@ pub(crate) fn submit_manual_check(
 ) -> Result<RunState> {
     let lease =
         reserve_manual_check_submission(app, task_id, run_id, round_id, node_id, attempt_id)?;
-    let result = submit_manual_check_with_launch_signal(
-        app, task_id, run_id, round_id, node_id, attempt_id, outcome, None, None,
-    );
-    drop(lease);
-    result
+    submit_manual_check_with_launch_signal(
+        app,
+        task_id,
+        run_id,
+        round_id,
+        node_id,
+        attempt_id,
+        outcome,
+        &mut Some(lease.writer),
+        None,
+        None,
+    )
 }
 
 fn submit_manual_check_with_launch_signal(
@@ -3990,6 +4217,7 @@ fn submit_manual_check_with_launch_signal(
     node_id: &str,
     attempt_id: &str,
     outcome: NodeOutcome,
+    writer: &mut Option<Arc<AttemptLease>>,
     mut launch: Option<mpsc::Sender<FixedRunAcknowledgement>>,
     launch_fallback: Option<Arc<Mutex<Option<BackgroundDriveFallback>>>>,
 ) -> Result<RunState> {
@@ -4105,18 +4333,22 @@ fn submit_manual_check_with_launch_signal(
     emit_node_completed_lifecycle_event(app, task_id, &run, &round, &node);
     let (next, successor_workflow, resolved_profiles) =
         dispatch_completed_node(app, task_id, &mut run, &mut round, &node)?;
-    if next.is_none() && run.status != RunStatus::Running {
-        app.finish_runtime_candidate_best_effort(
-            task_id,
-            run_id,
-            run.execution.recovery_candidate_token.as_deref(),
-        );
+    if next.is_none() {
+        *writer = None;
+        if run.status != RunStatus::Running {
+            app.finish_runtime_candidate_best_effort(
+                task_id,
+                run_id,
+                run.execution.recovery_candidate_token.as_deref(),
+            );
+        }
     }
     if let Some(next) = next.as_ref() {
         record_fallback(&run, &round, &next.node)?;
     }
     acknowledge_fixed_run(&mut launch, &run);
     if let Some(mut next) = next {
+        *writer = Some(next.writer);
         let prompt_state = AcpInvocationPromptState::workflow_transition(
             app.config.desktop_language,
             next.session_mode,
@@ -4142,6 +4374,7 @@ fn submit_manual_check_with_launch_signal(
             None,
             None,
             None,
+            writer,
             prompt_state.model_override,
             prompt_state.permission_mode_override,
             None,
@@ -4207,9 +4440,20 @@ pub(crate) fn reserve_manual_check_submission(
     let run = app.run_for_continue(task_id, run_id)?;
     app.ensure_run_writable(task_id, run_id)?;
     manual_check_attempt(app, task_id, &run, round_id, node_id, attempt_id)?;
-    Ok(ManualCheckSubmissionLease {
+    // Reserve before the desktop schedules or launches anything. A busy
+    // attempt must not enter the worker's launch-failure convergence.
+    let writer = AttemptLease::try_write(
+        &app.paths
+            .attempt_dir(task_id, run_id, round_id, node_id, attempt_id),
+    )?;
+    let reservation = ManualCheckSubmissionLease {
         _continue_lease: continue_lease,
-    })
+        writer: Arc::new(writer),
+    };
+    // Reject before scheduling or publishing a decision. Dropping a refused
+    // reservation clears the startup marker before releasing the last writer.
+    verify_resume_history(&reservation.writer)?;
+    Ok(reservation)
 }
 
 pub(crate) fn submit_manual_check_background(
@@ -4220,8 +4464,18 @@ pub(crate) fn submit_manual_check_background(
     node_id: &str,
     attempt_id: &str,
     outcome: NodeOutcome,
-    _lease: ManualCheckSubmissionLease,
+    lease: ManualCheckSubmissionLease,
 ) -> Result<RunState> {
+    ensure!(
+        lease.writer.covers(
+            &app.paths
+                .attempt_dir(task_id, run_id, round_id, node_id, attempt_id)
+        ),
+        "manual check reservation does not match the requested attempt"
+    );
+    // The submitter retains the lease for spawn failure. The worker takes
+    // ownership through launch, successor handoff and error convergence.
+    let mut writer = Some(lease.writer.clone());
     let initial_run = app.run_for_continue(task_id, run_id)?;
     let (initial_round, initial_node) = current_attempt_state(app, task_id, &initial_run)?;
     let background_app = app.clone_for_background();
@@ -4252,6 +4506,7 @@ pub(crate) fn submit_manual_check_background(
                     &node_id,
                     &attempt_id,
                     outcome,
+                    &mut writer,
                     Some(launch_sender),
                     Some(background_launch_fallback),
                 )
@@ -4615,7 +4870,9 @@ pub(crate) fn retry_current_node(
             .require_worktree(&app.paths.repo_root)
             .map_err(|error| retry_state_error(task_id, run_id, &error))?;
     }
-    app.validate_workflow_agents(&validated)
+    let diagnostics =
+        app.workflow_diagnostics([(&validated.raw, &WorkflowModelBindings::default())], true);
+    app.validate_agents_with_diagnostics(&validated, &diagnostics)
         .map_err(|error| retry_state_error(task_id, run_id, &error))?;
     let gated = dependency_execution::needs_receipts(&validated, expected_node_id);
     if gated {
@@ -4632,7 +4889,7 @@ pub(crate) fn retry_current_node(
         resolve_workflow_profiles(&app.paths, &validated.raw, app.config.desktop_language)
             .map_err(|error| retry_state_error(task_id, run_id, &error))?;
 
-    let (accepted, runtime_candidate, committed_round, committed_node) = {
+    let (accepted, runtime_candidate, committed_round, committed_node, writer) = {
         // Match successor dispatch lock order: execution plan, then attempt.
         // The validated plan stays current until the new attempt is committed.
         let dispatch_key = crate::execution_plan::lock_key(&app.paths, task_id, run_id);
@@ -4679,6 +4936,7 @@ pub(crate) fn retry_current_node(
             .into());
         }
 
+        super::execution_plan_service::ensure_execution_launches(&diagnostics)?;
         let node_dsl = validated.get_node(expected_node_id).ok_or_else(|| {
             retry_error(
                 "workflow.retry.unsupported-node",
@@ -4701,7 +4959,7 @@ pub(crate) fn retry_current_node(
         if let Some(candidate) = runtime_candidate.as_ref() {
             run.execution.recovery_candidate_token = Some(candidate.token().to_string());
         }
-        let (attempt_id, _attempt_dir) = reserve_next_attempt_dir(
+        let (attempt_id, writer) = reserve_owned_attempt(
             &app.paths
                 .node_dir(task_id, run_id, expected_round_id, expected_node_id),
             Some(expected_attempt_id),
@@ -4742,7 +5000,7 @@ pub(crate) fn retry_current_node(
         crate::runtime::validate_node_state(&fresh_node)?;
         persist_runtime_state(app, task_id, &run, &round, &fresh_node)?;
         let accepted = accepted_retry_for_run(app, task_id, run)?;
-        (accepted, runtime_candidate, round, fresh_node)
+        (accepted, runtime_candidate, round, fresh_node, writer)
     };
 
     if let Some(runtime_candidate) = runtime_candidate {
@@ -4776,6 +5034,7 @@ pub(crate) fn retry_current_node(
         run: accepted.run.clone(),
         round: committed_round.clone(),
         node: committed_node.clone(),
+        writer: writer.clone(),
     };
     let spawn_result = thread::Builder::new()
         .name("gold-band-run-retry".to_string())
@@ -4984,12 +5243,6 @@ fn teardown_node_environment_best_effort(
     let decided_at = now_rfc3339_like();
     let _ = cancel_pending_permission_requests(&attempt_dir, decided_at.clone());
     let _ = cancel_pending_elicitation_requests(&attempt_dir, decided_at);
-    let pid_path =
-        app.paths
-            .provider_pid_file(task_id, run_id, round_id, &node.node_id, &node.attempt_id);
-    if pid_path.exists() {
-        let _ = std::fs::remove_file(pid_path.as_std_path());
-    }
     append_run_event_best_effort(
         &app.paths,
         task_id,
@@ -5673,7 +5926,7 @@ fn attempt_dir_was_cancelled(attempt_dir: &Utf8Path) -> bool {
     let snapshot_path = attempt_dir.join("acp.snapshot.json");
     let session_path = attempt_dir.join("acp.session.json");
     [snapshot_path, session_path].iter().any(|path| {
-        crate::acp::events::load_session_metadata_value(path, None)
+        crate::acp::events::read_session_metadata_value(path, None)
             .ok()
             .is_some_and(|metadata| {
                 metadata
@@ -5797,6 +6050,16 @@ fn emit_node_completed_lifecycle_event(
         metrics_unit_kind: None,
         child_run_id: None,
     });
+}
+
+// The attempt becomes externally recoverable as soon as its locator is
+// published. Own the new directory first, while the previous lease is live.
+fn reserve_owned_attempt(
+    node_dir: &Utf8Path,
+    current_attempt_id: Option<&str>,
+) -> Result<(String, Arc<AttemptLease>)> {
+    let (id, dir) = reserve_next_attempt_dir(node_dir, current_attempt_id)?;
+    Ok((id, Arc::new(AttemptLease::try_write(&dir)?)))
 }
 
 // A NodeCompleted subscriber may change either the cursor or the next worker.
@@ -5990,8 +6253,8 @@ fn apply_control_decision(
             .transpose()?
             .and_then(|worker_ref| worker_ref.continue_ref);
             let target_node_dir = app.paths.node_dir(task_id, &run.id, &round.id, &node_id);
-            let (next_attempt_id, _attempt_dir) =
-                reserve_next_attempt_dir(&target_node_dir, target_current_attempt_id)?;
+            let (next_attempt_id, writer) =
+                reserve_owned_attempt(&target_node_dir, target_current_attempt_id)?;
             let next_profile = next_node_dsl
                 .profile()
                 .and_then(|name| resolve_profile_for_node(resolved_profiles, name));
@@ -6056,6 +6319,7 @@ fn apply_control_decision(
             persist_runtime_state(app, task_id, run, round, &next_node)?;
             Ok(Some(NextExecution {
                 node: next_node,
+                writer,
                 session_mode: if inherited_target {
                     SessionMode::New
                 } else {
@@ -6121,7 +6385,11 @@ fn apply_control_decision(
             let next_node_dsl = workflow
                 .get_node(&entry_node_id)
                 .expect("validated new round entry exists");
-            let next_attempt_id = "attempt-001".to_string();
+            let (next_attempt_id, writer) = reserve_owned_attempt(
+                &app.paths
+                    .node_dir(task_id, &run.id, &round.id, &entry_node_id),
+                None,
+            )?;
             let next_profile = next_node_dsl
                 .profile()
                 .and_then(|name| resolve_profile_for_node(resolved_profiles, name));
@@ -6185,6 +6453,7 @@ fn apply_control_decision(
             persist_runtime_state(app, task_id, run, round, &next_node)?;
             Ok(Some(NextExecution {
                 node: next_node,
+                writer,
                 session_mode: SessionMode::New,
                 continue_ref: None,
             }))
@@ -6313,28 +6582,7 @@ fn initial_prompt_display(app: &App, task_id: &str) -> Option<ConversationPrompt
         .map(ConversationPromptInput::from)
 }
 
-pub(crate) fn drive_from_node(
-    app: &App,
-    task_id: &str,
-    workflow: &ValidatedWorkflow,
-    resolved_profiles: &super::profile_resolver::ResolvedWorkflowMetadata,
-    run: &mut RunState,
-    round: &mut RoundState,
-    mut node: NodeState,
-) -> Result<()> {
-    drive_from_node_with_runtime_candidate(
-        app,
-        task_id,
-        workflow,
-        resolved_profiles,
-        run,
-        round,
-        &mut node,
-        None,
-    )
-}
-
-fn drive_from_node_with_runtime_candidate(
+fn drive_from_node(
     app: &App,
     task_id: &str,
     workflow: &ValidatedWorkflow,
@@ -6342,7 +6590,7 @@ fn drive_from_node_with_runtime_candidate(
     run: &mut RunState,
     round: &mut RoundState,
     node: &mut NodeState,
-    runtime_candidate: Option<super::RuntimeCandidateRegistration>,
+    writer: &mut Option<Arc<AttemptLease>>,
 ) -> Result<()> {
     drive_from_node_with_initial_session(
         app,
@@ -6365,10 +6613,11 @@ fn drive_from_node_with_runtime_candidate(
         None,
         None,
         None,
+        writer,
         None,
         None,
         None,
-        runtime_candidate,
+        None,
     )
 }
 
@@ -6628,7 +6877,7 @@ fn freeze_allowed_workflow_snapshots(
         return Ok(Vec::new());
     }
     let store = app.workflow_templates()?;
-    let mut snapshots = Vec::new();
+    let mut templates = Vec::with_capacity(dynamic.allowed_workflows.len());
     for allowed in &dynamic.allowed_workflows {
         let workflow_id = allowed.workflow_id.trim();
         let template = store
@@ -6636,14 +6885,26 @@ fn freeze_allowed_workflow_snapshots(
             .iter()
             .find(|template| template.workflow.id.trim() == workflow_id)
             .ok_or_else(|| anyhow!("allowed workflow `{workflow_id}` not found"))?;
+        templates.push((workflow_id, template));
+    }
+    // A candidate may never be dispatched. Validate its bindings now without
+    // scheduling one Doctor per candidate or resolving PATH for every slot.
+    let diagnostics = app.workflow_diagnostics(
+        templates
+            .iter()
+            .map(|(_, template)| (&template.workflow, &template.model_bindings)),
+        false,
+    );
+    let mut snapshots = Vec::with_capacity(templates.len());
+    for (workflow_id, template) in templates {
         let workflow = crate::workflow_model_binding::validate_and_inject(
             &template.workflow,
             &template.model_bindings,
             &app.config.agents,
-            &app.provider_diagnostics(),
+            &diagnostics,
         )?;
         let validated = validate_workflow(workflow)?;
-        app.validate_workflow_agents(&validated)?;
+        app.validate_agents_with_diagnostics(&validated, &diagnostics)?;
         let contains_ai_dynamic = workflow_contains_ai_dynamic(&validated.raw);
         ensure!(
             dynamic.control.allow_nested_dynamic || !contains_ai_dynamic,
@@ -6657,6 +6918,7 @@ fn freeze_allowed_workflow_snapshots(
             workflow: validated.raw,
         });
     }
+    super::execution_plan_service::ensure_execution_launches(&diagnostics)?;
     Ok(snapshots)
 }
 
@@ -8306,6 +8568,7 @@ fn complete_dynamic_resume_request(
     if remove_graph {
         coordinator.inflight.remove(key);
     }
+    drop(coordinator);
     let Some(mut completed) = completed else {
         return false;
     };
@@ -11710,7 +11973,7 @@ fn execute_dynamic_workflow_invocation(
                     plan.plan_revision
                 };
                 let execution_id = resume_execution_id(&child_node);
-                let resume_metrics = {
+                let mut committed = {
                     let _dispatch = crate::execution_plan::acquire_dispatch_read_at_revision(
                         &child_app.paths,
                         ctx.task_id,
@@ -11742,7 +12005,7 @@ fn execute_dynamic_workflow_invocation(
                         )
                     };
                 let completed_revision = has_pending_control_transition(&child_node)
-                    .then_some(resume_metrics.transition_revision);
+                    .then_some(committed.metrics.transition_revision);
                 if let Err(error) = run_continue_with_launch_signal(
                     &child_app,
                     ctx.task_id,
@@ -11753,8 +12016,7 @@ fn execute_dynamic_workflow_invocation(
                     None,
                     None,
                     None,
-                    Some(execution_id.clone()),
-                    Some(resume_metrics),
+                    Some(&mut committed),
                 ) {
                     let _ = child_app.pause_attempt_runtime_state_if_active_driver(
                         ctx.task_id,
@@ -11776,9 +12038,7 @@ fn execute_dynamic_workflow_invocation(
             let prepared = prepare_run_snapshot(
                 &child_app,
                 ctx.task_id,
-                child_workflow,
-                None,
-                WorkflowModelBindings::default(),
+                RunWorkflowInput::Snapshot(child_workflow),
                 None,
                 if ctx.ai.is_none() {
                     let workspace = dynamic_workspace(graph, &node.workspace_id)?;
@@ -13328,7 +13588,7 @@ fn validate_dynamic_node_spec(
             }
             match dynamic_resolved_proposal_provider(ctx, spec.provider.as_deref()) {
                 Some(provider) => {
-                    if ctx.app.provider_for_id(provider).is_err() {
+                    if ctx.app.provider_info(provider).is_err() {
                         errors.push(dynamic_validation_error(
                             "dynamic.node.provider.unknown",
                             format!(
@@ -13519,7 +13779,7 @@ fn validate_dynamic_agent_task_spec(
         ));
     }
     let resolved_provider = dynamic_control_provider(ctx.ai_policy());
-    if ctx.app.provider_for_id(resolved_provider).is_err() {
+    if ctx.app.provider_info(resolved_provider).is_err() {
         errors.push(dynamic_validation_error(
             &format!("dynamic.{name}.provider.unknown"),
             format!("dynamic {name} references unknown provider `{resolved_provider}`"),
@@ -14575,7 +14835,6 @@ pub(crate) fn run_continue_with_prompt_input(
         None,
         None,
         None,
-        None,
     )
 }
 
@@ -14896,7 +15155,8 @@ fn build_dynamic_worker_invocation(
     });
     mcp_servers.extend(
         ctx.app
-            .connection_mcp_server_for_run(&ctx.task_id, &ctx.run_id),
+            .connection_mcp_server_for_run(&ctx.task_id, &ctx.run_id)
+            .map(crate::mcp::AcpMcpServer::from),
     );
     let workspace_file_roots = if !task_prompt_input.workspace_files.is_empty()
         || prompt_display
@@ -17505,6 +17765,7 @@ fn drive_from_node_with_initial_session(
     mut parent_continue_prompt_id: Option<String>,
     mut dynamic_resume_override: Option<DynamicResumeOverride>,
     mut resume_metrics_context: Option<RuntimeResumeMetricsContext>,
+    writer: &mut Option<Arc<AttemptLease>>,
     initial_model_override: Option<String>,
     initial_permission_mode_override: Option<String>,
     mut launch: Option<mpsc::Sender<FixedRunAcknowledgement>>,
@@ -17551,6 +17812,17 @@ fn drive_from_node_with_initial_session(
             run.pause_reason,
             current_resume_metrics_context.as_ref(),
         );
+        if writer.is_none() && (previous_pause_reason.is_some() || node.status == RunStatus::Paused)
+        {
+            *writer = begin_resume_write(&app.paths.attempt_dir(
+                task_id,
+                &run.id,
+                &round.id,
+                &node.node_id,
+                &node.attempt_id,
+            ))?
+            .map(Arc::new);
+        }
         run.status = RunStatus::Running;
         run.pause_reason = None;
         run.updated_at = now_rfc3339_like();
@@ -18300,6 +18572,7 @@ fn drive_from_node_with_initial_session(
             dispatch_completed_node(app, task_id, run, round, node)?;
 
         if let Some(next) = next_execution {
+            *writer = Some(next.writer);
             dispatch = dependency_execution::Dispatch::default();
             active_workflow = Cow::Owned(successor_workflow);
             *node = next.node;
@@ -18713,7 +18986,7 @@ mod tests {
             )],
             uuid: None,
         };
-        let node = super::super::state_factory::create_node_state(
+        let mut node = super::super::state_factory::create_node_state(
             &run.id,
             &round.id,
             "dev",
@@ -18725,7 +18998,7 @@ mod tests {
         persist_runtime_state(&app, task_id, &run, &round, &node).unwrap();
 
         drive_from_node(
-            &app, task_id, &validated, &profiles, &mut run, &mut round, node,
+            &app, task_id, &validated, &profiles, &mut run, &mut round, &mut node, &mut None,
         )
         .unwrap();
 
@@ -19977,6 +20250,85 @@ mod tests {
     }
 
     #[test]
+    fn launch_identity_dynamic_freeze_rechecks_active_agent_once_per_operation() {
+        use crate::config::{
+            ManagedAgentConfig, ManagedAgentId, ProviderDiagnosticSnapshot, activate_agent_launch,
+        };
+        use crate::workflow_model_binding::WorkflowModelBindingError;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp = tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
+        let executable = root.join("dynamic-allowed.exe");
+        std::fs::write(&executable, b"not launched").unwrap();
+        let id: ManagedAgentId = "dynamic-allowed-local".parse().unwrap();
+        let mut agent = ManagedAgentConfig::from_catalog(
+            crate::agent_catalog::builtin_agent("claude-acp").unwrap(),
+        );
+        agent.executable_path = Some(executable.to_string());
+        let fingerprint = agent.diagnostic_fingerprint(&id).unwrap();
+        let mut config = RuntimeConfig::default();
+        config.agents.insert(id.clone(), agent);
+        let mut app = App::with_config_and_path_config(
+            root.clone(),
+            config,
+            crate::storage::StoragePathConfig {
+                app_key: "dynamic-allowed-test",
+                config_dir_name: "dynamic-allowed-test",
+                home_env_var: "GOLD_BAND_DYNAMIC_ALLOWED_TEST_HOME",
+            },
+        );
+        assert!(app.paths.workflow_templates_file().starts_with(&root));
+        let mut dynamic = test_dynamic();
+        for name in ["Alpha", "Beta"] {
+            let workflow = serde_json::from_value(serde_json::json!({
+                "version": "0.1", "id": name, "entry": "one",
+                "nodes": [{"type":"worker","id":"one","provider":id.as_str(),
+                    "profile":"pf-builtin-dev-test","goal":"Check the sample."}],
+                "edges":[{"from":"one","to":"$end","on":"success","session":null}]
+            }))
+            .unwrap();
+            let store = app.save_workflow_template(name.into(), workflow).unwrap();
+            let template = store.templates.iter().find(|t| t.name == name).unwrap();
+            dynamic
+                .allowed_workflows
+                .push(crate::dsl::AllowedWorkflowRefDsl {
+                    workflow_id: template.workflow.id.clone(),
+                });
+        }
+        let snapshot = ProviderDiagnosticSnapshot {
+            config_fingerprint: Some(fingerprint.clone()),
+            checked_at: "1Z".into(),
+            available: true,
+            error: None,
+            capabilities: None,
+        };
+        let observed = BTreeMap::from([(id.as_str().to_owned(), snapshot)]);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&reads);
+        app = app
+            .with_provider_diagnostics_source(Arc::new(move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(observed.clone())
+            }))
+            .with_agent_selection(Arc::new(|_, _, _| panic!("candidate was not dispatched")));
+        activate_agent_launch(&id, Some(&fingerprint));
+        let healthy = freeze_allowed_workflow_snapshots(&app, &dynamic);
+        std::fs::remove_file(&executable).unwrap();
+        let absent = freeze_allowed_workflow_snapshots(&app, &dynamic);
+        activate_agent_launch(&id, None);
+
+        assert_eq!(healthy.unwrap().len(), 2);
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        assert!(matches!(
+            absent
+                .unwrap_err()
+                .downcast_ref::<WorkflowModelBindingError>(),
+            Some(WorkflowModelBindingError::AgentUnavailable { .. })
+        ));
+    }
+
+    #[test]
     fn dynamic_model_resolution_keeps_bootstrap_model_separate_from_available_agent_model() {
         let dynamic = AiDynamicNode {
             id: "ai-dynamic".to_string(),
@@ -20070,7 +20422,12 @@ mod tests {
         let config = RuntimeConfig::default().with_provider_diagnostics(BTreeMap::from([(
             "claude-acp".to_string(),
             ProviderDiagnosticSnapshot {
-                config_fingerprint: None,
+                config_fingerprint: Some(
+                    crate::config::catalog_agent_default_config("claude-acp")
+                        .unwrap()
+                        .diagnostic_fingerprint(&"claude-acp".parse().unwrap())
+                        .unwrap(),
+                ),
                 available: true,
                 error: None,
                 checked_at: "2026-06-16T00:00:00Z".to_string(),
@@ -20392,7 +20749,12 @@ mod tests {
                 Ok(BTreeMap::from([(
                     "claude-acp".to_string(),
                     ProviderDiagnosticSnapshot {
-                        config_fingerprint: None,
+                        config_fingerprint: Some(
+                            crate::config::catalog_agent_default_config("claude-acp")
+                                .unwrap()
+                                .diagnostic_fingerprint(&"claude-acp".parse().unwrap())
+                                .unwrap(),
+                        ),
                         available: true,
                         error: None,
                         checked_at: "2026-11-09T00:00:00Z".to_string(),
@@ -20454,6 +20816,16 @@ mod tests {
             "task-retry",
             AcceptedRun {
                 data: PreparedRunData {
+                    writer: Arc::new(
+                        AttemptLease::try_write(&app.paths.attempt_dir(
+                            "task-retry",
+                            &run.id,
+                            &round.id,
+                            &node.node_id,
+                            &node.attempt_id,
+                        ))
+                        .unwrap(),
+                    ),
                     validated,
                     resolved_profiles,
                     run,
@@ -21328,6 +21700,81 @@ mod tests {
         assert_eq!(
             wait_for_rerun_settlement(&app, &accepted.run.id).outcome,
             Some(RunOutcome::Success)
+        );
+    }
+
+    #[test]
+    fn batch3_failed_node_rerun_rejects_partially_saved_authoring() {
+        let temp = tempdir().unwrap();
+        let (app, invocations, release, _) =
+            retry_admission_test_app(Utf8PathBuf::from_path_buf(temp.path().join("repo")).unwrap());
+        completed_failed_rerun_fixture(&app, "attempt-001");
+        let path = app.paths.workflow_file("task-retry");
+        let (sent, seen) = std::sync::mpsc::channel();
+        let app = app.with_agent_selection(Arc::new(move |_, _, _| {
+            let mut draft: TaskAuthoringWorkflow = read_json(&path).unwrap();
+            draft.workflow.id = "replacement".into();
+            write_json(&path, &draft).unwrap();
+            sent.send(()).unwrap();
+        }));
+        let result = app.rerun_failed_node(
+            "task-retry",
+            "run-retry",
+            "round-retry",
+            "worker",
+            "attempt-001",
+        );
+        if let Ok(accepted) = &result {
+            let _ = release.send(());
+            wait_for_rerun_settlement(&app, &accepted.run.id);
+        }
+        assert!(seen.try_recv().is_ok());
+        let error = result
+            .err()
+            .expect("published a retry against superseded authoring");
+        assert_eq!(
+            normalize_runtime_error(&error).code_str(),
+            "workflow.retry.plan-changed"
+        );
+        assert!(invocations.try_recv().is_err());
+    }
+
+    #[test]
+    fn batch3_failed_node_rerun_rejects_replaced_source_before_sealing() {
+        let temp = tempdir().unwrap();
+        let (app, invocations, release, _) =
+            retry_admission_test_app(Utf8PathBuf::from_path_buf(temp.path().join("repo")).unwrap());
+        completed_failed_rerun_fixture(&app, "attempt-001");
+        let path = app.paths.run_file("task-retry", "run-retry");
+        let mut source = app.run_status("task-retry", "run-retry").unwrap();
+        source.uuid = Some(generate_uuid());
+        write_json(&path, &source).unwrap();
+        let replacement = generate_uuid();
+        let uuid = replacement.clone();
+        let app = app.with_agent_selection(Arc::new(move |_, _, _| {
+            let mut current: RunState = read_json(&path).unwrap();
+            current.uuid = Some(uuid.clone());
+            write_json(&path, &current).unwrap();
+        }));
+        let result = app.rerun_failed_node(
+            "task-retry",
+            "run-retry",
+            "round-retry",
+            "worker",
+            "attempt-001",
+        );
+        if let Ok(accepted) = &result {
+            let _ = release.send(());
+            wait_for_rerun_settlement(&app, &accepted.run.id);
+        }
+        let current = app.run_status("task-retry", "run-retry").unwrap();
+        assert_eq!(current.uuid, Some(replacement));
+        assert!(!current.is_sealed(), "sealed a replacement source Run");
+        assert!(!app.paths.run_dir("task-retry", "run-001").exists());
+        assert!(invocations.try_recv().is_err());
+        assert_eq!(
+            normalize_runtime_error(&result.unwrap_err()).code_str(),
+            "workflow.retry.stale-locator"
         );
     }
 
@@ -22336,7 +22783,12 @@ mod tests {
         BTreeMap::from([(
             "claude-acp".to_string(),
             ProviderDiagnosticSnapshot {
-                config_fingerprint: None,
+                config_fingerprint: Some(
+                    crate::config::catalog_agent_default_config("claude-acp")
+                        .unwrap()
+                        .diagnostic_fingerprint(&"claude-acp".parse().unwrap())
+                        .unwrap(),
+                ),
                 available: true,
                 error: None,
                 checked_at: "2026-11-10T00:00:00Z".to_string(),
@@ -28517,6 +28969,9 @@ mod tests {
 
     #[test]
     fn fanout_workspace_git_failure_is_runtime_error_without_accepted_proposal() {
+        if crate::git_environment::rerun_if_needed() {
+            return;
+        }
         let (_temp, repo_root) = init_repo();
         let app = App::with_config(repo_root.clone(), RuntimeConfig::default());
         write_test_outer_run(&app);

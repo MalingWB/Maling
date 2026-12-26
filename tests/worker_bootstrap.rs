@@ -1,6 +1,8 @@
 #[path = "support/forge_delivery_case.rs"]
 mod forge_delivery_case;
 include!("support/forge_parallel_parent_inputs.rs");
+#[path = "fixtures/fixed_continue_ownership.rs"]
+mod fixed_continue_ownership;
 #[path = "support/forge_parallel_retry_matrix.rs"]
 mod forge_parallel_retry_matrix;
 mod support;

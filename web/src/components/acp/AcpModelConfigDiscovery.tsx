@@ -15,18 +15,23 @@ export type AcpModelConfigDiscovery = {
 
 /**
  * Lives outside the dropdown content so status survives menu close. State is owned by the
- * Agent/model it was requested for; late results never change another model's status.
+ * Agent launch and model it was requested for.
  */
-export function useAcpModelConfigDiscovery(agentType: string | undefined, modelId: string | null | undefined): AcpModelConfigDiscovery {
+export function useAcpModelConfigDiscovery(
+  agentType: string | undefined, modelId: string | null | undefined, launchGeneration?: number,
+): AcpModelConfigDiscovery {
   const { t } = useTranslation();
-  const key = agentType && modelId ? JSON.stringify([agentType, modelId]) : null;
+  const target: Parameters<typeof fetchAgentModelConfig> | null = !agentType || !modelId
+    ? null
+    : launchGeneration == null ? [agentType, modelId] : [agentType, modelId, launchGeneration];
+  const key = target && JSON.stringify(target);
   const [state, setState] = useState<{ key: string; status: DiscoveryStatus; error: string } | null>(null);
   const current = key && state?.key === key ? state : null;
   const fetchConfig = () => {
-    if (!key || !agentType || !modelId || current?.status === 'loading') return;
+    if (!key || !target || current?.status === 'loading') return;
     setState({ key, status: 'loading', error: '' });
     const settle = (status: DiscoveryStatus, error = '') => setState((prev) => (prev?.key === key ? { key, status, error } : prev));
-    fetchAgentModelConfig(agentType, modelId).then(
+    fetchAgentModelConfig(...target).then(
       () => settle('done'),
       (reason) => settle('error', displayAppError(t, reason)),
     );

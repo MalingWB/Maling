@@ -469,6 +469,7 @@ fn prepare_attempt_usage_after_reuse_decision(
     usage.inherit_continued_session_context(continue_ref);
 }
 
+use crate::acp::adapter::AdapterLaunchMode;
 use crate::acp::branches::{
     ROOT_BRANCH_ID, agent_prompt_event, agent_result_event, annotate_event_branch,
     branch_route_for_event, branch_timeline_path, event_branch_id, existing_branch_timeline_paths,
@@ -479,8 +480,8 @@ use crate::acp::connection::{
     AcpConnectionUnavailable, AdapterConnection, AdapterConnectionKey, AdapterConnectionManager,
     AdapterConnectionUse, AdapterInitializationData, AdapterShutdownReason,
     AttemptSessionUnregisterOutcome, LiveAcpSession, STDERR_FAILURE_DRAIN_TIMEOUT,
-    SessionEventPump, SessionObservedFrame, SessionRouteTryRecvError, SessionRouteWatermark,
-    unsupported_client_inbound_reply,
+    SessionEventPump, SessionObservedFrame, SessionRestoreGuard, SessionRouteTryRecvError,
+    SessionRouteWatermark, unsupported_client_inbound_reply,
 };
 use crate::acp::elicitation::{
     ELICITATION_DEFAULT_TIMEOUT, ElicitationAction, bind_pending_elicitation_timeline_identity,
@@ -503,6 +504,7 @@ use crate::acp::history::{ProviderHistoryImport, ProviderHistoryReplay, ReplayUp
 use crate::acp::interaction::{
     AcpPromptInteractionIdentity, AcpPromptInteractionKind, annotate_prompt_interaction_identity,
 };
+use crate::acp::ownership::AttemptLease;
 use crate::acp::permission::{
     PermissionResponseState, acp_permission_response_result, auto_accept_permission_option_id,
     bind_pending_permission_timeline_identity, cancel_pending_permission_requests,
@@ -511,7 +513,7 @@ use crate::acp::permission::{
 };
 use crate::acp::pipeline_diagnostics::{AcpPipelineDiagnostics, PipelineUpdateKind};
 use crate::acp::session_config::{
-    ACP_SESSION_CONFIG_ROLLED_BACK_CODE, ExplicitSessionScalarPlan, ModelBoundCatalogs,
+    ACP_SESSION_CONFIG_ROLLED_BACK_CODE, AgentModelCatalogs, ExplicitSessionScalarPlan,
     RolledBackSessionConfig, apply_session_snapshot_model_switch_with_authoring,
     live_catalog_model_id, observe_session_model_bound_catalog, option_listed_values,
     option_lists_value, plan_explicit_session_scalar, reconcile_session_config_overrides,
@@ -548,7 +550,10 @@ const LIVE_STREAM_UPDATE_INTERVAL: Duration = Duration::from_millis(75);
 const LIVE_TIMING_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 const ACP_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(60);
 const ACP_AUTHENTICATE_TIMEOUT: Duration = Duration::from_secs(30);
-const DOCTOR_REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
+pub const DOCTOR_REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Reads the owner of the *whole* probe (including any remaining waiters).
+pub type DoctorCancellation<'a> = &'a (dyn Fn() -> bool + Sync);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DoctorDeadline {
@@ -574,6 +579,17 @@ impl DoctorDeadline {
         Instant::now() >= self.expires_at
     }
 
+    /// Interrupt blocked protocol I/O early enough to observe the owned
+    /// adapter's exit. Never start a second budget, even for a short probe.
+    fn protocol_deadline(self) -> Self {
+        let remaining = self.expires_at.saturating_duration_since(Instant::now());
+        let reserve = crate::process::PROCESS_GROUP_TERMINATION_GRACE.min(remaining / 3);
+        Self {
+            expires_at: self.expires_at - reserve,
+            ..self
+        }
+    }
+
     fn remaining(self, method: &str) -> Result<Duration> {
         self.expires_at
             .checked_duration_since(Instant::now())
@@ -593,6 +609,13 @@ impl DoctorDeadline {
 }
 
 pub fn doctor_diagnostic_error(error: &anyhow::Error) -> DiagnosticError {
+    if error.is::<ModelConfigUnavailable>() {
+        return DiagnosticError {
+            code: ModelConfigUnavailable::CODE.to_owned(),
+            params: json!({}),
+            raw: None,
+        };
+    }
     if let Some(setup) = error.downcast_ref::<crate::onboarding::model::SetupError>() {
         return DiagnosticError {
             code: setup.code.to_string(),
@@ -712,7 +735,7 @@ const PROMPT_ACTIVE_DRAIN_BYTE_BUDGET: usize = 4 * 1024 * 1024;
 const PROMPT_ACTIVE_DRAIN_TIME_BUDGET: Duration = Duration::from_millis(25);
 const PROMPT_CANCEL_DRAIN_FRAME_BUDGET: usize = 64;
 const PROMPT_CANCEL_DRAIN_TIME_BUDGET: Duration = Duration::from_millis(25);
-const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 const SESSION_FRESHNESS_TIMEOUT: Duration = Duration::from_secs(5);
 const PROMPT_TERMINAL_QUIET_PERIOD: Duration = Duration::from_millis(200);
 const SESSION_REPLAY_QUIET_PERIOD: Duration = Duration::from_millis(200);
@@ -1182,10 +1205,10 @@ struct ProviderControl {
 }
 
 impl ProviderControl {
-    fn new() -> Self {
+    fn new(state: ProviderControlState) -> Self {
         Self {
             inner: Mutex::new(ProviderControlInner {
-                state: ProviderControlState::Starting,
+                state,
                 provider_active: false,
                 cancel_sent_before_active: false,
                 cancel_sent_after_active: false,
@@ -1396,6 +1419,38 @@ pub fn settle_attempt_prompt_interactions(attempt_dir: &Utf8Path) -> Result<()> 
     cancel_pending_prompt_interactions(attempt_dir, current_timestamp())
 }
 
+/// A confirmed foreground Stop owns just its turn. The attempt can already
+/// have a new foreground owner or an unrelated retained Direct interaction.
+pub fn settle_cancelled_turn_interactions(
+    attempt_dir: &Utf8Path,
+    terminal: &super::events::AcpLifecycleHeader,
+) -> Result<()> {
+    let Some(turn_id) = terminal.turn_id.as_deref() else {
+        return Ok(());
+    };
+    if terminal.latest_turn_status != AcpLatestTurnStatus::Cancelled {
+        return Ok(());
+    }
+    let event_id = terminal.prompt_event_id.as_deref();
+    let owns = |request: &AcpPromptInteractionIdentity| {
+        request.turn_id.as_deref() == Some(turn_id)
+            && event_id.is_none_or(|id| request.prompt_event_id.as_deref() == Some(id))
+    };
+    let decided_at = current_timestamp();
+    super::timeline::settle_processing_retry_prompt(
+        &AcpAttemptPaths::from_attempt_dir(attempt_dir.to_owned()).timeline,
+        event_id,
+        Some(turn_id),
+        decided_at.clone(),
+    )?;
+    super::permission::cancel_pending_permission_requests_if(
+        attempt_dir,
+        decided_at.clone(),
+        &owns,
+    )?;
+    super::elicitation::cancel_pending_elicitation_requests_if(attempt_dir, decided_at, &owns)
+}
+
 pub fn cancel_attempt_prompt(attempt_dir: &Utf8Path) -> Result<bool> {
     let cancelled = dispatch_attempt_prompt_cancel(attempt_dir)?;
     // Timeline settlement is bookkeeping. It must remain after the lifecycle
@@ -1405,7 +1460,24 @@ pub fn cancel_attempt_prompt(attempt_dir: &Utf8Path) -> Result<bool> {
 }
 
 pub fn close_attempt_session_bounded(attempt_dir: &Utf8Path) -> Result<bool> {
-    if AcpSessionRuntimeRegistry::shared().invalidate(attempt_dir) {
+    let registry = AcpSessionRuntimeRegistry::shared();
+    let reader = registry
+        .sessions
+        .lock()
+        .map_err(|_| anyhow!("ACP registry lock poisoned"))?
+        .get(attempt_dir.as_str())
+        .and_then(|entry| Some((entry.event_pump.clone(), entry.direct.clone()?)));
+    if let Some((route, direct)) = reader {
+        let _lease = AttemptLease::try_write(attempt_dir)?;
+        direct::close_registered_until(
+            attempt_dir,
+            &route,
+            &direct,
+            Instant::now() + SESSION_EVICTION_CLOSE_TIMEOUT,
+        )?;
+        return Ok(true);
+    }
+    if registry.invalidate_matching(attempt_dir, |entry| entry.direct.is_none()) {
         return Ok(true);
     }
     AdapterConnectionManager::shared()
@@ -1413,18 +1485,44 @@ pub fn close_attempt_session_bounded(attempt_dir: &Utf8Path) -> Result<bool> {
 }
 
 pub fn close_workspace_connections_bounded(workspace_root: &Utf8Path) -> Result<()> {
-    AdapterConnectionManager::shared()
-        .close_workspace_connections_bounded(workspace_root, SESSION_CLOSE_TIMEOUT)
+    let deadline = Instant::now() + SESSION_CLOSE_TIMEOUT;
+    let closed = AdapterConnectionManager::shared()
+        .close_workspace_connections_bounded(
+            workspace_root,
+            deadline.saturating_duration_since(Instant::now()),
+        )
+        .and_then(|outcome| outcome.require_confirmation());
+    direct::finish_batch_until(closed, deadline, |key| key.workspace_root == workspace_root)
 }
 
 pub fn close_all_connections_bounded() -> Result<()> {
-    AdapterConnectionManager::shared().close_all_connections_bounded(SESSION_CLOSE_TIMEOUT)
+    close_all_connections_until(Instant::now() + SESSION_CLOSE_TIMEOUT)
+}
+
+/// Only desktop exit closes admission permanently. Provider and workspace
+/// drains remain reusable.
+pub fn begin_connection_shutdown() {
+    AdapterConnectionManager::shared().begin_shutdown();
+}
+
+pub fn close_all_connections_until(deadline: Instant) -> Result<()> {
+    let closed = AdapterConnectionManager::shared().close_all_connections_until(deadline);
+    direct::finish_batch_until(closed, deadline, |_| true)
 }
 
 pub fn close_provider_connections_bounded(provider_id: &str) -> Result<()> {
-    AcpSessionRuntimeRegistry::shared().detach_provider(provider_id);
-    AdapterConnectionManager::shared()
-        .close_provider_connections_bounded(provider_id, SESSION_CLOSE_TIMEOUT)
+    let deadline = Instant::now() + SESSION_CLOSE_TIMEOUT;
+    let registry = AcpSessionRuntimeRegistry::shared();
+    registry.detach_provider(provider_id)?;
+    // A consumer may own stdin while replying to an adapter request. The
+    // process owner has to be able to break that write before we can join.
+    let closed = AdapterConnectionManager::shared()
+        .close_provider_connections_bounded(
+            provider_id,
+            deadline.saturating_duration_since(Instant::now()),
+        )
+        .and_then(|outcome| outcome.require_confirmation());
+    direct::finish_batch_until(closed, deadline, |key| key.provider_id == provider_id)
 }
 
 pub fn has_active_prompts_in_workspace(workspace_root: &Utf8Path) -> bool {
@@ -1435,9 +1533,12 @@ pub fn has_active_prompts_in_provider(provider_id: &str) -> bool {
     AdapterConnectionManager::shared().has_active_prompts_in_provider(provider_id)
 }
 
-fn register_provider_control(attempt_dir: &Utf8Path) -> Arc<ProviderControl> {
+fn register_provider_control(
+    attempt_dir: &Utf8Path,
+    state: ProviderControlState,
+) -> Arc<ProviderControl> {
     let key = attempt_control_key(attempt_dir);
-    let control = Arc::new(ProviderControl::new());
+    let control = Arc::new(ProviderControl::new(state));
     if let Ok(mut controls) = PROVIDER_CONTROLS.lock() {
         controls.insert(key, control.clone());
     }
@@ -1482,7 +1583,7 @@ pub(crate) fn register_test_prompt_activity(
     attempt_dir: Utf8PathBuf,
     activity: PromptActivity,
 ) -> TestPromptActivityRegistration {
-    let control = register_provider_control(&attempt_dir);
+    let control = register_provider_control(&attempt_dir, ProviderControlState::Starting);
     match activity {
         PromptActivity::Starting => {}
         PromptActivity::Accepted => control.mark_accepted(),
@@ -1505,8 +1606,8 @@ struct ProviderControlRegistration {
 }
 
 impl ProviderControlRegistration {
-    fn new(attempt_dir: Utf8PathBuf) -> Self {
-        let control = register_provider_control(&attempt_dir);
+    fn new(attempt_dir: Utf8PathBuf, state: ProviderControlState) -> Self {
+        let control = register_provider_control(&attempt_dir, state);
         Self {
             attempt_dir,
             control,
@@ -1841,15 +1942,8 @@ fn append_raw_frame_best_effort(
     max_size: u64,
     target_size: u64,
 ) {
-    if let Err(error) = append_raw_frame(path, direction, frame, max_size, target_size) {
-        debug!(
-            target: "gold_band::acp::diagnostic",
-            %path,
-            %direction,
-            %error,
-            "failed to append ACP raw frame; continuing runtime"
-        );
-    }
+    // Raw storage reports one bounded diagnostic at the append boundary.
+    let _ = append_raw_frame(path, direction, frame, max_size, target_size);
 }
 
 fn append_raw_frames_observed_best_effort<'a>(
@@ -1859,19 +1953,7 @@ fn append_raw_frames_observed_best_effort<'a>(
     max_size: u64,
     target_size: u64,
 ) -> Option<RawFrameAppendOutcome> {
-    match append_raw_frames_observed(path, direction, frames, max_size, target_size) {
-        Ok(outcome) => Some(outcome),
-        Err(error) => {
-            debug!(
-                target: "gold_band::acp::diagnostic",
-                %path,
-                %direction,
-                %error,
-                "failed to append observed ACP Raw frame batch; continuing runtime"
-            );
-            None
-        }
-    }
+    append_raw_frames_observed(path, direction, frames, max_size, target_size).ok()
 }
 
 #[derive(Debug, Clone)]
@@ -2056,6 +2138,7 @@ fn acp_prompt_rpc_failure(error: &Value) -> anyhow::Error {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AcpRuntimePolicy {
+    pub launch_version: Option<crate::config::AgentLaunchVersion>,
     pub local_only_transcript: bool,
     pub foreground_lease_ttl: Duration,
     pub foreground_lease_renew_interval: Duration,
@@ -2076,6 +2159,7 @@ pub struct AcpRuntimePolicy {
 impl Default for AcpRuntimePolicy {
     fn default() -> Self {
         Self {
+            launch_version: None,
             local_only_transcript: false,
             foreground_lease_ttl: Duration::from_secs(90),
             foreground_lease_renew_interval: Duration::from_secs(30),
@@ -2100,6 +2184,7 @@ impl Default for AcpRuntimePolicy {
 impl From<&RuntimeConfig> for AcpRuntimePolicy {
     fn from(config: &RuntimeConfig) -> Self {
         Self {
+            launch_version: None,
             local_only_transcript: false,
             foreground_lease_ttl: Duration::from_secs(config.acp_session_foreground_lease_ttl_secs),
             foreground_lease_renew_interval: Duration::from_secs(
@@ -2288,6 +2373,7 @@ struct AttachedSessionRuntime {
     model_bound_catalogs: BTreeMap<String, Value>,
     config_catalog_observed_at: Option<String>,
     config_fingerprint: u64,
+    mcp_exclusion: Option<McpExclusion>,
     available_commands: Option<Arc<[AcpCommandItem]>>,
     provider_freshness: ProviderFreshnessBaseline,
     connection_key: AdapterConnectionKey,
@@ -2373,11 +2459,22 @@ impl AcpSessionRuntimeRegistry {
     }
 
     fn invalidate(&self, attempt_dir: &Utf8Path) -> bool {
-        let stale = self
-            .sessions
-            .lock()
-            .ok()
-            .and_then(|mut sessions| sessions.remove(attempt_dir.as_str()));
+        self.invalidate_matching(attempt_dir, |_| true)
+    }
+
+    fn invalidate_matching(
+        &self,
+        attempt_dir: &Utf8Path,
+        matches: impl FnOnce(&AttachedSessionRuntime) -> bool,
+    ) -> bool {
+        let stale = self.sessions.lock().ok().and_then(|mut sessions| {
+            let key = attempt_dir.as_str();
+            if matches(sessions.get(key)?) {
+                sessions.remove(key)
+            } else {
+                None
+            }
+        });
         if let Some(stale) = stale {
             evict_attached_session(stale);
             true
@@ -2486,34 +2583,51 @@ impl AcpSessionRuntimeRegistry {
         Err(runtime_error(info))
     }
 
-    fn detach_provider(&self, provider_id: &str) -> usize {
-        let detached = self
-            .sessions
+    fn detach_provider(&self, provider_id: &str) -> Result<()> {
+        let mut routes = Vec::new();
+        self.sessions
             .lock()
-            .ok()
-            .map(|mut sessions| {
-                let keys = sessions
-                    .iter()
-                    .filter(|(_, entry)| entry.connection_key.provider_id == provider_id)
-                    .map(|(key, _)| key.clone())
-                    .collect::<Vec<_>>();
-                keys.into_iter()
-                    .filter_map(|key| sessions.remove(&key))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let count = detached.len();
-        for entry in detached {
-            if let Some(direct) = &entry.direct {
-                direct::abort_consumer(direct);
-            }
-            entry.event_pump.close();
-            entry.connection.unregister_session_route_if_generation(
-                &entry.session_id,
-                entry.event_pump.route_generation(),
-            );
+            .map_err(|_| anyhow!("ACP registry lock poisoned"))?
+            .retain(|_, entry| {
+                if entry.connection_key.provider_id != provider_id {
+                    return true;
+                }
+                if entry
+                    .direct
+                    .as_ref()
+                    .is_some_and(|direct| direct.finalizing())
+                {
+                    return true;
+                }
+                routes.push((
+                    entry.connection.clone(),
+                    entry.session_id.clone(),
+                    entry.event_pump.clone(),
+                ));
+                let Some(direct) = &entry.direct else {
+                    return false;
+                };
+                // Deletion must still see the owner until its last write has
+                // completed. An aborted reader is never reused on reattach.
+                direct::request_abort(direct);
+                true
+            });
+        for (connection, session_id, pump) in routes {
+            pump.close();
+            connection.unregister_session_route_if_generation(&session_id, pump.route_generation());
         }
-        count
+        Ok(())
+    }
+
+    fn remove_reader(&self, attempt: &Utf8Path, reader: &Arc<direct::DirectRuntime>) {
+        let mut sessions = self.sessions.lock().expect("ACP registry lock");
+        if sessions
+            .get(attempt.as_str())
+            .and_then(|entry| entry.direct.as_ref())
+            .is_some_and(|direct| Arc::ptr_eq(direct, reader))
+        {
+            sessions.remove(attempt.as_str());
+        }
     }
 
     fn renew_foreground_lease(&self, attempt_dir: &Utf8Path, ttl: Duration) -> bool {
@@ -2523,6 +2637,9 @@ impl AcpSessionRuntimeRegistry {
         let Some(entry) = sessions.get_mut(attempt_dir.as_str()) else {
             return false;
         };
+        if entry.direct.as_ref().is_some_and(|direct| direct.aborted()) {
+            return false;
+        }
         entry.foreground_lease_until = Instant::now() + ttl;
         true
     }
@@ -2659,9 +2776,14 @@ fn evict_attached_session(entry: AttachedSessionRuntime) {
     let unregister_outcome = AdapterConnectionManager::shared()
         .begin_attempt_session_detach_if_matches(&entry.attempt_dir, &binding);
     if unregister_outcome == AttemptSessionUnregisterOutcome::LastProviderSessionReference {
-        let _ = entry
-            .connection
-            .close_session_bounded(&entry.session_id, SESSION_EVICTION_CLOSE_TIMEOUT);
+        if let Err(error) = entry.connection.close_session_until(
+            &entry.session_id,
+            Some(binding.route_generation),
+            Instant::now() + SESSION_EVICTION_CLOSE_TIMEOUT,
+            None,
+        ) {
+            tracing::warn!(%error, "ACP retained session close failed");
+        }
         AdapterConnectionManager::shared()
             .unregister_attempt_session_if_matches(&entry.attempt_dir, &binding);
     }
@@ -2753,7 +2875,7 @@ fn turn_file_change_set_event(
 struct AcpRuntime<'a> {
     direct: Option<Arc<direct::DirectRuntime>>,
     doctor_deadline: Option<DoctorDeadline>,
-    doctor_cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    doctor_cancelled: Option<DoctorCancellation<'a>>,
     paths: AcpAttemptPaths,
     lifecycle_owner: Option<AcpLifecycleOwner>,
     connection_key: Option<AdapterConnectionKey>,
@@ -2799,6 +2921,7 @@ struct AcpRuntime<'a> {
     model_bound_overrides: BTreeMap<String, BTreeMap<String, String>>,
     pending_config_rollbacks: Vec<RolledBackSessionConfig>,
     available_commands: Option<Arc<[AcpCommandItem]>>,
+    command_error: Option<DiagnosticError>,
     system_prompt_append: Option<String>,
     session_title: Option<String>,
     usage: AcpUsageState,
@@ -2817,6 +2940,7 @@ struct AcpRuntime<'a> {
     stop_probe: Option<RuntimeStopProbe>,
     runtime_policy: AcpRuntimePolicy,
     attached_config_fingerprint: Option<u64>,
+    mcp_exclusion: Option<McpExclusion>,
     provider_freshness: ProviderFreshnessBaseline,
     sync_required: bool,
     retain_session_route: bool,
@@ -3088,7 +3212,7 @@ fn validate_session_restore_target(
 #[derive(Debug, Clone)]
 pub struct AcpDoctorProbe {
     pub capabilities: Value,
-    pub commands: Vec<AcpCommandItem>,
+    pub commands: super::commands::CommandObservation,
 }
 
 pub fn doctor(
@@ -3116,19 +3240,23 @@ pub fn doctor_with_deadline(
     require_local_claude_executable: bool,
     deadline: DoctorDeadline,
 ) -> Result<AcpDoctorProbe> {
-    let paths = GoldBandPaths::new(cwd.clone());
-    let doctor_acp_dir = paths.doctor_acp_dir(agent_id);
-    doctor_in_dir(
+    let dir = GoldBandPaths::new(cwd.clone()).doctor_acp_dir(agent_id);
+    probe_in_dir_with_control(
         agent_id,
         config,
         cwd,
-        use_local_claude,
-        require_local_claude_executable,
-        doctor_acp_dir,
+        AdapterLaunchMode::Raw {
+            use_local_claude,
+            require_local_claude_executable,
+        },
+        dir,
         deadline,
+        None,
+        None,
     )
 }
 
+#[cfg(test)]
 fn doctor_in_dir(
     agent_id: &ManagedAgentId,
     config: &AcpAdapterConfig,
@@ -3138,21 +3266,28 @@ fn doctor_in_dir(
     doctor_acp_dir: Utf8PathBuf,
     deadline: DoctorDeadline,
 ) -> Result<AcpDoctorProbe> {
-    probe_in_dir(
+    probe_in_dir_with_control(
         agent_id,
         config,
         cwd,
-        use_local_claude,
-        require_local_claude_executable,
+        AdapterLaunchMode::Raw {
+            use_local_claude,
+            require_local_claude_executable,
+        },
         doctor_acp_dir,
         deadline,
+        None,
         None,
     )
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("acp.model-config-unavailable")]
+#[error("{}", ModelConfigUnavailable::CODE)]
 pub struct ModelConfigUnavailable;
+
+impl ModelConfigUnavailable {
+    pub const CODE: &'static str = "acp.model-config-unavailable";
+}
 
 /// Discovers exactly one model without sending session/prompt or borrowing a catalog.
 pub fn probe_model_config(
@@ -3162,17 +3297,21 @@ pub fn probe_model_config(
     use_local_claude: bool,
     require_local_claude_executable: bool,
     model: &str,
+    cancelled: Option<DoctorCancellation<'_>>,
 ) -> Result<Value> {
     let dir = GoldBandPaths::new(cwd.clone()).doctor_acp_dir(agent_id);
-    let probe = probe_in_dir(
+    let probe = probe_in_dir_with_control(
         agent_id,
         config,
         cwd,
-        use_local_claude,
-        require_local_claude_executable,
+        AdapterLaunchMode::Raw {
+            use_local_claude,
+            require_local_claude_executable,
+        },
         dir,
         DoctorDeadline::default(),
         Some(model),
+        cancelled,
     )?;
     probe
         .capabilities
@@ -3181,47 +3320,22 @@ pub fn probe_model_config(
         .ok_or_else(|| ModelConfigUnavailable.into())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn probe_in_dir(
-    agent_id: &ManagedAgentId,
-    config: &AcpAdapterConfig,
-    cwd: Utf8PathBuf,
-    use_local_claude: bool,
-    require_local_claude_executable: bool,
-    doctor_acp_dir: Utf8PathBuf,
-    deadline: DoctorDeadline,
-    model: Option<&str>,
-) -> Result<AcpDoctorProbe> {
-    probe_in_dir_with_control(
-        agent_id,
-        config,
-        cwd,
-        use_local_claude,
-        require_local_claude_executable,
-        doctor_acp_dir,
-        deadline,
-        model,
-        None,
-    )
-}
-
 pub fn doctor_prepared_with_control(
     agent_id: &ManagedAgentId,
     config: &AcpAdapterConfig,
     cwd: Utf8PathBuf,
     diagnostic_dir: Utf8PathBuf,
-    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancelled: Option<DoctorCancellation<'_>>,
 ) -> Result<AcpDoctorProbe> {
     probe_in_dir_with_control(
         agent_id,
         config,
         cwd,
-        false,
-        false,
+        AdapterLaunchMode::Prepared,
         diagnostic_dir,
         DoctorDeadline::default(),
         None,
-        Some(cancelled),
+        cancelled,
     )
 }
 
@@ -3231,18 +3345,17 @@ pub fn probe_prepared_model_with_control(
     cwd: Utf8PathBuf,
     diagnostic_dir: Utf8PathBuf,
     model: &str,
-    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancelled: Option<DoctorCancellation<'_>>,
 ) -> Result<Value> {
     let result = probe_in_dir_with_control(
         agent_id,
         config,
         cwd,
-        false,
-        false,
+        AdapterLaunchMode::Prepared,
         diagnostic_dir,
         DoctorDeadline::default(),
         Some(model),
-        Some(cancelled),
+        cancelled,
     )?;
     result
         .capabilities
@@ -3252,83 +3365,135 @@ pub fn probe_prepared_model_with_control(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn probe_in_dir_with_control(
+pub(crate) fn probe_in_dir_with_control(
     agent_id: &ManagedAgentId,
     config: &AcpAdapterConfig,
     cwd: Utf8PathBuf,
-    use_local_claude: bool,
-    require_local_claude_executable: bool,
+    mode: AdapterLaunchMode,
     doctor_acp_dir: Utf8PathBuf,
     deadline: DoctorDeadline,
     model: Option<&str>,
-    cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    cancelled: Option<DoctorCancellation<'_>>,
 ) -> Result<AcpDoctorProbe> {
-    if cancelled
-        .as_ref()
-        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
-    {
+    if cancelled.is_some_and(|cancelled| cancelled()) {
         return Err(crate::onboarding::model::SetupError::new("setup.probe-cancelled").into());
     }
-    deadline.remaining("adapter/start")?;
+    let protocol = deadline.protocol_deadline();
+    protocol.remaining("adapter/start")?;
     cleanup_doctor_acp_dir_before_run(&doctor_acp_dir);
     let mut runtime = AcpRuntime::start_standalone(
         agent_id.as_str(),
         config,
         cwd.clone(),
         doctor_acp_dir.clone(),
-        use_local_claude,
-        require_local_claude_executable,
+        mode,
         DOCTOR_DIAGNOSTIC_MAX_SIZE,
         DOCTOR_DIAGNOSTIC_TARGET_SIZE,
         None,
         None,
     )?;
-    runtime.doctor_deadline = Some(deadline);
+    runtime.doctor_deadline = Some(protocol);
     runtime.doctor_cancelled = cancelled;
-    let result = (|| {
-        let mut capabilities =
-            runtime.initialize_with_timeout(Some(deadline.remaining("initialize")?))?;
-        runtime.setup_session(
-            agent_id.as_str(),
-            cwd,
-            None,
-            None,
-            None,
-            &BTreeMap::new(),
-            "",
-            None,
-            false,
-            &capabilities,
-            &[],
-            &[],
-        )?;
-        if let Some(model) = model {
-            runtime.probe_selected_model_config(model)?;
-        } else {
-            runtime.wait_for_available_commands(DOCTOR_COMMAND_DISCOVERY_TIMEOUT)?;
-        }
-        let commands = runtime
-            .available_commands
-            .as_deref()
-            .unwrap_or_default()
-            .to_vec();
-        runtime.merge_session_config_into_capabilities(&mut capabilities);
-        let warnings = runtime.connection.model_provider_warnings();
-        if !warnings.is_empty() {
-            capabilities[super::session_config::MODEL_PROVIDER_WARNINGS_KEY] = json!(warnings);
-        }
-        Ok(AcpDoctorProbe {
-            capabilities,
-            commands,
-        })
-    })();
-    // Cleanup also runs when model selection fails; it must not replace the original error.
-    let cleanup = runtime
-        .cleanup_diagnostic_session()
-        .and_then(|_| deadline.remaining("session/cleanup").map(|_| ()));
-    let result = result.and_then(|probe| cleanup.map(|_| probe));
+    let connection = Arc::clone(&runtime.connection);
+    let result = std::thread::scope(|scope| {
+        // A synchronous write (including a reader's protocol reply) may hold
+        // the only stdin indefinitely. Only this standalone adapter is owned
+        // by the probe. Never terminate a shared connection on cancellation.
+        let (done, stop) = std::sync::mpsc::channel::<()>();
+        std::thread::Builder::new().spawn_scoped(scope, move || {
+            loop {
+                let remaining = protocol
+                    .expires_at
+                    .saturating_duration_since(Instant::now());
+                if remaining.is_zero() || cancelled.is_some_and(|cancelled| cancelled()) {
+                    let _ = connection.shutdown_until(
+                        AdapterShutdownReason::StandaloneRelease,
+                        deadline.expires_at,
+                    );
+                    break;
+                }
+                let wait = if cancelled.is_some() {
+                    remaining.min(STOP_CHECK_INTERVAL)
+                } else {
+                    remaining
+                };
+                if !matches!(stop.recv_timeout(wait), Err(RecvTimeoutError::Timeout)) {
+                    break;
+                }
+            }
+        })?;
+        let result: Result<AcpDoctorProbe> = (|| {
+            let mut capabilities =
+                runtime.initialize_with_timeout(Some(protocol.remaining("initialize")?))?;
+            runtime.setup_session(
+                agent_id.as_str(),
+                cwd,
+                None,
+                None,
+                None,
+                &BTreeMap::new(),
+                "",
+                None,
+                false,
+                &capabilities,
+                &[],
+                &[],
+            )?;
+            if let Some(model) = model {
+                runtime.probe_selected_model_config(model)?;
+            } else {
+                runtime.wait_for_available_commands(DOCTOR_COMMAND_DISCOVERY_TIMEOUT)?;
+            }
+            let commands = runtime.command_error.take().map_or_else(
+                || Ok(runtime.available_commands.as_deref().map(<[_]>::to_vec)),
+                Err,
+            );
+            runtime.merge_session_config_into_capabilities(&mut capabilities);
+            let warnings = runtime.connection.model_provider_warnings();
+            if !warnings.is_empty() {
+                capabilities[super::session_config::MODEL_PROVIDER_WARNINGS_KEY] = json!(warnings);
+            }
+            Ok(AcpDoctorProbe {
+                capabilities,
+                commands,
+            })
+        })();
+        // Cleanup also runs when model selection fails; it must not replace the original error.
+        let cleanup = runtime.cleanup_diagnostic_session();
+        drop(done);
+        let probe = result?;
+        cleanup?;
+        runtime.check_doctor_cancellation()?;
+        protocol.remaining("session/cleanup")?;
+        Ok(probe)
+    });
     let result = result.map_err(|error| enrich_doctor_error(&runtime, error));
+    #[cfg(test)]
+    if let Some(inject) = tests::BEFORE_DOCTOR_RELEASE.take() {
+        inject(deadline);
+    }
+    // Only the standalone owner can release this adapter. Always attempt
+    // cleanup, retaining the original protocol error when both stages fail.
+    let released = runtime
+        .connection
+        .release_exclusive_until(deadline.expires_at);
     runtime.shutdown();
+    let result = result.and_then(|probe| {
+        let method = "adapter/shutdown";
+        if cancelled.is_some_and(|cancelled| cancelled()) {
+            return Err(crate::onboarding::model::SetupError::new("setup.probe-cancelled").into());
+        }
+        deadline.remaining(method)?;
+        released.map_err(|error| {
+            runtime_error(manual_runtime_error_info(
+                RuntimeErrorDomain::Provider,
+                "agent.probe-failed",
+                format!("ACP adapter shutdown unconfirmed: {error}"),
+                json!({"method": method}),
+            ))
+        })?;
+        Ok(probe)
+    });
     if result.is_ok() {
         cleanup_doctor_acp_dir_after_success(&doctor_acp_dir);
     } else {
@@ -3414,7 +3579,7 @@ fn bump_connection_tools_reload_epoch(attempt_dir: &Utf8Path) -> u64 {
 /// 把当前 epoch 写入连接 MCP server 的 URL query（`?reload=<epoch>`）。仅改
 /// gold-band-connections 条目；epoch 为 0（未失联）时原样保留——正常轮次的
 /// 参数保持稳定，不触发任何重建。
-fn apply_connection_tools_reload_epoch(mcp_servers: &mut [Value], epoch: u64) {
+fn apply_connection_tools_reload_epoch(mcp_servers: &mut [crate::mcp::AcpMcpServer], epoch: u64) {
     if epoch == 0 {
         return;
     }
@@ -3427,7 +3592,7 @@ fn apply_connection_tools_reload_epoch(mcp_servers: &mut [Value], epoch: u64) {
         let Some(url) = server.get("url").and_then(Value::as_str) else {
             continue;
         };
-        server["url"] = Value::String(set_url_query_param(url, "reload", &epoch.to_string()));
+        server.wire["url"] = Value::String(set_url_query_param(url, "reload", &epoch.to_string()));
     }
 }
 
@@ -3485,18 +3650,27 @@ pub fn run_prompt(
     runtime_policy: AcpRuntimePolicy,
     lifecycle_owner: AcpLifecycleOwner,
     live_update: Option<&dyn Fn(&AcpUiEvent, AcpLiveTimelinePosition) -> Result<()>>,
-    mcp_servers: &[Value],
-    session_update: Option<&dyn Fn() -> Result<()>>,
+    mcp_servers: &[crate::mcp::AcpMcpServer],
+    session_update: Option<&dyn Fn(super::events::AcpPromptSessionUpdate) -> Result<()>>,
     prompt_accepted: Option<crate::provider::AcpPromptAccepted<'_>>,
     stop_probe: Option<RuntimeStopProbe>,
 ) -> Result<AcpPromptRun> {
+    // Keep the writer alive past terminal publication through the last
+    // foreground flush and the hand-off to a retained Direct route.
+    let lease = AttemptLease::try_write(&attempt_dir)?;
     let mut lifecycle_terminal_guard = AcpLifecycleTerminalGuard::new(
         attempt_dir.join("acp.snapshot.json"),
         lifecycle_owner.clone(),
     )
     .with_notification(session_update);
-    let result = lifecycle_terminal_guard.execute(|| {
+    let changed = || {
+        session_update.map_or(Ok(()), |update| {
+            update(super::events::AcpPromptSessionUpdate::Changed)
+        })
+    };
+    lifecycle_terminal_guard.execute(|| {
         run_prompt_inner(
+            &lease,
             provider_id,
             config,
             adapter_workspace_dir,
@@ -3518,20 +3692,15 @@ pub fn run_prompt(
             lifecycle_owner,
             live_update,
             mcp_servers,
-            session_update,
+            session_update.map(|_| &changed as _),
             prompt_accepted,
             stop_probe,
         )
-    });
-    if result.is_err() {
-        if let Some(session_update) = session_update {
-            let _ = session_update();
-        }
-    }
-    result
+    })
 }
 
 fn run_prompt_inner(
+    lease: &AttemptLease,
     provider_id: &str,
     config: &AcpAdapterConfig,
     adapter_workspace_dir: Utf8PathBuf,
@@ -3552,25 +3721,27 @@ fn run_prompt_inner(
     runtime_policy: AcpRuntimePolicy,
     lifecycle_owner: AcpLifecycleOwner,
     live_update: Option<&dyn Fn(&AcpUiEvent, AcpLiveTimelinePosition) -> Result<()>>,
-    mcp_servers: &[Value],
+    mcp_servers: &[crate::mcp::AcpMcpServer],
     session_update: Option<&dyn Fn() -> Result<()>>,
     prompt_accepted: Option<crate::provider::AcpPromptAccepted<'_>>,
     stop_probe: Option<RuntimeStopProbe>,
 ) -> Result<AcpPromptRun> {
     let run_prompt_started_at = Instant::now();
+    crate::acp::events::verify_prompt_timeline(lease)?;
     let prompt_lock = AcpSessionRuntimeRegistry::shared().prompt_lock(&attempt_dir);
     let _prompt_guard = prompt_lock
         .lock()
         .map_err(|_| anyhow!("ACP session prompt lock poisoned"))?;
     validate_session_restore_target(session_mode, continue_ref.as_ref())?;
     validate_commit_origin_restore(continue_ref.as_ref(), prompt.commit_origin_prompt.is_some())?;
-    let direct_session = direct::prepare_direct_session(&attempt_dir);
     let _handoff = direct::PromptHandoff {
+        lease,
         attempt: attempt_dir.clone(),
         policy: runtime_policy,
         raw_max: acp_raw_max_size_bytes,
         raw_target: acp_raw_target_size_bytes,
     };
+    let direct_session = direct::prepare_direct_session(&attempt_dir)?;
     let mut prompt = prompt.clone();
     prepare_runtime_control_prompt(&attempt_dir, &mut prompt)?;
     let prompt = &prompt;
@@ -4060,7 +4231,7 @@ fn run_prompt_inner(
         // process alive while quarantining only this undrained session.
         runtime.shutdown();
     } else {
-        runtime.release_managed_session();
+        runtime.release_managed_session(lease);
     }
     Ok(run)
 }
@@ -4236,7 +4407,11 @@ fn cancel_pending_prompt_interactions(attempt_dir: &Utf8Path, decided_at: String
     cancel_pending_elicitation_requests(attempt_dir, decided_at)
 }
 
-fn session_new_params(cwd: &Utf8Path, system_prompt: &str, mcp_servers: &[Value]) -> Value {
+fn session_new_params(
+    cwd: &Utf8Path,
+    system_prompt: &str,
+    mcp_servers: &[crate::mcp::AcpMcpServer],
+) -> Value {
     let mut params = json!({
         "cwd": cwd.as_str(),
         "mcpServers": mcp_servers,
@@ -4249,6 +4424,84 @@ fn session_new_params(cwd: &Utf8Path, system_prompt: &str, mcp_servers: &[Value]
         });
     }
     params
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+enum McpStartupReason {
+    ConnectionOrToolSyncFailed,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct McpExclusion {
+    server_id: String,
+    reason: McpStartupReason,
+}
+
+fn classify_mcp_startup_failure<'a>(
+    error: &'a anyhow::Error,
+    method: &str,
+) -> Option<(&'a str, McpStartupReason)> {
+    let info = runtime_error_info(error)?;
+    if info.domain != RuntimeErrorDomain::Provider
+        || info.code_str() != "acp.session-request-failed"
+        || info.params.get("method")? != method
+    {
+        return None;
+    }
+    let raw = info.raw.as_ref()?;
+    if raw.get("code")?.as_i64()? != -32603 {
+        return None;
+    }
+    let name = raw
+        .pointer("/data/details")?
+        .as_str()?
+        .strip_prefix("mcp-client(")?
+        .strip_suffix("): initial connection or tool synchronization failed")?;
+    Some((name, McpStartupReason::ConnectionOrToolSyncFailed))
+}
+
+/// The reported name is matched by text, so the matched entry itself must be sent
+/// without an adapter-side rewrite and must spell the reported name exactly.
+fn is_canonical_mcp_protocol_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn plan_mcp_retry(
+    (name, reason): (&str, McpStartupReason),
+    accepted: &[crate::mcp::AcpMcpServer],
+) -> Option<(usize, McpExclusion)> {
+    let mut matched = None;
+    for (index, server) in accepted.iter().enumerate() {
+        let Some(wire) = server.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        // Only a case-insensitive name collision can make the reported name ambiguous.
+        // Whether an unrelated sibling would need name rewriting does not matter here.
+        if !wire.eq_ignore_ascii_case(name) {
+            continue;
+        }
+        if matched.is_some()
+            || wire != name
+            || !is_canonical_mcp_protocol_name(wire)
+            || server.optional_id.as_deref() != Some(name)
+        {
+            return None;
+        }
+        matched = Some((
+            index,
+            McpExclusion {
+                server_id: name.to_owned(),
+                reason,
+            },
+        ));
+    }
+    matched
 }
 
 fn is_auth_required_runtime_error(error: &anyhow::Error) -> bool {
@@ -4369,7 +4622,7 @@ fn session_load_params(
     cwd: &Utf8Path,
     session_id: &str,
     system_prompt: &str,
-    mcp_servers: &[Value],
+    mcp_servers: &[crate::mcp::AcpMcpServer],
 ) -> Value {
     let mut params = json!({
         "cwd": cwd.as_str(),
@@ -4390,7 +4643,7 @@ fn session_resume_params(
     cwd: &Utf8Path,
     session_id: &str,
     system_prompt: &str,
-    mcp_servers: &[Value],
+    mcp_servers: &[crate::mcp::AcpMcpServer],
 ) -> Value {
     let mut params = json!({
         "cwd": cwd.as_str(),
@@ -4426,12 +4679,16 @@ fn session_config_fingerprint(
     provider_id: &str,
     cwd: &Utf8Path,
     native_commit_origin: Option<&str>,
-    mcp_servers: &[Value],
+    mcp_servers: &[crate::mcp::AcpMcpServer],
 ) -> Result<u64> {
     let mut normalized_mcp = mcp_servers
         .iter()
-        .cloned()
-        .map(canonicalize_json)
+        .map(|server| {
+            (
+                server.optional_id.as_deref(),
+                canonicalize_json(server.wire.clone()),
+            )
+        })
         .collect::<Vec<_>>();
     normalized_mcp.sort_by_key(|value| serde_json::to_string(value).unwrap_or_default());
     let canonical = json!({
@@ -4877,16 +5134,20 @@ impl<'a> AcpRuntime<'a> {
         let paths = AcpAttemptPaths::from_attempt_dir(attempt_dir);
         ensure_parent_dir(&paths.raw)?;
         ensure_parent_dir(&paths.diagnostics)?;
-        let control_registration = ProviderControlRegistration::new(paths.attempt_dir.clone());
+        let control_registration = ProviderControlRegistration::new(
+            paths.attempt_dir.clone(),
+            ProviderControlState::Starting,
+        );
         let key = AdapterConnectionKey::new(provider_id, cwd.clone());
         let adapter_started_at = Instant::now();
         let resolution = AdapterConnectionManager::shared()
-            .get_or_spawn_with_outcome(
+            .get_or_spawn_for_launch(
                 provider_id,
                 config,
                 cwd.clone(),
                 use_local_claude,
                 require_local_claude_executable,
+                runtime_policy.launch_version,
             )
             .map_err(|error| {
                 let _ = append_diagnostic(
@@ -4895,7 +5156,6 @@ impl<'a> AcpRuntime<'a> {
                     format!("failed to start ACP adapter: {error}"),
                     Some(json!({
                         "command": config.command,
-                        "args": config.args,
                         "displayName": config.display_name,
                     })),
                 );
@@ -4952,8 +5212,7 @@ impl<'a> AcpRuntime<'a> {
         config: &AcpAdapterConfig,
         cwd: Utf8PathBuf,
         attempt_dir: Utf8PathBuf,
-        use_local_claude: bool,
-        require_local_claude_executable: bool,
+        mode: AdapterLaunchMode,
         raw_max_size: u64,
         raw_target_size: u64,
         live_update: Option<&'a dyn Fn(&AcpUiEvent, AcpLiveTimelinePosition) -> Result<()>>,
@@ -4962,28 +5221,24 @@ impl<'a> AcpRuntime<'a> {
         let paths = AcpAttemptPaths::from_attempt_dir(attempt_dir);
         ensure_parent_dir(&paths.raw)?;
         ensure_parent_dir(&paths.diagnostics)?;
-        let control_registration = ProviderControlRegistration::new(paths.attempt_dir.clone());
-        let connection = AdapterConnection::spawn_standalone(
-            provider_id,
-            config,
-            &cwd,
-            use_local_claude,
-            require_local_claude_executable,
-        )
-        .map_err(|error| {
-            let _ = append_diagnostic(
-                &paths.diagnostics,
-                "error",
-                format!("failed to start ACP adapter: {error}"),
-                Some(json!({
-                    "command": config.command,
-                    "args": config.args,
-                    "displayName": config.display_name,
-                })),
-            );
-            error
-        })?;
-        let connection = AdapterConnectionUse::new(connection);
+        let control_registration = ProviderControlRegistration::new(
+            paths.attempt_dir.clone(),
+            ProviderControlState::Starting,
+        );
+        let connection =
+            AdapterConnection::spawn_standalone_with_mode(provider_id, config, &cwd, mode)
+                .map_err(|error| {
+                    let _ = append_diagnostic(
+                        &paths.diagnostics,
+                        "error",
+                        format!("failed to start ACP adapter: {error}"),
+                        Some(json!({
+                            "command": config.command,
+                            "displayName": config.display_name,
+                        })),
+                    );
+                    error
+                })?;
         let runtime = Self::from_connection(
             provider_id,
             cwd,
@@ -5117,6 +5372,11 @@ impl<'a> AcpRuntime<'a> {
         // carries the canonical in-memory usage and must not pay for journal,
         // Timeline prompt-index, or raw-log recovery before reuse.
         let usage = AcpUsageState::from_prior(prior, context_compaction);
+        let authoring_model_bound_catalogs = authoring_model_bound_catalogs_for_provider(
+            provider_id,
+            connection.launch_fingerprint(),
+            &workspace_dir,
+        );
         Ok(Self {
             direct: None,
             doctor_deadline: None,
@@ -5168,10 +5428,7 @@ impl<'a> AcpRuntime<'a> {
                 );
                 catalogs
             },
-            authoring_model_bound_catalogs: authoring_model_bound_catalogs_for_provider(
-                provider_id,
-                &workspace_dir,
-            ),
+            authoring_model_bound_catalogs,
             config_catalog_observed_at: prior_metadata
                 .as_ref()
                 .and_then(|metadata| metadata.config_catalog_observed_at.clone()),
@@ -5191,6 +5448,7 @@ impl<'a> AcpRuntime<'a> {
                 .unwrap_or_default(),
             pending_config_rollbacks: Vec::new(),
             available_commands: None,
+            command_error: None,
             system_prompt_append: None,
             session_title: None,
             usage,
@@ -5209,6 +5467,7 @@ impl<'a> AcpRuntime<'a> {
             stop_probe,
             runtime_policy,
             attached_config_fingerprint: None,
+            mcp_exclusion: None,
             provider_freshness: ProviderFreshnessBaseline::Unknown,
             sync_required: false,
             retain_session_route: false,
@@ -5270,12 +5529,13 @@ impl<'a> AcpRuntime<'a> {
             .connection_key
             .clone()
             .ok_or_else(|| anyhow!("standalone ACP connection cannot be replaced"))?;
-        let resolution = AdapterConnectionManager::shared().get_or_spawn_with_outcome(
+        let resolution = AdapterConnectionManager::shared().get_or_spawn_for_launch(
             &key.provider_id,
             config,
             key.workspace_root,
             use_local_claude,
             require_local_claude_executable,
+            self.runtime_policy.launch_version,
         )?;
         self.connection = resolution.connection;
         std::fs::write(
@@ -5410,7 +5670,7 @@ impl<'a> AcpRuntime<'a> {
         commit_origin: Option<&str>,
         strict_continue: bool,
         agent_capabilities: &Value,
-        mcp_servers: &[Value],
+        mcp_servers: &[crate::mcp::AcpMcpServer],
         skipped_mcp_servers: &[SkippedAcpMcpServer],
     ) -> Result<bool> {
         // Ordinary stable context deliberately does not key attached reuse. The
@@ -5491,15 +5751,14 @@ impl<'a> AcpRuntime<'a> {
             }
             self.record_skipped_mcp_servers(provider_id, skipped_mcp_servers);
             skipped_mcp_diagnostic_recorded = true;
-            let restore_params = match restore_method {
-                SessionRestoreMethod::Resume => {
-                    session_resume_params(&cwd, session_id, adapter_system_prompt, mcp_servers)
-                }
-                SessionRestoreMethod::Load => {
-                    session_load_params(&cwd, session_id, adapter_system_prompt, mcp_servers)
-                }
-            };
-            let restore = self.request(restore_method.rpc_method(), restore_params);
+            let connection = Arc::clone(&self.connection);
+            let observation = connection.begin_session_restore(session_id)?;
+            let restore = self.request_session_attachment(
+                Some((restore_method, &observation)),
+                &cwd,
+                adapter_system_prompt,
+                mcp_servers,
+            );
             info!(
                 target: "gold_band::perf",
                 provider_id,
@@ -5512,8 +5771,9 @@ impl<'a> AcpRuntime<'a> {
             let required_sync = restore_intent == SessionRestoreIntent::SyncHistory;
             match restore {
                 Ok(result) => {
+                    self.set_session_id(session_id.to_string(), &cwd);
+                    drop(observation);
                     let catalog_updated = self.capture_session_config(&result);
-                    self.set_session_id(session_id.to_string());
                     AcpSessionRuntimeRegistry::shared().detach_aliases_for_attachment(
                         &self.paths.attempt_dir,
                         session_id,
@@ -5521,9 +5781,6 @@ impl<'a> AcpRuntime<'a> {
                     )?;
                     if catalog_updated {
                         self.persist_session_catalog_observation(None)?;
-                    }
-                    if restore_method == SessionRestoreMethod::Resume {
-                        self.session_update_phase = SessionUpdatePhase::AwaitingTurnStart;
                     }
                     self.apply_session_mode_options(permission_mode, model, config_options, false)?;
                     if restore_method.replays_history() {
@@ -5535,6 +5792,7 @@ impl<'a> AcpRuntime<'a> {
                     return Ok(true);
                 }
                 Err(err) => {
+                    drop(observation);
                     self.session_update_phase = SessionUpdatePhase::Live;
                     append_diagnostic_best_effort(
                         &self.paths.diagnostics,
@@ -5548,8 +5806,11 @@ impl<'a> AcpRuntime<'a> {
                         ),
                         None,
                     );
+                    if err.downcast_ref::<AcpCancelled>().is_some() {
+                        return Err(err);
+                    }
                     if is_transport_interruption(&err) {
-                        self.set_session_id(session_id.to_string());
+                        self.set_session_id(session_id.to_string(), &cwd);
                         return Err(err);
                     }
                     if required_sync {
@@ -5599,6 +5860,115 @@ impl<'a> AcpRuntime<'a> {
         })
     }
 
+    /// Only the attachment RPC may repeat. Binding, config and prompt
+    /// admission remain owned by the caller after a successful response.
+    fn request_session_attachment(
+        &mut self,
+        restore: Option<(SessionRestoreMethod, &SessionRestoreGuard<'_>)>,
+        cwd: &Utf8Path,
+        system_prompt: &str,
+        servers: &[crate::mcp::AcpMcpServer],
+    ) -> Result<Value> {
+        let started = Instant::now();
+        let (method, mut authentication) = match restore {
+            None => (
+                "session/new",
+                Some(self.connection.authentication_revision()?),
+            ),
+            Some((method, _)) => (method.rpc_method(), None),
+        };
+        let mut exclusion: Option<(usize, McpExclusion)> = None;
+        let mut attempt = 0;
+        let mut request_id;
+        let result = loop {
+            attempt += 1;
+            request_id = None;
+            let mut payload = match restore {
+                None => session_new_params(cwd, system_prompt, servers),
+                Some((SessionRestoreMethod::Resume, observation)) => {
+                    session_resume_params(cwd, observation.session_id, system_prompt, servers)
+                }
+                Some((SessionRestoreMethod::Load, observation)) => {
+                    session_load_params(cwd, observation.session_id, system_prompt, servers)
+                }
+            };
+            if let Some((index, _)) = &exclusion {
+                // All three serializers preserve the order of accepted servers.
+                payload["mcpServers"]
+                    .as_array_mut()
+                    .expect("attachment MCP list")
+                    .remove(*index);
+            }
+            let result =
+                self.request_with_progress(method, payload, None, None, true, &mut request_id);
+            let Err(trigger) = &result else { break result };
+            if is_auth_required_runtime_error(trigger) {
+                let Some(revision) = authentication.take() else {
+                    break result;
+                };
+                if let Err(error) = self.authenticate_for_session(trigger, revision) {
+                    break Err(error);
+                }
+                continue;
+            }
+            if exclusion.is_some() || self.session_id.is_some() || self.doctor_deadline.is_some() {
+                break result;
+            }
+            let Some((index, excluded)) = classify_mcp_startup_failure(trigger, method)
+                .and_then(|failure| plan_mcp_retry(failure, servers))
+            else {
+                break result;
+            };
+            // Notifications only identify the session. Once activity was
+            // observed neither restore RPC can safely replay the attachment.
+            if restore.is_some_and(|(method, observation)| {
+                (method.replays_history() && self.runtime_policy.external_session_sync_enabled)
+                    || !observation.can_retry()
+            }) {
+                append_structured_diagnostic_best_effort(
+                    &self.paths.diagnostics,
+                    "warning",
+                    "acp.mcp-startup-retry-skipped",
+                    Some(
+                        json!({"method":method,"attempt":attempt,"requestId":request_id,"reason":"history-replay-unsafe"}),
+                    ),
+                );
+                break result;
+            }
+            append_structured_diagnostic_best_effort(
+                &self.paths.diagnostics,
+                "warning",
+                "acp.mcp-startup-retry",
+                Some(
+                    json!({"method":method,"attempt": attempt, "excluded": excluded, "requestId": request_id}),
+                ),
+            );
+            exclusion = Some((index, excluded));
+        };
+        if let Some((_, excluded)) = exclusion {
+            let created = restore.is_none()
+                && result
+                    .as_ref()
+                    .ok()
+                    .and_then(|v| v["sessionId"].as_str())
+                    .is_some_and(|id| !id.trim().is_empty());
+            let success = created || (restore.is_some() && result.is_ok());
+            append_structured_diagnostic_best_effort(
+                &self.paths.diagnostics,
+                "info",
+                "acp.mcp-startup-retry-result",
+                Some(json!({
+                    "method":method,"attempt": attempt, "excluded": excluded, "requestId": request_id,
+                    "created":created, "success":success,"elapsedMs":started.elapsed().as_millis(),
+                })),
+            );
+            if success {
+                self.mcp_exclusion = Some(excluded);
+            }
+        }
+        result
+    }
+
     fn start_new_session(
         &mut self,
         provider_id: &str,
@@ -5607,18 +5977,11 @@ impl<'a> AcpRuntime<'a> {
         model: Option<&str>,
         config_options: &BTreeMap<String, String>,
         adapter_system_prompt: &str,
-        mcp_servers: &[Value],
+        mcp_servers: &[crate::mcp::AcpMcpServer],
     ) -> Result<bool> {
         let session_new_started_at = Instant::now();
-        let authentication_revision = self.connection.authentication_revision()?;
-        let session_new_params = session_new_params(cwd, adapter_system_prompt, mcp_servers);
-        let mut session_new_result = self.request("session/new", session_new_params.clone());
-        if let Err(trigger) = session_new_result.as_ref() {
-            if is_auth_required_runtime_error(trigger) {
-                self.authenticate_for_session(trigger, authentication_revision)?;
-                session_new_result = self.request("session/new", session_new_params);
-            }
-        }
+        let session_new_result =
+            self.request_session_attachment(None, cwd, adapter_system_prompt, mcp_servers);
         info!(
             target: "gold_band::perf",
             provider_id,
@@ -5628,14 +5991,19 @@ impl<'a> AcpRuntime<'a> {
             status = if session_new_result.is_ok() { "ok" } else { "error" },
             "ACP session/new completed"
         );
+        let session_id = session_new_result
+            .as_ref()
+            .ok()
+            .and_then(|result| result.get("sessionId"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty());
+        let session_id = session_id.map(str::to_owned);
         let result = session_new_result?;
         self.config_catalog_refresh_required_at = None;
+        let session_id =
+            session_id.ok_or_else(|| anyhow!("ACP session/new response missing sessionId"))?;
+        self.set_session_id(session_id, cwd);
         self.capture_session_config(&result);
-        let session_id = result
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("ACP session/new response missing sessionId"))?;
-        self.set_session_id(session_id.to_string());
         self.session_update_phase = SessionUpdatePhase::Live;
         self.sync_required = false;
         self.apply_session_mode_options(permission_mode, model, config_options, true)?;
@@ -5816,6 +6184,7 @@ impl<'a> AcpRuntime<'a> {
             return Ok(false);
         }
 
+        self.mcp_exclusion = entry.mcp_exclusion.clone();
         self.apply_session_mode_options(permission_mode, model, config_options, false)?;
         // Configuration RPCs above may have drained only part of the retained
         // route. Consume the rest while the admission fence is still active.
@@ -5833,7 +6202,7 @@ impl<'a> AcpRuntime<'a> {
         Ok(true)
     }
 
-    fn set_session_id(&mut self, session_id: String) {
+    fn set_session_id(&mut self, session_id: String, cwd: &Utf8Path) {
         if self.session_id.as_deref() != Some(session_id.as_str()) {
             self.native_subagents = NativeSubagents::default();
         }
@@ -5843,11 +6212,10 @@ impl<'a> AcpRuntime<'a> {
                     &existing,
                     event_pump.route_generation(),
                 );
-            } else {
-                self.connection.unregister_session_route(&existing);
             }
         }
         let event_pump = self.connection.register_session_event_pump(&session_id);
+        event_pump.bind_session_cwd(cwd);
         let route_generation = event_pump.route_generation();
         self.rx = Some(event_pump);
         if let Some(key) = self.connection_key.clone() {
@@ -5878,6 +6246,17 @@ impl<'a> AcpRuntime<'a> {
                 &mut self.model_bound_catalogs,
                 Some(config_options),
             );
+            if self.connection_key.is_some()
+                && let Some(pump) = self.rx.as_ref()
+                && let Some(options) =
+                    crate::acp::session_config::authoring_upsert_payload_from_session_catalog(
+                        Some(config_options),
+                        &self.model_bound_catalogs,
+                        None,
+                    )
+            {
+                pump.observe_model_options(options);
+            }
             observed_catalog = true;
         }
         if observed_catalog {
@@ -6333,6 +6712,7 @@ impl<'a> AcpRuntime<'a> {
     }
 
     fn cleanup_diagnostic_session(&mut self) -> Result<()> {
+        self.check_doctor_cancellation()?;
         let Some(session_id) = self.session_id.clone() else {
             return Ok(());
         };
@@ -6341,9 +6721,10 @@ impl<'a> AcpRuntime<'a> {
             Err(error) if self.doctor_deadline.is_some_and(DoctorDeadline::is_expired) => {
                 return Err(error);
             }
-            Err(_) => {}
+            Err(_) => self.check_doctor_cancellation()?,
         }
         let result = self.close_session_bounded(&session_id, SESSION_CLOSE_TIMEOUT);
+        self.check_doctor_cancellation()?;
         if self.doctor_deadline.is_some_and(DoctorDeadline::is_expired) {
             result?;
         }
@@ -6358,7 +6739,10 @@ impl<'a> AcpRuntime<'a> {
                 doctor_deadline.remaining("session/available_commands")?;
             }
             self.drain_available_inbound_bounded()?;
-            if self.available_commands.is_some() || Instant::now() >= deadline {
+            if self.available_commands.is_some()
+                || self.command_error.is_some()
+                || Instant::now() >= deadline
+            {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -6869,7 +7253,7 @@ impl<'a> AcpRuntime<'a> {
     }
 
     fn request(&mut self, method: &str, params: Value) -> Result<Value> {
-        self.request_with_progress(method, params, None, None, true)
+        self.request_with_progress(method, params, None, None, true, &mut None)
     }
 
     fn request_with_timeout(
@@ -6878,22 +7262,24 @@ impl<'a> AcpRuntime<'a> {
         params: Value,
         timeout: Option<Duration>,
     ) -> Result<Value> {
-        self.request_with_progress(method, params, timeout, None, true)
+        self.request_with_progress(method, params, timeout, None, true, &mut None)
     }
 
     fn check_doctor_cancellation(&self) -> Result<()> {
-        if self
-            .doctor_cancelled
-            .as_ref()
-            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
-        {
+        if self.doctor_cancelled.is_some_and(|cancelled| cancelled()) {
             return Err(crate::onboarding::model::SetupError::new("setup.probe-cancelled").into());
         }
         Ok(())
     }
 
     fn doctor_or_transport_interrupt(&self, method: &str) -> anyhow::Error {
-        if self.doctor_deadline.is_some() {
+        if let Some(deadline) = self.doctor_deadline {
+            if let Err(interrupt) = self
+                .check_doctor_cancellation()
+                .and_then(|_| deadline.remaining(method))
+            {
+                return interrupt;
+            }
             let exit_code = self
                 .connection
                 .try_wait()
@@ -6912,7 +7298,7 @@ impl<'a> AcpRuntime<'a> {
         params: Value,
         timeout: Duration,
     ) -> Result<Value> {
-        self.request_with_progress(method, params, Some(timeout), None, false)
+        self.request_with_progress(method, params, Some(timeout), None, false, &mut None)
     }
 
     fn request_with_progress(
@@ -6922,6 +7308,7 @@ impl<'a> AcpRuntime<'a> {
         timeout: Option<Duration>,
         title_refresh: Option<(&Utf8Path, &str, bool, Option<String>, &Value)>,
         observe_attempt_cancellation: bool,
+        request_id: &mut Option<u64>,
     ) -> Result<Value> {
         self.check_doctor_cancellation()?;
         if let Some(deadline) = self.doctor_deadline {
@@ -6941,10 +7328,18 @@ impl<'a> AcpRuntime<'a> {
             }),
         );
         let request = if self.direct.is_some() {
-            self.connection.begin_direct_request(method, params)?
+            self.connection.begin_direct_request(method, params)
         } else {
-            self.connection.begin_request(method, params)?
-        };
+            self.connection.begin_request(method, params)
+        }
+        .or_else(|error| {
+            self.check_doctor_cancellation()?;
+            if let Some(deadline) = self.doctor_deadline {
+                deadline.remaining(method)?;
+            }
+            Err(error)
+        })?;
+        *request_id = Some(request.id);
         self.append_outbound_frame(&request.frame);
         let started_at = Instant::now();
         let mut last_title_refresh_at = Instant::now();
@@ -7016,7 +7411,24 @@ impl<'a> AcpRuntime<'a> {
                         self.observe_prompt_cancel_request()?;
                         return Err(anyhow!(AcpCancelled));
                     }
-                    if let Some(error) = value.get("error") {
+                    let result = value.get("result");
+                    let error = value.get("error");
+                    // An explicit empty restore result is valid. An absent or
+                    // ambiguous outcome must never authorize a prompt or retry.
+                    if matches!(method, "session/new" | "session/resume" | "session/load")
+                        && result.is_some() == error.is_some()
+                    {
+                        let reason = if result.is_some() {
+                            "conflicting-outcome"
+                        } else {
+                            "missing-outcome"
+                        };
+                        let info = manual_runtime_error_info(
+                            RuntimeErrorDomain::Provider,
+                            "acp.session-request-failed",
+                            format!("ACP {method}: {reason}"),
+                            json!({"method": method, "requestId": request.id, "reason": reason}),
+                        );
                         self.append_timing_diagnostic(
                             "acp_rpc_end",
                             json!({
@@ -7025,7 +7437,23 @@ impl<'a> AcpRuntime<'a> {
                                 "requestId": request.id,
                                 "elapsedMs": diagnostic_started_at.elapsed().as_millis(),
                                 "status": "error",
-                                "error": error,
+                                "code": info.code_str(),
+                                "reason": reason,
+                                "sessionId": self.session_id,
+                            }),
+                        );
+                        return Err(runtime_error(info));
+                    }
+                    if let Some(error) = error {
+                        self.append_timing_diagnostic(
+                            "acp_rpc_end",
+                            json!({
+                                "event": "acp_rpc_end",
+                                "method": method,
+                                "requestId": request.id,
+                                "elapsedMs": diagnostic_started_at.elapsed().as_millis(),
+                                "status": "error",
+                                "errorCode": error.get("code").and_then(Value::as_i64),
                                 "sessionId": self.session_id,
                             }),
                         );
@@ -7049,7 +7477,7 @@ impl<'a> AcpRuntime<'a> {
                             "sessionId": self.session_id,
                         }),
                     );
-                    return Ok(value.get("result").cloned().unwrap_or_else(|| json!({})));
+                    return Ok(result.cloned().unwrap_or_else(|| json!({})));
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     self.refresh_session_title_if_due(&title_refresh, &mut last_title_refresh_at);
@@ -7098,6 +7526,21 @@ impl<'a> AcpRuntime<'a> {
             self.drain_session_replay_until_quiet(session_id)?;
             self.finish_provider_history_replay(Some(session_id.to_string()))?;
             self.session_update_phase = SessionUpdatePhase::AwaitingTurnStart;
+        } else if self.session_update_phase == SessionUpdatePhase::RestoringWithoutReplay {
+            // Early frames are forwarded by an asynchronous pump on binding.
+            // Consume through the pre-prompt watermark while resume content
+            // is still suppressed, without waiting for a quiet period.
+            let watermark = self
+                .connection
+                .session_route_watermark(session_id)
+                .filter(|mark| !mark.is_closed())
+                .ok_or_else(|| anyhow!(AcpTransportInterrupted))?;
+            self.drain_inbound_through_route_watermark(watermark, SESSION_REPLAY_DRAIN_TIMEOUT)?;
+            if self.is_prompt_cancel_requested() {
+                self.observe_prompt_cancel_request()?;
+                return Err(anyhow!(AcpCancelled));
+            }
+            self.session_update_phase = SessionUpdatePhase::AwaitingTurnStart;
         }
         self.control.mark_running();
         let diagnostic_started_at = Instant::now();
@@ -7117,6 +7560,12 @@ impl<'a> AcpRuntime<'a> {
             // before admission.
             self.session_update_phase = SessionUpdatePhase::AwaitingTurnStart;
         }
+        // The same writer lease has covered the entire provider startup.
+        // Check the fixed maintenance record again before sending on the wire.
+        crate::acp::timeline::maintenance::check_write(
+            &self.paths.attempt_dir,
+            crate::acp::timeline::maintenance::LogKind::Timeline,
+        )?;
         let _prompt_guard = self.connection.begin_prompt(session_id)?;
         let request = self
             .connection
@@ -7357,6 +7806,36 @@ impl<'a> AcpRuntime<'a> {
         }
     }
 
+    fn live_catalog_stamp(
+        &self,
+        session: Option<&str>,
+    ) -> Option<crate::acp::connection::LiveCatalogStamp> {
+        let session = session?;
+        let pump = self.rx.as_ref()?;
+        if self.session_id.as_deref() != Some(session) {
+            return None;
+        }
+        let route = self.connection.session_route_watermark(session)?;
+        if route.is_closed() || route.route_generation() != pump.route_generation() {
+            return None;
+        }
+        if let Some(key) = self.connection_key.as_ref() {
+            let binding =
+                AdapterConnectionManager::shared().attempt_session(&self.paths.attempt_dir)?;
+            if &binding.key != key
+                || binding.connection_generation != self.connection.generation()
+                || binding.session_id != session
+                || binding.route_generation != pump.route_generation()
+            {
+                return None;
+            }
+        }
+        Some(crate::acp::connection::LiveCatalogStamp {
+            connection_generation: self.connection.generation(),
+            route_generation: pump.route_generation(),
+        })
+    }
+
     fn handle_session_update(&mut self, value: Value) -> Result<()> {
         let params = value.get("params").cloned().unwrap_or_else(|| json!({}));
         let session_id = params
@@ -7370,11 +7849,22 @@ impl<'a> AcpRuntime<'a> {
         if self.handle_native_session_update(session_id.as_deref(), &update)? {
             return Ok(());
         }
+        if update.get("sessionUpdate").and_then(Value::as_str) == Some("available_commands_update")
+            && self.rx.is_some()
+            && self.live_catalog_stamp(session_id.as_deref()).is_none()
+        {
+            return Ok(());
+        }
         if self.session_update_phase == SessionUpdatePhase::RestoringWithoutReplay {
-            if let Some(commands) = parse_available_commands(&update) {
+            if let Ok(Some(commands)) = parse_available_commands(&update) {
                 self.available_commands = Some(commands.into());
             }
             if is_current_turn_content_update(&update) {
+                if let Some(identity) =
+                    attached_session_stream_identity(session_id.as_deref(), &update)
+                {
+                    self.quarantined_provider_item_ids.insert(identity);
+                }
                 let _ = append_structured_diagnostic(
                     &self.paths.diagnostics,
                     "warning",
@@ -7388,7 +7878,7 @@ impl<'a> AcpRuntime<'a> {
             return Ok(());
         }
         if self.session_update_phase == SessionUpdatePhase::ReplayingHistory {
-            if let Some(commands) = parse_available_commands(&update) {
+            if let Ok(Some(commands)) = parse_available_commands(&update) {
                 self.available_commands = Some(commands.into());
             }
             if !self.runtime_policy.external_session_sync_enabled {
@@ -7406,8 +7896,13 @@ impl<'a> AcpRuntime<'a> {
         // Commands are a projection of the admitted live stream. A delayed
         // notification from the previous prompt must not replace the command
         // palette observed by the next prompt.
-        if let Some(commands) = parse_available_commands(&update) {
-            self.available_commands = Some(commands.into());
+        match parse_available_commands(&update) {
+            Ok(Some(commands)) => {
+                self.command_error = None;
+                self.available_commands = Some(commands.into());
+            }
+            Err(error) => self.command_error = Some(error),
+            Ok(None) => {}
         }
 
         if provider_thread_is_active(&update) {
@@ -7784,7 +8279,13 @@ impl<'a> AcpRuntime<'a> {
         update: &Value,
     ) -> bool {
         if self.direct.is_some() && self.session_update_phase == SessionUpdatePhase::Live {
-            return false;
+            // Direct admits live background traffic without consulting durable
+            // history, but a stream seen during resume still belongs to recovery.
+            return is_quarantined_stream(
+                &self.quarantined_provider_item_ids,
+                session_id.as_deref(),
+                update,
+            );
         }
         let timeline_store = &self.timeline_store;
         let branch_timeline_stores = &self.branch_timeline_stores;
@@ -8064,9 +8565,10 @@ impl<'a> AcpRuntime<'a> {
             },
         });
         self.append_outbound_frame(&frame);
-        if let Err(error) = self.connection.send_notification(
-            "session/cancel",
-            frame.get("params").cloned().unwrap_or_else(|| json!({})),
+        if let Err(error) = self.connection.cancel_route(
+            &session_id,
+            self.rx.as_ref().map(|pump| pump.route_generation()),
+            Instant::now() + SESSION_CLOSE_TIMEOUT,
         ) {
             let _ = append_diagnostic(
                 &self.paths.diagnostics,
@@ -8389,10 +8891,15 @@ impl<'a> AcpRuntime<'a> {
             }
         }
         if drained_frames > 0 {
+            let event = if self.session_update_phase == SessionUpdatePhase::RestoringWithoutReplay {
+                "acp_resume_route_drained"
+            } else {
+                "acp_prompt_terminal_route_drained"
+            };
             self.append_timing_diagnostic(
-                "acp_prompt_terminal_route_drained",
+                event,
                 json!({
-                    "event": "acp_prompt_terminal_route_drained",
+                    "event": event,
                     "routeGeneration": watermark.route_generation(),
                     "targetRouteSeq": watermark.sequence(),
                     "drainedFrames": drained_frames,
@@ -9346,8 +9853,14 @@ impl<'a> AcpRuntime<'a> {
                 item,
             )?,
         };
-        let timeline_position =
+        let mut timeline_position =
             timeline_position_for_live_event(current_generation, timeline_watermark);
+        if item.kind == "availableCommands"
+            && self.session_update_phase == SessionUpdatePhase::Live
+            && event_branch_id(item) == ROOT_BRANCH_ID
+        {
+            timeline_position.catalog_source = self.live_catalog_stamp(item.session_id.as_deref());
+        }
         let emit_started_at = Instant::now();
         let emit_result = live_update(item, timeline_position);
         if let Some(diagnostics) = self.pipeline_diagnostics.as_mut() {
@@ -9712,25 +10225,27 @@ impl<'a> AcpRuntime<'a> {
 
     fn shutdown(mut self) {
         debug!(adapter = %self.connection.adapter().adapter_id, "releasing ACP runtime session");
+        self.connection.release_exclusive();
         let _ = self.flush_pending_timeline_patches(None);
         let _ = self.flush_pending_live_updates();
-        if self.connection_key.is_some() {
-            AcpSessionRuntimeRegistry::shared().invalidate(&self.paths.attempt_dir);
-        }
-        if let Some(session_id) = self.session_id.as_deref() {
-            if let Some(event_pump) = self.rx.as_ref() {
-                self.connection.unregister_session_route_if_generation(
-                    session_id,
-                    event_pump.route_generation(),
-                );
-            } else {
-                self.connection.unregister_session_route(session_id);
-            }
-        }
-        AdapterConnectionManager::shared().unregister_attempt_session(&self.paths.attempt_dir);
-        if self.connection_key.is_none() {
-            self.connection
-                .shutdown(AdapterShutdownReason::StandaloneRelease);
+        if let (Some(key), Some(session_id), Some(pump)) =
+            (&self.connection_key, &self.session_id, &self.rx)
+        {
+            let expected = LiveAcpSession {
+                key: key.clone(),
+                connection_generation: self.connection.generation(),
+                session_id: session_id.clone(),
+                route_generation: pump.route_generation(),
+            };
+            AcpSessionRuntimeRegistry::shared().invalidate_matching(
+                &self.paths.attempt_dir,
+                |entry| {
+                    Arc::ptr_eq(&entry.connection, &self.connection)
+                        && live_session_binding(entry) == expected
+                },
+            );
+            AdapterConnectionManager::shared()
+                .unregister_attempt_session_if_matches(&self.paths.attempt_dir, &expected);
         }
         unregister_provider_control(&self.paths.attempt_dir, &self.control);
     }
@@ -9755,6 +10270,7 @@ impl<'a> AcpRuntime<'a> {
             config_catalog_observed_at: self.config_catalog_observed_at.clone(),
             available_commands: self.available_commands.clone(),
             config_fingerprint,
+            mcp_exclusion: self.mcp_exclusion.clone(),
             provider_freshness: self.provider_freshness.clone(),
             connection_key,
             external_session_sync_enabled: self.runtime_policy.external_session_sync_enabled,
@@ -9767,7 +10283,7 @@ impl<'a> AcpRuntime<'a> {
         })
     }
 
-    fn release_managed_session(mut self) {
+    fn release_managed_session(mut self, lease: &AttemptLease) {
         if let Some(direct) = &self.direct {
             direct.touch();
         }
@@ -9802,13 +10318,14 @@ impl<'a> AcpRuntime<'a> {
                 self.raw_target_size,
             );
             drop(self);
-            direct::start_consumer(&attempt, policy, raw_max, raw_target);
+            direct::start_consumer(&attempt, lease, policy, raw_max, raw_target);
         }
     }
 }
 
 impl Drop for AcpRuntime<'_> {
     fn drop(&mut self) {
+        self.connection.release_exclusive();
         let _ = self.flush_pending_timeline_patches(None);
         let _ = self.flush_pending_live_updates();
         if !self.retain_session_route
@@ -9819,8 +10336,6 @@ impl Drop for AcpRuntime<'_> {
                     session_id,
                     event_pump.route_generation(),
                 );
-            } else {
-                self.connection.unregister_session_route(session_id);
             }
         }
         unregister_provider_control(&self.paths.attempt_dir, &self.control);
@@ -10417,9 +10932,7 @@ fn should_suppress_attached_session_update(
         }
         return true;
     }
-    if attached_session_stream_identity(session_id, update)
-        .is_some_and(|identity| quarantined_provider_item_ids.contains(&identity))
-    {
+    if is_quarantined_stream(quarantined_provider_item_ids, session_id, update) {
         return true;
     }
     should_suppress_session_update(
@@ -10429,6 +10942,16 @@ fn should_suppress_attached_session_update(
         session_id,
         update,
     )
+}
+
+fn is_quarantined_stream(
+    quarantined: &HashSet<String>,
+    session_id: Option<&str>,
+    update: &Value,
+) -> bool {
+    !quarantined.is_empty()
+        && attached_session_stream_identity(session_id, update)
+            .is_some_and(|identity| quarantined.contains(&identity))
 }
 
 /// Only per-stream provider items can safely fence a delayed notification
@@ -10686,16 +11209,22 @@ fn find_model_config_option(config_options: &Value) -> Option<&Value> {
 
 fn authoring_model_bound_catalogs_for_provider(
     provider_id: &str,
+    launch_fingerprint: Option<&str>,
     workspace_dir: &Utf8Path,
 ) -> BTreeMap<String, Value> {
+    let Some(fingerprint) = launch_fingerprint else {
+        return BTreeMap::new();
+    };
     let provider_id = provider_id.trim();
     if provider_id.is_empty() {
         return BTreeMap::new();
     }
     let path = GoldBandPaths::new(workspace_dir).agent_model_catalogs_file();
-    read_json::<BTreeMap<String, ModelBoundCatalogs>>(&path)
+    read_json::<BTreeMap<String, AgentModelCatalogs>>(&path)
         .ok()
         .and_then(|mut catalogs| catalogs.remove(provider_id))
+        .filter(|catalog| catalog.config_fingerprint == fingerprint)
+        .map(|catalog| catalog.catalogs)
         .unwrap_or_default()
 }
 
@@ -10787,6 +11316,9 @@ fn permission_decision_timeline_event(
 }
 
 #[cfg(test)]
+pub(crate) use tests::doctor_fixture_config;
+
+#[cfg(test)]
 mod tests {
     use std::cell::Cell;
     use std::collections::{HashSet, VecDeque};
@@ -10812,8 +11344,8 @@ mod tests {
         CancelNotificationPhase, DOCTOR_DIAGNOSTIC_TARGET_SIZE, NESTED_AGENT_TRANSCRIPT_CAPABILITY,
         PARAMETERIZED_MODEL_PICKER_CAPABILITY, PROMPT_CANCEL_DRAIN_FRAME_BUDGET,
         PROMPT_CANCEL_TIMEOUT, PriorAttemptMetrics, PromptActivity, PromptBundle, PromptVisibility,
-        ProviderControlRegistration, ProviderFreshnessBaseline, RuntimeStopProbe,
-        SessionModelResolution, SessionRestoreCapabilities, SessionRestoreIntent,
+        ProviderControlRegistration, ProviderControlState, ProviderFreshnessBaseline,
+        RuntimeStopProbe, SessionModelResolution, SessionRestoreCapabilities, SessionRestoreIntent,
         SessionRestoreMethod, SessionRestorePlan, SessionRestorePlanError, SessionUpdatePhase,
         acp_prompt_rpc_failure, active_context_compaction, active_timeline_streams,
         active_timeline_streams_by_branch, append_bounded, append_diagnostic_best_effort,
@@ -10860,8 +11392,7 @@ mod tests {
             &doctor_fixture_config("none"),
             cwd,
             attempt.clone(),
-            false,
-            false,
+            super::AdapterLaunchMode::Prepared,
             1_000_000,
             500_000,
             None,
@@ -10911,6 +11442,207 @@ mod tests {
         runtime.shutdown();
     }
 
+    #[test]
+    fn live_catalog_replaced_route_cannot_emit_or_replace_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let attempt = cwd.join("attempt");
+        let emitted = std::sync::Mutex::new(Vec::new());
+        let listener = |event: &crate::acp::events::AcpUiEvent,
+                        _: crate::provider::AcpLiveTimelinePosition| {
+            if event.kind == "availableCommands" {
+                emitted.lock().unwrap().push(event.raw.clone());
+            }
+            Ok(())
+        };
+        let mut runtime = AcpRuntime::start_standalone(
+            "catalog-route-fixture",
+            &doctor_fixture_config("none"),
+            cwd,
+            attempt.clone(),
+            super::AdapterLaunchMode::Prepared,
+            1_000_000,
+            500_000,
+            Some(&listener),
+            None,
+        )
+        .unwrap();
+        runtime.set_session_id("root".into(), attempt.parent().unwrap());
+        runtime.session_update_phase = SessionUpdatePhase::Live;
+        native_update(
+            &mut runtime,
+            "root",
+            json!({
+                "sessionUpdate":"available_commands_update", "availableCommands":[{"name":"trusted"}]
+            }),
+        );
+        let before = emitted.lock().unwrap().len();
+        let replacement = runtime.connection.register_session_event_pump("root");
+        native_update(
+            &mut runtime,
+            "root",
+            json!({
+                "sessionUpdate":"available_commands_update", "availableCommands":[]
+            }),
+        );
+        drop(replacement);
+        runtime.shutdown();
+        assert_eq!(before, 1);
+        assert_eq!(
+            emitted.lock().unwrap().len(),
+            before,
+            "old callback leaked to live catalog after route replacement"
+        );
+        let page = crate::acp::timeline::read_indexed_timeline_page(
+            &attempt.join("acp.timeline.jsonl"),
+            None,
+            None,
+            None,
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            page.available_commands.unwrap(),
+            vec![json!({"name":"trusted"})]
+        );
+    }
+
+    #[test]
+    fn live_catalog_bound_source_uses_actual_cwd_expires_and_consumes_model_once() {
+        use crate::acp::connection::{
+            AdapterConnectionKey, AdapterConnectionManager, LiveCatalogStamp,
+        };
+        use crate::config::{AgentLaunchVersion, activate_agent_launch};
+        use std::sync::LazyLock;
+
+        static MANAGER: LazyLock<AdapterConnectionManager> =
+            LazyLock::new(AdapterConnectionManager::default);
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
+        let cwd = root.join("worktree");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let attempt = root.join("attempt");
+        let provider = "live-catalog-fixture";
+        let id = provider.parse().unwrap();
+        let digest = blake3::hash(b"fixture-launch");
+        let fingerprint = digest.to_hex().to_string();
+        let generation = activate_agent_launch(&id, Some(&fingerprint));
+        let connection = MANAGER
+            .get_or_spawn_for_launch(
+                provider,
+                &doctor_fixture_config("none"),
+                root.clone(),
+                false,
+                false,
+                Some(AgentLaunchVersion { digest, generation }),
+            )
+            .unwrap()
+            .connection;
+        let session = "root";
+        let pump = connection.register_session_event_pump(session);
+        pump.bind_session_cwd(&cwd);
+        let stamp = LiveCatalogStamp {
+            connection_generation: connection.generation(),
+            route_generation: pump.route_generation(),
+        };
+        let bind = || {
+            MANAGER.register_attempt_session(
+                &attempt,
+                AdapterConnectionKey::new(provider, root.clone()),
+                connection.generation(),
+                session.into(),
+                pump.route_generation(),
+            )
+        };
+        bind();
+        let source = MANAGER
+            .live_command_source(&attempt, session, stamp)
+            .unwrap();
+        assert_eq!(source.cwd, cwd);
+        assert_eq!(source.launch_fingerprint, fingerprint);
+        assert_eq!(source.launch_generation, generation);
+        assert_eq!(source.provider_id, provider);
+        assert!((source.valid)());
+        assert!(
+            MANAGER
+                .live_command_source(&attempt, "child", stamp)
+                .is_none()
+        );
+        assert!(
+            MANAGER
+                .live_command_source(&root.join("other"), session, stamp)
+                .is_none()
+        );
+        assert!(
+            MANAGER
+                .live_command_source(
+                    &attempt,
+                    session,
+                    LiveCatalogStamp {
+                        connection_generation: connection.generation() + 1,
+                        ..stamp
+                    }
+                )
+                .is_none()
+        );
+        pump.observe_model_options(json!([{"id":"other","currentValue":"untagged"}]));
+        assert!(MANAGER.take_live_model(&attempt).is_none());
+        let options = json!([{"id":"model","currentValue":"fresh"}]);
+        pump.observe_model_options(options.clone());
+        let (model_source, observed) = MANAGER.take_live_model(&attempt).unwrap();
+        assert_eq!(observed, options);
+        assert!(MANAGER.take_live_model(&attempt).is_none());
+        MANAGER.unregister_attempt_session(&attempt);
+        assert!(!(source.valid)());
+        assert!(!(model_source.valid)());
+        bind();
+        let replacement = connection.register_session_event_pump(session);
+        assert!(!(source.valid)());
+        assert!(
+            MANAGER
+                .live_command_source(&attempt, session, stamp)
+                .is_none()
+        );
+        MANAGER.unregister_attempt_session(&attempt);
+        drop(replacement);
+        drop(pump);
+        drop(connection);
+        MANAGER
+            .close_workspace_connections_bounded(&root, Duration::from_secs(2))
+            .unwrap();
+        activate_agent_launch(&id, None);
+    }
+
+    #[test]
+    fn live_catalog_invalid_observation_preserves_last_trusted_timeline_commands() {
+        let (_root, mut runtime) = native_subagent_fixture();
+        for commands in [
+            json!([{"name":"trusted"}]),
+            json!([{"name":"  "}, null]),
+            json!(null),
+        ] {
+            native_update(
+                &mut runtime,
+                "parent",
+                json!({"sessionUpdate":"available_commands_update", "availableCommands":commands}),
+            );
+        }
+        runtime.flush_pending_timeline_patches(None).unwrap();
+        let page = crate::acp::timeline::read_indexed_timeline_page(
+            &runtime.paths.timeline,
+            None,
+            None,
+            None,
+            1,
+        )
+        .unwrap();
+        runtime.shutdown();
+        assert_eq!(
+            page.available_commands,
+            Some(vec![json!({"name":"trusted"})])
+        );
+    }
+
     fn native_subagent_fixture() -> (tempfile::TempDir, AcpRuntime<'static>) {
         let root = tempfile::tempdir().unwrap();
         let cwd = Utf8PathBuf::from_path_buf(root.path().to_path_buf()).unwrap();
@@ -10920,8 +11652,7 @@ mod tests {
             &doctor_fixture_config("none"),
             cwd,
             attempt,
-            false,
-            false,
+            super::AdapterLaunchMode::Prepared,
             1_000_000,
             500_000,
             None,
@@ -11548,7 +12279,7 @@ mod tests {
         );
         let diagnostics = std::fs::read_to_string(&runtime.paths.diagnostics).unwrap();
         assert!(diagnostics.contains("announcement-capacity"));
-        runtime.set_session_id("replacement".to_string());
+        runtime.set_session_id("replacement".to_string(), camino::Utf8Path::new("."));
         native_launch(&mut runtime, "replacement", "child", "launch-new-root");
         runtime.flush_pending_timeline_patches(None).unwrap();
         let branch =
@@ -11692,8 +12423,7 @@ mod tests {
             &doctor_fixture_config("none"),
             cwd,
             attempt.clone(),
-            false,
-            false,
+            super::AdapterLaunchMode::Prepared,
             1_000_000,
             500_000,
             None,
@@ -11802,7 +12532,7 @@ mod tests {
                 &doctor_fixture_config("initialize"),
                 worker_cwd.clone(),
                 worker_cwd.join("doctor"),
-                worker_cancelled,
+                Some(&|| worker_cancelled.load(Ordering::Acquire)),
             )
         });
         let started = Instant::now();
@@ -11835,7 +12565,7 @@ mod tests {
         }
     }
 
-    fn doctor_fixture_config(stall_method: &str) -> crate::config::AcpAdapterConfig {
+    pub(crate) fn doctor_fixture_config(stall_method: &str) -> crate::config::AcpAdapterConfig {
         crate::config::AcpAdapterConfig {
             command: std::env::current_exe()
                 .unwrap()
@@ -11894,6 +12624,59 @@ mod tests {
         );
     }
 
+    thread_local! {
+        pub(super) static BEFORE_DOCTOR_RELEASE: std::cell::Cell<Option<fn(super::DoctorDeadline)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn batch5_doctor_rechecks_its_deadline_after_successful_protocol_cleanup() {
+        BEFORE_DOCTOR_RELEASE.set(Some(|deadline| {
+            let remaining = deadline
+                .expires_at
+                .saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "protocol exhausted the budget");
+            std::thread::sleep(remaining);
+        }));
+        check_doctor_release_failure("acp.doctor-timeout");
+    }
+
+    #[test]
+    fn batch5_doctor_unconfirmed_release_cannot_report_healthy() {
+        BEFORE_DOCTOR_RELEASE.set(Some(|_| crate::process::FIXTURE_OBSERVATION_ERRORS.set(1)));
+        check_doctor_release_failure("agent.probe-failed");
+    }
+
+    fn check_doctor_release_failure(expected: &str) {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = Utf8PathBuf::from_path_buf(root.path().to_owned()).unwrap();
+        let attempt = cwd.join("doctor");
+        let result = super::doctor_in_dir(
+            &"release-fixture".parse().unwrap(),
+            &doctor_fixture_config("none"),
+            cwd.clone(),
+            false,
+            false,
+            attempt.clone(),
+            super::DoctorDeadline::new(DOCTOR_FIXTURE_STAGE_TIMEOUT),
+        );
+        assert!(BEFORE_DOCTOR_RELEASE.take().is_none());
+        let Err(error) = result else {
+            panic!("published success after late or unconfirmed adapter release");
+        };
+        let diagnostic = super::doctor_diagnostic_error(&error);
+        assert_eq!(diagnostic.code, expected, "{error:#}");
+        assert_eq!(diagnostic.params["method"], "adapter/shutdown");
+        assert!(attempt.join("acp.diagnostics.jsonl").exists());
+        assert!(!attempt.join("provider.pid").exists());
+        let address = std::fs::read_to_string(cwd.join("fixture-address")).unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while std::net::TcpStream::connect(&address).is_ok() {
+            assert!(std::time::Instant::now() < until, "adapter still listening");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn doctor_success_removes_artifacts_and_preserves_session_capabilities() {
         let root = tempfile::tempdir().unwrap();
@@ -11943,8 +12726,7 @@ mod tests {
             &doctor_fixture_config("grouped-models"),
             cwd.clone(),
             cwd.join("attempt"),
-            false,
-            false,
+            super::AdapterLaunchMode::Prepared,
             1_000_000,
             500_000,
             None,
@@ -11987,6 +12769,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let cwd = Utf8PathBuf::from_path_buf(root.path().to_owned()).unwrap();
         let attempt = cwd.join("attempt");
+        let _writer = crate::acp::ownership::AttemptLease::try_write(&attempt).unwrap();
         let snapshot = attempt.join("acp.snapshot.json");
         crate::acp::events::patch_session_metadata(&snapshot, |metadata| {
             metadata["sessionId"] = json!("fixture");
@@ -12004,8 +12787,7 @@ mod tests {
             &doctor_fixture_config(mode),
             cwd.clone(),
             attempt,
-            false,
-            false,
+            super::AdapterLaunchMode::Prepared,
             1_000_000,
             500_000,
             None,
@@ -12018,12 +12800,40 @@ mod tests {
         runtime.session_id = Some("fixture".into());
         runtime.capture_session_config(&session);
         runtime.model_override = Some("target".into());
+        // The desktop owns the attempt writer while a model RPC is in flight.
+        // Let the adapter signal receipt, then reselect from the owning host.
+        let reselect = (mode == "model-config-reselected").then(|| {
+            use std::io::{Read, Write};
+            let address = std::fs::read_to_string(cwd.join("fixture-address")).unwrap();
+            let mut gate = std::net::TcpStream::connect(address).unwrap();
+            gate.set_read_timeout(Some(DOCTOR_FIXTURE_STAGE_TIMEOUT))
+                .unwrap();
+            let snapshot = snapshot.clone();
+            std::thread::spawn(move || {
+                let mut request = [0; 3];
+                gate.read_exact(&mut request).unwrap();
+                assert_eq!(&request, b"set");
+                let selected = crate::acp::events::patch_session_metadata(&snapshot, |metadata| {
+                    crate::acp::session_config::apply_session_snapshot_model_switch(
+                        metadata,
+                        Some("target"),
+                    );
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(super::session_model_selection_revision(&selected), 2);
+                gate.write_all(b"ok").unwrap();
+            })
+        });
         let error = runtime
             .apply_session_mode_options(None, Some("target"), &Default::default(), false)
             .unwrap_err();
+        if let Some(reselect) = reselect {
+            reselect.join().unwrap();
+        }
         let error = error
             .downcast_ref::<crate::runtime_error::RuntimeError>()
-            .unwrap();
+            .unwrap_or_else(|| panic!("{mode}: expected RuntimeError, got {error:#}"));
         assert_eq!(
             error.info.code_str(),
             super::ACP_SESSION_CONFIG_VALUE_UNAVAILABLE_CODE
@@ -12060,15 +12870,15 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let cwd = Utf8PathBuf::from_path_buf(root.path().to_path_buf()).unwrap();
             let attempt = cwd.join("doctor");
-            let result = super::probe_in_dir(
+            let result = super::probe_in_dir_with_control(
                 &"model-config-fixture".parse().unwrap(),
                 &doctor_fixture_config(mode),
                 cwd.clone(),
-                false,
-                false,
+                super::AdapterLaunchMode::Prepared,
                 attempt.clone(),
                 super::DoctorDeadline::default(),
                 Some("target"),
+                None,
             );
             if mode == "model-config-ok" {
                 let probe = result.unwrap();
@@ -12162,7 +12972,17 @@ mod tests {
             super::DoctorDeadline::default().timeout,
             Duration::from_secs(180)
         );
+        for timeout in [Duration::from_secs(3), super::DOCTOR_REQUEST_TIMEOUT] {
+            let total = super::DoctorDeadline::new(timeout);
+            let protocol = total.protocol_deadline();
+            assert_eq!(protocol.timeout, total.timeout);
+            assert!(protocol.expires_at < total.expires_at);
+            let reserve = total.expires_at - protocol.expires_at;
+            assert!(reserve <= timeout / 3);
+            assert!(reserve <= crate::process::PROCESS_GROUP_TERMINATION_GRACE);
+        }
         let deadline = super::DoctorDeadline::new(Duration::ZERO);
+        assert_eq!(deadline.protocol_deadline().expires_at, deadline.expires_at);
         assert!(deadline.is_expired());
         for method in [
             "initialize",
@@ -12200,6 +13020,29 @@ mod tests {
         let mut cancelling_prompt = None;
         for line in std::io::stdin().lock().lines() {
             let frame: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            if stall_method == "optional-mcp"
+                && matches!(
+                    frame["method"].as_str(),
+                    Some("session/new" | "session/prompt")
+                )
+            {
+                let mut trace = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open("mcp-trace")
+                    .unwrap();
+                writeln!(trace, "{frame}").unwrap();
+                if frame["method"] == "session/new"
+                    && frame["params"]["mcpServers"][0]["name"] == "graph"
+                {
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","id":frame["id"],"error":{"code":-32603,"message":"Internal error","data":{"details":"mcp-client(graph): initial connection or tool synchronization failed"}}})
+                    );
+                    std::io::stdout().flush().unwrap();
+                    continue;
+                }
+            }
             if frame["method"] == "session/cancel"
                 && let Some(id) = cancelling_prompt.take()
             {
@@ -12260,7 +13103,9 @@ mod tests {
             {
                 std::fs::write("wire-prompt.json", frame["params"]["prompt"].to_string()).unwrap();
                 json!({"result":{"stopReason":"end_turn"}})
-            } else if stall_method == "healthy-no-usage" && frame["method"] == "session/prompt" {
+            } else if matches!(stall_method.as_str(), "healthy-no-usage" | "optional-mcp")
+                && frame["method"] == "session/prompt"
+            {
                 json!({"result":{"stopReason":"end_turn"}})
             } else if stall_method.starts_with("journal-fault-")
                 && frame["method"] == "session/prompt"
@@ -12413,17 +13258,14 @@ mod tests {
                     json!({"result": {}})
                 } else {
                     if stall_method == "model-config-reselected" {
-                        crate::acp::events::patch_session_metadata(
-                            camino::Utf8Path::new("attempt/acp.snapshot.json"),
-                            |metadata| {
-                                crate::acp::session_config::apply_session_snapshot_model_switch(
-                                    metadata,
-                                    Some("target"),
-                                );
-                                Ok(())
-                            },
-                        )
-                        .unwrap();
+                        use std::io::Read;
+                        let (mut gate, _) = _listener.accept().unwrap();
+                        gate.set_read_timeout(Some(DOCTOR_FIXTURE_STAGE_TIMEOUT))
+                            .unwrap();
+                        gate.write_all(b"set").unwrap();
+                        let mut committed = [0; 2];
+                        gate.read_exact(&mut committed).unwrap();
+                        assert_eq!(&committed, b"ok");
                     }
                     json!({"result": {"configOptions": [
                         {"id": "model", "category": "model", "currentValue": if stall_method == "model-config-ok" { "target" } else { "initial" }, "options": [{"value": "initial"}, {"value": "target"}]},
@@ -12492,7 +13334,7 @@ mod tests {
             "headers": []
         });
         // epoch 0：原样透传，正常轮次参数保持稳定。
-        let mut servers = vec![connection.clone(), other.clone()];
+        let mut servers = vec![connection.clone().into(), other.clone().into()];
         apply_connection_tools_reload_epoch(&mut servers, 0);
         assert_eq!(servers[0]["url"], connection["url"]);
         // epoch>0：仅改连接 server 的 URL，其余参数原样保留。
@@ -12523,14 +13365,14 @@ mod tests {
             "claude-acp",
             &Utf8PathBuf::from("/w"),
             None,
-            std::slice::from_ref(&original),
+            &[original.into()],
         )
         .expect("fingerprint");
         let right = session_config_fingerprint(
             "claude-acp",
             &Utf8PathBuf::from("/w"),
             None,
-            std::slice::from_ref(&reloaded),
+            &[reloaded.into()],
         )
         .expect("fingerprint");
         assert_ne!(
@@ -12994,6 +13836,48 @@ mod tests {
         assert!(terminal["turnError"].is_null());
     }
 
+    #[test]
+    fn optional_mcp_retries_new_once_without_replaying_prompt() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = Utf8PathBuf::from_path_buf(root.path().to_path_buf()).unwrap();
+        crate::acp::branches::initialize_standalone_agent_timeline_storage(&cwd.join("attempt"))
+            .unwrap();
+        let (result, _, _) = run_terminal_fixture_turn(&cwd, "optional-mcp", "turn-fixture");
+        let frames = std::fs::read_to_string(cwd.join("mcp-trace"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| f["method"] == "session/new")
+                .count(),
+            2,
+            "{:?}",
+            result.as_ref().err()
+        );
+        result.unwrap();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(
+            frames[0]["params"]["mcpServers"][0],
+            optional_server("graph").wire
+        );
+        // 无关的同级中文名服务既不能阻断降级，也不能在重试时被一并丢弃。
+        let first_servers = frames[0]["params"]["mcpServers"].as_array().unwrap();
+        assert_eq!(first_servers.len(), 3);
+        assert!(
+            first_servers
+                .iter()
+                .any(|server| server["name"] == "高德地图")
+        );
+        assert_eq!(frames[2]["method"], "session/prompt");
+        assert_ne!(frames[0]["id"], frames[1]["id"]);
+        let mut expected = frames[0]["params"].clone();
+        expected["mcpServers"].as_array_mut().unwrap().remove(0);
+        assert_eq!(expected, frames[1]["params"]);
+    }
+
     fn run_terminal_fixture(
         fixture: &str,
     ) -> (anyhow::Result<super::AcpPromptRun>, Value, Vec<Value>) {
@@ -13103,7 +13987,11 @@ mod tests {
             panic!("fixture must own its turn")
         };
         let published = std::cell::RefCell::new(Vec::new());
-        let on_update = || {
+        let commits = std::cell::RefCell::new(Vec::new());
+        let on_update = |event| {
+            if let crate::acp::events::AcpPromptSessionUpdate::FailureCommitted(execution) = event {
+                commits.borrow_mut().push(execution);
+            }
             published
                 .borrow_mut()
                 .push(crate::storage::read_json::<Value>(&snapshot)?);
@@ -13125,6 +14013,15 @@ mod tests {
             }
             Ok(())
         };
+        let servers = if fixture == "optional-mcp" {
+            vec![
+                optional_server("graph"),
+                json!({"name":"required","command":"fixture"}).into(),
+                json!({"name":"高德地图","command":"fixture"}).into(),
+            ]
+        } else {
+            vec![]
+        };
         let result = super::run_prompt(
             "prompt-failure-fixture",
             &doctor_fixture_config(fixture),
@@ -13144,9 +14041,9 @@ mod tests {
             1_000_000,
             500_000,
             AcpRuntimePolicy::default(),
-            owner,
+            owner.clone(),
             Some(&on_live),
-            &[],
+            &servers,
             Some(&on_update),
             Some(&on_accepted),
             None,
@@ -13154,6 +14051,11 @@ mod tests {
         super::AdapterConnectionManager::shared()
             .close_workspace_connections_bounded(&cwd, Duration::from_secs(2))
             .unwrap();
+        if result.is_err() {
+            assert_eq!(*commits.borrow(), [owner]);
+        } else {
+            assert!(commits.borrow().is_empty());
+        }
         if fixture.starts_with("journal-fault-") {
             let recovery_finished = fixture == "journal-fault-recovery" && result.is_ok();
             assert_eq!(
@@ -14196,7 +15098,7 @@ mod tests {
 
     #[test]
     fn cancelled_prompt_drain_preserves_content_until_terminal_convergence() {
-        let control = super::ProviderControl::new();
+        let control = super::ProviderControl::new(ProviderControlState::Starting);
         control.mark_running();
         assert!(control.request_prompt_cancel());
 
@@ -14534,7 +15436,7 @@ mod tests {
     #[test]
     fn provider_control_exposes_prompt_activity_phases() {
         let attempt_dir = camino::Utf8Path::new("test/provider-control-activity");
-        let control = register_provider_control(attempt_dir);
+        let control = register_provider_control(attempt_dir, ProviderControlState::Starting);
         assert_eq!(prompt_activity(attempt_dir), Some(PromptActivity::Starting));
 
         control.mark_accepted();
@@ -14561,7 +15463,10 @@ mod tests {
         ));
 
         {
-            let _registration = ProviderControlRegistration::new(attempt_dir.clone());
+            let _registration = ProviderControlRegistration::new(
+                attempt_dir.clone(),
+                ProviderControlState::Starting,
+            );
             assert_eq!(
                 prompt_activity(&attempt_dir),
                 Some(PromptActivity::Starting)
@@ -14573,7 +15478,7 @@ mod tests {
 
     #[test]
     fn provider_control_redelivers_cancel_once_after_provider_becomes_active() {
-        let control = super::ProviderControl::new();
+        let control = super::ProviderControl::new(ProviderControlState::Starting);
         assert!(control.request_prompt_cancel());
         assert_eq!(
             control.claim_cancel_notification(),
@@ -14624,9 +15529,10 @@ mod tests {
             task_dir.join("runs/run-002/rounds/round-001/nodes/direct/attempts/attempt-001");
         let unrelated_dir =
             camino::Utf8Path::new("test/provider-control-other/runs/run-001/attempt-001");
-        let control = register_provider_control(&attempt_dir);
-        let sibling = register_provider_control(&sibling_attempt_dir);
-        let unrelated = register_provider_control(unrelated_dir);
+        let control = register_provider_control(&attempt_dir, ProviderControlState::Starting);
+        let sibling =
+            register_provider_control(&sibling_attempt_dir, ProviderControlState::Starting);
+        let unrelated = register_provider_control(unrelated_dir, ProviderControlState::Starting);
 
         control.mark_running();
         sibling.mark_running();
@@ -14935,6 +15841,14 @@ mod tests {
             json!({ "command": "server", "name": "a" }),
             json!({ "env": { "A": "1", "B": "2" }, "name": "b" }),
         ];
+        let first = first
+            .into_iter()
+            .map(crate::mcp::AcpMcpServer::from)
+            .collect::<Vec<_>>();
+        let second = second
+            .into_iter()
+            .map(crate::mcp::AcpMcpServer::from)
+            .collect::<Vec<_>>();
         assert_eq!(
             session_config_fingerprint("claude-acp", cwd, None, &first).unwrap(),
             session_config_fingerprint("claude-acp", cwd, None, &second).unwrap()
@@ -14946,6 +15860,14 @@ mod tests {
         let cwd = camino::Utf8Path::new("D:/repo");
         let first = vec![json!({ "name": "server", "command": "one" })];
         let second = vec![json!({ "name": "server", "command": "two" })];
+        let first = first
+            .into_iter()
+            .map(crate::mcp::AcpMcpServer::from)
+            .collect::<Vec<_>>();
+        let second = second
+            .into_iter()
+            .map(crate::mcp::AcpMcpServer::from)
+            .collect::<Vec<_>>();
         assert_ne!(
             session_config_fingerprint("claude-acp", cwd, None, &first).unwrap(),
             session_config_fingerprint("claude-acp", cwd, None, &second).unwrap()
@@ -15513,6 +16435,18 @@ mod tests {
                 <= observation_ms.saturating_add(1),
             "wall-clock projections of the same monotonic grace window stay within observation and rounding bounds",
         );
+        let foreign = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(attempt.join("acp.maintenance.lock"))
+            .unwrap();
+        assert_eq!(
+            fs2::FileExt::try_lock_exclusive(&foreign)
+                .unwrap_err()
+                .raw_os_error(),
+            fs2::lock_contended_error().raw_os_error(),
+            "the Direct consumer retains the execution lease after end_turn"
+        );
         assert!(
             super::cancel_retained_direct_session(&attempt, &control, Some("turn-fixture"))
                 .unwrap()
@@ -15608,6 +16542,8 @@ mod tests {
             next.direct.as_ref().unwrap()
         ));
         super::close_direct_conversation("test", "direct").unwrap();
+        fs2::FileExt::try_lock_exclusive(&foreign).expect("Direct close releases the writer");
+        drop(foreign);
         assert!(
             entry.connection.is_transport_closed(),
             "unsupported close may release a sole unshared connection"
@@ -16147,6 +17083,16 @@ mod tests {
             0,
             "a returned prompt turn settles its tools without provider terminal updates"
         );
+        let raw = attempt.join("acp.raw.jsonl");
+        std::fs::rename(&raw, attempt.join("original-raw")).unwrap();
+        std::fs::create_dir(&raw).unwrap();
+        assert!(
+            super::AdapterConnectionManager::shared()
+                .cancel_attempt_prompt(&attempt)
+                .unwrap(),
+            "Raw failure cannot undo a sent Stop"
+        );
+        assert!(raw.is_dir());
         super::close_direct_conversation("test", "direct-fg-tool").unwrap();
         super::AdapterConnectionManager::shared()
             .close_workspace_connections_bounded(&cwd, Duration::from_secs(2))
@@ -16520,82 +17466,140 @@ do {
         String::from_utf8(output.stdout).ok()?.trim().parse().ok()
     }
 
-    #[test]
-    fn direct_close_drains_final_output_and_failure_keeps_the_session() {
+    fn retain_direct_close_fixture(
+        mode: &str,
+    ) -> (tempfile::TempDir, super::AttachedSessionRuntime) {
         use crate::acp::events::{
             AcpPromptSubmission, AcpTurnExecutionClaim, admit_session_turn_for_execution,
         };
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let attempt = cwd.join("attempt");
+        crate::acp::branches::initialize_standalone_agent_timeline_storage(&attempt).unwrap();
+        let submission = AcpPromptSubmission {
+            turn_id: "turn-fixture".into(),
+            operation_id: "op".into(),
+            adapter_id: "upgraded-acp".into(),
+            adapter_display_name: "Fixture".into(),
+            cwd: cwd.to_string(),
+            input: crate::provider::ConversationPromptInput {
+                context_connections: Vec::new(),
+                display_text: "test".into(),
+                quotes: vec![],
+                role: None,
+                workspace_files: vec![],
+            },
+            attachment_paths: vec![],
+            admitted_at: super::current_timestamp(),
+        };
+        let AcpTurnExecutionClaim::Claimed(owner) =
+            admit_session_turn_for_execution(&attempt.join("acp.snapshot.json"), &submission)
+                .unwrap()
+        else {
+            panic!("turn ownership")
+        };
+        super::register_direct_session(
+            &attempt,
+            crate::acp::retention::DirectSessionRegistration {
+                project_id: mode.into(),
+                task_id: "direct".into(),
+                resident: false,
+                background_stop_grace: Duration::from_secs(10),
+                live_update: None,
+            },
+        );
+        super::run_prompt(
+            "upgraded-acp",
+            &doctor_fixture_config(mode),
+            cwd.clone(),
+            cwd.clone(),
+            attempt.clone(),
+            &non_runtime_control_test_prompt("turn-fixture"),
+            SessionMode::New,
+            None,
+            false,
+            None,
+            Default::default(),
+            None,
+            false,
+            false,
+            false,
+            1_000_000,
+            500_000,
+            AcpRuntimePolicy::default(),
+            owner,
+            None,
+            &[],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let entry = super::AcpSessionRuntimeRegistry::shared()
+            .sessions
+            .lock()
+            .unwrap()
+            .get(attempt.as_str())
+            .unwrap()
+            .clone();
+        (temp, entry)
+    }
+
+    #[test]
+    fn frozen_direct_exclusive_shutdown_failure_retains_owner_until_confirmed() {
+        check_exclusive_shutdown_retry("upgraded-acp-exclusive", false);
+    }
+
+    #[test]
+    fn frozen_direct_workspace_close_rechecks_unconfirmed_exclusive_owner() {
+        check_exclusive_shutdown_retry("upgraded-acp-exclusive-workspace", true);
+    }
+
+    fn check_exclusive_shutdown_retry(mode: &str, workspace: bool) {
+        let (_temp, entry) = retain_direct_close_fixture(mode);
+        let manager = super::AdapterConnectionManager::shared();
+        let attempt = &entry.attempt_dir;
+        let generation = entry.connection_generation;
+        // Fail only the process owner's confirmation, after the release decision.
+        crate::process::FIXTURE_OBSERVATION_ERRORS.set(1);
+        let first = if workspace {
+            super::close_attempt_session_bounded(attempt).map(|closed| assert!(closed))
+        } else {
+            super::close_direct_conversation(mode, "direct")
+        };
+        assert_eq!(crate::process::FIXTURE_OBSERVATION_ERRORS.take(), 0);
+        let retained = manager.attempt_session(attempt);
+        let reusable = super::renew_session_foreground_lease(attempt, Duration::ZERO);
+        let second = if workspace {
+            super::close_workspace_connections_bounded(&entry.connection_key.workspace_root)
+        } else {
+            super::close_direct_conversation(mode, "direct")
+        };
+        let detached = manager.attempt_session(attempt).is_none();
+        let error = first.expect_err("a closed transport does not prove process termination");
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::PermissionDenied),
+            "{error:#}"
+        );
+        assert_eq!(
+            retained.map(|binding| binding.connection_generation),
+            Some(generation)
+        );
+        assert!(!reusable);
+        second.unwrap();
+        assert!(detached);
+        assert!(entry.connection.is_exited());
+    }
+
+    #[test]
+    fn direct_close_drains_final_output_and_failure_keeps_the_session() {
         for mode in ["upgraded-acp-close", "upgraded-acp-close-fails"] {
-            let temp = tempfile::tempdir().unwrap();
-            let cwd = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
-            let attempt = cwd.join("attempt");
-            crate::acp::branches::initialize_standalone_agent_timeline_storage(&attempt).unwrap();
-            let submission = AcpPromptSubmission {
-                turn_id: "turn-fixture".into(),
-                operation_id: "op".into(),
-                adapter_id: "upgraded-acp".into(),
-                adapter_display_name: "Fixture".into(),
-                cwd: cwd.to_string(),
-                input: crate::provider::ConversationPromptInput {
-                    context_connections: Vec::new(),
-                    display_text: "test".into(),
-                    quotes: vec![],
-                    role: None,
-                    workspace_files: vec![],
-                },
-                attachment_paths: vec![],
-                admitted_at: super::current_timestamp(),
-            };
-            let AcpTurnExecutionClaim::Claimed(owner) =
-                admit_session_turn_for_execution(&attempt.join("acp.snapshot.json"), &submission)
-                    .unwrap()
-            else {
-                panic!("turn ownership")
-            };
-            super::register_direct_session(
-                &attempt,
-                crate::acp::retention::DirectSessionRegistration {
-                    project_id: mode.into(),
-                    task_id: "direct".into(),
-                    resident: false,
-                    background_stop_grace: Duration::from_secs(10),
-                    live_update: None,
-                },
-            );
-            super::run_prompt(
-                "upgraded-acp",
-                &doctor_fixture_config(mode),
-                cwd.clone(),
-                cwd.clone(),
-                attempt.clone(),
-                &non_runtime_control_test_prompt("turn-fixture"),
-                SessionMode::New,
-                None,
-                false,
-                None,
-                Default::default(),
-                None,
-                false,
-                false,
-                false,
-                1_000_000,
-                500_000,
-                AcpRuntimePolicy::default(),
-                owner,
-                None,
-                &[],
-                None,
-                None,
-                None,
-            )
-            .unwrap();
-            let entry = super::AcpSessionRuntimeRegistry::shared()
-                .sessions
-                .lock()
-                .unwrap()
-                .get(attempt.as_str())
-                .unwrap()
-                .clone();
+            let (_temp, entry) = retain_direct_close_fixture(mode);
+            let attempt = entry.attempt_dir.clone();
+            let cwd = entry.connection_key.workspace_root.clone();
             super::direct::assert_registry_retention_scope(&entry);
             let closed = super::close_direct_conversation(mode, "direct");
             let retained = super::AcpSessionRuntimeRegistry::shared()
@@ -16842,13 +17846,16 @@ do {
                         .push(crate::storage::read_json::<Value>(&snapshot)?);
                     Ok(())
                 };
-                let mcp_server = connection_mcp.as_ref().map(|endpoint| {
-                    endpoint.server_config(&crate::app::ConnectionRunLocator {
-                        project_id: "test-project".into(),
-                        task_id: "task-001".into(),
-                        run_id: "run-001".into(),
+                let mcp_server = connection_mcp
+                    .as_ref()
+                    .map(|endpoint| {
+                        endpoint.server_config(&crate::app::ConnectionRunLocator {
+                            project_id: "test-project".into(),
+                            task_id: "task-001".into(),
+                            run_id: "run-001".into(),
+                        })
                     })
-                });
+                    .map(crate::mcp::AcpMcpServer::from);
                 let mut bundle = non_runtime_control_test_prompt(&turn_id);
                 bundle.commit_origin_prompt =
                     crate::prompts::render_commit_origin(bundle.language, commit_origin).unwrap();
@@ -16889,7 +17896,7 @@ do {
                     owner,
                     Some(&on_live),
                     mcp_server.as_slice(),
-                    Some(&on_snapshot),
+                    Some(&|_| on_snapshot()),
                     None,
                     None,
                 );
@@ -18808,6 +19815,10 @@ do {
                 "sse": false
             }
         });
+        let servers = servers
+            .into_iter()
+            .map(crate::mcp::AcpMcpServer::from)
+            .collect::<Vec<_>>();
         let prepared = prepare_acp_mcp_servers(&servers, Some(&capabilities));
 
         let new_params = session_new_params(camino::Utf8Path::new("/repo"), "", &prepared.accepted);
@@ -20431,8 +21442,7 @@ do {
             &auth_fixture_config(configured_token),
             cwd.clone(),
             attempt,
-            false,
-            false,
+            super::AdapterLaunchMode::Prepared,
             1_000_000,
             500_000,
             None,
@@ -20449,6 +21459,460 @@ do {
             .lines()
             .map(str::to_string)
             .collect()
+    }
+
+    fn optional_server(name: &str) -> crate::mcp::AcpMcpServer {
+        crate::mcp::AcpMcpServer {
+            wire: json!({"name":name, "type":"http", "url":"http://localhost/graph"}),
+            optional_id: Some(name.to_owned()),
+        }
+    }
+
+    #[test]
+    fn optional_mcp_requires_unique_trusted_wire_identity() {
+        let graph = optional_server("graph");
+        let plan = |servers: &[crate::mcp::AcpMcpServer]| {
+            super::plan_mcp_retry(
+                ("graph", super::McpStartupReason::ConnectionOrToolSyncFailed),
+                servers,
+            )
+        };
+        assert!(plan(std::slice::from_ref(&graph)).is_some());
+        for sibling in ["graph", "GRAPH"] {
+            assert!(plan(&[graph.clone(), json!({"name":sibling}).into()]).is_none());
+        }
+        let mut required = graph.clone();
+        required.require();
+        assert!(plan(std::slice::from_ref(&required)).is_none());
+        let fingerprint = |server| {
+            session_config_fingerprint("fixture", camino::Utf8Path::new("/w"), None, &[server])
+                .unwrap()
+        };
+        assert_ne!(fingerprint(graph), fingerprint(required));
+    }
+
+    #[test]
+    fn optional_mcp_retry_ignores_unrelated_sibling_names() {
+        let graph = optional_server("graph");
+        let plan = |name: &str, servers: &[crate::mcp::AcpMcpServer]| {
+            super::plan_mcp_retry(
+                (name, super::McpStartupReason::ConnectionOrToolSyncFailed),
+                servers,
+            )
+        };
+        // 同级服务是否需要改写名称与本项无关，不得因此放弃降级。
+        for sibling in ["g raph", "graph.", "高德地图", "GitHub MCP", "fs.local"] {
+            let servers = vec![json!({"name": sibling}).into(), graph.clone()];
+            let (index, excluded) = plan("graph", &servers).expect(sibling);
+            assert_eq!(index, 1, "{sibling}");
+            assert_eq!(excluded.server_id, "graph");
+        }
+        // 命中项自身仍须是发送时无需改写的规范名称。
+        let non_canonical = optional_server("g raph");
+        assert!(plan("g raph", std::slice::from_ref(&non_canonical)).is_none());
+    }
+
+    #[test]
+    fn startup_reentry_optional_mcp_preserves_the_original_rpc() {
+        check_optional_mcp_attachments(&[
+            ("session/resume", "retry", 2, true),
+            ("session/load", "retry", 2, true),
+            ("session/new", "retry", 2, true),
+            ("session/resume", "healthy", 1, true),
+            ("session/load", "healthy", 1, true),
+            ("session/new", "healthy", 1, true),
+            ("session/resume", "second-mcp", 2, false),
+            ("session/resume", "strict", 1, false),
+            ("session/resume", "custom", 1, false),
+            ("session/resume", "collision", 1, false),
+            ("session/resume", "cancel", 1, false),
+            ("session/load", "sync", 1, false),
+            ("session/load", "no-import-partial", 1, false),
+            ("session/resume", "unknown", 1, false),
+            ("session/resume", "conflict", 1, false),
+            ("session/load", "partial", 1, false),
+        ]);
+    }
+
+    #[test]
+    fn optional_mcp_rejects_missing_attachment_outcome() {
+        check_optional_mcp_attachments(&[
+            ("session/resume", "missing-outcome", 1, false),
+            ("session/load", "missing-outcome", 1, false),
+            ("session/new", "missing-outcome", 1, false),
+        ]);
+    }
+
+    #[test]
+    fn optional_mcp_rejects_missing_attachment_outcome_after_retry() {
+        check_optional_mcp_attachments(&[
+            ("session/load", "retry-missing-outcome", 2, false),
+            ("session/resume", "retry-missing-outcome", 2, false),
+            ("session/new", "retry-missing-outcome", 2, false),
+        ]);
+    }
+
+    #[test]
+    fn optional_mcp_accepts_explicit_empty_restore_result() {
+        check_optional_mcp_attachments(&[
+            ("session/resume", "empty-result", 1, true),
+            ("session/load", "empty-result", 1, true),
+        ]);
+    }
+
+    #[test]
+    fn optional_mcp_resume_rejects_partial_replay() {
+        check_optional_mcp_attachments(&[("session/resume", "resume-partial", 1, false)]);
+    }
+
+    #[test]
+    fn optional_mcp_load_remembers_oversized_replay() {
+        check_optional_mcp_attachments(&[("session/load", "oversized-partial", 1, false)]);
+    }
+
+    #[test]
+    fn optional_mcp_load_remembers_evicted_replay() {
+        check_optional_mcp_attachments(&[("session/load", "evicted-partial", 1, false)]);
+    }
+
+    #[test]
+    fn optional_mcp_retry_only_observes_its_own_session() {
+        check_optional_mcp_attachments(&[
+            ("session/resume", "other-session", 2, true),
+            ("session/load", "other-session", 2, true),
+        ]);
+    }
+
+    #[test]
+    fn optional_mcp_resume_does_not_admit_content_buffered_during_retry() {
+        check_optional_mcp_attachments(&[("session/resume", "late-partial", 2, true)]);
+    }
+
+    #[test]
+    fn optional_mcp_direct_resume_suppresses_old_stream_after_live_content() {
+        check_optional_mcp_attachments(&[("session/resume", "direct-late-partial", 2, true)]);
+    }
+
+    fn check_optional_mcp_attachments(cases: &[(&str, &str, usize, bool)]) {
+        use crate::acp::events::{
+            AcpPromptSubmission, AcpTurnExecutionClaim, admit_session_turn_for_execution,
+        };
+        for &(method, mode, count, success) in cases {
+            let temp = tempfile::tempdir().unwrap();
+            let cwd = Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
+            let attempt = cwd.join("attempt");
+            let snapshot = attempt.join("acp.snapshot.json");
+            crate::acp::branches::initialize_standalone_agent_timeline_storage(&attempt).unwrap();
+            let direct = mode.starts_with("direct-");
+            std::fs::write(cwd.join("mcp-scenario"), mode.trim_start_matches("direct-")).unwrap();
+            std::fs::write(cwd.join("fixture-method"), method).unwrap();
+            let turn_id = "startup".to_string();
+            let submission = AcpPromptSubmission {
+                turn_id: turn_id.clone(),
+                operation_id: "startup-operation".into(),
+                adapter_id: "auth-fixture".into(),
+                adapter_display_name: "Fixture".into(),
+                cwd: cwd.to_string(),
+                input: crate::provider::ConversationPromptInput {
+                    context_connections: Vec::new(),
+                    display_text: "test".into(),
+                    quotes: vec![],
+                    role: None,
+                    workspace_files: vec![],
+                },
+                attachment_paths: vec![],
+                admitted_at: super::current_timestamp(),
+            };
+            let AcpTurnExecutionClaim::Claimed(owner) =
+                admit_session_turn_for_execution(&snapshot, &submission).unwrap()
+            else {
+                panic!("terminal must release turn ownership")
+            };
+
+            let mut graph = optional_server("graph");
+            if mode == "strict" {
+                graph.require();
+            }
+            if mode == "custom" {
+                graph = graph.wire.into();
+            }
+            let sibling = optional_server(if mode == "collision" {
+                "Graph"
+            } else {
+                "other"
+            });
+            let restore = method != "session/new";
+            if direct {
+                super::register_direct_session(
+                    &attempt,
+                    crate::acp::retention::DirectSessionRegistration {
+                        project_id: cwd.to_string(),
+                        task_id: mode.into(),
+                        resident: false,
+                        background_stop_grace: Duration::from_secs(10),
+                        live_update: None,
+                    },
+                );
+            }
+            let result = super::run_prompt(
+                "auth-fixture",
+                &auth_fixture_config(true),
+                cwd.clone(),
+                cwd.clone(),
+                attempt.clone(),
+                &non_runtime_control_test_prompt(&turn_id),
+                if restore {
+                    SessionMode::Continue
+                } else {
+                    SessionMode::New
+                },
+                None,
+                false,
+                None,
+                Default::default(),
+                restore.then(|| json!({"acpSessionId":"fixture-session"})),
+                false,
+                false,
+                false,
+                1_000_000,
+                500_000,
+                AcpRuntimePolicy {
+                    external_session_sync_enabled: matches!(mode, "partial" | "sync"),
+                    ..Default::default()
+                },
+                owner,
+                None,
+                &[graph, sibling],
+                None,
+                None,
+                (mode == "cancel").then(|| super::RuntimeStopProbe {
+                    run_file: cwd.join("stop.json"),
+                    round_id: "round".into(),
+                    node_id: "node".into(),
+                    attempt_id: "attempt".into(),
+                    attempt_state_file: None,
+                    runtime_generation_owned: false,
+                    lifecycle_file: None,
+                    turn_id: None,
+                }),
+            );
+            if direct {
+                super::close_direct_conversation(cwd.as_str(), mode).unwrap();
+            }
+            super::AdapterConnectionManager::shared()
+                .close_workspace_connections_bounded(&cwd, Duration::from_secs(2))
+                .unwrap();
+            let trace = auth_fixture_trace(&cwd);
+            if mode.ends_with("partial") {
+                let timeline = load_timeline_items(&attempt.join("acp.timeline.jsonl")).unwrap();
+                assert!(
+                    !timeline.iter().any(|event| {
+                        event.tool_call_id.as_deref() == Some("partial")
+                            || event
+                                .content
+                                .as_deref()
+                                .is_some_and(|text| text.contains("partial"))
+                    }),
+                    "{mode}: replay entered timeline, {trace:?}"
+                );
+                if success {
+                    assert!(
+                        timeline
+                            .iter()
+                            .any(|event| event.content.as_deref() == Some("current"))
+                    );
+                }
+            }
+            assert_eq!(
+                trace.iter().filter(|m| *m == method).count(),
+                count,
+                "{mode} {trace:?} {:?}",
+                result.as_ref().err()
+            );
+            assert_eq!(
+                result.is_ok(),
+                success || mode == "cancel",
+                "{mode} {trace:?} {:?}",
+                result.as_ref().err()
+            );
+            assert_eq!(
+                trace.iter().filter(|m| *m == "session/prompt").count(),
+                usize::from(success)
+            );
+            assert!(!restore || !trace.iter().any(|m| m == "session/new"));
+            let frames = std::fs::read_to_string(cwd.join("requests"))
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str::<Value>(l).unwrap())
+                .collect::<Vec<_>>();
+            if restore {
+                assert_eq!(frames[0]["params"]["sessionId"], "fixture-session");
+            }
+            if mode == "cancel" {
+                assert_eq!(
+                    result.as_ref().unwrap().stop_reason.as_deref(),
+                    Some("cancelled")
+                );
+            }
+            if matches!(
+                mode,
+                "missing-outcome" | "retry-missing-outcome" | "conflict"
+            ) {
+                let error = super::runtime_error_info(result.as_ref().unwrap_err())
+                    .expect("invalid attachment response must return a structured error");
+                let request_id = &frames[count - 1]["id"];
+                let reason = if mode == "conflict" {
+                    "conflicting-outcome"
+                } else {
+                    "missing-outcome"
+                };
+                assert_eq!(error.code_str(), "acp.session-request-failed");
+                assert_eq!(error.params["reason"], reason);
+                assert_eq!(error.params["method"], method);
+                assert_eq!(&error.params["requestId"], request_id);
+                assert!(error.raw.is_none());
+                let log = std::fs::read_to_string(attempt.join("acp.diagnostics.jsonl")).unwrap();
+                let mut completions = log
+                    .lines()
+                    .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                    .filter(|event| {
+                        let data = &event["data"];
+                        data["event"] == "acp_rpc_end"
+                            && data["method"] == method
+                            && &data["requestId"] == request_id
+                    });
+                let completion = completions.next().unwrap();
+                assert_eq!(completion["data"]["status"], "error");
+                assert_eq!(completion["data"]["code"], error.code_str());
+                assert_eq!(completion["data"]["reason"], reason);
+                assert!(completions.next().is_none());
+            }
+            if mode.ends_with("partial") && !success {
+                let error = super::runtime_error_info(result.as_ref().unwrap_err()).unwrap();
+                assert_eq!(error.code_str(), "acp.session-request-failed");
+                assert_eq!(error.raw.as_ref().unwrap()["code"], -32603);
+                let log = std::fs::read_to_string(attempt.join("acp.diagnostics.jsonl")).unwrap();
+                assert!(log.contains("acp.mcp-startup-retry-skipped"));
+                assert!(log.contains("history-replay-unsafe"));
+            }
+            if count == 2 {
+                let log = std::fs::read_to_string(attempt.join("acp.diagnostics.jsonl")).unwrap();
+                let events = log
+                    .lines()
+                    .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                    .filter(|e| {
+                        e["message"]
+                            .as_str()
+                            .is_some_and(|s| s.starts_with("acp.mcp-startup-retry"))
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(events.len(), 2);
+                for (idx, event) in events.iter().enumerate() {
+                    let data = &event["data"];
+                    assert_eq!(data["method"], method);
+                    assert_eq!(data["attempt"], idx + 1);
+                    assert_eq!(data["requestId"], frames[idx]["id"]);
+                    assert!(!data.to_string().contains("localhost"));
+                }
+                assert_eq!(events[1]["data"]["success"], success);
+                assert_ne!(frames[0]["id"], frames[1]["id"]);
+                let mut expected = frames[0]["params"].clone();
+                assert_eq!(
+                    expected["mcpServers"].as_array_mut().unwrap().remove(0)["name"],
+                    "graph"
+                );
+                assert_eq!(expected, frames[1]["params"]);
+            }
+        }
+    }
+
+    #[test]
+    fn optional_mcp_healthy_path_uses_one_request_at_each_scale() {
+        for size in [0, 3, 100] {
+            let (_root, cwd, mut runtime) = auth_fixture_runtime(true);
+            std::fs::write(cwd.join("mcp-scenario"), "healthy").unwrap();
+            let servers = (0..size)
+                .map(|index| optional_server(&format!("server-{index}")))
+                .collect::<Vec<_>>();
+            let start = std::time::Instant::now();
+            runtime
+                .start_new_session(
+                    "auth-fixture",
+                    &cwd,
+                    None,
+                    None,
+                    &Default::default(),
+                    "",
+                    &servers,
+                )
+                .unwrap();
+            eprintln!("healthy MCP count={size} elapsed={:?}", start.elapsed());
+            assert!(runtime.mcp_exclusion.is_none());
+            assert_eq!(
+                auth_fixture_trace(&cwd)
+                    .iter()
+                    .filter(|line| *line == "session/new")
+                    .count(),
+                1
+            );
+            runtime.shutdown();
+        }
+    }
+
+    #[test]
+    fn optional_mcp_auth_interleaving_and_failure_boundaries() {
+        for (scenario, attempts, auth, succeeds) in [
+            ("auth-first", 3, 1, true),
+            ("mcp-first", 3, 1, true),
+            ("second-mcp", 2, 0, false),
+            ("conflict", 1, 0, false),
+            ("unknown", 1, 0, false),
+            ("strict", 1, 0, false),
+        ] {
+            let (_root, cwd, mut runtime) = auth_fixture_runtime(true);
+            std::fs::write(cwd.join("mcp-scenario"), scenario).unwrap();
+            let mut graph = optional_server("graph");
+            if scenario == "strict" {
+                graph.require();
+            }
+            let result = runtime.start_new_session(
+                "auth-fixture",
+                &cwd,
+                None,
+                None,
+                &Default::default(),
+                "",
+                &[graph, optional_server("other")],
+            );
+            assert_eq!(result.is_ok(), succeeds, "{scenario} {result:?}");
+            assert_eq!(
+                runtime
+                    .mcp_exclusion
+                    .as_ref()
+                    .map(|item| item.server_id.as_str()),
+                succeeds.then_some("graph")
+            );
+            let trace = auth_fixture_trace(&cwd);
+            assert_eq!(
+                trace.iter().filter(|line| *line == "session/new").count(),
+                attempts,
+                "{scenario}"
+            );
+            assert_eq!(
+                trace.iter().filter(|line| *line == "authenticate").count(),
+                auth,
+                "{scenario}"
+            );
+            if scenario == "second-mcp" {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("mcp-client(other)")
+                );
+            }
+            runtime.shutdown();
+        }
     }
 
     #[test]
@@ -20517,6 +21981,90 @@ do {
             "a failed auth decision must not retry session/new: {trace:?}"
         );
         runtime.shutdown();
+    }
+
+    #[test]
+    fn optional_mcp_exclusion_survives_reuse_only_on_its_own_attachment() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = Utf8PathBuf::from_path_buf(root.path().to_owned()).unwrap();
+        std::fs::write(cwd.join("mcp-scenario"), "shared").unwrap();
+        std::fs::write(cwd.join("fixture-method"), "session/resume").unwrap();
+        let config = auth_fixture_config(true);
+        let attach = |id: &str| {
+            let attempt = cwd.join(id);
+            let lease = super::AttemptLease::try_write(&attempt).unwrap();
+            let mut runtime = AcpRuntime::start(
+                "auth-fixture",
+                &config,
+                cwd.clone(),
+                attempt,
+                false,
+                false,
+                1_000_000,
+                500_000,
+                AcpRuntimePolicy::default(),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let caps = runtime.initialize().unwrap();
+            assert!(
+                runtime
+                    .setup_session(
+                        "auth-fixture",
+                        cwd.clone(),
+                        Some(json!({"acpSessionId":id})),
+                        None,
+                        None,
+                        &Default::default(),
+                        "",
+                        None,
+                        true,
+                        &caps,
+                        &[optional_server("graph"), optional_server("other")],
+                        &[]
+                    )
+                    .unwrap()
+            );
+            assert_eq!(runtime.mcp_exclusion.is_some(), id == "degraded");
+            let generation = runtime.connection.generation();
+            runtime.release_managed_session(&lease);
+            generation
+        };
+        for id in ["degraded", "healthy"] {
+            crate::acp::branches::initialize_standalone_agent_timeline_storage(&cwd.join(id))
+                .unwrap();
+        }
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| attach("degraded"));
+            let second = attach("healthy");
+            assert_eq!(first.join().unwrap(), second);
+            assert_eq!(attach("degraded"), second);
+        });
+        super::AdapterConnectionManager::shared()
+            .close_workspace_connections_bounded(&cwd, Duration::from_secs(2))
+            .unwrap();
+        let requests = std::fs::read_to_string(cwd.join("requests")).unwrap();
+        let mut observed = requests
+            .lines()
+            .map(|line| {
+                let frame = serde_json::from_str::<Value>(line).unwrap();
+                (
+                    frame["params"]["sessionId"].as_str().unwrap().to_owned(),
+                    frame["params"]["mcpServers"].as_array().unwrap().len(),
+                )
+            })
+            .collect::<Vec<_>>();
+        observed.sort();
+        assert_eq!(
+            observed,
+            vec![
+                ("degraded".to_owned(), 1),
+                ("degraded".to_owned(), 2),
+                ("healthy".to_owned(), 2)
+            ]
+        );
     }
 
     #[test]
@@ -20607,6 +22155,9 @@ do {
     #[test]
     #[ignore]
     fn auth_retry_adapter_fixture() {
+        use crate::acp::connection::{
+            EARLY_SESSION_FRAME_MAX_BYTES, EARLY_SESSION_FRAME_MAX_FRAMES,
+        };
         use std::io::{BufRead, Write};
         if std::env::var("GOLD_BAND_AUTH_FIXTURE").is_err() {
             return;
@@ -20619,6 +22170,8 @@ do {
                 .unwrap();
             writeln!(trace, "{line}").unwrap();
         };
+        let resume =
+            std::fs::read_to_string("fixture-method").ok().as_deref() == Some("session/resume");
         let mut session_new_calls = 0u32;
         println!();
         std::io::stdout().flush().unwrap();
@@ -20629,7 +22182,7 @@ do {
             let reply = match method {
                 "initialize" => json!({"result": {
                     "protocolVersion": 1,
-                    "agentCapabilities": {"loadSession": true},
+                    "agentCapabilities": {"loadSession": true,"sessionCapabilities":if resume {json!({"resume":{}})}else{json!({})}},
                     "authMethods": [
                         {
                             "type": "env_var",
@@ -20644,15 +22197,120 @@ do {
                         }
                     ]
                 }}),
-                "session/new" => {
-                    session_new_calls += 1;
-                    match session_new_calls {
-                        1 => {
-                            json!({"error": {"code": -32000, "message": "Authentication required"}})
+                "session/prompt" => {
+                    if std::fs::read_to_string("mcp-scenario").as_deref().ok()
+                        == Some("late-partial")
+                    {
+                        for (id, text) in [("new", "current"), ("old", "partial")] {
+                            println!(
+                                "{}",
+                                json!({"jsonrpc":"2.0","method":"session/update","params":{
+                                    "sessionId":"fixture-session","update":{"sessionUpdate":"agent_message_chunk",
+                                    "messageId":id,"content":{"type":"text","text":text}}
+                                }})
+                            );
                         }
-                        2 => json!({"result": {"sessionId": "auth-fixture-session"}}),
-                        _ => {
-                            json!({"error": {"code": -32603, "message": "session/new retried more than once"}})
+                    }
+                    json!({"result":{"stopReason":"end_turn"}})
+                }
+                "session/new" | "session/resume" | "session/load" => {
+                    record("requests", &frame.to_string());
+                    session_new_calls += 1;
+                    let scenario = std::fs::read_to_string("mcp-scenario");
+                    if scenario.as_deref().ok() == Some("healthy") {
+                        json!({"result":{"sessionId":"fixture-session"}})
+                    } else if let Ok(mode) = scenario {
+                        let servers = &frame["params"]["mcpServers"];
+                        let name = servers[0]["name"].as_str().unwrap();
+                        let mut rejection = json!({"error":{"code":-32603,"message":"Internal error","data":{"details":format!("mcp-client({name}): initial connection or tool synchronization failed")}}});
+                        match (mode.as_str(), session_new_calls) {
+                            ("shared", _)
+                                if frame["params"]["sessionId"] == "healthy" || name == "other" =>
+                            {
+                                json!({"result":{}})
+                            }
+                            ("cancel", _) => {
+                                std::fs::write("stop.json", r#"{"rerun":{"sealedBy":"cancel"}}"#)
+                                    .unwrap();
+                                rejection
+                            }
+                            (
+                                "retry" | "other-session" | "resume-partial" | "oversized-partial"
+                                | "evicted-partial",
+                                2,
+                            ) => {
+                                json!({"result":{"sessionId":"fixture-session"}})
+                            }
+                            ("oversized-partial" | "evicted-partial" | "other-session", 1) => {
+                                let emit = |id: &str, text: &str| {
+                                    println!(
+                                        "{}",
+                                        json!({"jsonrpc":"2.0","method":"session/update","params":{
+                                            "sessionId":id,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}
+                                        }})
+                                    );
+                                };
+                                match mode.as_str() {
+                                    "oversized-partial" => emit(
+                                        "fixture-session",
+                                        &"x".repeat(EARLY_SESSION_FRAME_MAX_BYTES),
+                                    ),
+                                    "evicted-partial" => {
+                                        emit("fixture-session", "partial");
+                                        for _ in 0..EARLY_SESSION_FRAME_MAX_FRAMES {
+                                            emit("other-session", "other");
+                                        }
+                                    }
+                                    _ => emit("other-session", "other"),
+                                }
+                                rejection
+                            }
+                            ("partial" | "no-import-partial" | "resume-partial", 1)
+                            | ("late-partial", 2) => {
+                                for update in [
+                                    json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"external"}}),
+                                    json!({"sessionUpdate":"agent_message_chunk","messageId":"old","content":{"type":"text","text":"partial"}}),
+                                    json!({"sessionUpdate":"tool_call","toolCallId":"partial","title":"partial","status":"completed"}),
+                                ] {
+                                    println!(
+                                        "{}",
+                                        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":update}})
+                                    );
+                                }
+                                if mode == "late-partial" {
+                                    json!({"result":{}})
+                                } else {
+                                    rejection
+                                }
+                            }
+                            ("auth-first", 1) | ("mcp-first", 2) => {
+                                json!({"error":{"code":-32000,"message":"Authentication required"}})
+                            }
+                            ("auth-first" | "mcp-first", 3) => {
+                                assert_eq!(name, "other");
+                                assert_eq!(servers.as_array().unwrap().len(), 1);
+                                json!({"result":{"sessionId":"fixture-session"}})
+                            }
+                            ("missing-outcome", _) | ("retry-missing-outcome", 2) => json!({}),
+                            ("empty-result", _) => json!({"result":{}}),
+                            ("conflict", _) => {
+                                rejection["result"] = json!({"sessionId":"ambiguous"});
+                                rejection
+                            }
+                            ("unknown", _) => {
+                                json!({"error":{"code":-32603,"message":"Internal error","data":{"details":"HTTP 502"}}})
+                            }
+                            _ => rejection,
+                        }
+                    } else {
+                        match session_new_calls {
+                            1 => {
+                                json!({"error": {"code": -32000, "message": "Authentication required"}})
+                            }
+                            2 => json!({"result": {"sessionId": "auth-fixture-session"}}),
+                            _ => {
+                                json!({"error": {"code": -32603, "message": "session/new retried more than once"}})
+                            }
                         }
                     }
                 }

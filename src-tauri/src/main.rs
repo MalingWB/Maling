@@ -20,6 +20,9 @@ mod conversation_workspace;
 mod desktop_lifecycle;
 mod detached_window;
 mod feedback;
+#[cfg(test)]
+#[path = "../../tests/fixtures/git_environment.rs"]
+mod git_environment;
 mod git_state_monitor;
 mod i18n;
 mod im_runtime;
@@ -306,6 +309,7 @@ fn run() -> anyhow::Result<()> {
         return tokio::runtime::Runtime::new()?.block_on(gold_band::memory::mcp::run());
     }
     let (context, startup_state) = DesktopContext::from_current_dir()?;
+    gold_band::config::register_desktop_launches(context.config.agents.keys())?;
     let transcripts = multica::transcript::StartupTranscripts::new(&context.config, &startup_state);
     drop(startup_state);
     let wallpaper_runtime = wallpaper::WallpaperProtocolRuntime::new(
@@ -453,7 +457,6 @@ fn run() -> anyhow::Result<()> {
                 window_chrome::install_win10_compositor_shadow(&window);
             }
             let state = app.state::<DesktopState>();
-            let _ = state.cleanup_agent_diagnostic_processes();
             // The known-hosts file lives under the user context dir (`~/.gold-band/context`),
             // which is global per OS user, so any workspace root resolves to the same path.
             let known_hosts =
@@ -479,6 +482,10 @@ fn run() -> anyhow::Result<()> {
                     .unwrap_or(gold_band::config::DEFAULT_INTERFACE_ZOOM_PERCENT);
                 commands::apply_interface_zoom_to_app_webviews(app.handle(), zoom_percent);
             }
+            let selection_handle = app.handle().clone();
+            state.agent_selection.get_or_init(|| std::sync::Arc::new(move |agent_id, launch, paths| {
+                commands::schedule_resolved_selection(&selection_handle, agent_id, launch, paths);
+            }));
             state.install_scheduled_service(std::sync::Arc::new(
                 scheduled_service::ScheduledTaskService::desktop(app.handle().clone()),
             ))?;
@@ -537,35 +544,6 @@ fn run() -> anyhow::Result<()> {
                 .set_agent_command_update(move |catalog| {
                     commands::emit_agent_commands_updated(&command_handle, catalog);
                 });
-            std::thread::spawn(move || {
-                loop {
-                    let state = handle.state::<DesktopState>();
-                    debug!("periodic agent maintenance cycle started");
-                    let diagnostics_refreshed =
-                        match state.refresh_all_agent_diagnostics(|agent_id| {
-                            commands::emit_agent_registry_updated(&handle, agent_id);
-                        }) {
-                            Ok(()) => true,
-                            Err(error) => {
-                                warn!(%error, "periodic agent diagnostic refresh failed");
-                                false
-                            }
-                        };
-                    let commands_refreshed =
-                        match state.refresh_agent_command_catalogs_for_active_workspaces() {
-                            Ok(()) => true,
-                            Err(error) => {
-                                warn!(%error, "periodic agent command catalog refresh failed");
-                                false
-                            }
-                        };
-                    debug!(
-                        diagnostics_refreshed,
-                        commands_refreshed, "periodic agent maintenance cycle completed"
-                    );
-                    std::thread::sleep(std::time::Duration::from_secs(60));
-                }
-            });
             retry_pending_startup_install(&app.handle().clone());
             start_update_polling(app.handle().clone());
             Ok(())
@@ -600,6 +578,7 @@ fn run() -> anyhow::Result<()> {
             im_runtime::reconnect_im_channel,
             im_runtime::delete_im_channel,
             desktop_lifecycle::complete_main_window_close,
+            desktop_lifecycle::get_pending_app_exit,
             desktop_lifecycle::update_app_exit_preparation,
             desktop_lifecycle::resolve_app_exit,
             detached_window::terminal::open_detached_window,
@@ -622,6 +601,9 @@ fn run() -> anyhow::Result<()> {
             personal_analytics::cancel_personal_analytics,
             get_agent_binding_usage,
             get_agent_command_catalog,
+            commands::probe_agent,
+            commands::cancel_agent_probe,
+            commands::start_agent_diagnostics,
             create_agent,
             update_agent,
             delete_agent,
@@ -699,6 +681,10 @@ fn run() -> anyhow::Result<()> {
             get_round_detail,
             get_log_page,
             get_acp_session,
+            commands::maintenance::reenter_acp_session,
+            commands::maintenance::inspect_acp_log_damage,
+            commands::maintenance::cancel_acp_log_inspection,
+            commands::maintenance::repair_acp_log_tail,
             get_conversation_turn_index,
             get_turn_file_change_set,
             get_file_comparison,
