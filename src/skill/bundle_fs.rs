@@ -94,51 +94,9 @@ const OWNER_FILE: &str = "owner-v1";
 pub(super) const OLD: &str = "previous";
 pub(super) const NEXT: &str = "next";
 pub(super) const REMOVED: &str = "removed";
-// Unlike ordinary rename, these primitives cannot replace even an empty destination directory.
-// Both names are library-generated single components under the same bound parent.
-#[cfg(windows)]
+// Both names are generated single components under the same bound parent.
 pub(crate) fn publish_space(parent: &Dir, stage: &str, dest: &str) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    // cap-std opens this directory without FILE_SHARE_DELETE, pinning its path during MoveFileW.
-    let base = winx::file::get_file_path(&parent.try_clone()?.into_std_file())?;
-    let wide = |name: &str| {
-        base.join(name)
-            .as_os_str()
-            .encode_wide()
-            .chain(Some(0))
-            .collect::<Vec<_>>()
-    };
-    let (src, dst) = (wide(stage), wide(dest));
-    // SAFETY: both nul-terminated UTF-16 buffers remain alive throughout the call.
-    if unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileW(src.as_ptr(), dst.as_ptr()) }
-        == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-pub(crate) fn publish_space(parent: &Dir, stage: &str, dest: &str) -> io::Result<()> {
-    rustix::fs::renameat_with(
-        parent,
-        stage,
-        parent,
-        dest,
-        rustix::fs::RenameFlags::NOREPLACE,
-    )?;
-    Ok(())
-}
-#[cfg(not(any(
-    windows,
-    target_os = "linux",
-    target_os = "android",
-    target_vendor = "apple"
-)))]
-pub(crate) fn publish_space(_: &Dir, _: &str, _: &str) -> io::Result<()> {
-    Err(io::Error::new(
-        ErrorKind::Unsupported,
-        "atomic no-replace directory rename unavailable",
-    ))
+    crate::storage::rename_at(parent, stage.as_ref(), parent, dest.as_ref())
 }
 
 /// Only the user's home (or the project root for the legacy project scope) is ambient. Keep

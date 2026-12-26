@@ -2283,22 +2283,24 @@ fn prepare_full_draft(submitted: &ForgeSpec, baseline: Option<ForgeDraft>) -> Re
     }
     assign_draft_stage_ids(&mut spec, baseline.as_ref())?;
     // The authoring body cannot replace settled receipts or dependency review facts.
-    let (mut targets, settled_turns, dependencies, generation_prompts) = baseline
+    let (mut targets, settled_turns, dependencies, generation_prompts, answers) = baseline
         .map(|b| {
             (
                 b.targets,
                 b.settled_turns,
                 b.dependencies,
                 b.generation_prompts,
+                b.answers,
             )
         })
         .unwrap_or_default();
     targets.retain(|id, _| seen.contains(id));
+    crate::forge::archive::drop_answered_questions(&mut spec.open_questions, &answers);
     Ok(ForgeDraft {
         spec,
         targets,
         interview: None,
-        answers: Vec::new(),
+        answers,
         dependencies,
         settled_turns,
         generation_prompts,
@@ -4369,6 +4371,49 @@ pub(crate) mod tests {
         match &template.workflow.nodes[index] {
             crate::dsl::NodeDsl::Worker(worker) => worker,
             other => panic!("expected worker node, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn full_save_and_publication_preserve_authoring_decisions() {
+        use crate::forge::archive::ForgeAnswer;
+        use crate::forge::spec::ForgeQuestion;
+        let (app, _temp, _guard) = forge_test_app();
+        for publish in [false, true] {
+            let id = forge_task(&app);
+            let uuid = app.task_show(&id).unwrap().uuid.unwrap();
+            let mut spec = sample_spec();
+            spec.open_questions = vec![ForgeQuestion {
+                question: "Review format?".into(),
+                recommendation: Some("JSON".into()),
+            }];
+            let saved = app.save_forge_spec_for_instance(&id, &uuid, &spec).unwrap();
+            let answer = ForgeAnswer {
+                question: "Review format?".into(),
+                answer: "JSON".into(),
+            };
+            let decided = app
+                .forge_record_answers(&id, &uuid, saved.revision, vec![answer.clone()])
+                .unwrap();
+            if publish {
+                expect_saved(app.forge_compile(&decided.spec, Some(&id), 1));
+            } else {
+                app.save_forge_spec_for_instance(&id, &uuid, &decided.spec)
+                    .unwrap();
+            }
+            let reread = app.forge_spec_for_instance(&id, &uuid).unwrap().unwrap();
+            assert_eq!(
+                reread.answered_questions,
+                [answer.clone()],
+                "publish={publish}"
+            );
+            let mut proposed = reread.spec;
+            proposed.open_questions = spec.open_questions;
+            app.save_forge_spec_for_instance(&id, &uuid, &proposed)
+                .unwrap();
+            let reread = app.forge_spec_for_instance(&id, &uuid).unwrap().unwrap();
+            assert!(reread.spec.open_questions.is_empty());
+            assert_eq!(reread.answered_questions, [answer]);
         }
     }
 

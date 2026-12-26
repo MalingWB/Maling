@@ -824,6 +824,7 @@
       "tableLoadMore": "더 불러오기",
       "tableJumpToRow": "행",
       "tableJump": "이동",
+      "tableJumpOutOfRange": "행 번호가 표 범위를 벗어났습니다",
       "pdfPreviousPage": "이전 페이지",
       "pdfNextPage": "다음 페이지",
       "pdfZoom": "확대/축소",

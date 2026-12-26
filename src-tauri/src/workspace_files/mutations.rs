@@ -119,32 +119,39 @@ pub(crate) fn copy_entry(
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let target = unique_destination(target_parent, &name)?;
-    if metadata.file_type().is_symlink() {
-        #[cfg(unix)]
-        {
-            let link = std::fs::read_link(source)
-                .map_err(|io_error| io_path_error(io_error, source, "read"))?;
-            std::os::unix::fs::symlink(&link, &target)
-                .map_err(|io_error| io_path_error(io_error, source, "write"))?;
-        }
-        #[cfg(not(unix))]
+    if metadata.is_dir() && path_is_within(target_parent, source) {
         return Err(error(
             "workspace-file.path-invalid",
-            serde_json::json!({ "path": display_path(source), "reason": "symlink" }),
+            serde_json::json!({ "path": display_path(&target), "reason": "into-self" }),
         ));
-    } else if metadata.is_dir() {
-        // Copying a directory into its own subtree would walk the tree while growing it.
-        if path_is_within(target_parent, source) {
-            return Err(error(
-                "workspace-file.path-invalid",
-                serde_json::json!({ "path": display_path(&target), "reason": "into-self" }),
-            ));
-        }
-        copy_dir(source, &target).map_err(|io_error| io_path_error(io_error, source, "write"))?;
-    } else {
-        std::fs::copy(source, &target)
-            .map_err(|io_error| io_path_error(io_error, source, "write"))?;
     }
+    // Only publish once every child has copied successfully. TempDir owns cleanup on error;
+    // the final rename never replaces a destination created by another writer in the meantime.
+    let stage = tempfile::Builder::new()
+        .prefix(".gold-band-copy-")
+        .tempdir_in(target_parent)
+        .map_err(|io| io_path_error(io, target_parent, "write"))?;
+    let payload = stage.path().join("entry");
+    copy_one(source, &payload, &metadata)?;
+    if metadata.is_dir() && !metadata.is_symlink() {
+        for item in walkdir::WalkDir::new(source)
+            .min_depth(1)
+            .follow_links(false)
+            .follow_root_links(false)
+        {
+            let item = item.map_err(|err| io_path_error(err.into(), source, "read"))?;
+            let relative = item
+                .path()
+                .strip_prefix(source)
+                .expect("walker entries are rooted at source");
+            let meta = item
+                .metadata()
+                .map_err(|err| io_path_error(err.into(), item.path(), "read"))?;
+            copy_one(item.path(), &payload.join(relative), &meta)?;
+        }
+    }
+    gold_band::storage::publish_noreplace(&payload, &target)
+        .map_err(|io| io_path_error(io, &target, "write"))?;
     entry_vm_for_path(root, &target)
 }
 
@@ -170,37 +177,30 @@ pub(crate) fn unique_destination(parent: &Path, name: &str) -> CommandResult<std
         })
 }
 
-fn copy_dir(source: &Path, target: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(target)?;
-    for entry in walkdir::WalkDir::new(source).follow_links(false) {
-        let entry = entry.map_err(|error| {
-            error.into_io_error().unwrap_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::Other, "directory loop while copying")
-            })
-        })?;
-        let relative = entry
-            .path()
-            .strip_prefix(source)
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "strip prefix"))?;
-        if relative.as_os_str().is_empty() {
-            continue;
-        }
-        let destination = target.join(relative);
-        let file_type = entry.file_type();
-        if file_type.is_symlink() {
-            // Symlinks are copied as links on Unix and skipped on Windows (no privilege).
-            #[cfg(unix)]
-            {
-                let link = std::fs::read_link(entry.path())?;
-                std::os::unix::fs::symlink(&link, &destination)?;
-            }
-        } else if file_type.is_dir() {
-            std::fs::create_dir_all(&destination)?;
-        } else {
-            std::fs::copy(entry.path(), &destination)?;
+fn copy_one(source: &Path, target: &Path, metadata: &std::fs::Metadata) -> CommandResult<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(error(
+                "workspace-file.path-invalid",
+                serde_json::json!({ "path": display_path(source), "reason": "symlink" }),
+            ));
         }
     }
-    Ok(())
+    #[cfg(unix)]
+    if metadata.is_symlink() {
+        let link = std::fs::read_link(source).map_err(|io| io_path_error(io, source, "read"))?;
+        return std::os::unix::fs::symlink(link, target)
+            .map_err(|io| io_path_error(io, source, "write"));
+    }
+    if metadata.is_dir() {
+        std::fs::create_dir(target)
+    } else {
+        std::fs::copy(source, target).map(|_| ())
+    }
+    .map_err(|io| io_path_error(io, source, "write"))
 }
 
 pub(crate) fn delete_entry(
@@ -365,6 +365,75 @@ mod tests {
         .unwrap_err();
         assert_eq!(into_self.code, "workspace-file.path-invalid");
         assert_eq!(into_self.params["reason"], "into-self");
+    }
+
+    #[test]
+    fn failed_directory_copy_does_not_publish_a_partial_and_can_retry_at_the_same_name() {
+        let dir = tempdir().unwrap();
+        let workspace = root_for(dir.path());
+        let source = dir.path().join("source");
+        let dest = dir.path().join("destination");
+        std::fs::create_dir_all(source.join("nested")).unwrap();
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(source.join("keep.txt"), b"preserve").unwrap();
+        let blocked = source.join("nested/blocked");
+        #[cfg(windows)]
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::write(&blocked, b"locked").unwrap();
+            OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&blocked)
+                .unwrap()
+        };
+        #[cfg(unix)]
+        let held = std::os::unix::net::UnixListener::bind(&blocked).unwrap();
+        assert!(copy_entry(&workspace, &source, &dest).is_err());
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
+        drop(held);
+        std::fs::remove_file(&blocked).unwrap();
+        assert_eq!(
+            copy_entry(&workspace, &source, &dest)
+                .unwrap()
+                .relative_path,
+            "destination/source"
+        );
+        assert_eq!(
+            std::fs::read(dest.join("source/keep.txt")).unwrap(),
+            b"preserve"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_directory_junctions_both_as_source_and_inside_a_copy() {
+        let dir = tempdir().unwrap();
+        let workspace = root_for(dir.path());
+        let source = dir.path().join("source");
+        let dest = dir.path().join("destination");
+        let linked = dir.path().join("linked");
+        for path in [&source, &dest, &linked] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let link = source.join("junction");
+        let status = gold_band::process::background_command("cmd.exe")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&linked)
+            .output()
+            .unwrap();
+        assert!(
+            status.status.success(),
+            "{}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        for path in [&link, &source] {
+            let failure = copy_entry(&workspace, path, &dest).unwrap_err();
+            assert_eq!(failure.code, "workspace-file.path-invalid");
+            assert_eq!(failure.params["reason"], "symlink");
+            assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
+        }
     }
 
     fn root(path: &Path) -> ResolvedWorkspaceRoot {

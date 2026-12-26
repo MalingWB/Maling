@@ -34,6 +34,8 @@ type PageState = {
   truncated: boolean;
   status: 'ready' | 'loading' | 'error';
   error: string | null;
+  /** Set when a jump landed past the last row: the previous window is kept. */
+  outOfRange: boolean;
 };
 
 /**
@@ -56,6 +58,7 @@ export function TableViewer({ resource, snapshot, className }: {
     truncated: snapshot.table.truncated,
     status: 'ready',
     error: null,
+    outOfRange: false,
   }));
   const [jumpTo, setJumpTo] = useState('');
   const request = useRef(0);
@@ -71,12 +74,13 @@ export function TableViewer({ resource, snapshot, className }: {
       truncated: snapshot.table.truncated,
       status: 'ready',
       error: null,
+      outOfRange: false,
     });
   }, [snapshot]);
 
   const fetchPage = useCallback(async (sheet: string, offset: number, append: boolean) => {
     const revision = ++request.current;
-    setPage((previous) => ({ ...previous, status: 'loading', error: null }));
+    setPage((previous) => ({ ...previous, status: 'loading', error: null, outOfRange: false }));
     try {
       const next: TablePageVm = await readTablePage({
         projectId: resource.projectId,
@@ -90,15 +94,20 @@ export function TableViewer({ resource, snapshot, className }: {
       if (revision !== request.current) return;
       setPage((previous) => {
         if (append && previous.sheet === sheet) {
-          return { ...previous, rows: [...previous.rows, ...next.rows], columns: previous.columns.length ? previous.columns : next.columns, truncated: next.truncated, status: 'ready' };
+          return { ...previous, rows: [...previous.rows, ...next.rows], columns: next.columns.length > previous.columns.length ? next.columns : previous.columns, truncated: next.truncated, status: 'ready' };
         }
-        return { sheet: next.sheet, startOffset: offset, rows: next.rows, columns: next.columns, truncated: next.truncated, status: 'ready', error: null };
+        // A jump that lands past the last row returns an empty page: swapping it in would let
+        // the offset masquerade as a row count. Keep the loaded window and flag the miss.
+        if (offset > 0 && next.rows.length === 0) {
+          return { ...previous, status: 'ready', outOfRange: true };
+        }
+        return { sheet: next.sheet, startOffset: offset, rows: next.rows, columns: next.columns, truncated: next.truncated, status: 'ready', error: null, outOfRange: false };
       });
     } catch (reason) {
       if (revision !== request.current) return;
       setPage((previous) => ({ ...previous, status: 'error', error: workspaceFileErrorMessage(t, reason) }));
     }
-  }, [resource, t]);
+  }, [resource, snapshot.revision, t]);
 
   const loadMore = () => {
     if (page.status === 'loading' || !page.truncated) return;
@@ -179,13 +188,14 @@ export function TableViewer({ resource, snapshot, className }: {
             ? t('workspace.filesPanel.tableRowsLoaded', { start: page.startOffset + 1, end: page.startOffset + page.rows.length })
             : t('workspace.filesPanel.tableRowsWindow', { start: page.startOffset + 1, end: page.startOffset + page.rows.length })}
         </span>
+        {page.outOfRange ? <span role="status">{t('workspace.filesPanel.tableJumpOutOfRange')}</span> : null}
         <span className="flex-1" />
         {!endReached && !windowFull ? (
           <Button size="sm" variant="secondary" className="h-7 px-2 text-xs" disabled={page.status === 'loading'} onClick={loadMore}>
             {t('workspace.filesPanel.tableLoadMore')}
           </Button>
         ) : null}
-        {!endReached ? (
+        {!endReached || page.startOffset > 0 ? (
           <form className="flex items-center gap-1" onSubmit={(event) => { event.preventDefault(); jump(); }}>
             <label className="sr-only" htmlFor="table-jump-row">{t('workspace.filesPanel.tableJumpToRow')}</label>
             <Input id="table-jump-row" className="h-7 w-20 text-xs" inputMode="numeric" value={jumpTo} placeholder={t('workspace.filesPanel.tableJumpToRow')} onChange={(event) => setJumpTo(event.target.value.replace(/[^0-9]/gu, ''))} />

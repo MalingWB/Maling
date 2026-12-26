@@ -7,8 +7,12 @@ import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import type { MarkdownViewMode } from '@/lib/markdown-view-preference';
 
-/** Whether the「编辑」(rich) option is offered, and why not when it is not. */
-export type RichViewOption = 'hidden' | 'available' | 'unavailable-size' | 'unavailable-lossless';
+/**
+ * Whether the「编辑」(rich) option is offered, and why not when it is not. `pending-check` means
+ * admission is still being decided (the lossless check runs off the critical path): the option
+ * renders disabled without a refusal reason, and a remembered rich preference waits for it.
+ */
+export type RichViewOption = 'hidden' | 'pending-check' | 'available' | 'unavailable-size' | 'unavailable-lossless';
 
 interface MarkdownViewSwitchProps {
   value: MarkdownViewMode;
@@ -28,10 +32,11 @@ interface MarkdownViewSwitchProps {
 export function MarkdownViewSwitch({ value, onChange, previewUnavailable = false, rich = 'hidden', pending = false }: MarkdownViewSwitchProps) {
   const { t } = useTranslation();
   const richUnavailable = rich === 'unavailable-size' || rich === 'unavailable-lossless';
+  const richDisabled = pending || richUnavailable || rich === 'pending-check';
   const richTrigger = (
     <TabsTrigger
       value="rich"
-      disabled={pending || richUnavailable}
+      disabled={richDisabled}
       className="h-6 gap-1 px-2 text-xs"
       data-markdown-view-option="rich"
       data-markdown-view-option-unavailable={richUnavailable ? rich : undefined}

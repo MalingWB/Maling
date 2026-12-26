@@ -3,6 +3,7 @@ import Image from '@tiptap/extension-image';
 import Link from '@tiptap/extension-link';
 import Paragraph from '@tiptap/extension-paragraph';
 import Code from '@tiptap/extension-code';
+import { richImageNodeView } from './RichImageNodeView';
 
 /**
  * Markdown the schema has no rich equivalent for is kept verbatim. Block HTML reaches the parser as
@@ -149,22 +150,33 @@ export const RichParagraph = Paragraph.extend({
 /**
  * Images are inline, as in Markdown: several on consecutive lines share one paragraph and a link
  * can wrap one.
+ *
+ * The DOM goes through a React node view (`RichImageNodeView`): the raw address stays in the node
+ * attributes — the Markdown never changes behind the user's back — and the `<img src>` is only
+ * ever the address the host resolved (a local preview grant or a trusted remote host). Without a
+ * permitted address the node shows a placeholder instead of writing the raw src into the DOM.
+ * `renderHTML` (used when the serializer materializes the document outside the editor) follows
+ * the same rule: no resolved address, no src attribute.
  */
 export function createRichImage(resolveImageSrc?: (src: string) => string | null) {
   return Image.extend({
     marks: 'link',
     renderHTML({ HTMLAttributes, node }) {
-      // Workspace-relative image paths resolve through the host's image leases; unresolved ones
-      // render as written so the markdown never changes behind the user's back.
       const raw = String(node.attrs.src ?? '');
       const resolved = resolveImageSrc?.(raw);
-      return ['img', mergeAttributes(this.options.HTMLAttributes, HTMLAttributes, resolved ? { src: resolved, 'data-raw-src': raw } : {})];
+      const attrs = mergeAttributes(this.options.HTMLAttributes, HTMLAttributes, { 'data-raw-src': raw });
+      delete attrs.src;
+      delete attrs.srcset;
+      return resolved ? ['img', { ...attrs, src: resolved }] : ['span', { 'data-raw-src': raw }, String(node.attrs.alt || raw)];
     },
     renderMarkdown(node) {
       const src = node.attrs?.src ?? '';
       const alt = node.attrs?.alt ?? '';
       const title = String(node.attrs?.title ?? '').replace(/["\\]/g, '\\$&');
       return linkAround(node, title ? `![${alt}](${src} "${title}")` : `![${alt}](${src})`);
+    },
+    addNodeView() {
+      return richImageNodeView();
     },
   }).configure({ allowBase64: true, inline: true });
 }

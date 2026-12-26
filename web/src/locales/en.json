@@ -824,6 +824,7 @@
       "tableLoadMore": "Load more",
       "tableJumpToRow": "Row",
       "tableJump": "Go",
+      "tableJumpOutOfRange": "Row number is outside the table.",
       "pdfPreviousPage": "Previous page",
       "pdfNextPage": "Next page",
       "pdfZoom": "Zoom",

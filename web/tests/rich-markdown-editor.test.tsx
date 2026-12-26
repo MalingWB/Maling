@@ -53,7 +53,7 @@ async function renderEditor(initial: string) {
   const key = async (key: string) => {
     await act(async () => { instance().view.dom.dispatchEvent(new KeyboardEvent('keydown', { key, ctrlKey: true, bubbles: true })); });
   };
-  const render = (value: string) => act(async () => root.render(<TooltipProvider><RichMarkdownEditor {...props} value={value} /></TooltipProvider>));
+  const render = (value: string, resolveImageSrc?: (raw: string) => string | null) => act(async () => root.render(<TooltipProvider><RichMarkdownEditor {...props} value={value} resolveImageSrc={resolveImageSrc} /></TooltipProvider>));
   const content = () => host.querySelector<HTMLElement>('.gb-rich-markdown')!;
   const unmount = () => act(async () => root.unmount());
   return { host, onChange, onSave, render, content, select, key, instance, unmount };
@@ -62,6 +62,29 @@ async function renderEditor(initial: string) {
 const toolbar = (host: HTMLElement, label: string) => Array.from(host.querySelectorAll<HTMLButtonElement>('[data-rich-markdown-toolbar="true"] button'))
   .find((button) => button.getAttribute('aria-label') === label);
 const tool = (host: HTMLElement, id: string) => host.querySelector<HTMLElement>(`[data-rich-markdown-toolbar="true"] [data-tool="${id}"]`);
+
+it('changes only image presentation when trust or preview grants change', async () => {
+  const remote = 'https://example.invalid/remote.png';
+  const source = `![local](local.png) ![remote](${remote})`;
+  const { render, content, instance, onChange, unmount } = await renderEditor(source);
+  try {
+    const editor = instance();
+    const doc = editor.state.doc;
+    const selection = editor.state.selection;
+    expect(content().querySelector('img[src]')).toBeNull();
+    await render(source, (raw) => raw === 'local.png' ? 'blob:fixture-first' : null);
+    expect([...content().querySelectorAll('img[src]')].map(i => i.getAttribute('src'))).toEqual(['blob:fixture-first']);
+    await render(source, (raw) => raw === 'local.png' ? 'blob:fixture-renewed' : remote);
+    expect([...content().querySelectorAll('img[src]')].map(i => i.getAttribute('src'))).toEqual(['blob:fixture-renewed', remote]);
+    await render(source, () => null);
+    expect(content().querySelector('img[src]')).toBeNull();
+    expect(instance()).toBe(editor);
+    expect(editor.state.doc).toBe(doc);
+    expect(editor.state.selection.eq(selection)).toBe(true);
+    expect(editor.getMarkdown()).toBe(source);
+    expect(onChange).not.toHaveBeenCalled();
+  } finally { await unmount(); }
+});
 
 it('renders Markdown as an editable document and emits Markdown for keyboard formatting', async () => {
   const { host, onChange, onSave, content, select, key, unmount } = await renderEditor('# Title\n\nHello world\n');

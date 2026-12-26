@@ -1029,7 +1029,11 @@ mod tests {
         FakeEnv {
             vars: HashMap::new(),
             path: OsString::new(),
-            pathext: vec![".com".into(), ".exe".into(), ".bat".into(), ".cmd".into()],
+            pathext: if cfg!(windows) {
+                vec![".com".into(), ".exe".into(), ".bat".into(), ".cmd".into()]
+            } else {
+                Vec::new()
+            },
             files: HashSet::new(),
             home: Some(PathBuf::from("/home/user")),
             app_paths: HashMap::new(),
@@ -1225,6 +1229,7 @@ mod tests {
     #[test]
     fn detection_uses_path_candidates_and_shim_siblings() {
         let mut env = fake_env();
+        env.pathext = vec![".cmd".into()];
         let install = abs("opt/VS Code");
         env.files.insert(install.join("bin/code.cmd"));
         env.files.insert(install.join("code"));
@@ -1261,7 +1266,13 @@ mod tests {
             outputs: HashMap::new(),
             calls: RefCell::new(Vec::new()),
         };
-        assert_eq!(detect_spec(spec, &env, &probe), Some(code));
+        #[cfg(windows)]
+        assert_eq!(spec.executable, "Code.exe");
+        let windows_spec = ExternalAppSpec {
+            executable: "Code.exe",
+            ..*spec
+        };
+        assert_eq!(detect_spec(&windows_spec, &env, &probe), Some(code));
     }
 
     #[test]

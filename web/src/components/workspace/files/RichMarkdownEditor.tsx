@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { EditorContent, useEditor, type Editor } from '@tiptap/react';
 import { BubbleMenu } from '@tiptap/react/menus';
 import { isTextSelection } from '@tiptap/core';
@@ -9,6 +9,7 @@ import { cn } from '@/lib/utils';
 import { richMarkdownExtensions } from './rich-markdown/extensions';
 import { decodeNbspEntity, finishMarkdown } from './rich-markdown/round-trip';
 import { RichMarkdownToolbar } from './rich-markdown/RichMarkdownToolbar';
+import { RichImageResolutionProvider } from './rich-markdown/RichImageNodeView';
 import './rich-markdown/rich-markdown.css';
 
 interface RichMarkdownEditorProps {
@@ -31,7 +32,10 @@ interface RichMarkdownEditorProps {
  * `markdownRoundTrips`); everything else keeps the source editor.
  */
 export function RichMarkdownEditor({ value, onChange, onSave, resolveImageSrc, onReady, trailing, 'aria-label': ariaLabel }: RichMarkdownEditorProps) {
-  const extensions = useMemo(() => richMarkdownExtensions({ resolveImageSrc }), [resolveImageSrc]);
+  const resolveImageSrcRef = useRef(resolveImageSrc);
+  resolveImageSrcRef.current = resolveImageSrc;
+  const resolveForSerializer = useCallback((raw: string) => resolveImageSrcRef.current?.(raw) ?? null, []);
+  const extensions = useMemo(() => richMarkdownExtensions({ resolveImageSrc: resolveForSerializer }), [resolveForSerializer]);
   const lastEmittedRef = useRef<string | null>(null);
   const valueRef = useRef(value);
   const onChangeRef = useRef(onChange);
@@ -70,8 +74,10 @@ export function RichMarkdownEditor({ value, onChange, onSave, resolveImageSrc, o
     <div className="flex h-full min-h-0 flex-col" data-rich-markdown-editor="true">
       <RichMarkdownToolbar editor={editor} trailing={trailing} />
       <div className="min-h-0 flex-1 overflow-auto px-6 py-4">
-        {editor ? <SelectionMenu editor={editor} /> : null}
-        <EditorContent editor={editor} />
+        <RichImageResolutionProvider resolve={resolveImageSrc ?? resolveForSerializer}>
+          {editor ? <SelectionMenu editor={editor} /> : null}
+          <EditorContent editor={editor} />
+        </RichImageResolutionProvider>
       </div>
     </div>
   );

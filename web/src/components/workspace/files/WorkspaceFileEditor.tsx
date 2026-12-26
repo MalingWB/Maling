@@ -19,6 +19,7 @@ import { isDocumentAnchorHref } from '@/lib/file-link';
 import { MARKDOWN_ALERT_TYPES, markdownAlertTitleKey, type MarkdownAlertType } from '@/lib/markdown-alerts';
 import { DEFAULT_HTML_VIEW_MODE, loadMarkdownViewPreference, markdownEditorModeFromView, markdownViewFromEditorMode, saveMarkdownViewPreference, type MarkdownViewMode } from '@/lib/markdown-view-preference';
 import { useRemoteImageTrust } from '@/lib/remote-image-trust-store';
+import { isRemoteImageSource, remoteImageHost } from '@/lib/remote-image-trust';
 import type { FileTargetLocationVm } from '@/types';
 import type { MarkdownEditorMode, MarkdownImageState } from './file-content-store';
 import { registerFileHandoffReader } from './file-handoff';
@@ -84,6 +85,8 @@ interface WorkspaceFileEditorProps {
   /** The parent renders "preview" itself (read-only rendered view), so the option stays enabled. */
   markdownRenderedPreviewAvailable?: boolean;
   onMarkdownModeChange?: (mode: MarkdownEditorMode) => void;
+  /** Whether the rich (编辑) editor is mounted, so the host can keep local image grants alive for it. */
+  onRichEditingChange?: (editing: boolean) => void;
   markdownImages?: ReadonlyMap<string, MarkdownImageState>;
   markdownHasTableImages?: boolean;
   onMarkdownImagePreviewError?: (rawSrc: string, failedToken: string) => void;
@@ -322,6 +325,7 @@ export function WorkspaceFileEditor({
   markdownLivePreviewAvailable = true,
   markdownRenderedPreviewAvailable = false,
   onMarkdownModeChange,
+  onRichEditingChange,
   markdownImages = EMPTY_MARKDOWN_IMAGES,
   markdownHasTableImages = false,
   onMarkdownImagePreviewError,
@@ -402,12 +406,23 @@ export function WorkspaceFileEditor({
   // HTML documents share the Markdown 预览｜源码 switch; "preview" renders the current text in a
   // sandboxed frame. The choice is remembered per extension like the Markdown one.
   const [htmlView, setHtmlView] = useState<MarkdownViewMode>(() => loadMarkdownViewPreference(quoteLabel ?? '', undefined, DEFAULT_HTML_VIEW_MODE));
-  // 编辑 (rich) mode for editable Markdown: opens on it when remembered, provided the document is
-  // within the size limit; the lossless round-trip check runs off the critical path below.
-  const [richEditing, setRichEditing] = useState(() => Boolean(markdownMode)
-    && loadMarkdownViewPreference(quoteLabel ?? '') === 'rich'
-    && utf8ByteLength(value) <= RICH_MARKDOWN_MAX_BYTES);
-  const [richOption, setRichOption] = useState<RichViewOption>(() => (markdownMode && utf8ByteLength(value) <= RICH_MARKDOWN_MAX_BYTES ? 'available' : markdownMode ? 'unavailable-size' : 'hidden'));
+  // 编辑 (rich) mode for editable Markdown only. One admission rule governs every entry: the host
+  // is writable, the document is within the size limit, and the *current* content has passed the
+  // lossless round-trip check. Until the check decides, the document stays on 预览/源码 — a
+  // remembered preference alone never mounts an editor that could re-serialize lossily.
+  const richAdmission = Boolean(markdownMode) && editable;
+  type RichSource = { documentKey: string; contentRevision: number; value: string };
+  const [checkedRich, setCheckedRich] = useState<(RichSource & { option: RichViewOption }) | null>(null);
+  const lastRichEdit = useRef<RichSource | null>(null);
+  const matchesRichSource = (s: RichSource | null) => s !== null && s.documentKey === documentKey && s.contentRevision === contentRevision && s.value === value;
+  const ownRichEdit = matchesRichSource(lastRichEdit.current);
+  const sizeAllowed = useMemo(() => value.length <= RICH_MARKDOWN_MAX_BYTES / 3 || utf8ByteLength(value) <= RICH_MARKDOWN_MAX_BYTES, [value]);
+  const richOption: RichViewOption = !richAdmission ? 'hidden' : !sizeAllowed ? 'unavailable-size' : ownRichEdit ? 'available'
+    : checkedRich && matchesRichSource(checkedRich) ? checkedRich.option : 'pending-check';
+  const preferredRich = useMemo(() => loadMarkdownViewPreference(quoteLabel ?? '') === 'rich', [documentKey, quoteLabel]);
+  const [richChoice, setRichChoice] = useState<{ documentKey: string; requested: boolean } | null>(null);
+  const richEditing = richOption === 'available' && (richChoice?.documentKey === documentKey ? richChoice.requested : preferredRich);
+  useEffect(() => { onRichEditingChange?.(richEditing); return () => { if (richEditing) onRichEditingChange?.(false); }; }, [onRichEditingChange, richEditing]);
   // Line-number gutter menu: the line under the pointer is captured when the menu opens.
   const [gutterMenuOpen, setGutterMenuOpen] = useState(false);
   const [gutterLine, setGutterLine] = useState<number | null>(null);
@@ -919,47 +934,33 @@ export function WorkspaceFileEditor({
   const canSwitchMarkdownMode = Boolean(markdownMode && onMarkdownModeChange);
   const canSwitchHtmlPreview = Boolean(onOpenInBrowser) && !markdownMode;
   const htmlPreviewVisible = canSwitchHtmlPreview && htmlView === 'preview';
-  // The rich editor only edits documents it can round-trip without loss; the check needs the
-  // Markdown codec, so it runs once per loaded revision in idle time and again when the user asks
-  // for 编辑 mode (the text may have changed in 源码 mode since).
+  // Store the verdict with the exact source it describes. A new source cannot enter Tiptap
+  // during the render before this effect runs; input serialized by the active editor needn't be reparsed.
   useEffect(() => {
-    if (!markdownMode) return;
+    if (!richAdmission || !sizeAllowed || ownRichEdit) return;
     let cancelled = false;
-    const source = value;
-    const option: RichViewOption = utf8ByteLength(source) > RICH_MARKDOWN_MAX_BYTES ? 'unavailable-size' : 'available';
-    setRichOption(option);
-    if (option !== 'available') return;
-    const schedule: (callback: () => void) => number = window.requestIdleCallback ?? ((callback) => window.setTimeout(callback, 200));
-    const cancel: (handle: number) => void = window.cancelIdleCallback ?? ((handle) => window.clearTimeout(handle));
-    const handle = schedule(() => {
-      void import('./rich-markdown/round-trip').then(({ richMarkdownEligibility }) => {
-        if (cancelled) return;
-        const eligibility = richMarkdownEligibility(source);
-        if (!eligibility.eligible) {
-          setRichOption(eligibility.reason === 'size' ? 'unavailable-size' : 'unavailable-lossless');
-          setRichEditing(false);
-        }
-      });
-    });
-    return () => { cancelled = true; cancel(handle); };
-  }, [documentKey, contentRevision, markdownMode]);
-  const activateRichEditing = async () => {
-    const source = valueRef.current;
-    if (utf8ByteLength(source) > RICH_MARKDOWN_MAX_BYTES) {
-      setRichOption('unavailable-size');
-      return;
+    const check = async () => {
+      const { richMarkdownEligibility } = await import('./rich-markdown/round-trip');
+      if (cancelled) return;
+      const verdict = richMarkdownEligibility(value);
+      setCheckedRich({ documentKey, contentRevision, value, option: verdict.eligible ? 'available' : verdict.reason === 'size' ? 'unavailable-size' : 'unavailable-lossless' });
+    };
+    const run = () => { void check(); };
+    if (window.requestIdleCallback) {
+      const handle = window.requestIdleCallback(run);
+      return () => { cancelled = true; window.cancelIdleCallback(handle); };
     }
-    const { richMarkdownEligibility } = await import('./rich-markdown/round-trip');
-    const eligibility = richMarkdownEligibility(source);
-    if (!eligibility.eligible) {
-      setRichOption(eligibility.reason === 'size' ? 'unavailable-size' : 'unavailable-lossless');
-      return;
-    }
-    setRichEditing(true);
+    const handle = window.setTimeout(run, 200);
+    return () => { cancelled = true; window.clearTimeout(handle); };
+  }, [richAdmission, sizeAllowed, ownRichEdit, documentKey, contentRevision, value]);
+  const activateRichEditing = () => {
+    if (richOption !== 'available') return;
+    setRichChoice({ documentKey, requested: true });
     saveMarkdownViewPreference(quoteLabel ?? '', 'rich');
   };
   const leaveRichEditing = (mode: 'preview' | 'source') => {
-    setRichEditing(false);
+    lastRichEdit.current = null;
+    setRichChoice({ documentKey, requested: false });
     saveMarkdownViewPreference(quoteLabel ?? '', mode);
     const editorMode = markdownEditorModeFromView(mode);
     // A mode transition only completes when the mode actually changes; returning to the mode the
@@ -967,10 +968,17 @@ export function WorkspaceFileEditor({
     if (editorMode === desiredEditorMode) liveViewRef.current?.requestMeasure();
     else void switchMarkdownMode(editorMode);
   };
+  // One resolver for the rich editor's pictures: local images load through their preview grant,
+  // remote images only when the host is trusted (the same two permissions the CodeMirror live
+  // preview enforces). Anything else renders as a placeholder — never as a raw `<img src>`.
   const resolveRichImageSrc = useCallback((src: string) => {
-    const image = markdownImagesRef.current.get(src);
+    if (isRemoteImageSource(src)) {
+      const host = remoteImageHost(src);
+      return host && trustedImageHosts.has(host) ? src : null;
+    }
+    const image = markdownImages.get(src);
     return image && image.kind === 'ready' ? workspaceFilePreviewUrl(image.previewGrant.token) : null;
-  }, []);
+  }, [markdownImages, trustedImageHosts]);
   const switchHtmlView = (mode: MarkdownViewMode) => {
     setHtmlView(mode);
     saveMarkdownViewPreference(quoteLabel ?? '', mode);
@@ -1008,7 +1016,10 @@ export function WorkspaceFileEditor({
           onChange={(mode) => {
             if (mode === 'rich') void activateRichEditing();
             else if (richEditing) leaveRichEditing(mode);
-            else void switchMarkdownMode(markdownEditorModeFromView(mode));
+            else {
+              setRichChoice({ documentKey, requested: false });
+              void switchMarkdownMode(markdownEditorModeFromView(mode));
+            }
           }}
           rich={richOption}
           previewUnavailable={!markdownLivePreviewAvailable && !markdownRenderedPreviewAvailable}
@@ -1105,7 +1116,10 @@ export function WorkspaceFileEditor({
       {htmlPreviewVisible ? <HtmlSandboxPreview value={editorValue} title={quoteLabel ?? ''} /> : null}
       {richEditing ? (
         <Suspense fallback={<ViewerSkeleton />}>
-          <RichMarkdownEditor value={editorValue} onChange={handleChange} onSave={() => onSaveRef.current()} resolveImageSrc={resolveRichImageSrc} trailing={richHeaderItems} aria-label="workspace-file-editor" />
+          <RichMarkdownEditor value={editorValue} onChange={(next) => {
+            lastRichEdit.current = { documentKey, contentRevision, value: next };
+            handleChange(next);
+          }} onSave={() => onSaveRef.current()} resolveImageSrc={resolveRichImageSrc} trailing={richHeaderItems} aria-label="workspace-file-editor" />
         </Suspense>
       ) : null}
       </>

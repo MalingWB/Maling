@@ -19,7 +19,9 @@ use super::models::{
 };
 use super::paths::ResolvedWorkspaceRoot;
 use super::runtime::WorkspaceFileRuntime;
+#[cfg(test)]
 use super::service::revision_for_path;
+use super::service::revision_for_path_with;
 use crate::commands::{CommandErrorVm, CommandResult};
 
 const MIB: u64 = 1024 * 1024;
@@ -106,7 +108,10 @@ pub(crate) fn structured_snapshot(
     format: RoutedFormat,
     external_access_grant: Option<ExternalFileAccessGrantVm>,
 ) -> CommandResult<WorkspaceFileSnapshotVm> {
-    let revision = revision_for_path(path)?;
+    let (revision, csv_probe) = revision_and_encoding_probe(
+        path,
+        matches!(format, RoutedFormat::Csv { .. }) && metadata_len <= root.config.table_max_bytes,
+    )?;
     match format {
         RoutedFormat::Csv { delimiter } => {
             if metadata_len > root.config.table_max_bytes {
@@ -119,7 +124,12 @@ pub(crate) fn structured_snapshot(
                     external_access_grant,
                 );
             }
-            let mut table = csv_snapshot(path, delimiter, root.config.table_page_rows as u64)?;
+            let mut table = csv_snapshot_encoded(
+                path,
+                delimiter,
+                root.config.table_page_rows as u64,
+                csv_probe.expect("CSV probe").encoding()?,
+            )?;
             table.total_rows = None;
             Ok(WorkspaceFileSnapshotVm::Table {
                 locator,
@@ -239,7 +249,7 @@ const XLSX_MIME: &str = "application/vnd.openxmlformats-officedocument.spreadshe
 /// Reads one page of a sheet. The cursor is `(sheet, offset)` over the file revision the
 /// WebView is displaying: a file that changed on disk fails with `changed-on-disk` instead of
 /// mixing rows from two versions. Pages are re-read from the start of the file (csv/xlsx
-/// streaming), which keeps memory bounded to one page regardless of file size.
+/// streaming); workbook metadata and shared strings are additional to the returned page.
 pub(crate) fn read_table_page(
     root: &ResolvedWorkspaceRoot,
     path: &Path,
@@ -270,7 +280,8 @@ pub(crate) fn read_table_page(
             serde_json::json!({ "path": path.to_string_lossy() }),
         ));
     }
-    let revision = revision_for_path(path)?;
+    let (revision, csv_probe) =
+        revision_and_encoding_probe(path, matches!(extension.as_str(), "csv" | "tsv"))?;
     if let Some(expected) = expected_revision
         && &revision != expected
     {
@@ -286,7 +297,13 @@ pub(crate) fn read_table_page(
     match extension.as_str() {
         "csv" | "tsv" => {
             let delimiter = if extension == "tsv" { b'\t' } else { b',' };
-            let mut page = csv_page(path, delimiter, offset, limit)?;
+            let mut page = csv_page_encoded(
+                path,
+                delimiter,
+                offset,
+                limit,
+                csv_probe.expect("CSV probe").encoding()?,
+            )?;
             page.total_rows = None;
             Ok(page)
         }
@@ -308,28 +325,235 @@ pub(crate) fn read_table_page(
 
 // --- CSV / TSV ------------------------------------------------------------------
 
-fn decode_table_bytes(bytes: &[u8]) -> CommandResult<String> {
-    super::service::decode_table_text(bytes)
-        .map_err(|code| CommandErrorVm::new(code, serde_json::json!({})))
+const DECODE_CHUNK_BYTES: usize = 64 * 1024;
+type TableEncoding = (&'static encoding_rs::Encoding, usize);
+
+struct CsvProbe {
+    detector: chardetng::EncodingDetector,
+    prefix: Vec<u8>,
+    all_ascii: bool,
+}
+impl CsvProbe {
+    fn new() -> Self {
+        Self {
+            detector: chardetng::EncodingDetector::new(),
+            prefix: Vec::new(),
+            all_ascii: true,
+        }
+    }
+    fn feed(&mut self, bytes: &[u8]) {
+        let take = (DECODE_CHUNK_BYTES - self.prefix.len()).min(bytes.len());
+        self.prefix.extend_from_slice(&bytes[..take]);
+        self.all_ascii &= bytes.is_ascii();
+        self.detector.feed(bytes, false);
+    }
+    fn encoding(mut self) -> CommandResult<TableEncoding> {
+        use encoding_rs::{Encoding, GB18030, GBK, UTF_8, WINDOWS_1252};
+        let unsupported =
+            || CommandErrorVm::new("workspace-file.encoding-unsupported", serde_json::json!({}));
+        self.detector.feed(b"", true);
+        let (encoding, bom) = Encoding::for_bom(&self.prefix).unwrap_or_else(|| {
+            (
+                if self.all_ascii {
+                    UTF_8
+                } else {
+                    self.detector.guess(None, true)
+                },
+                0,
+            )
+        });
+        if encoding == UTF_8 {
+            return Ok((encoding, bom));
+        }
+        let chinese = encoding == GBK || encoding == GB18030;
+        if bom == 0
+            && ((!chinese && encoding != WINDOWS_1252)
+                || super::service::looks_like_binary(&self.prefix))
+        {
+            return Err(unsupported());
+        }
+        let mut sample = String::with_capacity(self.prefix.len() * 3 + 4);
+        let (_, _, replaced) = encoding
+            .new_decoder_without_bom_handling()
+            .decode_to_string(&self.prefix[bom..], &mut sample, false);
+        if replaced
+            || super::service::has_text_controls(&sample)
+            || (bom == 0
+                && (sample.contains(char::REPLACEMENT_CHARACTER)
+                    || !super::service::looks_like_legacy_text(&sample, chinese)))
+        {
+            return Err(unsupported());
+        }
+        Ok((encoding, bom))
+    }
 }
 
-fn csv_reader(path: &Path, delimiter: u8) -> CommandResult<csv::Reader<std::io::Cursor<Vec<u8>>>> {
-    let bytes = std::fs::read(path).map_err(|io| super::paths::io_path_error(io, path, "read"))?;
-    let content = decode_table_bytes(&bytes)?;
+// Character-set detection sees the full input on the existing version-hash pass, not just
+// the current page (an ASCII-only prefix does not establish UTF-8).
+fn revision_and_encoding_probe(
+    path: &Path,
+    csv: bool,
+) -> CommandResult<(FileRevisionVm, Option<CsvProbe>)> {
+    let mut probe = csv.then(CsvProbe::new);
+    let revision = revision_for_path_with(path, |chunk| {
+        if let Some(probe) = &mut probe {
+            probe.feed(chunk);
+        }
+    })?;
+    Ok((revision, probe))
+}
+
+/// Wraps a byte source and decodes it to UTF-8 incrementally so a page read never holds the
+/// whole file in memory. The decoder is `encoding_rs`' own incremental decoder; this wrapper
+/// only routes bytes through it and tracks the two things the table gates need: the decoded
+/// UTF-8 window and whether any malformed sequence was replaced. Malformed input is remembered,
+/// not silently accepted: the table reader turns it into `encoding-unsupported` at the record
+/// that hits it, preserving the non-decodable-content gate of the whole-file reader.
+struct DecodingReader<R: Read> {
+    source: R,
+    decoder: encoding_rs::Decoder,
+    /// Reused source chunk: bytes not yet fed to the decoder start at `input_pos`.
+    input: Vec<u8>,
+    input_pos: usize,
+    /// Decoded output not yet consumed by the reader, starting at `out_pos`. `decode_to_string`
+    /// appends into the String's spare capacity, so chunks never reallocate or copy.
+    output: String,
+    out_pos: usize,
+    malformed: bool,
+    /// The source returned EOF; the next decoder call must be the final one.
+    source_eof: bool,
+    /// The final decoder call ran (a finished decoder must not be called again).
+    finished: bool,
+}
+
+impl<R: Read> DecodingReader<R> {
+    fn new(source: R, encoding: &'static encoding_rs::Encoding) -> Self {
+        Self {
+            source,
+            decoder: encoding.new_decoder_without_bom_handling(),
+            input: Vec::new(),
+            input_pos: 0,
+            output: String::with_capacity(DECODE_CHUNK_BYTES * 3 + 4),
+            out_pos: 0,
+            malformed: false,
+            source_eof: false,
+            finished: false,
+        }
+    }
+
+    /// Feeds input to the decoder until at least one unread output byte exists or the stream
+    /// ends. One call per source chunk; `decode_to_string` appends to `output`'s spare capacity.
+    fn fill(&mut self) -> CommandResult<()> {
+        if self.finished {
+            return Ok(());
+        }
+        while self.out_pos >= self.output.len() {
+            // The previous window is fully consumed; start a fresh one in the same allocation.
+            self.output.clear();
+            self.out_pos = 0;
+            if self.input_pos >= self.input.len() && !self.source_eof {
+                self.input.resize(DECODE_CHUNK_BYTES, 0);
+                let read = read_up_to(&mut self.source, &mut self.input)?;
+                self.input.truncate(read);
+                self.input_pos = 0;
+                self.source_eof = read < DECODE_CHUNK_BYTES;
+            }
+            if self.source_eof && self.input_pos >= self.input.len() {
+                // Flush a pending partial sequence, if any: a truncated final multi-byte
+                // sequence becomes malformed here instead of silently disappearing.
+                let (_result, _read, replaced) =
+                    self.decoder.decode_to_string(&[], &mut self.output, true);
+                if replaced {
+                    self.malformed = true;
+                }
+                self.finished = true;
+                return Ok(());
+            }
+            let remaining = &self.input[self.input_pos..];
+            let (_result, read, replaced) =
+                self.decoder
+                    .decode_to_string(remaining, &mut self.output, false);
+            debug_assert!(read != 0 || !self.output.is_empty());
+            if replaced {
+                self.malformed = true;
+            }
+            self.input_pos += read;
+        }
+        Ok(())
+    }
+}
+
+impl<R: Read> Read for DecodingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.out_pos >= self.output.len() {
+            self.fill()
+                .map_err(|error| std::io::Error::other(error.code.clone()))?;
+            if self.out_pos >= self.output.len() {
+                return Ok(0); // EOF
+            }
+        }
+        let available = &self.output.as_bytes()[self.out_pos..];
+        let count = buf.len().min(available.len());
+        buf[..count].copy_from_slice(&available[..count]);
+        self.out_pos += count;
+        Ok(count)
+    }
+}
+
+/// Reads until the buffer is full or the source ends; `Interrupted` retries like `Read::read_exact`.
+fn read_up_to<R: Read>(source: &mut R, buf: &mut [u8]) -> CommandResult<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match source.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(io) if io.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(io) => {
+                return Err(CommandErrorVm::new(
+                    "workspace-file.read-failed",
+                    serde_json::json!({ "io": io.to_string() }),
+                ));
+            }
+        }
+    }
+    Ok(filled)
+}
+
+fn csv_reader(
+    path: &Path,
+    delimiter: u8,
+    (encoding, bom): TableEncoding,
+) -> CommandResult<csv::Reader<DecodingReader<File>>> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = File::open(path).map_err(|io| super::paths::io_path_error(io, path, "read"))?;
+    if bom != 0 {
+        file.seek(SeekFrom::Start(bom as u64))
+            .map_err(|io| super::paths::io_path_error(io, path, "read"))?;
+    }
+    let decoding = DecodingReader::new(file, encoding);
     let mut builder = csv::ReaderBuilder::new();
     builder
         .has_headers(false)
         .flexible(true)
         .delimiter(delimiter);
-    Ok(builder.from_reader(std::io::Cursor::new(content.into_bytes())))
+    Ok(builder.from_reader(decoding))
 }
 
-pub(crate) fn csv_snapshot(
+#[cfg(test)]
+fn csv_snapshot(path: &Path, delimiter: u8, page_rows: u64) -> CommandResult<TableSnapshotVm> {
+    let (_, probe) = revision_and_encoding_probe(path, true)?;
+    csv_snapshot_encoded(path, delimiter, page_rows, probe.unwrap().encoding()?)
+}
+fn csv_snapshot_encoded(
     path: &Path,
     delimiter: u8,
     page_rows: u64,
+    encoding: TableEncoding,
 ) -> CommandResult<TableSnapshotVm> {
-    let page = csv_page(path, delimiter, 0, page_rows)?;
+    let page = csv_page_encoded(path, delimiter, 0, page_rows, encoding)?;
     Ok(TableSnapshotVm {
         sheets: vec![TableSheetSummaryVm {
             name: String::new(),
@@ -348,56 +572,100 @@ pub(crate) fn csv_snapshot(
 
 /// Pages over the data rows of a CSV/TSV. The first record is the header when any of its fields
 /// is not a plain number/bool; otherwise every record is data and columns get spreadsheet labels.
-/// Offsets count data rows, so the cursor is stable whether or not a header exists.
+/// Offsets count data rows, so the cursor is stable whether or not a header exists. The file is
+/// streamed (never fully buffered) and a page past the last row returns empty rows and columns.
+#[cfg(test)]
 fn csv_page(path: &Path, delimiter: u8, offset: u64, limit: u64) -> CommandResult<TablePageVm> {
-    let mut reader = csv_reader(path, delimiter)?;
-    let mut records = reader.records();
-    let invalid = || CommandErrorVm::new("workspace-file.table-invalid", serde_json::json!({}));
-    let first = match records.next() {
-        Some(result) => Some(result.map_err(|_| invalid())?),
-        None => None,
+    let (_, probe) = revision_and_encoding_probe(path, true)?;
+    csv_page_encoded(path, delimiter, offset, limit, probe.unwrap().encoding()?)
+}
+fn csv_page_encoded(
+    path: &Path,
+    delimiter: u8,
+    offset: u64,
+    limit: u64,
+    encoding: TableEncoding,
+) -> CommandResult<TablePageVm> {
+    let mut reader = csv_reader(path, delimiter, encoding)?;
+    let read_record = |reader: &mut csv::Reader<DecodingReader<File>>,
+                       record: &mut csv::StringRecord|
+     -> CommandResult<bool> {
+        let result = reader.read_record(record);
+        if reader.get_ref().malformed {
+            // The streaming decoder replaced bytes (now or earlier in the stream): same gate
+            // as the whole-file reader — the page fails instead of showing mojibake.
+            return Err(CommandErrorVm::new(
+                "workspace-file.encoding-unsupported",
+                serde_json::json!({}),
+            ));
+        }
+        match result {
+            Ok(read) => Ok(read),
+            Err(error) => {
+                if error.is_io_error() {
+                    // The streaming reader surfaces disk failures mid-page as read errors.
+                    Err(CommandErrorVm::new(
+                        "workspace-file.read-failed",
+                        serde_json::json!({ "io": error.to_string() }),
+                    ))
+                } else {
+                    Err(CommandErrorVm::new(
+                        "workspace-file.table-invalid",
+                        serde_json::json!({}),
+                    ))
+                }
+            }
+        }
     };
-    let header_record = first
-        .as_ref()
-        .filter(|record| record.iter().any(|field| cell_is_text(&csv_cell(field))))
-        .cloned();
-    let columns = normalise_columns(&match &header_record {
-        Some(record) => record
-            .iter()
-            .map(|field| field.trim().to_string())
-            .collect(),
-        None => vec![String::new(); first.as_ref().map_or(1, csv::StringRecord::len)],
-    });
+    let mut record = csv::StringRecord::new();
+    let mut first = read_record(&mut reader, &mut record)?;
+    let mut header_fields: Option<Vec<String>> = None;
+    if first {
+        if record.iter().any(|field| cell_is_text(&csv_cell(field))) {
+            header_fields = Some(
+                record
+                    .iter()
+                    .map(|field| field.trim().to_string())
+                    .collect(),
+            );
+            first = false;
+        }
+    }
     let mut rows: Vec<Vec<TableCellVm>> = Vec::new();
     let mut skipped = 0u64;
     let mut truncated = false;
-    let admit = |rows: &mut Vec<Vec<TableCellVm>>,
-                 skipped: &mut u64,
-                 truncated: &mut bool,
-                 record: csv::StringRecord| {
-        if *skipped < offset {
-            *skipped += 1;
-            return;
+    let mut width = header_fields.as_ref().map_or(0, Vec::len);
+    if first {
+        // A headerless first record flows through as the first data row.
+        width = width.max(record.len());
+        if skipped < offset {
+            skipped += 1;
+        } else if (rows.len() as u64) < limit {
+            rows.push(record.iter().map(csv_cell).collect());
+        }
+    }
+    while !truncated && read_record(&mut reader, &mut record)? {
+        width = width.max(record.len());
+        if skipped < offset {
+            skipped += 1;
+            continue;
         }
         if rows.len() as u64 >= limit {
-            *truncated = true;
-            return;
-        }
-        rows.push(record.iter().map(csv_cell).collect());
-    };
-    // A header row is never data; a headerless first record flows through as the first data row.
-    if header_record.is_none()
-        && let Some(record) = first
-    {
-        admit(&mut rows, &mut skipped, &mut truncated, record);
-    }
-    for result in records {
-        let record = result.map_err(|_| invalid())?;
-        if truncated {
+            truncated = true;
             break;
         }
-        admit(&mut rows, &mut skipped, &mut truncated, record);
+        rows.push(record.iter().map(csv_cell).collect());
     }
+    // An empty page past the last row carries no columns: the viewer keeps the previous window
+    // instead of letting an offset masquerade as a row count.
+    let past_end = rows.is_empty() && (skipped as u64) < offset;
+    let columns = if past_end {
+        Vec::new()
+    } else if let Some(fields) = header_fields {
+        normalise_columns(&fields)
+    } else {
+        normalise_columns(&vec![String::new(); width.max(1)])
+    };
     Ok(TablePageVm {
         sheet: String::new(),
         columns,
@@ -548,60 +816,174 @@ fn xlsx_page(
         .map_err(|code| CommandErrorVm::new(code, serde_json::json!({})))
 }
 
+/// Densifies one staged row against the page's column window `[col_min, col_max]`, padding to
+/// the full width like `Range::rows()` does for the materialised rectangle.
+fn densify(cells: Vec<(u32, TableCellVm)>, col_min: u32, width: usize) -> Vec<TableCellVm> {
+    let mut dense = vec![TableCellVm::Empty; width.max(1)];
+    for (column, value) in cells {
+        let index = (column - col_min) as usize;
+        if index < dense.len() {
+            dense[index] = value;
+        }
+    }
+    dense
+}
+
+/// Pages one sheet by streaming its cells (`worksheet_cells_reader`) instead of materialising
+/// the whole sheet as a `Range`: only the header-candidate row and the rows inside the requested
+/// window become `TableCellVm` DTOs; rows before the window are counted, not converted. Row and
+/// column positions reproduce the `Range` semantics the paged viewer was built on: cells are
+/// laid out relative to the sheet's used bounding box, missing rows inside the box are emitted
+/// as all-empty data rows, and a late wider column pads the whole page. The header rule matches
+/// CSV: a first row with any text cell labels the columns and is not data; a headerless sheet
+/// gets full-width spreadsheet labels. A page past the last row returns empty rows and columns
+/// so the viewer keeps its previous window.
+///
+/// `open_xlsx_auto` (calamine) loads the shared-string table and styles eagerly; the zip-bomb
+/// and size gates in the callers bound that allocation before any sheet is read. This function
+/// itself only holds the page's staged rows.
 fn xlsx_sheet_page(
     workbook: &mut Xlsx<BufReader<File>>,
     sheet: &str,
     offset: u64,
     limit: u64,
 ) -> Result<TablePageVm, String> {
-    let range = workbook
-        .worksheet_range(sheet)
-        .map_err(|_| "workspace-file.table-invalid".to_string())?;
-    let mut rows: Vec<Vec<TableCellVm>> = Vec::new();
-    let mut truncated = false;
-    let width = range.width();
-    let mut index = 0u64;
-    let mut header: Vec<String> = Vec::new();
-    let mut header_seen = false;
-    for row in range.rows() {
-        let mut cells: Vec<TableCellVm> = row.iter().map(xlsx_cell).collect();
-        cells.resize(width, TableCellVm::Empty);
-        // Same header rule as CSV: a first row with any text cell labels the columns and is not data.
-        if !header_seen && index == 0 && cells.iter().any(cell_is_text) {
-            header = cells
-                .iter()
-                .map(|cell| match cell {
-                    TableCellVm::Text { value } => value.clone(),
-                    TableCellVm::Number { raw, .. } => raw.clone(),
-                    TableCellVm::Bool { value } => value.to_string(),
-                    _ => String::new(),
-                })
-                .collect();
-            header_seen = true;
-            index += 1;
+    let invalid = "workspace-file.table-invalid";
+    let mut cell_reader = match workbook.worksheet_cells_reader(sheet) {
+        Ok(reader) => reader,
+        // calamine treats non-worksheet parts (chartsheets) as empty, same as `worksheet_range`.
+        Err(calamine::XlsxError::NotAWorksheet(_)) => {
+            return Ok(empty_xlsx_page(sheet, offset));
+        }
+        Err(_) => return Err(invalid.to_string()),
+    };
+    let dims = cell_reader.dimensions();
+    // Excel sheets can omit <dimension>. In that case inspect coordinates (not DTOs) to
+    // keep a stable column origin across pages even when a later row extends to the left.
+    const EXCEL_COLUMNS: u32 = 16_384;
+    const EXCEL_ROWS: u32 = 1_048_576;
+    let hinted = dims.start != dims.end && dims.start.1 <= dims.end.1 && dims.end.1 < EXCEL_COLUMNS;
+    let mut col_min = if hinted { dims.start.1 } else { u32::MAX };
+    let mut col_max = if hinted { dims.end.1 } else { 0 };
+    let mut first_row = None;
+    let mut header_candidate = Vec::new();
+    let max_staged_cells = XLSX_MAX_BYTES as usize / std::mem::size_of::<(u32, TableCellVm)>();
+    let mut staged_cells = 0;
+    let mut header = None;
+    let mut data_start = None;
+    let mut last_row = 0u32;
+    let mut staged: Vec<Vec<(u32, TableCellVm)>> = Vec::new();
+    while let Some(cell) = cell_reader.next_cell().map_err(|_| invalid.to_string())? {
+        if matches!(cell.get_value(), calamine::DataRef::Empty) {
             continue;
         }
-        // Offsets count data rows.
-        let data_index = index - u64::from(header_seen);
-        index += 1;
-        if data_index < offset {
+        let (row, col) = cell.get_position();
+        if col >= EXCEL_COLUMNS || row >= EXCEL_ROWS || row < last_row {
+            return Err(invalid.into());
+        }
+        col_min = col_min.min(col);
+        col_max = col_max.max(col);
+        last_row = row;
+        let first = *first_row.get_or_insert(row);
+        if row == first {
+            if header_candidate.len() >= EXCEL_COLUMNS as usize {
+                return Err(invalid.into());
+            }
+            header_candidate.push((col, xlsx_cell(&Data::from(cell.get_value().clone()))));
             continue;
         }
-        if rows.len() as u64 >= limit {
-            truncated = true;
-            break;
+        let data_first = *data_start.get_or_insert_with(|| {
+            let first_cells = std::mem::take(&mut header_candidate);
+            if first_cells.iter().any(|(_, c)| cell_is_text(c)) {
+                header = Some(first_cells);
+                u64::from(first) + 1
+            } else {
+                if offset == 0 {
+                    staged.push(first_cells);
+                }
+                u64::from(first)
+            }
+        });
+        let index = u64::from(row) - data_first;
+        if index < offset {
+            continue;
         }
-        rows.push(cells);
+        let page_row = index - offset;
+        if page_row >= limit {
+            if hinted {
+                break;
+            }
+            continue;
+        }
+        if staged_cells >= max_staged_cells {
+            return Err("workspace-file.table-too-large".into());
+        }
+        staged_cells += 1;
+        staged.resize_with(page_row as usize + 1, Vec::new);
+        staged[page_row as usize].push((col, xlsx_cell(&Data::from(cell.get_value().clone()))));
     }
-    let columns = normalise_columns(&header);
+    let Some(first) = first_row else {
+        return Ok(empty_xlsx_page(sheet, offset));
+    };
+    let data_first = data_start.unwrap_or_else(|| {
+        if header_candidate.iter().any(|(_, c)| cell_is_text(c)) {
+            header = Some(header_candidate);
+            u64::from(first) + 1
+        } else {
+            if offset == 0 {
+                staged.push(header_candidate);
+            }
+            u64::from(first)
+        }
+    });
+    let observed_rows = u64::from(last_row) + 1 - data_first;
+    if offset > observed_rows {
+        return Ok(empty_xlsx_page(sheet, offset));
+    }
+    let available = observed_rows - offset;
+    let count = available.min(limit) as usize;
+    let width = (col_max - col_min + 1) as usize;
+    // A tiny archive can describe a huge sparse rectangle. Never allocate that rectangle
+    // merely for padding: apply the existing table byte ceiling to the page projection too.
+    if count
+        .saturating_mul(width)
+        .saturating_mul(std::mem::size_of::<TableCellVm>())
+        > XLSX_MAX_BYTES as usize
+    {
+        return Err("workspace-file.table-too-large".into());
+    }
+    staged.resize_with(count, Vec::new);
+    let mut labels = vec![String::new(); width];
+    for (c, value) in header.into_iter().flatten() {
+        labels[(c - col_min) as usize] = match value {
+            TableCellVm::Text { value } => value,
+            TableCellVm::Number { raw, .. } => raw,
+            TableCellVm::Bool { value } => value.to_string(),
+            _ => String::new(),
+        };
+    }
     Ok(TablePageVm {
         sheet: sheet.to_string(),
-        columns,
-        rows,
+        columns: normalise_columns(&labels),
+        rows: staged
+            .into_iter()
+            .map(|r| densify(r, col_min, width))
+            .collect(),
         offset,
         total_rows: None,
-        truncated,
+        truncated: available > limit,
     })
+}
+
+fn empty_xlsx_page(sheet: &str, offset: u64) -> TablePageVm {
+    TablePageVm {
+        sheet: sheet.to_string(),
+        columns: Vec::new(),
+        rows: Vec::new(),
+        offset,
+        total_rows: None,
+        truncated: false,
+    }
 }
 
 fn xlsx_cell(value: &Data) -> TableCellVm {
@@ -828,6 +1210,80 @@ mod tests {
     }
 
     #[test]
+    fn csv_columns_follow_the_widest_record_not_the_first_row() {
+        // First row is all numbers (no text header anywhere), but a later record is wider:
+        // columns must cover every record's cells, not just the first row's.
+        let (_dir, path) = temp_file("wide.csv", b"1,2\n3,4,5\n");
+        let table = csv_snapshot(&path, b',', 10).unwrap();
+        assert_eq!(table.columns, vec!["A", "B", "C"]);
+        assert_eq!(
+            table.rows[1],
+            vec![num(3.0, "3"), num(4.0, "4"), num(5.0, "5")]
+        );
+        // The page cursor reports the same columns.
+        assert_eq!(csv_page(&path, b',', 0, 10).unwrap().columns.len(), 3);
+    }
+
+    #[test]
+    fn xlsx_columns_cover_all_columns_of_headerless_sheets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("numeric.xlsx");
+        // No text cell anywhere, so there is no header: the sheet must show full-width A/B/C.
+        write_minimal_xlsx(&path, &[["1", "2", "3"], ["4", "5", "6"], ["7", "8", "9"]]);
+        let page = xlsx_page(&path, Some("Data"), 0, 500).unwrap();
+        assert_eq!(page.columns, vec!["A", "B", "C"]);
+        assert_eq!(page.rows.len(), 3);
+        assert_eq!(page.rows[0][1], num(2.0, "2"));
+        // A boolean-only sheet gets the same treatment.
+        let path_bool = dir.path().join("bools.xlsx");
+        write_minimal_xlsx(&path_bool, &[["true", "false", ""]]);
+        let page_bool = xlsx_page(&path_bool, Some("Data"), 0, 500).unwrap();
+        assert_eq!(page_bool.columns, ["A", "B", "C"]);
+        assert_eq!(page_bool.rows[0][0], TableCellVm::Bool { value: true });
+    }
+
+    #[test]
+    fn xlsx_streaming_page_matches_the_materialised_result_on_sparse_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("sparse.xlsx");
+        write_minimal_xlsx(
+            &path,
+            &[
+                ["item", "qty", "ok"],
+                ["apple", "3", "1"],
+                ["pear", "", "0"],
+            ],
+        );
+        // `worksheet_cells_reader` yields cells in stream order; a paged read must still
+        // produce a rectangular page with the header suppressed and blanks preserved.
+        let page = xlsx_page(&path, Some("Data"), 0, 500).unwrap();
+        assert_eq!(page.columns, vec!["item", "qty", "ok"]);
+        assert_eq!(page.rows.len(), 2);
+        assert_eq!(page.rows[0][0], text("apple"));
+        assert_eq!(page.rows[1][1], text("")); // an explicitly stored empty inline string, not an absent cell
+    }
+
+    #[test]
+    fn csv_page_after_the_last_row_returns_an_empty_page_with_no_columns() {
+        let (_dir, path) = temp_file("rows.csv", b"a,b\n1,2\n");
+        let past_end = csv_page(&path, b',', 5, 2).unwrap();
+        assert!(past_end.rows.is_empty());
+        assert!(past_end.columns.is_empty());
+        assert!(!past_end.truncated);
+    }
+
+    #[test]
+    fn xlsx_page_after_the_last_row_returns_an_empty_page() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("book.xlsx");
+        write_minimal_xlsx(&path, &[["item", "qty", "ok"], ["apple", "3", "1"]]);
+        let past_end = xlsx_page(&path, Some("Data"), 5, 2).unwrap();
+        assert!(past_end.rows.is_empty());
+        assert!(past_end.columns.is_empty());
+        assert!(!past_end.truncated);
+    }
+
+    #[test]
     fn pdf_encryption_is_detected_from_the_trailer_or_the_head() {
         // Ordinary encrypted PDFs carry /Encrypt in the trailer at the very end of the file.
         let mut body = b"%PDF-1.7\n".to_vec();
@@ -867,6 +1323,22 @@ mod tests {
 
     /// Minimal OOXML workbook with one inline-string sheet, zipped on disk.
     fn write_minimal_xlsx(path: &Path, rows: &[[&str; 3]]) {
+        let cells: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .flat_map(|(r, row)| {
+                row.iter()
+                    .enumerate()
+                    .map(move |(c, v)| (r as u32, c as u32, *v))
+            })
+            .collect();
+        write_sparse_xlsx(path, &cells);
+    }
+
+    /// Minimal OOXML workbook whose single sheet holds exactly the cells listed (positions are
+    /// 0-based `(row, column)`); values are numbers or inline strings. Used to check the
+    /// streaming pager against sparse sheets: gaps, boxes not rooted at A1, late wide columns.
+    fn write_sparse_xlsx(path: &Path, cells: &[(u32, u32, &str)]) {
         let mut zip = zip::ZipWriter::new(std::io::BufWriter::new(File::create(path).unwrap()));
         put_zip_entry(
             &mut zip,
@@ -891,24 +1363,241 @@ mod tests {
         let mut sheet = String::from(
             r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
         );
-        for (index, row) in rows.iter().enumerate() {
-            let row_number = index + 1;
-            sheet.push_str(&format!(r#"<row r="{row_number}">"#));
-            for (column, value) in row.iter().enumerate() {
-                let reference = format!("{}{row_number}", spreadsheet_column(column));
-                if value.parse::<f64>().is_ok() {
-                    sheet.push_str(&format!(r#"<c r="{reference}"><v>{value}</v></c>"#));
-                } else {
-                    sheet.push_str(&format!(
-                        r#"<c r="{reference}" t="inlineStr"><is><t>{value}</t></is></c>"#
-                    ));
+        // Group the cells by row (they arrive sorted), one <row> per row index.
+        let mut current_row: Option<u32> = None;
+        for (row, column, value) in cells {
+            if current_row != Some(*row) {
+                if current_row.is_some() {
+                    sheet.push_str("</row>");
                 }
+                sheet.push_str(&format!(r#"<row r="{}">"#, row + 1));
+                current_row = Some(*row);
             }
+            let reference = format!("{}{}", spreadsheet_column(*column as usize), row + 1);
+            if let Ok(flag) = value.parse::<bool>() {
+                sheet.push_str(&format!(
+                    r#"<c r="{reference}" t="b"><v>{}</v></c>"#,
+                    u8::from(flag)
+                ));
+            } else if value.parse::<f64>().is_ok() {
+                sheet.push_str(&format!(r#"<c r="{reference}"><v>{value}</v></c>"#));
+            } else {
+                sheet.push_str(&format!(
+                    r#"<c r="{reference}" t="inlineStr"><is><t>{value}</t></is></c>"#
+                ));
+            }
+        }
+        if current_row.is_some() {
             sheet.push_str("</row>");
         }
         sheet.push_str("</sheetData></worksheet>");
         put_zip_entry(&mut zip, "xl/worksheets/sheet1.xml", &sheet);
         zip.finish().unwrap();
+    }
+
+    #[test]
+    fn xlsx_streaming_page_matches_the_materialised_layout_on_sparse_sheets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("sparse.xlsx");
+        // A box rooted at B3 (not A1), a hole at sheet row 4 and a late wider column in D5.
+        write_sparse_xlsx(
+            &path,
+            &[(2, 1, "label"), (2, 2, "1"), (4, 1, "5"), (4, 3, "7")],
+        );
+        let page = xlsx_page(&path, Some("Data"), 0, 500).unwrap();
+        // The header is the first row of the box (B3); its labels are relative to column B,
+        // so column C (no header cell) falls back to its spreadsheet label — the same
+        // normalisation the materialised `Range` path produced.
+        assert_eq!(page.columns, vec!["label", "1", "C"]);
+        // The hole at sheet row 4 is an all-empty data row of the box, like `Range::rows`.
+        assert_eq!(page.rows.len(), 2);
+        assert_eq!(page.rows[0], vec![TableCellVm::Empty; 3]);
+        assert_eq!(
+            page.rows[1],
+            vec![num(5.0, "5"), TableCellVm::Empty, num(7.0, "7")]
+        );
+        assert!(!page.truncated);
+        // Offset 1 skips the gap row and lands on the wide row; D pads the whole page.
+        let wide = xlsx_page(&path, Some("Data"), 1, 500).unwrap();
+        assert_eq!(wide.rows.len(), 1);
+        assert_eq!(
+            wide.rows[0],
+            vec![num(5.0, "5"), TableCellVm::Empty, num(7.0, "7")]
+        );
+        // Offset 2 is exactly the end: no rows, header labels kept (same as the old loop).
+        let end = xlsx_page(&path, Some("Data"), 2, 500).unwrap();
+        assert!(end.rows.is_empty());
+        assert_eq!(end.columns, vec!["label", "1", "C"]);
+        // Offset 3 is past the end: an empty page with no columns.
+        let last = xlsx_page(&path, Some("Data"), 3, 500).unwrap();
+        assert!(last.rows.is_empty());
+        assert!(last.columns.is_empty());
+    }
+
+    #[test]
+    fn xlsx_streaming_skips_rows_before_the_window_without_building_cells() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("window.xlsx");
+        // One header row plus 6 data rows; the window starts at data offset 4, one row fits.
+        let mut cells = vec![(0u32, 0u32, "h"), (0, 1, "c1"), (0, 2, "c2")];
+        for row in 1..=6u32 {
+            for column in 0..3u32 {
+                cells.push((row, column, "1"));
+            }
+        }
+        write_sparse_xlsx(&path, &cells);
+        let page = xlsx_page(&path, Some("Data"), 4, 1).unwrap();
+        assert_eq!(page.columns, vec!["h", "c1", "c2"]);
+        // Only the in-window row is returned and the remaining row is reported truncated.
+        assert_eq!(page.rows.len(), 1);
+        assert!(page.truncated);
+        // A window that exactly reaches the last row reports the end, not truncation.
+        let tail = xlsx_page(&path, Some("Data"), 5, 1).unwrap();
+        assert_eq!(tail.rows.len(), 1);
+        assert!(!tail.truncated);
+    }
+
+    #[test]
+    fn csv_streaming_decodes_legacy_encodings_and_reports_binary_as_unsupported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // GB18030 bytes for a small Chinese CSV with a header and a data row.
+        let csv_text = "名称,数量\n苹果,3\n项目文件与目录的编号以及任务执行记录,4\n";
+        let (gb_bytes, _, _) = encoding_rs::GB18030.encode(csv_text);
+        let path = dir.path().join("gbk.csv");
+        std::fs::write(&path, &gb_bytes).unwrap();
+        let table = csv_snapshot(&path, b',', 10).unwrap();
+        assert_eq!(table.columns, vec!["名称", "数量"]);
+        assert_eq!(table.rows[0][0], text("苹果"));
+        assert_eq!(table.rows[0][1], num(3.0, "3"));
+        assert_eq!(table.rows.len(), 2);
+        // UTF-16 LE with BOM streams too.
+        let utf16: Vec<u8> = "\u{feff}a,b\n1,2\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let path16 = dir.path().join("utf16.csv");
+        std::fs::write(&path16, &utf16).unwrap();
+        let table16 = csv_snapshot(&path16, b',', 10).unwrap();
+        assert_eq!(table16.columns, vec!["a", "b"]);
+        assert_eq!(table16.rows[0][1], num(2.0, "2"));
+        // Malformed GB18030 (truncated sequence) still fails with the stable code.
+        let mut broken: Vec<u8> = gb_bytes.to_vec();
+        broken.push(0x81);
+        let path_broken = dir.path().join("broken.csv");
+        std::fs::write(&path_broken, &broken).unwrap();
+        assert_eq!(
+            csv_snapshot(&path_broken, b',', 10).unwrap_err().code,
+            "workspace-file.encoding-unsupported"
+        );
+    }
+
+    #[test]
+    fn csv_streaming_handles_a_file_larger_than_one_decode_chunk() {
+        // A file crossing the 64 KiB sample/chunk boundary still pages correctly at the far end.
+        let mut body = String::from("name,value\n");
+        for index in 0..5000 {
+            body.push_str(&format!("row-{index},{}\n", index));
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("large.csv");
+        std::fs::write(&path, body.as_bytes()).unwrap();
+        let last = csv_page(&path, b',', 4995, 10).unwrap();
+        assert_eq!(last.rows.len(), 5);
+        assert_eq!(last.rows[0][0], text("row-4995"));
+        assert_eq!(last.rows[4][1], num(4999.0, "4999"));
+        assert!(!last.truncated);
+    }
+
+    #[test]
+    fn csv_streaming_utf8_file_whose_sample_cuts_mid_character() {
+        // 90 KiB of Chinese UTF-8: the 64 KiB detection sample ends mid 3-byte character and
+        // the file must still detect as UTF-8 and stream correctly (no GB18030 fallback).
+        let mut body = String::from("名称,数量\n");
+        let line = "苹果,3\n";
+        while body.len() < 96 * 1024 {
+            body.push_str(line);
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("utf8.csv");
+        std::fs::write(&path, body.as_bytes()).unwrap();
+        let page = csv_page(&path, b',', 0, 5).unwrap();
+        assert_eq!(page.columns, vec!["名称", "数量"]);
+        assert_eq!(page.rows.len(), 5);
+        assert_eq!(page.rows[0][0], text("苹果"));
+        assert!(page.truncated);
+        // A page at the far end still decodes: the row count is 1 header + N data rows.
+        let data_rows = (body.matches('\n').count() - 1) as u64;
+        let last = csv_page(&path, b',', data_rows - 2, 500).unwrap();
+        assert_eq!(last.rows.len(), 2);
+        assert!(!last.truncated);
+    }
+
+    #[test]
+    fn csv_streaming_detects_a_western_tail_but_rejects_it_when_utf8_is_explicit() {
+        // ASCII header plus a raw invalid byte beyond the sample: the file is not valid UTF-8
+        // anywhere, so the malformed gate must reject it instead of showing replacement glyphs.
+        let mut body = b"name,value\n".to_vec();
+        body.extend(std::iter::repeat_n(b'a', 70 * 1024));
+        body.extend_from_slice(b"\nprice,\xe9\n");
+        let (_dir, path) = temp_file("western.csv", &body);
+        let page = csv_page(&path, b',', 1, 10).unwrap();
+        assert_eq!(page.rows[0][1], text("é"));
+        let mut explicit = vec![0xef, 0xbb, 0xbf];
+        explicit.extend_from_slice(&body);
+        let (_dir, path) = temp_file("broken-utf8.csv", &explicit);
+        assert_eq!(
+            csv_page(&path, b',', 1, 10).unwrap_err().code,
+            "workspace-file.encoding-unsupported"
+        );
+    }
+
+    /// Timing scaffold for the paged table path (run with `cargo test -- --ignored`).
+    /// Measures the review's fixed scenarios: 3 pure-number columns, 1k/100k/300k rows,
+    /// first and last page, 500-row page size — CSV/TSV streaming and XLSX cell streaming.
+    /// Not part of the regular suite: timings depend on the machine and the shared target.
+    #[test]
+    #[ignore]
+    fn table_page_timing_baseline() {
+        use std::time::Instant;
+        for rows in [1_000_u64, 100_000, 300_000] {
+            let mut body = String::from("a,b,c\n");
+            for index in 0..rows {
+                body.push_str(&format!("{index},{index},{index}\n"));
+            }
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("bench.csv");
+            std::fs::write(&path, body.as_bytes()).unwrap();
+            let first = Instant::now();
+            let page = csv_page(&path, b',', 0, 500).unwrap();
+            let first_ms = first.elapsed().as_millis();
+            assert_eq!(page.rows.len(), 500);
+            let last = Instant::now();
+            let tail = csv_page(&path, b',', rows - 5, 500).unwrap();
+            let last_ms = last.elapsed().as_millis();
+            assert_eq!(tail.rows.len(), 5);
+            println!("csv rows={rows}: first 500 rows {first_ms}ms, last page {last_ms}ms");
+
+            // Same shape as an XLSX: one header row plus `rows` numeric rows.
+            let xlsx_path = dir.path().join("bench.xlsx");
+            let mut cells = vec![(0u32, 0u32, "a"), (0, 1, "b"), (0, 2, "c")];
+            for row in 1..=(rows as u32) {
+                for column in 0..3u32 {
+                    cells.push((row, column, "1"));
+                }
+            }
+            write_sparse_xlsx(&xlsx_path, &cells);
+            let first = Instant::now();
+            let page = xlsx_page(&xlsx_path, Some("Data"), 0, 500).unwrap();
+            let xlsx_first_ms = first.elapsed().as_millis();
+            assert_eq!(page.rows.len(), 500);
+            let last = Instant::now();
+            let tail = xlsx_page(&xlsx_path, Some("Data"), rows - 5, 500).unwrap();
+            let xlsx_last_ms = last.elapsed().as_millis();
+            assert_eq!(tail.rows.len(), 5);
+            println!(
+                "xlsx rows={rows}: first 500 rows {xlsx_first_ms}ms, last page {xlsx_last_ms}ms"
+            );
+        }
     }
 
     #[test]

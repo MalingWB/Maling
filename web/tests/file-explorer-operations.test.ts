@@ -29,6 +29,8 @@ import {
   fileTreeWithDraft,
   type FileTreeEntryMutation,
 } from '@/components/workspace/files/file-explorer-store';
+import { fileContentStore } from '@/components/workspace/files/file-content-store';
+import type { FileWorkspaceResource } from '@/components/workspace/right-workspace-context';
 import { FALLBACK_WORKSPACE_FILES } from '@/components/workspace/workspace-layout';
 import type { WorkspaceDirectoryEntryVm } from '@/types';
 
@@ -330,8 +332,61 @@ describe('cut / copy / paste within the workspace', () => {
     api.moveWorkspaceEntry.mockRejectedValueOnce({ code: 'workspace-file.already-exists', params: { path: 'x' } });
     const failed = await store.pasteEntry(PROJECT, 'lib');
     expect(failed).toEqual({ status: 'failed', errorCode: 'workspace-file.already-exists', params: { path: 'x' } });
-    // A failed cut-paste leaves nothing to undo and keeps the cut entry marked.
     expect(store.canUndo(PROJECT)).toBe(false);
+    expect(store.snapshot(PROJECT).clipboard).toEqual({ mode: 'cut', entry: entry('docs', 'directory') });
+    api.moveWorkspaceEntry.mockResolvedValueOnce(entry('src/docs', 'directory'));
+    expect((await store.pasteEntry(PROJECT, 'src')).status).toBe('done');
+    expect(store.snapshot(PROJECT).clipboard).toBeNull();
+  });
+
+  it('does not consume newer clipboard contents when a move or its undo finishes', async () => {
+    const { store } = await setup();
+    const source = entry('src/a.txt', 'file');
+    const newer = entry('src/b.txt', 'file');
+    let finish!: (value: WorkspaceDirectoryEntryVm) => void;
+    api.moveWorkspaceEntry.mockImplementationOnce(() => new Promise<WorkspaceDirectoryEntryVm>((resolve) => { finish = resolve; }));
+    store.cutEntry(PROJECT, source);
+    const moving = store.pasteEntry(PROJECT, 'dest');
+    await vi.waitFor(() => expect(api.moveWorkspaceEntry).toHaveBeenCalledOnce());
+    store.copyEntry(PROJECT, newer);
+    finish(entry('dest/a.txt', 'file'));
+    expect((await moving).status).toBe('done');
+    expect(store.snapshot(PROJECT).clipboard).toEqual({ mode: 'copy', entry: newer });
+    api.moveWorkspaceEntry.mockResolvedValueOnce(source);
+    expect((await store.undo(PROJECT)).status).toBe('done');
+    expect(store.snapshot(PROJECT).clipboard).toEqual({ mode: 'copy', entry: newer });
+  });
+
+  it.each(['create', 'copy'] as const)('blocks undo of %s while a descendant has unsaved edits', async (kind) => {
+    const { store, mutations } = await setup();
+    const folder = entry('dest', 'directory');
+    if (kind === 'create') {
+      await store.startDraft(PROJECT, '', 'directory');
+      api.createWorkspaceEntry.mockResolvedValueOnce(folder);
+      expect((await store.createEntry(PROJECT, 'dest')).status).toBe('done');
+    } else {
+      store.copyEntry(PROJECT, entry('src', 'directory'));
+      api.copyWorkspaceEntry.mockResolvedValueOnce(folder);
+      expect((await store.pasteEntry(PROJECT, '')).status).toBe('done');
+    }
+    const child = entry('dest/notes.txt', 'file');
+    const resource: FileWorkspaceResource = { kind: 'file', key: `file:${child.canonicalPath}`, projectId: PROJECT.projectId, workspacePath: null, scopeKey: 'test', title: child.name, attention: false, locator: { projectId: PROJECT.projectId, canonicalPath: child.canonicalPath, relativePath: child.relativePath, scope: 'workspace' }, target: null, targetRevision: 0 };
+    api.readFileResource.mockResolvedValue({ kind: 'text', locator: resource.locator, name: child.name, content: 'disk', revision: { byteLength: 4, modifiedAtNs: '1', contentHash: 'disk' }, encoding: 'utf-8', language: 'text', editable: true, lineEnding: 'lf', limitationCode: null, externalAccessGrant: null });
+    await fileContentStore.load(resource);
+    try {
+      fileContentStore.updateText(resource.key, 'unsaved draft');
+      api.writeFileResource.mockRejectedValueOnce({ code: 'workspace-file.changed-on-disk' });
+      api.deleteWorkspaceEntry.mockResolvedValue({ entry: folder, receiptId: 'trash' });
+      expect(await store.undo(PROJECT)).toMatchObject({ status: 'failed', errorCode: 'workspace-file.unsaved-changes' });
+      expect(api.deleteWorkspaceEntry).not.toHaveBeenCalled();
+      expect(fileContentStore.snapshot(resource.key).snapshot).toMatchObject({ content: 'unsaved draft' });
+      expect(fileContentStore.snapshot(resource.key).saveState.kind).toBe('conflict');
+      expect(mutations.some((m) => m.kind === 'removed')).toBe(false);
+      expect(store.canUndo(PROJECT)).toBe(true);
+      await fileContentStore.reload(resource.key);
+      expect((await store.undo(PROJECT)).status).toBe('done');
+      expect(api.deleteWorkspaceEntry).toHaveBeenCalledExactlyOnceWith(PROJECT, folder.relativePath);
+    } finally { await fileContentStore.release(resource.key); }
   });
 
   it('scopes file-name search to a folder and clears the scope with the query', async () => {

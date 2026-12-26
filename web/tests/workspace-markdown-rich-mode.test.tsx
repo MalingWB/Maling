@@ -77,8 +77,8 @@ it('offers 编辑 for an editable Markdown file, opens the rich editor on demand
   const root = createRoot(host);
   try {
     await act(async () => root.render(<Harness value={'# Notes\n\nHello world'} />));
-    await until(() => !!option(host, 'rich'), 'switch rendered');
-    expect(option(host, 'rich')!.disabled).toBe(false);
+    // The option starts disabled while the lossless admission check is pending, then enables.
+    await until(() => option(host, 'rich')?.disabled === false, 'admission check passed');
     expect(host.querySelector('[data-rich-markdown-editor]')).toBeNull();
 
     await choose(host, 'rich');

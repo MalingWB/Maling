@@ -824,6 +824,7 @@
       "tableLoadMore": "Cargar más",
       "tableJumpToRow": "Fila",
       "tableJump": "Ir",
+      "tableJumpOutOfRange": "El número de fila está fuera de los límites de la tabla.",
       "pdfPreviousPage": "Página anterior",
       "pdfNextPage": "Página siguiente",
       "pdfZoom": "Zoom",

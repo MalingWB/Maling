@@ -18648,6 +18648,11 @@ mod tests {
         let paths = crate::storage::GoldBandPaths::new(repo_root.clone());
         let task_id = "task-dispatch-plan";
         let run_id = "run-001";
+        crate::storage::write_json(
+            &paths.task_file(task_id),
+            &crate::runtime::TaskState::new(task_id),
+        )
+        .unwrap();
         let entry = dispatch_plan_workflow(
             vec![
                 dispatch_plan_worker("dev", "entry-dev-goal", "entry-model", None),

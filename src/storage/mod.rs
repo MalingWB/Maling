@@ -1,6 +1,9 @@
 pub mod configuration;
 pub mod core_state;
+mod publish;
 pub mod sqlite;
+pub use publish::publish_noreplace;
+pub(crate) use publish::rename_at;
 
 use crate::config::{
     ManagedAgentId, ProjectIdentityConfig, SettingsConfig, project_identity_config,

@@ -27,6 +27,13 @@ use super::runtime::WorkspaceFileRuntime;
 const SEARCH_SKIPPED_ENTRY_NAME: &str = ".git";
 
 pub(crate) fn revision_for_path(path: &Path) -> CommandResult<FileRevisionVm> {
+    revision_for_path_with(path, |_| {})
+}
+
+pub(super) fn revision_for_path_with(
+    path: &Path,
+    mut observe: impl FnMut(&[u8]),
+) -> CommandResult<FileRevisionVm> {
     let metadata =
         std::fs::metadata(path).map_err(|io_error| io_path_error(io_error, path, "read"))?;
     let mut file = File::open(path).map_err(|io_error| io_path_error(io_error, path, "read"))?;
@@ -40,6 +47,7 @@ pub(crate) fn revision_for_path(path: &Path) -> CommandResult<FileRevisionVm> {
             break;
         }
         hasher.update(&buffer[..read]);
+        observe(&buffer[..read]);
     }
     Ok(FileRevisionVm {
         byte_length: metadata.len(),
@@ -707,7 +715,7 @@ fn decode_text(bytes: &[u8]) -> Result<(String, &'static str), &'static str> {
 
 /// NUL bytes, or (for a sample long enough to judge) more than 5% control characters, mark
 /// binary content. ESC is excluded: ANSI-coloured logs are text.
-fn looks_like_binary(bytes: &[u8]) -> bool {
+pub(super) fn looks_like_binary(bytes: &[u8]) -> bool {
     let sample = &bytes[..bytes.len().min(64 * 1024)];
     if sample.contains(&0) {
         return true;
@@ -723,7 +731,7 @@ fn looks_like_binary(bytes: &[u8]) -> bool {
 }
 
 /// Control characters other than the text whitespace set never appear in decodable text.
-fn has_text_controls(text: &str) -> bool {
+pub(super) fn has_text_controls(text: &str) -> bool {
     text.chars()
         .take(64 * 1024)
         // ESC stays allowed: ANSI-coloured logs are text (same rule as `looks_like_binary`).
@@ -732,7 +740,7 @@ fn has_text_controls(text: &str) -> bool {
 
 /// Chinese legacy text must actually contain CJK; Western legacy text must be mostly ASCII. Both
 /// rules keep ciphertext that decodes without errors from passing as text.
-fn looks_like_legacy_text(text: &str, legacy_chinese: bool) -> bool {
+pub(super) fn looks_like_legacy_text(text: &str, legacy_chinese: bool) -> bool {
     let mut total = 0usize;
     let mut cjk = 0usize;
     let mut ascii = 0usize;
@@ -754,11 +762,6 @@ fn looks_like_legacy_text(text: &str, legacy_chinese: bool) -> bool {
     } else {
         ascii * 2 >= total
     }
-}
-
-/// Text of a table file (CSV/TSV) decoded with the same encoding policy as the editor.
-pub(super) fn decode_table_text(bytes: &[u8]) -> Result<String, &'static str> {
-    decode_text(bytes).map(|(content, _)| content)
 }
 
 fn encode_text(content: &str, encoding: &str) -> Option<Vec<u8>> {

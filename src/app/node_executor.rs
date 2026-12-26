@@ -1994,6 +1994,8 @@ mod tests {
     }
 
     fn write_attachment_test_run(app: &App) {
+        let task = crate::runtime::TaskState::new("task-001");
+        crate::storage::write_json(&app.paths.task_file(&task.id), &task).unwrap();
         let run = crate::runtime::RunState {
             connection_specs: Vec::new(),
             version: VERSION.to_string(),

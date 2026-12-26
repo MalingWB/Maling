@@ -824,6 +824,7 @@
       "tableLoadMore": "載入更多",
       "tableJumpToRow": "行號",
       "tableJump": "前往",
+      "tableJumpOutOfRange": "行號超出表格範圍",
       "pdfPreviousPage": "上一頁",
       "pdfNextPage": "下一頁",
       "pdfZoom": "縮放",

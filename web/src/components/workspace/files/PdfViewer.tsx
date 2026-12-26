@@ -1,5 +1,5 @@
 import { ChevronLeft, ChevronRight, LoaderCircle } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { workspaceFilePreviewUrl } from '@/api';
 import { Button } from '@/components/ui/button';
@@ -21,6 +21,8 @@ const ZOOM_LEVELS = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
 const RENDER_WINDOW = 2;
 /** Documents above this page count render pages strictly on demand (no prefetch). */
 const LARGE_DOCUMENT_PAGES = 300;
+/** Pages measured per layout publish; bounds setState count while slots stream in. */
+const LAYOUT_BATCH = 8;
 
 type PdfDocument = PDFDocumentProxy;
 
@@ -45,7 +47,6 @@ export function PdfViewer({ snapshot, className }: { snapshot: DocumentFileSnaps
   const visiblePages = useRef(new Set<number>());
   const [rendered, setRendered] = useState<Set<number>>(() => new Set());
   const pageContainers = useRef(new Map<number, HTMLDivElement>());
-  const rendering = useRef(new Set<number>());
 
   useEffect(() => {
     let cancelled = false;
@@ -72,12 +73,17 @@ export function PdfViewer({ snapshot, className }: { snapshot: DocumentFileSnaps
     });
     return () => {
       cancelled = true;
+      visiblePages.current.clear();
       void loaded?.destroy();
       setPdf(null);
+      setLayouts([]);
+      setRendered(new Set());
     };
   }, [snapshot.previewGrant.token]);
 
-  // Measure the first page once to lay out every slot before any page renders.
+  // Measure the first page once, then stream the remaining slot sizes in bounded batches: the
+  // first slots appear before every page has been probed, and large documents stay single-batch.
+  // Batches yield to the event loop so the browser can paint the slots that already exist.
   useEffect(() => {
     if (!pdf) return;
     let cancelled = false;
@@ -85,19 +91,26 @@ export function PdfViewer({ snapshot, className }: { snapshot: DocumentFileSnaps
       const first = await pdf.getPage(1);
       const base = first.getViewport({ scale: 1 });
       if (cancelled) return;
-      const next: PageLayout[] = [{ width: base.width, height: base.height }];
+      // Slots beyond what is measured yet keep the first page's size; each batch replaces the
+      // placeholders it measured with the real sizes.
+      const next: PageLayout[] = Array.from({ length: pdf.numPages }, () => ({ width: base.width, height: base.height }));
+      setLayouts([...next]);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      if (cancelled) return;
+      if (pdf.numPages > LARGE_DOCUMENT_PAGES) return;
       for (let pageNumber = 2; pageNumber <= pdf.numPages; pageNumber += 1) {
-        // Only sample sizes for large documents: per-page probes cost a parse each.
-        if (pdf.numPages <= LARGE_DOCUMENT_PAGES) {
-          const page = await pdf.getPage(pageNumber);
-          const viewport = page.getViewport({ scale: 1 });
-          next.push({ width: viewport.width, height: viewport.height });
-        } else {
-          next.push({ width: base.width, height: base.height });
+        const page = await pdf.getPage(pageNumber);
+        if (cancelled) return;
+        const viewport = page.getViewport({ scale: 1 });
+        next[pageNumber - 1] = { width: viewport.width, height: viewport.height };
+        if ((pageNumber - 1) % LAYOUT_BATCH === 0 || pageNumber === pdf.numPages) {
+          if (cancelled) return;
+          setLayouts([...next]);
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          if (cancelled) return;
         }
       }
-      if (!cancelled) setLayouts(next);
-    })();
+    })().catch(() => { /* a destroyed document rejects mid-probe; the load cleanup already reset the slots */ });
     return () => { cancelled = true; };
   }, [pdf]);
 
@@ -142,34 +155,6 @@ export function PdfViewer({ snapshot, className }: { snapshot: DocumentFileSnaps
     return () => { observer.disconnect(); mutation.disconnect(); };
   }, [layouts.length]);
 
-  const renderPage = useCallback(async (pageNumber: number, container: HTMLDivElement) => {
-    if (!pdf || rendering.current.has(pageNumber)) return;
-    const layout = layouts[pageNumber - 1];
-    if (!layout) return;
-    rendering.current.add(pageNumber);
-    try {
-      const page = await pdf.getPage(pageNumber);
-      const viewport = page.getViewport({ scale });
-      const pixelRatio = Math.min(2, window.devicePixelRatio || 1);
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.floor(viewport.width * pixelRatio);
-      canvas.height = Math.floor(viewport.height * pixelRatio);
-      canvas.style.width = '100%';
-      canvas.style.height = '100%';
-      const context = canvas.getContext('2d');
-      if (!context) return;
-      const task = page.render({ canvas, canvasContext: context, viewport: page.getViewport({ scale: scale * pixelRatio }) });
-      await task.promise;
-      const textHost = document.createElement('div');
-      textHost.className = 'textLayer';
-      const textLayer = new pdfjs.TextLayer({ textContentSource: page.streamTextContent(), container: textHost, viewport });
-      await textLayer.render();
-      container.replaceChildren(canvas, textHost);
-    } finally {
-      rendering.current.delete(pageNumber);
-    }
-  }, [pdf, layouts, scale]);
-
   return (
     <div className={cn('flex h-full min-h-0 flex-col', className)} data-pdf-viewer="true">
       <div className="flex shrink-0 items-center gap-1 border-b border-border/50 px-2 py-1">
@@ -210,8 +195,8 @@ export function PdfViewer({ snapshot, className }: { snapshot: DocumentFileSnaps
                 className="relative mx-auto my-4 overflow-hidden bg-white shadow-sm"
                 style={{ width: layout.width * scale, height: layout.height * scale }}
               >
-                {rendered.has(pageNumber) ? (
-                  <PageCanvas pageNumber={pageNumber} render={renderPage} layout={layout} scale={scale} />
+                {rendered.has(pageNumber) && pdf ? (
+                  <PageCanvas pdf={pdf} pageNumber={pageNumber} layout={layout} scale={scale} />
                 ) : null}
               </div>
             );
@@ -232,24 +217,53 @@ export function PdfViewer({ snapshot, className }: { snapshot: DocumentFileSnaps
   );
 }
 
-/** Canvas + text layer for one rendered page; released when the page leaves the render window. */
-function PageCanvas({ pageNumber, render, layout, scale }: {
+/**
+ * Canvas + text layer for one rendered page, owned by this mount alone. The effect re-runs when the
+ * document, page or scale changes; its cleanup cancels exactly the render task and text layer it
+ * started, and the pipeline re-checks that it is still the owner after every await — so a late
+ * result of a superseded or unmounted render can never paint into the container that now belongs
+ * to another document, scale, or mount.
+ */
+function PageCanvas({ pdf, pageNumber, layout, scale }: {
+  pdf: PdfDocument;
   pageNumber: number;
-  render: (pageNumber: number, container: HTMLDivElement) => Promise<void>;
   layout: PageLayout;
   scale: number;
 }) {
   const host = useRef<HTMLDivElement | null>(null);
-  const renderedScale = useRef<number | null>(null);
   useEffect(() => {
-    const element = host.current;
-    if (!element) return;
-    if (renderedScale.current === scale) return;
-    let cancelled = false;
-    renderedScale.current = scale;
-    void render(pageNumber, element).catch(() => { if (!cancelled) renderedScale.current = null; });
-    return () => { cancelled = true; };
-  }, [pageNumber, render, scale]);
+    const container = host.current;
+    if (!container) return;
+    let alive = true;
+    let task: { cancel?: () => void } | null = null;
+    let textLayer: { cancel?: () => void } | null = null;
+    const cancelOwned = () => { void task?.cancel?.(); textLayer?.cancel?.(); };
+    void (async () => {
+      const page = await pdf.getPage(pageNumber);
+      if (!alive) return;
+      const viewport = page.getViewport({ scale });
+      const pixelRatio = Math.min(2, window.devicePixelRatio || 1);
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.floor(viewport.width * pixelRatio);
+      canvas.height = Math.floor(viewport.height * pixelRatio);
+      canvas.style.width = '100%';
+      canvas.style.height = '100%';
+      const context = canvas.getContext('2d');
+      if (!context || !alive) return;
+      const rendered = page.render({ canvas, canvasContext: context, viewport: page.getViewport({ scale: scale * pixelRatio }) });
+      task = rendered;
+      const textHost = document.createElement('div');
+      textHost.className = 'textLayer';
+      const layer = new pdfjs.TextLayer({ textContentSource: page.streamTextContent(), container: textHost, viewport });
+      textLayer = layer;
+      await rendered.promise;
+      if (!alive) return;
+      await layer.render();
+      if (!alive) return;
+      container.replaceChildren(canvas, textHost);
+    })().catch(() => { /* cancelled or destroyed-document rejections: the new owner renders instead */ });
+    return () => { alive = false; cancelOwned(); };
+  }, [pdf, pageNumber, scale]);
   return <div ref={host} className="absolute inset-0" style={{ width: layout.width * scale, height: layout.height * scale }} />;
 }
 

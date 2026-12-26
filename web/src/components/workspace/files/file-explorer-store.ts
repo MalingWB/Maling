@@ -431,9 +431,9 @@ export class FileExplorerStore {
     const entry = clipboard.entry;
     const refresh = [parentRelativePath(entry.relativePath), targetParentRelativePath].filter((path, index, all) => all.indexOf(path) === index);
     if (clipboard.mode === 'cut') {
-      this.setSnapshot(runtime, { ...runtime.snapshot, clipboard: null });
       return this.runOperation(runtime, entry.relativePath, async () => {
         const to = await this.moveWithContent(root, entry, targetParentRelativePath);
+        if (runtime.snapshot.clipboard === clipboard) this.setSnapshot(runtime, { ...runtime.snapshot, clipboard: null });
         this.pushOperation(runtime, { kind: 'move', from: entry, to });
         return { status: 'done', entry: to };
       }, refresh);
@@ -464,7 +464,12 @@ export class FileExplorerStore {
     runtime.operations.pop();
     switch (operation.kind) {
       case 'create':
+      case 'copy':
         return this.runOperation(runtime, operation.entry.relativePath, async () => {
+          if (!await fileContentStore.flushWithin(root.projectId, operation.entry.canonicalPath)) {
+            this.pushOperation(runtime, operation);
+            throw { code: 'workspace-file.unsaved-changes', params: { path: operation.entry.canonicalPath } };
+          }
           const deletion = await deleteWorkspaceEntry(root, operation.entry.relativePath);
           this.afterRemoved(runtime, deletion.entry);
           return { status: 'done', entry: null };
@@ -497,12 +502,6 @@ export class FileExplorerStore {
           }
           return { status: 'done', entry };
         }, [operation.to.relativePath, operation.from.relativePath].map(parentRelativePath));
-      case 'copy':
-        return this.runOperation(runtime, operation.entry.relativePath, async () => {
-          const deletion = await deleteWorkspaceEntry(root, operation.entry.relativePath);
-          this.afterRemoved(runtime, deletion.entry);
-          return { status: 'done', entry: null };
-        }, [parentRelativePath(operation.entry.relativePath)]);
       case 'delete':
         return this.runOperation(runtime, operation.entry.relativePath, async () => {
           const entry = await restoreWorkspaceEntry(root, operation.receiptId);
@@ -521,7 +520,6 @@ export class FileExplorerStore {
     this.setSnapshot(runtime, {
       ...runtime.snapshot,
       expanded: new Set([...runtime.snapshot.expanded].map((path) => remapRelativePath(path, entry.relativePath, to.relativePath))),
-      clipboard: null,
     });
     await fileContentStore.releaseWithin(root.projectId, entry.canonicalPath);
     this.emitMutation({ root, kind: 'moved', from: entry, to });

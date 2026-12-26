@@ -824,6 +824,7 @@
       "tableLoadMore": "さらに読み込む",
       "tableJumpToRow": "行",
       "tableJump": "移動",
+      "tableJumpOutOfRange": "行番号が表の範囲外です",
       "pdfPreviousPage": "前のページ",
       "pdfNextPage": "次のページ",
       "pdfZoom": "ズーム",

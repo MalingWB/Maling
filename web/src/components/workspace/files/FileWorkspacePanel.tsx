@@ -461,6 +461,9 @@ function FileSnapshotContent({
   const markdownMode = markdown
     ? (markdownLivePreviewAvailable ? fileContentStore.markdownMode(resource.key) : 'source')
     : null;
+  // The rich editor mounts its own surface; local image grants must serve it too, not just the
+  // CodeMirror live preview (both resolve the same raw sources through the file store).
+  const [richEditing, setRichEditing] = useState(false);
   const markdownSources = useMemo(
     () => snapshot?.kind === 'text' && markdown ? markdownImageSources(snapshot.content) : [],
     [markdown, snapshot?.kind === 'text' ? snapshot.content : null],
@@ -512,15 +515,18 @@ function FileSnapshotContent({
       setRemoteImageTrustState('failed');
     }
   }, [untrustedRemoteImages.hosts]);
+  const showingMarkdownImages = markdownMode === 'live-preview' || richEditing;
   useEffect(() => {
     if (!markdown) return;
+    // Local image grants serve both Markdown renderings that show pictures: the live preview and
+    // the rich editor (its inline images load through the same resolved grant tokens).
     void fileContentStore.syncMarkdownImages(
       resource.key,
-      markdownMode === 'live-preview' ? markdownSources : [],
+      showingMarkdownImages ? markdownSources : [],
     );
-  }, [markdown, markdownMode, markdownSources, resource.key]);
+  }, [markdown, showingMarkdownImages, markdownSources, resource.key]);
   useEffect(() => {
-    if (!markdown || markdownMode !== 'live-preview') return;
+    if (!markdown || !showingMarkdownImages) return;
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
         fileContentStore.ensureMarkdownImagePreviews(resource.key);
@@ -528,7 +534,7 @@ function FileSnapshotContent({
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
-  }, [markdown, markdownMode, resource.key]);
+  }, [markdown, showingMarkdownImages, resource.key]);
   if (!snapshot) return null;
   if (snapshot.kind === 'text') {
     return (
@@ -542,7 +548,7 @@ function FileSnapshotContent({
             </Button>
           </div>
         ) : null}
-        {markdownMode === 'live-preview' && untrustedRemoteImages.count > 0 ? (
+        {showingMarkdownImages && untrustedRemoteImages.count > 0 ? (
           <div className="flex shrink-0 items-center gap-2 border-b border-border/60 px-3 py-2 text-xs" data-remote-markdown-images="true">
             <ImageIcon className="size-3.5 shrink-0 text-muted-foreground" />
             <TruncatedText text={remoteImagesMessage} className="min-w-0 flex-1" contentClassName="break-words" />
@@ -586,6 +592,7 @@ function FileSnapshotContent({
           markdownMode={markdownMode}
           markdownLivePreviewAvailable={markdownLivePreviewAvailable}
           onMarkdownModeChange={(mode) => fileContentStore.setMarkdownMode(resource.key, mode)}
+          onRichEditingChange={setRichEditing}
           quoteLabel={resource.locator.relativePath ?? resource.locator.canonicalPath}
           markdownImages={markdownImages}
           markdownHasTableImages={markdownTableHasImages}
