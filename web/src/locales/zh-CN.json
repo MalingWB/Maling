@@ -1238,6 +1238,9 @@
       "invalid_request": "执行参数无效，请检查选择后重试。",
       "corrupt": "该交付记录无法读取，请刷新后重试。",
       "invalid_schema": "当前输出协议无效，无法继续提交。",
+      "node_cannot_fail": "此节点只有一轮，不能提交不通过。",
+      "missing_output_note": "请填写产出备注。",
+      "output_too_long": "产出字段与备注合计不能超过 16000 个字符。",
       "invalid_source": "当前交付来源无效，请重新派发任务。",
       "confirmation_required": "请先完成拟新增缺陷确认后再提交。",
       "invalid_revision": "内容不满足规则，请检查后重试。",
@@ -3432,7 +3435,10 @@
       "forgeBindingTag": "生成 · {{title}}",
       "removeForgeBinding": "解除生成绑定",
       "forgeProjectMismatch": "生成来源属于其他项目，请切换回该项目，或移除输入框中的生成标记后再发送",
-      "forgeRequiresDirect": "生成会话需要使用 Direct 模式，请切换后再发送"
+      "forgeRequiresDirect": "生成会话需要使用 Direct 模式，请切换后再发送",
+      "remoteTaskSubmit": "领取并执行",
+      "removeRemoteTask": "移除远程任务",
+      "remoteTaskRunMode": "远程任务只支持 Direct 或 Workflow 模式，请切换后再发送"
     },
     "branchPicker": {
       "label": "分支",
@@ -3667,7 +3673,8 @@
       "unavailable": "任务看板暂不可用",
       "empty": "暂无匹配任务",
       "optionsFailed": "选项加载失败",
-      "prepare": "准备执行",
+      "preview": "预览",
+      "execute": "执行",
       "openRun": "查看会话",
       "local": "本机执行",
       "history": "本机执行历史",
@@ -3730,10 +3737,10 @@
       "staleResult": "交付稿已变更，请刷新后查看最新状态。"
     },
     "pending": {
-      "title": "本机待处理",
       "tab": {
         "verify": "待核实",
-        "revise": "待修订"
+        "revise": "待修订",
+        "draft": "待提交"
       },
       "loading": "正在加载本机待处理记录…",
       "empty": "暂无本机待处理记录",
@@ -3744,7 +3751,7 @@
       "manualCheckAction": "人工处理",
       "manualLabel": "处理备注",
       "manualPlaceholder": "说明处理情况",
-      "manualHint": "记录后该项不再出现在本机待处理，不改变稿件和远端任务状态。",
+      "manualHint": "记录后不再提示此项，不改变交付稿和远端任务状态。",
       "manualRecording": "正在记录…",
       "manualTooLong": "处理备注不能超过 4096 字节。",
       "state": {
@@ -3803,38 +3810,17 @@
       "materials": "参考材料",
       "requirements": "任务要求",
       "feedback": "交接说明",
-      "project": "本地项目",
-      "chooseProject": "选择本地项目",
-      "noProjects": "暂无本地项目",
-      "projectsFailed": "本地项目列表加载失败",
-      "mode": "执行模式",
-      "direct": "Direct",
-      "workflow": "Workflow",
-      "supplement": "补充说明",
-      "supplementPlaceholder": "输入本次执行的补充说明",
-      "executionUnavailable": "当前仅可预览，暂不能领取执行",
-      "start": "领取并执行",
+      "supplementLabel": "补充说明：",
+      "execution": {
+        "capability": "服务端未给当前运行时开通执行能力，只能预览。",
+        "node": "这不是流程节点任务，码灵不能执行，请在 Multica 上处理。",
+        "gateway": "本机执行通道未就绪，请确认已连接 Multica 后重试。"
+      },
       "content": "任务内容",
-      "agent": "Provider",
-      "chooseAgent": "选择 Provider",
-      "noAgents": "未配置可用的 Provider",
-      "agentsFailed": "Provider 列表加载失败",
-      "template": "工作流模板",
-      "chooseTemplate": "选择工作流模板",
-      "noTemplates": "暂无工作流模板",
-      "templatesFailed": "工作流模板加载失败",
-      "starting": "正在执行任务…",
-      "startFailed": "任务执行未完成",
-      "resultTitle": "执行结果",
-      "resultSuccess": "执行成功",
-      "resultFailure": "执行失败",
-      "resultPaused": "执行已暂停",
-      "resultAccepted": "交付已受理",
       "resultUnknown": "提交结果待核实",
       "resultFailed": "提交失败，需处理后重试",
       "resultMissing": "确认缺稿",
-      "resultDraft": "已生成交付稿，尚未提交",
-      "resultNoDraft": "未生成交付稿"
+      "resultDraft": "已生成交付稿，尚未提交"
     },
     "result": {
       "reviewAction": "核对并提交",

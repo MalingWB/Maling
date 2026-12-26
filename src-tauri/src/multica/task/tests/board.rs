@@ -160,6 +160,7 @@ impl TaskBoardSource for Source {
                     .map(|plan| plan.as_ref().map(|_| "plan".into())),
                 tasks: (task_start..task_start + task_count)
                     .map(|j| RemoteBoardTaskVm {
+                        is_node_task: Some(true),
                         remote_task_id: match (query.search.as_str(), i, j) {
                             (_, 0, 0) => REMOTE.into(),
                             ("mixed", _, 1) => " ".into(),
@@ -243,8 +244,9 @@ impl TaskBoardSource for Source {
                 goal: "goal".into(),
                 content: "goal prompt".into(),
                 materials: vec!["ref".into()],
-                requirements: vec![],
-                feedback: None,
+                output_fields: vec![],
+                handoff: None,
+                is_node_task: true,
             },
         ))
     }
@@ -386,7 +388,7 @@ async fn task_board_one_page_per_call_with_independent_group_task_and_option_cur
     assert_eq!(
         first["groups"][0]["tasks"][0],
         json!({
-            "remoteTaskId":REMOTE,"nodeName":"node","round":2,"agentName":"agent","status":"queued"
+            "remoteTaskId":REMOTE,"isNodeTask":true,"nodeName":"node","round":2,"agentName":"agent","status":"queued"
         })
     );
     assert_eq!(first["workspaceId"], "ws");
@@ -488,7 +490,7 @@ async fn task_board_one_page_per_call_with_independent_group_task_and_option_cur
         json!({
             "workspaceId":"ws", "bindingGeneration":0, "runtimeId":"runtime", "registrationId":id,
             "remoteTaskId":REMOTE, "goal":"goal", "content":"goal prompt",
-            "materials":["ref"], "requirements":[], "feedback":null, "canExecute":false
+            "materials":["ref"], "outputFields":[], "handoff":null, "execution":"gateway"
         })
     );
     assert_eq!(source.reads.load(SeqCst), before + 1);
@@ -518,11 +520,12 @@ async fn task_board_preview_can_execute_requires_gateway_registration_and_capabi
     let page = json!(board(handle.clone(), query("")).await.unwrap());
     let id = page["registrationId"].as_str().unwrap().to_owned();
     let detail = json!(preview(handle.clone(), locator(&id)).await.unwrap());
-    assert_eq!(detail["canExecute"], false, "no gateway installed");
+    assert_eq!(detail["execution"], "gateway");
+    assert_eq!(page["execution"], "gateway");
 
     app.manage::<Arc<dyn Gateway>>(Arc::new(InstalledGateway));
     let detail = json!(preview(handle.clone(), locator(&id)).await.unwrap());
-    assert_eq!(detail["canExecute"], true);
+    assert_eq!(detail["execution"], "ready");
 
     shared.lock().unwrap().set_runtime_id("ws", "runtime");
     let page = json!(board(handle.clone(), query("")).await.unwrap());
@@ -532,7 +535,8 @@ async fn task_board_preview_can_execute_requires_gateway_registration_and_capabi
             .await
             .unwrap()
     );
-    assert_eq!(detail["canExecute"], false, "capability missing");
+    assert_eq!(detail["execution"], "capability");
+    assert_eq!(page["execution"], "capability");
     error(preview(handle.clone(), locator(&id)).await, STALE);
 }
 

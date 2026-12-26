@@ -5196,7 +5196,7 @@ fn conversation_create_origin_label(input: &ConversationCreateInputVm) -> &'stat
     if forged { "forge" } else { "" }
 }
 
-fn conversation_create_command(
+pub(crate) fn conversation_create_command(
     input: &ConversationCreateInputVm,
 ) -> anyhow::Result<gold_band::app::CreateConversationTaskCommand> {
     let run_mode = conversation_run_mode_from_label(&input.run_mode)
@@ -5434,7 +5434,7 @@ pub fn rerun_conversation_task_vm(
     })
 }
 
-fn emit_conversation_run_started(
+pub(crate) fn emit_conversation_run_started(
     app: &App,
     project_id: &str,
     task_id: &str,

@@ -1,9 +1,12 @@
 use std::fmt;
 
-use rusqlite::{Row, params};
+use rusqlite::{OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
-use super::super::{DeliveryRecord, DeliveryStore, StoreError, store, valid_key, validate_scope};
+use super::super::{
+    DeliveryRecord, DeliverySource, DeliveryStore, DeliveryTask, StoreError, store, valid_key,
+    validate_scope,
+};
 use super::Submission;
 use crate::config::RemoteTranscriptOrigin;
 
@@ -34,7 +37,7 @@ impl PendingScope {
     }
 }
 
-/// The two lists a user still has to act on.
+/// Actionable delivery categories, each backed by a single submission state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PendingCategory {
@@ -42,6 +45,8 @@ pub enum PendingCategory {
     Verify,
     /// `failed`: the submission did not complete.
     Revise,
+    /// `none` after publication; the desktop additionally checks the live claim.
+    Draft,
 }
 
 impl PendingCategory {
@@ -49,6 +54,7 @@ impl PendingCategory {
         match self {
             Self::Verify => "unknown",
             Self::Revise => "failed",
+            Self::Draft => "none",
         }
     }
 }
@@ -97,6 +103,18 @@ pub struct PendingSummary {
     pub updated_at: i64,
     /// The revision of the draft this row belongs to; a manual check expects it.
     pub revision: u64,
+    pub missing_result: bool,
+}
+
+/// Conversation notice for a single claimed task. Never materializes the draft,
+/// its attachment manifest, history of created resources, or output schema.
+pub struct PendingRunState {
+    pub task: DeliveryTask,
+    pub source: DeliverySource,
+    pub revision: u64,
+    pub conclusion: Option<&'static str>,
+    pub confirmed: bool,
+    pub submission: Submission,
 }
 
 #[derive(Debug)]
@@ -159,6 +177,76 @@ impl DeliveryStore {
         Ok(PendingPage { items, next_cursor })
     }
 
+    /// Primary-key projection for one visible conversation. Resolve the local run
+    /// from the gateway first; never scan old delivery rows for a matching run.
+    pub fn pending_run_state(
+        &self,
+        mut current_scope: impl FnMut() -> Option<PendingScope>,
+        remote_task_id: &str,
+    ) -> Result<Option<PendingRunState>, StoreError> {
+        let scope = current_scope().ok_or(StoreError::InvalidClaim)?;
+        let key = scope.key(remote_task_id)?;
+        let raw = self
+            .connection()?
+            .query_row(
+                "SELECT d.task, d.source, d.revision, d.missing_result,
+                    d.confirmed_revision IS d.revision,
+                    json_extract(CAST(d.result AS TEXT), '$.conclusion'),
+                    s.state, s.step, s.detail, s.updated_at, s.manually_checked_at, s.note
+             FROM deliveries d JOIN submissions s ON s.task_key=d.task_key
+             WHERE d.task_key=?1 AND s.remote_task_id=?2 AND s.manually_checked_at IS NULL
+               AND s.state IN ('none','failed','unknown')
+               AND (d.result IS NOT NULL OR d.missing_result=1)",
+                params![key, remote_task_id],
+                |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, u64>(2)?,
+                        row.get::<_, bool>(3)?,
+                        row.get::<_, bool>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        Submission::read(row),
+                    ))
+                },
+            )
+            .optional()?;
+        if current_scope().as_ref() != Some(&scope) {
+            return Err(StoreError::InvalidClaim);
+        }
+        let Some((task, source, revision, missing, confirmed, conclusion, submission)) = raw else {
+            return Ok(None);
+        };
+        let task: DeliveryTask = store::decode(&task)?;
+        let owner = &task.owner;
+        if task.remote_task_id != remote_task_id
+            || owner.origin != scope.origin
+            || owner.workspace_id != scope.workspace_id
+            || owner.runtime_id != scope.runtime_id
+        {
+            return Err(StoreError::InvalidClaim);
+        }
+        let source = store::decode_turn_source(&source, owner, revision, missing)?;
+        if !source.validate(owner) {
+            return Err(StoreError::InvalidSource);
+        }
+        let conclusion = match (missing, conclusion.as_deref()) {
+            (true, None) => None,
+            (false, Some("pass")) => Some("pass"),
+            (false, Some("fail")) => Some("fail"),
+            (false, Some("blocked")) => Some("blocked"),
+            _ => return Err(StoreError::Corrupt),
+        };
+        Ok(Some(PendingRunState {
+            task,
+            source,
+            revision,
+            confirmed,
+            conclusion,
+            submission: submission?,
+        }))
+    }
+
     /// Read one task through the current scope, no claim required, so it stays visible after restart.
     pub fn load_scoped(
         &self,
@@ -197,7 +285,15 @@ fn read_summary(
         Ok(valid_key(id) && scope.key(id)?.as_slice() == task_key)
     };
     // A submission without its draft row cannot be read or acknowledged.
-    let revision: Option<u64> = row.get("revision")?;
+    let Some(revision) = row.get::<_, Option<u64>>("revision")? else {
+        return Ok(None);
+    };
+    // A pending turn has a submission row before it has a draft. Count it against
+    // the page budget rather than walking arbitrary history looking for results.
+    let missing_result: bool = row.get("missing_result")?;
+    if row.get::<_, bool>("unpublished")? {
+        return Ok(None);
+    }
     let (remote_task_id, submission) = if let Ok(id) = row.get_ref("remote_task_id")?.as_str()
         && matches_key(id)?
     {
@@ -212,11 +308,12 @@ fn read_summary(
         }
         (id, Err(StoreError::Corrupt))
     };
-    Ok(revision.map(|revision| PendingSummary {
+    Ok(Some(PendingSummary {
         remote_task_id,
         submission,
         updated_at,
         revision,
+        missing_result,
     }))
 }
 
@@ -233,7 +330,8 @@ pub(in crate::multica_delivery::local) fn page_sql(
     // A fixed LIMIT avoids SQLite STAT4 reprepare on step.
     format!(
         "SELECT s.task_key, s.remote_task_id, s.state, s.step, s.detail, s.updated_at,
-                s.manually_checked_at, s.note, d.revision
+                s.manually_checked_at, s.note, d.revision, d.missing_result,
+                (s.state='none' AND d.result IS NULL AND d.missing_result=0) AS unpublished
          FROM submissions s LEFT JOIN deliveries d ON d.task_key=s.task_key
          WHERE s.scope = ?1 AND s.state = '{}' AND s.manually_checked_at IS NULL {seek}
          ORDER BY s.updated_at DESC, s.task_key DESC LIMIT {}",

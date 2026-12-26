@@ -169,6 +169,7 @@ pub(super) struct StoredClaim {
     pub(super) flow_node_id: String,
     pub(super) flow_round: u32,
     pub(super) schema: Option<Vec<u8>>,
+    pub(super) node_rules: NodeRules,
     pub(super) registered: Option<RegisteredMapping>,
     pub(super) expires_at: Instant,
     pub(super) lease_stop: Arc<AtomicBool>,
@@ -322,10 +323,9 @@ pub(super) fn map_claim(
     let issue_id = non_empty(issue_id).ok_or(ClaimRejection::MissingIssue)?;
     let token = non_empty(auth_token).ok_or(ClaimRejection::MissingToken)?;
     let flow = flow.ok_or(ClaimRejection::MissingFlow)?;
-    // A node with a single round cannot conclude "fail"; zero rounds means unlimited. Without
-    // a limit from the server nothing is withheld.
+    // Omission means one round. Only explicit zero means unlimited.
     let node_rules = NodeRules {
-        can_fail: flow.rounds_max != Some(1),
+        can_fail: flow.rounds_max.unwrap_or(1) != 1,
         require_output: flow.require_output.unwrap_or(false),
     };
     let flow_run_id =
@@ -365,6 +365,7 @@ pub(super) fn map_claim(
         flow_node_id,
         flow_round: round,
         schema,
+        node_rules,
         registered: None,
         expires_at: now + ttl,
         lease_stop: Arc::new(AtomicBool::new(false)),
@@ -916,6 +917,53 @@ impl<R: Runtime> HttpGateway<R> {
 }
 
 impl<R: Runtime> Gateway for HttpGateway<R> {
+    fn registered_task(&self, project_id: &str, task_uuid: &str, run_uuid: &str) -> Option<Target> {
+        // The claim table (at most CLAIM_CAPACITY entries) already records both UUIDs.
+        // Do not keep a second run index or read the delivery history to resolve a notice.
+        let target = {
+            let table = self.claims.lock().ok()?;
+            let now = Instant::now();
+            let mut matches = table.entries.iter().filter(|(_, claim)| {
+                claim.expires_at > now
+                    && claim.registered.as_ref().is_some_and(|mapping| {
+                        mapping.project_id == project_id
+                            && mapping.task_uuid == task_uuid
+                            && mapping.run_uuid == run_uuid
+                    })
+            });
+            let (key, _) = matches.next()?;
+            if matches.next().is_some() {
+                return None;
+            }
+            Target {
+                scope: gold_band::multica_delivery::local::PendingScope {
+                    origin: gold_band::config::RemoteTranscriptOrigin {
+                        server: key.server.clone(),
+                        account: key.account.clone(),
+                    },
+                    workspace_id: key.workspace_id.clone(),
+                    runtime_id: key.runtime_id.clone(),
+                },
+                generation: key.generation,
+                remote_task_id: key.remote_task_id.clone(),
+            }
+        };
+        self.holds_claim(&target).then_some(target)
+    }
+
+    fn node_rules(&self, target: &Target) -> Option<NodeRules> {
+        let (registration, rules) = {
+            let table = self.claims.lock().ok()?;
+            let claim = table.entries.get(&TokenKey::from_target(target))?;
+            if claim.expires_at <= Instant::now() || claim.registered.is_none() {
+                return None;
+            }
+            (claim.registration_id.clone(), claim.node_rules)
+        };
+        self.registration_check(target, &registration).ok()?;
+        Some(rules)
+    }
+
     fn ready(&self, target: &Target) -> bool {
         if self.client().is_none() {
             return false;

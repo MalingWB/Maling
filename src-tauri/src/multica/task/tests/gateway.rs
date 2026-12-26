@@ -165,6 +165,7 @@ fn token_claim(token: &str, expires_at: Instant) -> StoredClaim {
         flow_node_id: "dev".into(),
         flow_round: 2,
         schema: Some(b"[]".to_vec()),
+        node_rules: NodeRules::default(),
         registered: None,
         expires_at,
         lease_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -390,6 +391,7 @@ fn claim_mapping_accepts_valid_claim_and_defaults_schema_to_empty_array() {
     assert_eq!(stored.flow_run_id, "flow-run");
     assert_eq!(stored.flow_node_id, "dev");
     assert_eq!(stored.flow_round, 2);
+    assert_eq!(stored.node_rules, claim.node_rules);
     assert_eq!(stored.schema.as_deref(), Some(&b"[]"[..]));
     assert!(stored.registered.is_none());
     assert_eq!(stored.expires_at, now + CLAIM_TTL);
@@ -450,9 +452,9 @@ fn claim_mapping_takes_the_node_rules_from_the_claim() {
             require_output: true,
         }
     );
-    // Zero rounds means unlimited, and without a limit nothing is withheld.
+    // The server defaults to a single round. Only an explicit zero means unlimited.
     assert!(rules(Some(0), None).can_fail);
-    assert!(rules(None, None).can_fail);
+    assert!(!rules(None, None).can_fail);
 }
 
 #[test]
@@ -714,6 +716,38 @@ fn submission_body_names_the_claimed_node_in_every_form() {
     let mut body = map_submission(&blocked).unwrap();
     body.set_node_id("node-1");
     assert_eq!(body.node_id(), "node-1");
+}
+
+#[test]
+fn run_notice_is_scoped_to_the_registered_uuids_and_registration() {
+    let app = tauri::test::mock_app();
+    let (shared, registration_id) = manage_shared(&app);
+    let gateway = HttpGateway::new(app.handle().clone());
+    let target = target();
+    let task = delivery_task(&target);
+    let owner = &task.owner;
+    let now = Instant::now();
+    let (claim, mut stored) = map_claim(&target, daemon_task(), now, CLAIM_TTL).unwrap();
+    stored.registration_id = registration_id;
+    assert!(apply_registration(&mut stored, &target, &task));
+    gateway
+        .claims
+        .lock()
+        .unwrap()
+        .insert(TokenKey::from_target(&target), stored, now);
+    let lookup = |project, task, run| gateway.registered_task(project, task, run);
+    assert!(lookup(&owner.project_id, &owner.task_uuid, &owner.run_uuid).as_ref() == Some(&target));
+    assert!(lookup("different", &owner.task_uuid, &owner.run_uuid).is_none());
+    assert!(lookup(&owner.project_id, "different", &owner.run_uuid).is_none());
+    assert!(lookup(&owner.project_id, &owner.task_uuid, "different").is_none());
+    assert_eq!(gateway.node_rules(&target), Some(claim.node_rules));
+    shared.lock().unwrap().set_runtime_id_with_capabilities(
+        "ws",
+        "runtime",
+        vec![RUNTIME_TASK_DELIVERY_V1.into()],
+    );
+    assert!(lookup(&owner.project_id, &owner.task_uuid, &owner.run_uuid).is_none());
+    assert!(!gateway.holds_claim(&target));
 }
 
 #[test]

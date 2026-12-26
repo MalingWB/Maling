@@ -131,20 +131,29 @@ impl Remote {
             .unwrap()
     }
 
-    /// `supplement` is appended to the public prompt after the claim is checked.
+    /// The preview is independent of the prompt edited in the composer.
     fn execute(
         self: &Arc<Self>,
         app: &App,
         command: CreateConversationTaskCommand,
-        supplement: Option<&str>,
+        preview: Option<&str>,
     ) -> anyhow::Result<Outcome> {
         let result = run(
             app,
             self.claim.target.clone(),
-            command,
-            supplement,
+            &command,
+            preview.unwrap_or(&command.content),
             self.clone(),
-            |worker, _, _, _, _| (worker, ()),
+            |worker, initial, _, _, _| {
+                assert_eq!(self.trail(), "ready claim register start live");
+                let (task_id, run_id, task) = self.registered.get().unwrap();
+                assert_eq!(&initial.task_id, task_id);
+                assert_eq!(&initial.id, run_id);
+                assert_eq!(initial.task_uuid.as_ref(), Some(&task.owner.task_uuid));
+                assert_eq!(initial.uuid.as_ref(), Some(&task.owner.run_uuid));
+                assert!(!self.paths.repo_root.join("wire-prompt.json").exists());
+                (worker, ())
+            },
         );
         if let Some((task_id, ..)) = self.registered.get() {
             close_fixture(&self.paths, task_id).unwrap();
@@ -464,7 +473,16 @@ fn claim_lost_after_the_confirmed_start_keeps_the_registered_run_without_executi
         configured_remote("direct-delivery", direct_command(), |remote| {
             remote.admission = Admission::LostAfterStart
         });
-    let result = remote.execute(&app, command, None);
+    let result = run(
+        &app,
+        remote.claim.target.clone(),
+        &command,
+        &command.content,
+        remote.clone(),
+        |_, _, _, _, _| -> (App, ()) {
+            panic!("a failed delivery binding cannot return a locator")
+        },
+    );
     assert!(is_invalid_claim(&result), "{:?}", result.as_ref().err());
     assert_eq!(remote.trail(), "ready claim register start live");
     assert!(!app.paths.repo_root.join("wire-prompt.json").exists());
@@ -564,13 +582,12 @@ fn default_rules_keep_fail_and_noteless_pass_publishable() {
 }
 
 #[test]
-fn direct_appends_user_supplement_after_claim_content_validation() {
-    let (_temp, app, command, remote) =
+fn direct_checks_the_original_preview_but_executes_the_edited_prompt() {
+    let (_temp, app, mut command, remote) =
         configured_remote("direct-delivery", direct_command(), |_| {});
     let previewed = command.content.clone();
-    let outcome = remote
-        .execute(&app, command, Some("supplement note"))
-        .unwrap();
+    command.content = "user edit\n\nhandoff\n\nadditional instructions".into();
+    let outcome = remote.execute(&app, command, Some(&previewed)).unwrap();
     assert_eq!(outcome.run.status, RunStatus::Completed);
     assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
     let blocks: serde_json::Value =
@@ -578,8 +595,9 @@ fn direct_appends_user_supplement_after_claim_content_validation() {
     let wire = blocks[0]["text"].as_str().unwrap();
     let hidden = format!("\n\n<hidden data-gold-band-hidden=\"true\" title=\"{SECTION}\">");
     let (public, hidden_section) = wire.split_once(&hidden).expect("hidden delivery block");
-    assert!(public.contains(&format!("{previewed}\n\nsupplement note")));
-    assert!(!hidden_section.contains("supplement note"));
+    assert!(public.contains("user edit\n\nhandoff\n\nadditional instructions"));
+    assert!(!public.contains(&previewed));
+    assert!(!hidden_section.contains("additional instructions"));
 }
 
 #[test]

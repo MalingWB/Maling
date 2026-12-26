@@ -1,7 +1,7 @@
 import { listen } from '@tauri-apps/api/event';
 import { applyAgentDiagnosticUpdate, applyAgentModelConfigUpdate, AGENT_MODEL_CONFIG_UPDATED_EVENT, type AgentModelConfigUpdate } from '@/lib/agent-diagnostic-update';
 import { setChannelAppName } from '@/lib/channel-app-name';
-import { provideTerminalAuth, subscribeTerminalEvents, listTerminalSessions } from './api';
+import { provideTerminalAuth, subscribeTerminalEvents, listTerminalSessions, startRemoteQueuedTask } from './api';
 import { TerminalOtpDialog } from '@/components/terminal/TerminalOtpDialog';
 import {
   dismissTerminalOtpRequest,
@@ -182,6 +182,10 @@ import {
 import { ProjectRunModeManagement } from './pages/ProjectRunModeManagement';
 import { RunModeManagementPage } from './pages/RunModeManagementPage';
 import { RemoteTaskManagementPage } from './pages/RemoteTaskManagementPage';
+import { RemoteDeliveryNotice } from './components/conversation/RemoteDeliveryNotice';
+import {
+  remoteTaskDraftText, remoteTaskDraftTitle, remoteTaskLocator, type RemoteTaskExecuteTarget,
+} from './components/conversation/remoteTaskDraft';
 import { ScheduledTaskManagementPage } from './pages/ScheduledTaskManagementPage';
 import { ConnectionsTerminalPage } from './pages/ConnectionsTerminalPage';
 import { ScheduledTaskDetailPage } from './pages/ScheduledTaskDetailPage';
@@ -189,7 +193,7 @@ import { scheduledTriggerTarget } from './lib/scheduled-task-navigation';
 import { PersonalAnalyticsPage } from './pages/PersonalAnalyticsPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { createInitialCreateTaskDraft, TaskListPage, type CreateTaskDraftState } from './pages/TaskListPage';
-import { resetConversationComposerDraft } from '@/lib/conversation-composer-draft';
+import { resetConversationComposerDraft, type ConversationComposerRemoteTaskBinding } from '@/lib/conversation-composer-draft';
 import { useEventDrivenRefresh } from '@/lib/use-event-driven-refresh';
 import { GitRequirementDialog } from '@/components/git/GitRequirementDialog';
 import { GitBranchPickerSnapshotProvider } from '@/components/git/GitBranchPickerSnapshotContext';
@@ -349,6 +353,7 @@ import type {
   WallpaperPreferencesVm,
   GitCapabilityVm,
   ForgeSourceItemVm,
+  ConversationRunLocatorVm,
 } from './types';
 
 export function workflowRepairTargetFromMissingItems(
@@ -1179,6 +1184,7 @@ export function App() {
   const [taskList, setTaskList] = useState<TaskListVm | null>(null);
   const [createTaskDraft, setCreateTaskDraft] = useState<CreateTaskDraftState>(() => createInitialCreateTaskDraft());
   const composerDraftRef = useRef<ConversationComposerDraftBoundaryHandle | null>(null);
+  const remoteSubmitPending = useRef(false);
   const [workflow, setWorkflow] = useState<WorkflowVm | null>(null);
   const [workspacePickerOpen, setWorkspacePickerOpen] = useState(false);
   const [loading, setLoading] = useState<VisibleRefreshMode | null>(null);
@@ -2272,7 +2278,10 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
         // best-effort：事件驱动刷新失败不阻断 UI，手动操作仍会触发正常刷新。
       }
     },
-    [subscribeRemoteTaskUpdates],
+    [notify => subscribeRemoteTaskUpdates((_, __, errorCode) => {
+      if (errorCode) setError(displayAppError(t, { code: errorCode, params: {} }));
+      notify();
+    })],
   );
 
   useEffect(() => {
@@ -3366,7 +3375,37 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     </WorkflowGraphDirectionProvider>
   );
 
-  async function submitConversationInput(input: ConversationCreateInput, sentAttachments?: readonly { id: string; name: string }[]) {
+  /** Preview is read-only. Only the explicit send below can claim this task. */
+  function executeRemoteTask({ preview, group, task }: RemoteTaskExecuteTarget) {
+    const draft = composerDraftRef.current;
+    if (!draft || conversationPageRef.current.kind !== 'remote-tasks' || preview.execution !== 'ready') return;
+    if (draft.occupied || homeConnection || busy || remoteSubmitPending.current) {
+      setError(t('acp.promptQueue.editDraftOccupied'));
+      return;
+    }
+    draft.prefillRemoteTask(remoteTaskDraftText(t('remote.queue.supplementLabel'), preview), {
+      locator: remoteTaskLocator(preview),
+      sourceContent: preview.content,
+      title: remoteTaskDraftTitle(round => t('remote.queue.round', { round }), group, task),
+    });
+    onSelectConversation({ kind: 'conversation-home' });
+  }
+
+  async function submitConversationInput(
+    input: ConversationCreateInput,
+    sentAttachments?: readonly { id: string; name: string }[],
+    remoteTask?: ConversationComposerRemoteTaskBinding,
+  ) {
+    const origin = conversationPageRef.current;
+    const ownsDraft = () => composerDraftRef.current?.remoteTask === remoteTask;
+    if (remoteTask) {
+      if (remoteSubmitPending.current || !ownsDraft() || origin.kind !== 'conversation-home') return;
+      if (input.runMode === 'auto') return t('conversation.composer.remoteTaskRunMode');
+      if (homeConnection || input.connectionId || input.forgeSourceTaskId || input.forgeSourceTemplateId || input.forgeSourceItems?.length) {
+        return t('acp.promptQueue.editDraftOccupied');
+      }
+      remoteSubmitPending.current = true;
+    }
     const nextMode: ConversationRunModeVm = input.runMode === 'direct'
       ? { mode: 'direct' }
       : input.runMode === 'auto'
@@ -3378,9 +3417,10 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
         };
     setBusy(true);
     const forge = input.forgeSourceTaskId || input.forgeSourceTemplateId || input.forgeSourceItems?.length;
-    if (!forge) void updateConversationRunMode(nextMode, input.projectId);
+    if (!forge && !remoteTask) void updateConversationRunMode(nextMode, input.projectId);
     try {
       const validation = await validateConversationCreate(input);
+      if (remoteTask && (!ownsDraft() || conversationPageRef.current !== origin)) return;
       if (!validation.valid) {
         setWorkflowRepairTarget(workflowRepairTargetFromMissingItems(validation.missingItems, input.projectId));
         return validation.missingItems.map((m) => m.code.startsWith('workflow-dependency.')
@@ -3388,13 +3428,25 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
           : t(`conversation.validation.${m.code}`, { defaultValue: m.label || m.code })).join('\n');
       }
       setWorkflowRepairTarget(null);
-      const { task, run } = await createConversationRun(!forge && homeConnection
-        ? { ...input, connectionId: homeConnection.id }
-        : input);
-      applyConversationTask(task);
-      updateConversationSessionFollow('auto', run.sessionTree.selectedSessionKey ?? null, run);
-      applyConversationRunSnapshot(run, 'create');
-      const { projectId, taskId, taskUuid, runId } = run;
+      let locator: ConversationRunLocatorVm;
+      if (remoteTask) {
+        // Keep the original preview separate from the editable prompt. Local choices, including
+        // model, permissions, attachments and worktree, use the same input as an ordinary send.
+        locator = await startRemoteQueuedTask({ locator: remoteTask.locator, sourceContent: remoteTask.sourceContent, input });
+        if (!ownsDraft()) return;
+        // A late receipt consumes its own draft but never takes over a different page.
+        resetConversationComposerDraft(composerDraftRef.current);
+        if (conversationPageRef.current !== origin) return;
+      } else {
+        const { task, run } = await createConversationRun(!forge && homeConnection
+          ? { ...input, connectionId: homeConnection.id }
+          : input);
+        applyConversationTask(task);
+        updateConversationSessionFollow('auto', run.sessionTree.selectedSessionKey ?? null, run);
+        applyConversationRunSnapshot(run, 'create');
+        locator = run;
+      }
+      const { projectId, taskId, taskUuid, runId } = locator;
       const conversationScope = createConversationWorkspaceScope({ projectId, taskId, taskUuid, runId });
       conversationWorkspaceStore.promoteDraft(
         createDraftConversationWorkspaceScope(input.projectId),
@@ -3418,13 +3470,18 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
         );
       }
       rememberConversationWorkspace(projectId);
-      resetConversationComposerDraft(composerDraftRef.current);
-      setHomeConnection(null);
       const page = { kind: 'conversation-run', projectId, taskId, taskUuid, runId } as const;
-      setConversationPage(page);
-      pushRoute('task-orchestration', taskListPage, page);
+      if (remoteTask) {
+        onSelectConversation(page);
+      } else {
+        resetConversationComposerDraft(composerDraftRef.current);
+        setHomeConnection(null);
+        setConversationPage(page);
+        pushRoute('task-orchestration', taskListPage, page);
+      }
       return null;
     } catch (err) {
+      if (remoteTask && (!ownsDraft() || conversationPageRef.current !== origin)) return;
       const gitRequirementDetailsValue = gitRequirementDetails(err);
       if (gitRequirementDetailsValue) {
         setGitRequirement({
@@ -3438,6 +3495,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
       }
       return displayAppError(t, err);
     } finally {
+      if (remoteTask) remoteSubmitPending.current = false;
       setBusy(false);
     }
   }
@@ -3637,6 +3695,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
           onSelectRun={(projectId, taskId, runId) => {
             onSelectConversation({ kind: 'conversation-run', projectId, taskId, runId });
           }}
+          onExecuteTask={executeRemoteTask}
         />
       );
     }
@@ -3657,7 +3716,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
       const runWorkspaceName = conversationSidebar.workspaces.find(
         (workspace) => workspace.projectId === conversationRun.projectId,
       )?.name ?? null;
-      return (
+      const runPage = (
         <ConversationRunPage
           run={conversationRun}
           onAtBottomChange={handleConversationAtBottomChange}
@@ -3836,6 +3895,9 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
           onTitleChange={(title) => renameTaskFromConversation(conversationPage.projectId, conversationPage.taskId, conversationRun.taskUuid, title)}
         />
       );
+      return conversationRun.remoteManaged
+        ? <RemoteDeliveryNotice run={conversationRun}>{runPage}</RemoteDeliveryNotice>
+        : runPage;
     }
     return (
       <ConversationHomePage

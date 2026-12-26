@@ -366,6 +366,14 @@ async fn local_pending_lists_only_authorized_scope_and_category() {
         ])
     );
 
+    // A saved draft without a live claim must not appear as actionable after a restart.
+    let drafts = list_pending(
+        handle.clone(),
+        query("draft", target.generation, None, None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(json!(drafts)["items"], json!([]));
     expect_error(
         list_pending(handle, query("continue", target.generation, None, None)).await,
         "delivery.conflict",

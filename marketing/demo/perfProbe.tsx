@@ -15,7 +15,6 @@ const BURST_CLICKS = 20;
 const BURST_UPDATES = 30;
 const BURST_WINDOW_MS = 100;
 const FILTERS = ['queued', 'running', 'finished', 'all'] as const;
-const PENDING_TABS = ['revise'] as const;
 const TASK_ROW_PREFIX = 'remote-task-';
 const GROUP_PREFIX = 'remote-group-';
 
@@ -245,19 +244,21 @@ async function activateTab(testid: string) {
   }
   await idle();
 }
-// Radix Select: Enter opens the trigger; activating an option commits the choice.
+// Wait for the previous popover to unmount and for the current options page to settle.
 async function chooseOption(testid: string, pick: (options: HTMLElement[]) => HTMLElement | undefined) {
-  const trigger = byId(testid) as HTMLButtonElement | null;
-  if (!trigger || trigger.disabled) throw new Error(`Missing or disabled ${testid}`);
-  // Another selector may still be closing; its options must be gone first.
-  await waitFor(() => document.querySelectorAll('[role="option"]').length === 0, 8_000, `closed options before ${testid}`);
+  await waitFor(() => document.querySelectorAll('[role="option"]').length === 0
+    && byId(testid)?.matches('button:enabled') === true, 8_000, `ready ${testid}`);
+  const trigger = byId(testid)!;
   trigger.focus();
-  trigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  trigger.click();
   await waitFor(() => trigger.getAttribute('aria-expanded') === 'true' && document.querySelectorAll('[role="option"]').length > 0, 8_000, `open ${testid}`);
   const option = pick([...document.querySelectorAll<HTMLElement>('[role="option"]')]);
   if (!option) throw new Error(`Option not found in ${testid}`);
   option.click();
-  await waitFor(() => trigger.getAttribute('aria-expanded') === 'false', 8_000, `close ${testid}`);
+  // Radix restores focus after the exit animation. Opening another popover before
+  // that callback runs would dismiss it immediately as a focus-outside event.
+  await waitFor(() => trigger.getAttribute('aria-expanded') === 'false'
+    && document.activeElement === trigger && !document.querySelector('[role="option"]'), 8_000, `close ${testid}`);
   await idle();
 }
 function setValue(input: HTMLInputElement, value: string) {
@@ -293,7 +294,7 @@ const hostFiber = (element: Element): Fiber | null => {
 const isTaskRow = (props: unknown): props is Record<string, object> => {
   const task = (props as { task?: { remoteTaskId?: unknown } } | null)?.task;
   return !!props && typeof props === 'object' && !!task && typeof task === 'object' && typeof task.remoteTaskId === 'string'
-    && 'identity' in props && 'onPrepare' in props;
+    && 'registration' in props && 'onSelectTask' in props;
 };
 function taskRow(fiber: Fiber): Fiber | null {
   for (let node: Fiber | null = fiber, depth = 0; node && depth < 6; node = node.return, depth++) {
@@ -441,18 +442,19 @@ async function taskContinuationStep() {
 
 async function localPendingStep() {
   const origin = now();
+  const itemsBeforeMore = count('local-pending-item-');
   await click('local-pending-more');
-  const verifyItemsAfterMore = count('local-pending-item-');
-  const categories = [];
-  for (const category of PENDING_TABS) {
-    await activateTab(`local-pending-tab-${category}`);
-    categories.push({ category, pendingItems: count('local-pending-item-') });
-  }
+  const itemsAfterMore = count('local-pending-item-');
   const snapshot = metrics.snapshot();
   const reads = snapshot.log.filter(call => call.method === 'listLocalPendingSubmissions')
     .map(call => ({ category: /"category":"(\w+)"/.exec(call.key)?.[1], continuation: /"cursor":"perf-c1:/.test(call.key), bytes: call.bytes }));
+  // Every list is read on entry; the one "more" continues each list that still has a cursor.
+  const categories = [...new Set(reads.map(read => read.category))].map(category => ({
+    category, firstPages: reads.filter(read => read.category === category && !read.continuation).length,
+    continuations: reads.filter(read => read.category === category && read.continuation).length,
+  }));
   return {
-    verifyItemsAfterMore, categories, pendingRequests: callsOf(snapshot, 'listLocalPendingSubmissions'),
+    itemsBeforeMore, itemsAfterMore, categories, pendingRequests: callsOf(snapshot, 'listLocalPendingSubmissions'),
     boardRequests: callsOf(snapshot, 'getRemoteTaskBoard'), reads, requests: compact(snapshot, origin),
   };
 }

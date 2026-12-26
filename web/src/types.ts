@@ -192,6 +192,7 @@ export interface RemoteTaskBoardQuery {
 
 export interface RemoteBoardTaskVm {
   remoteTaskId: string;
+  isNodeTask?: boolean;
   nodeName: string;
   round: number;
   agentName: string;
@@ -213,6 +214,7 @@ export interface RemoteTaskGroupVm {
 }
 
 export interface RemoteTaskBoardPageVm {
+  execution?: Exclude<RemoteQueueExecution, 'node'>;
   workspaceId: string;
   bindingGeneration: number;
   runtimeId: string;
@@ -240,8 +242,8 @@ export interface RemoteTaskOptionsPageVm {
   nextCursor: string | null;
 }
 
-/// 本机待处理（未决交付）分类：待核实、待修订。
-export type LocalPendingCategory = 'verify' | 'revise';
+/// 本机交付分类：待核实、待修订、待提交。
+export type LocalPendingCategory = 'verify' | 'revise' | 'draft';
 
 export interface LocalPendingQuery {
   workspaceId: string;
@@ -264,7 +266,8 @@ export type LocalPendingItemVm =
       remoteTaskId: string;
       updatedAt: number;
       revision: number;
-      state: 'unknown' | 'failed';
+      state: 'unknown' | 'failed' | 'none';
+      missingResult?: boolean;
       step?: LocalPendingStep;
       field?: string;
       ordinal?: number;
@@ -324,27 +327,38 @@ export interface LocalManualCheckVm {
   revision: number;
 }
 
+/** 领取节点要求的产出字段。 */
+export interface RemoteOutputFieldVm {
+  key: string;
+  name?: string;
+  kind: 'number' | 'text' | 'long' | 'enum' | 'date' | 'link' | 'file';
+  required: boolean;
+}
+
+/** 本机能否执行这条任务；不是 ready 时其余取值说明原因。 */
+export type RemoteQueueExecution = 'ready' | 'capability' | 'node' | 'gateway';
+
 export interface RemoteQueuePreviewVm extends RemoteQueueLocator {
   goal: string;
   materials: string[];
-  requirements: string[];
-  feedback: string | null;
-  /// 可信预览返回的任务正文；只读展示，执行时作为会话初始提示词并与领取内容核对。
+  outputFields: RemoteOutputFieldVm[];
+  /** 交接说明：服务端下发的节点说明、上游产出和打回原因。 */
+  handoff: string | null;
+  /** 需求描述原文；预填进编辑区，启动时与领取到的任务正文核对。 */
   content: string;
-  /// 本机是否已安装受信执行 Gateway（只读提示，不是授权）。
-  canExecute: boolean;
+  execution: RemoteQueueExecution;
 }
-
-export type RemoteExecutionMode = 'direct' | 'workflow';
 
 export interface StartRemoteTaskRequest {
   locator: RemoteQueueLocator;
-  projectId: string;
-  mode: RemoteExecutionMode;
-  content: string;
-  supplement: string;
-  agentType?: string;
-  workflowTemplateId?: string;
+  /** 预览到的需求描述原文，领取后与任务正文核对。 */
+  sourceContent: string;
+  input: ConversationCreateInput;
+}
+
+export interface LocalRunDeliveryVm {
+  locator: RemoteQueueLocator;
+  delivery: RemoteDeliveryOutcomeVm;
 }
 
 export interface RemoteSubmissionOutcomeVm {
@@ -380,6 +394,8 @@ export type DeliveryCreatedFact = { kind: 'upload'; field: string } | { kind: 'd
 
 export interface LocalDeliveryDraftVm {
   remoteTaskId: string;
+  canFail?: boolean;
+  requireOutput?: boolean;
   revision: number;
   missingResult: boolean;
   conclusion: LocalPendingConclusion | null;
@@ -429,12 +445,12 @@ export interface SaveLocalDeliveryRequest {
   draft: DraftInput;
 }
 
+/** 启动成功：本地运行已登记。执行、交付和失败上报在桌面端继续，结果回到看板的任务行。 */
 export interface StartRemoteTaskVm {
-  remoteTaskId: string;
+  projectId: string;
+  taskId: string;
+  taskUuid: string | null;
   runId: string;
-  runStatus: 'running' | 'paused' | 'completed';
-  runOutcome: 'success' | 'failure' | 'killed' | null;
-  delivery: RemoteDeliveryOutcomeVm | null;
 }
 
 export interface RemoteTaskVm {

@@ -24,6 +24,18 @@ const verdict = (source: LocalDeliveryDraftVm, form: DraftFormState, expected: o
   expect(evaluateDraft(source, form)).toMatchObject(expected);
 
 describe('delivery draft model', () => {
+  it('applies the claimed node rules to both manual edits and resubmissions', () => {
+    const source = draft({ canFail: false, requireOutput: true, reason: 'not ready', note: 'result' });
+    const form = createFormState(source);
+    expect(canSubmit(source)).toBe(false);
+    verdict(source, form, { valid: false });
+    verdict(source, edit(form, { conclusion: 'pass', note: '  ' }), { valid: false });
+    verdict(source, edit(form, { conclusion: 'pass', note: 'result' }), { valid: true });
+    verdict(source, edit(form, { conclusion: 'blocked', blockCategory: 'other', note: '' }), { valid: true });
+    expect(canSubmit({ ...source, conclusion: 'pass', note: ' ' })).toBe(false);
+    expect(canSubmit({ ...source, conclusion: 'blocked', note: undefined })).toBe(true);
+  });
+
   it('buildDraftInput sends the whole draft per conclusion and omits fail-only and blocked-irrelevant parts', () => {
     const source = draft({
       reason: 'Fails', note: 'Note', bugIds: [BUG_A], defects: [defect],

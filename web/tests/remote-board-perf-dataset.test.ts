@@ -174,6 +174,7 @@ describe('remote board perf dataset', () => {
     expect(failure(() => data.options({ ...scope, projectId: null, cursor: plans[0].nextCursor, registrationId: 'demo-registration' }))).toMatchObject({ code: 'demo.invalid-cursor' });
     expect(failure(() => data.options({ ...scope, projectId: 'perf-project-2', cursor: plans[0].nextCursor, registrationId: 'demo-registration' }))).toMatchObject({ code: 'demo.invalid-cursor' });
     expect(failure(() => data.options({ ...scope, projectId, cursor: plans[0].nextCursor, registrationId: 'stale' }))).toMatchObject({ code: 'demo.resource-not-found' });
+    expect(data.pending(pendingQuery('draft', null))).toMatchObject({ category: 'draft', items: [], nextCursor: null });
     // Verify holds the unknown outcomes, revise the failed ones.
     const expected = { verify: [50, 50, 20], revise: [50, 30] } as const;
     for (const category of ['verify', 'revise'] as const) {
@@ -195,7 +196,7 @@ describe('remote board perf dataset', () => {
   it('previews only queued tasks and reports the synthetic local runs', () => {
     // Issues 1-20 hold tasks 1-400; perf-task-401 is the first queued task of the big issue.
     const preview = data.preview({ ...boardScope, remoteTaskId: 'perf-task-401' });
-    expect(preview).toMatchObject({ ...boardScope, remoteTaskId: 'perf-task-401', canExecute: false });
+    expect(preview).toMatchObject({ ...boardScope, remoteTaskId: 'perf-task-401', execution: 'gateway' });
     expect(preview!.content).toContain('补充回归用例');
     expect(data.preview({ ...boardScope, remoteTaskId: 'perf-task-1' })).toBeNull();
     expect(data.preview({ ...boardScope, remoteTaskId: 'demo-refund-api' })).toBeNull();

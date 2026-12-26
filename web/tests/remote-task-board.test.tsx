@@ -11,7 +11,7 @@ const board = reads.getRemoteTaskBoard;
 const latest = () => board.mock.calls.at(-1)![0];
 
 describe('task board', () => {
-  it('shows one group for a requirement in review and enables preparation only on its queued rows', async () => {
+  it('shows one group for a requirement in review and enables preview and execution only on its queued rows', async () => {
     const tasks = [...group.tasks, ...['running', 'completed', 'unexpected'].map(status => ({
       ...group.tasks[1], remoteTaskId: status, status,
     }))];
@@ -26,9 +26,11 @@ describe('task board', () => {
     for (const text of ['Review', 'Reviewer', i18n.t('remote.queue.round', { round: 2 })]) expect(row.textContent).toContain(text);
     const unknown = byId('remote-task-unexpected');
     expect(unknown.textContent).toContain(i18n.t('remote.board.status.unknown'));
-    expect(unknown.querySelector('[data-testid^="remote-open-"], [data-testid^="remote-prepare-"]')).toBeNull();
-    expect([...section.querySelectorAll('[data-testid^="remote-prepare-"]')].map(el => el.getAttribute('data-testid')))
-      .toEqual(['remote-prepare-one', 'remote-prepare-two']);
+    expect(unknown.querySelector('[data-testid^="remote-open-"], [data-testid^="remote-preview-"]')).toBeNull();
+    expect([...section.querySelectorAll('[data-testid^="remote-preview-"]')].map(el => el.getAttribute('data-testid')))
+      .toEqual(['remote-preview-one', 'remote-preview-two']);
+    expect([...section.querySelectorAll('[data-testid^="remote-execute-"]')].map(el => el.getAttribute('data-testid')))
+      .toEqual(['remote-execute-one', 'remote-execute-two']);
     expect(host.querySelector('[data-testid="remote-queue-open"]')).toBeNull();
     expect(board).toHaveBeenCalledExactlyOnceWith(firstQuery);
     expect(reads.previewRemoteQueuedTask).not.toHaveBeenCalled();

@@ -42,6 +42,8 @@ describe('ComposerLeadingAdornment', () => {
       <ComposerLeadingAdornment
         committedSlashCommand={null}
         forgeBinding={null}
+        remoteTaskBinding={null}
+        onUnbindRemoteTask={vi.fn()}
         adornmentRef={React.createRef<HTMLSpanElement>()}
         onUnbindForge={vi.fn()}
         {...props}

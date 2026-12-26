@@ -16,7 +16,8 @@ export const PERF_SCALE = {
   // The real summary projects in-flight runs only and the history is bounded
   // to 50 records, so the first screen never carries the local run history.
   summaryRows: 12, historyRows: 50,
-  pending: { verify: 120, revise: 80 } as Record<LocalPendingCategory, number>,
+  // The demo never holds an unsubmitted draft, so that list stays empty.
+  pending: { draft: 0, verify: 120, revise: 80 } as Record<LocalPendingCategory, number>,
 } as const;
 
 export interface PerfConfig { tasks: number; latencyMs: number; coldMs: number }
@@ -47,9 +48,9 @@ export type PerfMethod = typeof PERF_METHODS[number];
 const TASK_STATUSES = ['queued', 'dispatched', 'running', 'waiting_local_directory', 'deferred', 'completed', 'failed', 'cancelled'];
 const STATUS_CYCLE = [...TASK_STATUSES, 'queued', 'running', 'completed', 'completed'];
 const ISSUE_STATES = ['backlog', 'todo', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled'];
-const PENDING_CATEGORIES: readonly LocalPendingCategory[] = ['verify', 'revise'];
+const PENDING_CATEGORIES: readonly LocalPendingCategory[] = ['draft', 'verify', 'revise'];
 /** verify holds the unknown outcomes, revise the failed ones; both stop inside their first upload. */
-const PENDING_STATES: Record<LocalPendingCategory, ['unknown' | 'failed', LocalPendingStep, string]> = {
+const PENDING_STATES: Record<Exclude<LocalPendingCategory, 'draft'>, ['unknown' | 'failed', LocalPendingStep, string]> = {
   verify: ['unknown', 'upload', 'delivery.upload_unknown'], revise: ['failed', 'upload', 'delivery.upload_rejected'],
 };
 const STAMP = '2026-09-09T01:00:00Z';
@@ -260,7 +261,7 @@ export function createPerfDataset(tasks: number, language: () => DesktopLanguage
       const rows = match.tasks.slice(offset, offset + PERF_PAGE_SIZE.tasks).map(j => task(match.issue, j));
       const next = offset + rows.length;
       return {
-        ...boardScope,
+        ...boardScope, execution: 'gateway',
         groups: [group(match.issue, rows, next < match.tasks.length ? encodeCursor({ k: 't', i: issueId, o: next, ...scope }) : null)],
         nextCursor: null,
       };
@@ -270,7 +271,7 @@ export function createPerfDataset(tasks: number, language: () => DesktopLanguage
       tasks.slice(0, PERF_PAGE_SIZE.tasks).map(j => task(issue, j)),
       tasks.length > PERF_PAGE_SIZE.tasks ? encodeCursor({ k: 't', i: issue.issueId, o: PERF_PAGE_SIZE.tasks, ...scope }) : null));
     const next = offset + groups.length;
-    return { ...boardScope, groups, nextCursor: next < matches.length ? encodeCursor({ k: 'g', o: next, ...scope }) : null };
+    return { ...boardScope, groups, execution: 'gateway', nextCursor: next < matches.length ? encodeCursor({ k: 'g', o: next, ...scope }) : null };
   }
 
   function options(query: RemoteTaskOptionsQuery): RemoteTaskOptionsPageVm {
@@ -304,9 +305,10 @@ export function createPerfDataset(tasks: number, language: () => DesktopLanguage
 
   // Every third row points at a task on the first board page.
   function pendingRows(category: LocalPendingCategory): LocalPendingItemVm[] {
+    if (category === 'draft') return [];
     const [state, step, code] = PENDING_STATES[category];
     return Array.from({ length: PERF_SCALE.pending[category] }, (_, index): LocalPendingItemVm => {
-      const remoteTaskId = index % 3 === 0 ? `perf-task-${Math.floor(index / 3) + 1}` : `perf-pending-${category}-${index}`;
+      const remoteTaskId = index % 3 === 0 ? `perf-task-${Math.floor(index / 3) + (category === 'verify' ? 1 : 51)}` : `perf-pending-${category}-${index}`;
       if (index % 25 === 24) return { kind: 'corrupt', remoteTaskId, updatedAt: 1757379600 - index * 60 };
       return {
         kind: 'submission', remoteTaskId,
@@ -368,9 +370,10 @@ export function createPerfDataset(tasks: number, language: () => DesktopLanguage
     const text = bank();
     const goal = en() ? `${row.nodeName} for "${title(issue.n)}".` : `完成“${title(issue.n)}”中的${row.nodeName}。`;
     return {
-      ...boardScope, remoteTaskId: row.remoteTaskId, goal, materials: [...text.materials], requirements: [...text.requirements],
-      feedback: issue.n % 3 === 0 ? text.feedback : null,
-      content: [row.nodeName, text.goal, text.requirements.join(en() ? '; ' : '；'), text.feedback].join('\n\n'), canExecute: false,
+      ...boardScope, remoteTaskId: row.remoteTaskId, goal, materials: [...text.materials],
+      outputFields: text.requirements.map((name, index) => ({ key: `field-${index + 1}`, name, kind: 'text' as const, required: true })),
+      handoff: issue.n % 3 === 0 ? text.feedback : null,
+      content: [row.nodeName, text.goal, text.requirements.join(en() ? '; ' : '；'), text.feedback].join('\n\n'), execution: 'gateway',
     };
   }
 

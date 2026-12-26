@@ -13,5 +13,5 @@ it('keeps long requirement titles readable without turning the heading into a ta
   expect(title.closest('button')).toBeNull();
   expect(title.closest('.truncate')).toBeNull();
   expect(title.closest('[class*="overflow-wrap:anywhere"], .break-all, .break-words')).not.toBeNull();
-  expect(section.contains(byId('remote-prepare-two'))).toBe(true);
+  expect(section.contains(byId('remote-preview-two'))).toBe(true);
 });

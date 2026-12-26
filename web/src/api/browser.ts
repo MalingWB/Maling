@@ -3558,6 +3558,7 @@ export const browserApi: RuntimeApi = {
   previewRemoteQueuedTask: remoteTaskUnavailable,
   startRemoteQueuedTask: remoteTaskUnavailable,
   listLocalPendingSubmissions: remoteTaskUnavailable,
+  getLocalDeliveryState: remoteTaskUnavailable,
   recordLocalManualCheck: remoteTaskUnavailable,
   reviewLocalDelivery: remoteTaskUnavailable,
   saveLocalDelivery: remoteTaskUnavailable,

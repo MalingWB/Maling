@@ -1234,6 +1234,9 @@
       "invalid_request": "実行パラメータが無効です。選択内容を確認して、もう一度お試しください。",
       "corrupt": "この納品レコードを読み取れません。更新してもう一度お試しください。",
       "invalid_schema": "現在の出力プロトコルが無効なため、送信を続行できません。",
+      "node_cannot_fail": "このノードは 1 回限りのため、不合格を提出できません。",
+      "missing_output_note": "成果のメモを入力してください。",
+      "output_too_long": "出力項目とメモは合計 16000 文字以内にしてください。",
       "invalid_source": "現在の納品元が無効です。タスクを再配信してください。",
       "confirmation_required": "送信する前に、追加予定の不具合を確認してください。",
       "invalid_revision": "内容がルールを満たしていません。確認してもう一度お試しください。",
@@ -3432,7 +3435,10 @@
       "forgeBindingTag": "生成 · {{title}}",
       "removeForgeBinding": "生成のバインドを解除",
       "forgeProjectMismatch": "生成元は別のプロジェクトに属しています。そのプロジェクトに切り替えるか、入力欄の生成タグを外してから送信してください",
-      "forgeRequiresDirect": "生成セッションは Direct モードで実行します。切り替えてから送信してください"
+      "forgeRequiresDirect": "生成セッションは Direct モードで実行します。切り替えてから送信してください",
+      "remoteTaskSubmit": "引き受けて実行",
+      "removeRemoteTask": "リモートタスクを解除",
+      "remoteTaskRunMode": "リモートタスクは Direct または Workflow モードで実行します。切り替えてから送信してください"
     },
     "branchPicker": {
       "label": "ブランチ",
@@ -3667,7 +3673,8 @@
       "unavailable": "現在、タスクボードを利用できません。",
       "empty": "条件に一致するタスクはありません。",
       "optionsFailed": "選択肢を読み込めませんでした。",
-      "prepare": "実行の準備",
+      "preview": "プレビュー",
+      "execute": "実行",
       "openRun": "セッションを見る",
       "local": "この端末での実行",
       "history": "この端末の実行履歴",
@@ -3730,10 +3737,10 @@
       "staleResult": "納品稿が変更されました。更新して最新の状態を確認してください。"
     },
     "pending": {
-      "title": "この端末で保留中",
       "tab": {
         "verify": "確認待ち",
-        "revise": "修正待ち"
+        "revise": "修正待ち",
+        "draft": "未提出"
       },
       "loading": "この端末で保留中のレコードを読み込み中…",
       "empty": "この端末で保留中のレコードはありません。",
@@ -3744,7 +3751,7 @@
       "manualCheckAction": "手動対応",
       "manualLabel": "対応メモ",
       "manualPlaceholder": "対応内容を入力してください",
-      "manualHint": "記録すると、この項目はこの端末の保留中データに表示されなくなります。下書きとリモートタスクの状態は変更されません。",
+      "manualHint": "記録後はこの通知を非表示にします。下書きやリモートタスクの状態は変更されません。",
       "manualRecording": "記録中…",
       "manualTooLong": "対応メモは 4096 バイト以内にしてください。",
       "state": {
@@ -3803,38 +3810,17 @@
       "materials": "参考資料",
       "requirements": "タスクの要件",
       "feedback": "引き継ぎ情報",
-      "project": "ローカルプロジェクト",
-      "chooseProject": "ローカルプロジェクトを選択",
-      "noProjects": "ローカルプロジェクトがありません。",
-      "projectsFailed": "ローカルプロジェクトの一覧を読み込めませんでした。",
-      "mode": "実行モード",
-      "direct": "Direct",
-      "workflow": "Workflow",
-      "supplement": "補足説明",
-      "supplementPlaceholder": "今回の実行に関する補足説明を入力",
-      "executionUnavailable": "現在はプレビューのみ可能です。タスクの引き受けと実行はまだできません。",
-      "start": "引き受けて実行",
+      "supplementLabel": "追加説明：",
+      "execution": {
+        "capability": "サーバーがこのランタイムに実行を許可していません。プレビューのみ可能です。",
+        "node": "これはワークフローのノードタスクではないため、ここでは実行できません。Multica 上で処理してください。",
+        "gateway": "この端末の実行経路の準備ができていません。Multica に接続してからやり直してください。"
+      },
       "content": "タスクの内容",
-      "agent": "Provider",
-      "chooseAgent": "Provider を選択",
-      "noAgents": "利用可能な Provider が構成されていません。",
-      "agentsFailed": "Provider の一覧を読み込めませんでした。",
-      "template": "ワークフローテンプレート",
-      "chooseTemplate": "ワークフローテンプレートを選択",
-      "noTemplates": "ワークフローテンプレートがありません。",
-      "templatesFailed": "ワークフローテンプレートを読み込めませんでした。",
-      "starting": "タスクを実行中…",
-      "startFailed": "タスクの実行が完了しませんでした。",
-      "resultTitle": "実行結果",
-      "resultSuccess": "実行に成功しました",
-      "resultFailure": "実行に失敗しました",
-      "resultPaused": "実行は一時停止されました",
-      "resultAccepted": "納品が受理されました",
       "resultUnknown": "送信結果は確認待ちです",
       "resultFailed": "送信に失敗しました。対応してからもう一度お試しください。",
       "resultMissing": "納品用の下書きがないことを確認しました",
-      "resultDraft": "納品用の下書きを生成しましたが、まだ送信していません",
-      "resultNoDraft": "納品用の下書きは生成されていません"
+      "resultDraft": "納品用の下書きを生成しましたが、まだ送信していません"
     },
     "connect": {
       "body": "接続しようとしています:",

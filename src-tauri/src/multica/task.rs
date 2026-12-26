@@ -27,7 +27,10 @@ use super::{
     state::{ActiveRemoteRun, MulticaRuntimeState, RuntimeRegistration, SharedMulticaState},
     transcript,
 };
-use crate::state::DesktopState;
+use crate::{
+    state::DesktopState,
+    view_models_conversation::{ConversationRunLocatorVm, emit_conversation_run_started},
+};
 
 pub(crate) mod board;
 pub(crate) mod delivery_actions;
@@ -38,14 +41,14 @@ pub(crate) mod source;
 #[cfg(test)]
 mod tests;
 
-/// Capture the registration before scheduling: the blocking pool may be busy
-/// while an identical runtime ID is returned by a different registration.
-pub(crate) async fn run<R: Runtime>(
+/// Trusted worker fixtures drive the same pinned worker without an IPC waiter.
+#[cfg(test)]
+async fn run<R: Runtime>(
     app: &AppHandle<R>,
     project_id: &str,
     target: Target,
     command: CreateConversationTaskCommand,
-    supplement: Option<&str>,
+    source_content: Option<&str>,
     gateway: Arc<dyn Gateway>,
 ) -> Result<Outcome> {
     let shared = bridge::shared_multica_state(app).ok_or(MulticaError::RuntimeOffline)?;
@@ -55,14 +58,50 @@ pub(crate) async fn run<R: Runtime>(
         .and_then(|state| state.runtime_ids.get(&target.scope.workspace_id).cloned())
         .filter(|registration| registration.runtime_id == target.scope.runtime_id)
         .ok_or(MulticaError::RuntimeOffline)?;
+    let (started, _) = tokio::sync::oneshot::channel();
+    let source_content = source_content.unwrap_or(&command.content).to_owned();
+    run_pinned(
+        app.clone(),
+        project_id.to_owned(),
+        target,
+        command,
+        Launch {
+            registration,
+            source_content,
+            started,
+        },
+        gateway,
+    )
+    .await
+}
+
+/// The preview and the one local launch receipt belong to the original registration,
+/// never to whichever registration happens to be current after the queue wait.
+struct Launch {
+    registration: Arc<RuntimeRegistration>,
+    source_content: String,
+    started: tokio::sync::oneshot::Sender<ConversationRunLocatorVm>,
+}
+
+async fn run_pinned<R: Runtime>(
+    app: AppHandle<R>,
+    project_id: String,
+    target: Target,
+    command: CreateConversationTaskCommand,
+    launch: Launch,
+    gateway: Arc<dyn Gateway>,
+) -> Result<Outcome> {
+    let shared = bridge::shared_multica_state(&app).ok_or(MulticaError::RuntimeOffline)?;
+    let Launch {
+        registration,
+        source_content,
+        started,
+    } = launch;
     let binding = Arc::new(Binding {
         target: target.clone(),
         registration,
         run: OnceLock::new(),
     });
-    let project_id = project_id.to_owned();
-    let supplement = supplement.map(str::to_owned);
-    let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let desktop = app
             .try_state::<DesktopState>()
@@ -100,10 +139,26 @@ pub(crate) async fn run<R: Runtime>(
         let outcome = multica_task::run(
             &worker,
             target,
-            command,
-            supplement.as_deref(),
+            &command,
+            &source_content,
             gateway.clone(),
             |worker, run, task, content, schema| {
+                let locator = ConversationRunLocatorVm {
+                    project_id: project_id.clone(),
+                    task_id: run.task_id.clone(),
+                    task_uuid: run.task_uuid.clone(),
+                    run_id: run.id.clone(),
+                };
+                // A lost IPC waiter does not cancel a server-confirmed run.
+                let _ = started.send(locator);
+                emit_conversation_run_started(
+                    &worker,
+                    &project_id,
+                    &run.task_id,
+                    &run.id,
+                    command.run_mode,
+                );
+                bridge::emit_remote_tasks_updated(&app);
                 // Pin daemon credentials now, never resolve them from the active
                 // account at flush time. Admission failure only suppresses reporting.
                 let Some(registry) = app.try_state::<transcript::TranscriptRegistry>() else {
@@ -310,13 +365,9 @@ impl<R: Runtime> Gateway for DesktopGateway<R> {
             started_at: run.started_at.clone(),
             issue_kind: None,
         };
-        let inserted = self.binding.with_current(&self.app, &self.shared, |state| {
+        self.binding.with_current(&self.app, &self.shared, |state| {
             state.register_delivery(&target.remote_task_id, active, &self.binding)
-        });
-        if inserted {
-            bridge::emit_remote_tasks_updated(&self.app);
-        }
-        inserted
+        })
     }
 
     fn start(&self, target: &Target, task: &DeliveryTask) -> bool {

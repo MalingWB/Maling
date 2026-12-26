@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { revokeAttachmentPreviewUrls, type AttachmentItem } from './attachment-service';
-import type { ConversationDirectConfigVm, ForgeSourceItemVm, ScheduledTaskConfig } from '@/types';
+import type { ConversationDirectConfigVm, ForgeSourceItemVm, RemoteQueueLocator, ScheduledTaskConfig } from '@/types';
 import type { ComposerQuote, ComposerWorkspaceFileRef } from './composer-context';
 import type { UserPromptRole } from '@/types';
 
@@ -35,6 +35,19 @@ export interface ConversationComposerForgeBinding {
   title: string;
 }
 
+/**
+ * 需求管理里选中的远程任务。发送时不创建普通会话，而是领取并执行这条任务：
+ * 编辑区正文就是本次执行的提示词，发送前可以修改。
+ */
+export interface ConversationComposerRemoteTaskBinding {
+  /// 任务定位；发送时按它领取并启动。
+  locator: RemoteQueueLocator;
+  /// 预览到的需求描述原文；领取后与任务正文核对，不一致则拒绝启动。
+  sourceContent: string;
+  /// 标题，仅用于任务标记展示。
+  title: string;
+}
+
 export interface ConversationComposerDraftState {
   content: string;
   role?: UserPromptRole | null;
@@ -45,9 +58,10 @@ export interface ConversationComposerDraftState {
   forge: ConversationComposerForgeBinding | null;
   /// 本草稿在各工作空间显式选择的 Direct 配置，随草稿清理。
   directSelectionsByProject?: ReadonlyMap<string, ConversationDirectConfigVm>;
-  /// 提交意图：普通发送，或从 composer 直接创建 scheduled task。
+  /// 一次发送只能创建普通会话、领取远程任务或创建定时任务。
   submission:
     | { kind: 'send' }
+    | { kind: 'remote-task'; binding: ConversationComposerRemoteTaskBinding }
     | { kind: 'scheduled-task'; config: ScheduledTaskConfig | null };
 }
 
@@ -69,6 +83,8 @@ export type ConversationComposerDraftAction =
   | { type: 'changeWorkspace'; projectId: string | null }
   | { type: 'prefillForge'; content: string; forge: ConversationComposerForgeBinding }
   | { type: 'clearForge' }
+  | { type: 'prefillRemoteTask'; content: string; remoteTask: ConversationComposerRemoteTaskBinding }
+  | { type: 'clearRemoteTask' }
   | { type: 'enterScheduledTask' }
   | { type: 'setScheduledTaskConfig'; config: ScheduledTaskConfig }
   | { type: 'exitScheduledTask' }
@@ -101,21 +117,30 @@ export function conversationComposerDraftReducer(
       // absolute path, so switching the composer workspace must not drop them.
       return state;
     case 'prefillForge':
+      if (state.submission.kind === 'remote-task') return state;
       // 工作流铸造 prepare：覆盖式草稿——正文预填源会话摘要 + 绑定 forge，
       // 清空附件/引用并回到 send 提交意图（一次只有一个来源声明）。
       return { content: action.content, attachments: [], workspaceFiles: [], quotes: [], forge: action.forge, submission: { kind: 'send' } };
     case 'clearForge':
       // 解除铸造绑定但保留正文：删 chip 后草稿降级为普通本地会话（发送不带 forgeSourceTaskId）。
       return state.forge === null ? state : { ...state, forge: null };
+    case 'prefillRemoteTask':
+      // Retain explicit Direct choices for each local workspace. Never replace an occupied draft.
+      if (conversationComposerDraftOccupied(state)) return state;
+      return { ...state, content: action.content, submission: { kind: 'remote-task', binding: action.remoteTask } };
+    case 'clearRemoteTask':
+      // 解除任务绑定但保留正文：删标记后降级为普通本地会话，不会领取任何任务。
+      return state.submission.kind === 'remote-task' ? { ...state, submission: { kind: 'send' } } : state;
     case 'enterScheduledTask':
       // scheduled-task 与铸造绑定互斥：进入排程模式即本地解绑。
-      return state.submission.kind === 'scheduled-task'
+      return state.submission.kind !== 'send'
         ? state
         : { ...state, forge: null, submission: { kind: 'scheduled-task', config: null } };
     case 'setScheduledTaskConfig':
+      if (state.submission.kind !== 'scheduled-task') return state;
       return { ...state, submission: { kind: 'scheduled-task', config: action.config } };
     case 'exitScheduledTask':
-      return state.submission.kind === 'send'
+      return state.submission.kind !== 'scheduled-task'
         ? state
         : { ...state, submission: { kind: 'send' } };
     case 'reset':
@@ -140,6 +165,10 @@ export interface ConversationComposerDraftContextValue {
   prefillForge: (content: string, forge: ConversationComposerForgeBinding) => void;
   /// 解除铸造绑定（保留正文）。
   clearForge: () => void;
+  /// 需求管理「执行」只预填空草稿。
+  prefillRemoteTask: (content: string, remoteTask: ConversationComposerRemoteTaskBinding) => void;
+  /// 解除远程任务绑定（保留正文）。
+  clearRemoteTask: () => void;
   enterScheduledTask: () => void;
   setScheduledTaskConfig: (config: ScheduledTaskConfig) => void;
   exitScheduledTask: () => void;
@@ -148,10 +177,13 @@ export interface ConversationComposerDraftContextValue {
 
 export interface ConversationComposerDraftBoundaryHandle {
   occupied: boolean;
+  remoteTask: ConversationComposerRemoteTaskBinding | null;
   reset: () => void;
   changeWorkspace: (projectId: string | null) => void;
   /// 会话页「铸造为工作流」入口在 boundary 外触发预填（入口在 run header，composer 在 home）。
   prefillForge: (content: string, forge: ConversationComposerForgeBinding) => void;
+  /// 需求管理「执行」在 boundary 外触发预填（入口在需求管理页，composer 在 home）。
+  prefillRemoteTask: (content: string, remoteTask: ConversationComposerRemoteTaskBinding) => void;
 }
 
 const ConversationComposerDraftContext = createContext<ConversationComposerDraftContextValue | null>(null);
@@ -176,9 +208,11 @@ export function createConversationComposerDraftBoundaryHandle(
 ): ConversationComposerDraftBoundaryHandle {
   return {
     occupied: conversationComposerDraftOccupied(owner.draft),
+    remoteTask: owner.draft.submission.kind === 'remote-task' ? owner.draft.submission.binding : null,
     reset: owner.reset,
     changeWorkspace: owner.changeWorkspace,
     prefillForge: owner.prefillForge,
+    prefillRemoteTask: owner.prefillRemoteTask,
   };
 }
 
@@ -266,7 +300,7 @@ export function useConversationComposerDraftOwner(): ConversationComposerDraftCo
   const prefillForge = useCallback(
     (content: string, forge: ConversationComposerForgeBinding) => {
       setDraft((prev) => {
-        // 覆盖式预填：释放上一份附件的预览 URL。
+        if (prev.submission.kind === 'remote-task') return prev;
         revokeAttachmentPreviewUrls(prev.attachments);
         return conversationComposerDraftReducer(prev, { type: 'prefillForge', content, forge });
       });
@@ -276,6 +310,17 @@ export function useConversationComposerDraftOwner(): ConversationComposerDraftCo
 
   const clearForge = useCallback(() => {
     setDraft((prev) => conversationComposerDraftReducer(prev, { type: 'clearForge' }));
+  }, []);
+
+  const prefillRemoteTask = useCallback(
+    (content: string, remoteTask: ConversationComposerRemoteTaskBinding) => {
+      setDraft(prev => conversationComposerDraftReducer(prev, { type: 'prefillRemoteTask', content, remoteTask }));
+    },
+    [],
+  );
+
+  const clearRemoteTask = useCallback(() => {
+    setDraft((prev) => conversationComposerDraftReducer(prev, { type: 'clearRemoteTask' }));
   }, []);
 
   const enterScheduledTask = useCallback(() => {
@@ -309,11 +354,13 @@ export function useConversationComposerDraftOwner(): ConversationComposerDraftCo
       changeWorkspace,
       prefillForge,
       clearForge,
+      prefillRemoteTask,
+      clearRemoteTask,
       enterScheduledTask,
       setScheduledTaskConfig,
       exitScheduledTask,
       reset,
     }),
-    [draft, setContent, setRole, setAttachments, setWorkspaceFiles, setQuotes, selectDirect, changeWorkspace, prefillForge, clearForge, enterScheduledTask, setScheduledTaskConfig, exitScheduledTask, reset],
+    [draft, setContent, setRole, setAttachments, setWorkspaceFiles, setQuotes, selectDirect, changeWorkspace, prefillForge, clearForge, prefillRemoteTask, clearRemoteTask, enterScheduledTask, setScheduledTaskConfig, exitScheduledTask, reset],
   );
 }

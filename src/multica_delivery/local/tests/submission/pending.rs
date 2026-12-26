@@ -111,18 +111,57 @@ fn pending_lists_failed_and_unknown_in_separate_categories_within_scope() {
 }
 
 #[test]
+fn draft_page_distinguishes_unpublished_turns_and_confirmed_absence() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let started = remote(&task, "started");
+    let f = DirectFixture::new(&task.owner, "prompt-1", 0);
+    drop(store.begin(&started, None, f.source.clone(), 0).unwrap());
+    let missing = remote(&task, "missing");
+    let turn = store.begin(&missing, None, f.source.clone(), 0).unwrap();
+    store.promote(turn, &f.finish()).unwrap();
+    let draft = remote(&task, "draft");
+    publish(&store, &draft, &f, None, 0, PASS);
+    settle(
+        &store,
+        &remote(&task, "submitted"),
+        SubmissionReply::Accepted,
+    );
+    settle(&store, &remote(&task, "refused"), SubmissionReply::Rejected);
+    let page = store
+        .pending_submissions(|| Some(scope(&task)), PendingCategory::Draft, None)
+        .unwrap();
+    let mut rows = page
+        .items
+        .into_iter()
+        .map(|item| {
+            assert_eq!(item.submission.unwrap().state, SubmissionState::None);
+            (item.remote_task_id, item.missing_result)
+        })
+        .collect::<Vec<_>>();
+    rows.sort();
+    assert_eq!(
+        rows,
+        [("draft".to_owned(), false), ("missing".to_owned(), true)]
+    );
+    assert!(page.next_cursor.is_none());
+}
+
+#[test]
 fn pending_pages_are_served_by_the_pending_index_without_a_sort() {
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
     settle(&store, &task, SubmissionReply::Rejected);
     let conn = store.connection().unwrap();
     let sql = crate::multica_delivery::local::submission::pending::page_sql;
-    for after in [false, true] {
+    for (category, after) in [
+        (PendingCategory::Revise, false),
+        (PendingCategory::Revise, true),
+        (PendingCategory::Draft, false),
+        (PendingCategory::Draft, true),
+    ] {
         let mut statement = conn
-            .prepare(&format!(
-                "EXPLAIN QUERY PLAN {}",
-                sql(PendingCategory::Revise, after)
-            ))
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", sql(category, after)))
             .unwrap();
         // The plan does not read the rows, so unbound parameters only need a type.
         let nulls = vec![rusqlite::types::Null; statement.parameter_count()];

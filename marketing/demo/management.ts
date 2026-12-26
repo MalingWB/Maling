@@ -1,7 +1,7 @@
 import type { RuntimeApi } from '@/api/client';
 import type {
   DesktopLanguage, DraftFieldVm, LocalDeliveryDraftVm, LocalDeliveryReviewRequest, LocalManualCheckVm, LocalPendingCategory,
-  LocalPendingItemVm, RecordLocalManualCheckRequest, RemoteBoardTaskVm, RemoteQueueLocator, RemoteQueuePreviewVm,
+  LocalPendingItemVm, RecordLocalManualCheckRequest, RemoteBoardTaskVm, RemoteOutputFieldVm, RemoteQueueLocator, RemoteQueuePreviewVm,
   RemoteSkillListItemVm, RemoteSkillPullItemResultVm, RemoteTaskBoardQuery, RemoteTaskGroupVm, RemoteTaskOptionsQuery,
   RemoteTaskVm, SaveLocalDeliveryRequest, ScheduledOccurrenceVm, ScheduledTaskVm,
 } from '@/types';
@@ -12,6 +12,9 @@ const reviewTaskId = 'demo-review';
 export const workspace = { id: 'demo-team', name: 'MALING', slug: 'maling', provider: 'claude-acp' };
 export const bindingGeneration = 0;
 export const optionsScope = { workspaceId: workspace.id, bindingGeneration, registrationId: 'demo-registration' };
+/** A node's output fields as the server would list them. */
+const outputFields = (names: string[]): RemoteOutputFieldVm[] =>
+  names.map((name, index) => ({ key: `field-${index + 1}`, name, kind: 'text', required: true }));
 export const boardScope = { ...optionsScope, runtimeId: 'demo-runtime' };
 const statementId = 'demo-statement';
 const structureReviewId = 'demo-structure-review';
@@ -23,7 +26,7 @@ type DemoIssue = Omit<RemoteTaskGroupVm, 'tasks' | 'nextCursor'> & { projectId: 
 type DemoTask = {
   issue: DemoIssue;
   item: RemoteBoardTaskVm;
-  preview?: () => Omit<RemoteQueuePreviewVm, keyof RemoteQueueLocator | 'canExecute'>;
+  preview?: () => Omit<RemoteQueuePreviewVm, keyof RemoteQueueLocator | 'execution'>;
 };
 
 export function checkScope(scope: RemoteTaskBoardQuery | RemoteTaskOptionsQuery | RemoteQueueLocator) {
@@ -52,12 +55,13 @@ function demoPage<T>(rows: T[], cursor: string | null, scope: unknown[], id: (ro
   return { items, nextCursor: start + items.length < rows.length ? after(items[items.length - 1]) : null };
 }
 
-const pendingCategories: readonly LocalPendingCategory[] = ['verify', 'revise'];
+const pendingCategories: readonly LocalPendingCategory[] = ['draft', 'verify', 'revise'];
 const pendingPageSize = 1;
 const pendingCursorPattern = /^demo-pending-v1:(verify|revise):([1-9]\d*)$/;
 
 // 只返回摘要；不读取正文或文件，演示不产生任何写操作。
 function pendingItems(category: LocalPendingCategory): LocalPendingItemVm[] {
+  if (category === 'draft') return [];
   if (category === 'verify') {
     return [
       // 停在上传且已建过一条缺陷：抽屉里同时出现“可能产生重复”和“将新建缺陷”。
@@ -213,8 +217,8 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
         preview: () => ({
           goal: en ? 'Prevent duplicate refunds when a request is retried.' : '避免重试请求导致重复退款。',
           materials: en ? ['Refund API contract', 'Failed retry example'] : ['退款接口约定', '重试失败样例'],
-          requirements: en ? ['Return the original refund ID on retry.', 'Add a concurrent retry test.'] : ['重试时返回原退款编号。', '补充并发重试测试。'],
-          feedback: en ? 'Sent back: two simultaneous requests reduced the balance twice.' : '上轮回退：两个并发请求导致余额被扣减两次。',
+          outputFields: outputFields(en ? ['Return the original refund ID on retry.', 'Add a concurrent retry test.'] : ['重试时返回原退款编号。', '补充并发重试测试。']),
+          handoff: en ? 'Sent back: two simultaneous requests reduced the balance twice.' : '上轮回退：两个并发请求导致余额被扣减两次。',
           content: en
             ? 'Fix the refund retry flow.\n\nGoal: Prevent duplicate refunds when a request is retried.\n\nRequirements:\n- Return the original refund ID on retry.\n- Add a concurrent retry test.\n\nPrevious round feedback: Sent back: two simultaneous requests reduced the balance twice.\n\nMaterials: Refund API contract; Failed retry example.'
             : '修复退款接口的重试流程。\n\n目标：避免重试请求导致重复退款。\n\n要求：\n- 重试时返回原退款编号。\n- 补充并发重试测试。\n\n上轮反馈：上轮回退：两个并发请求导致余额被扣减两次。\n\n参考材料：退款接口约定、重试失败样例。',
@@ -227,8 +231,8 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
         preview: () => ({
           goal: en ? 'Show the remaining refundable amount before confirmation.' : '确认退款前展示剩余可退金额。',
           materials: en ? ['Order details mockup'] : ['订单详情原型'],
-          requirements: en ? ['Show how to correct an amount above the limit.'] : ['金额超限时提示如何调整。'],
-          feedback: null,
+          outputFields: outputFields(en ? ['Show how to correct an amount above the limit.'] : ['金额超限时提示如何调整。']),
+          handoff: null,
           content: en
             ? 'Update the refund form design.\n\nGoal: Show the remaining refundable amount before confirmation.\n\nRequirements:\n- Show how to correct an amount above the limit.\n\nMaterial: Order details mockup.'
             : '更新退款表单的设计稿。\n\n目标：确认退款前展示剩余可退金额。\n\n要求：\n- 金额超限时提示如何调整。\n\n参考材料：订单详情原型。',
@@ -246,8 +250,8 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
         preview: () => ({
           goal: en ? 'Check that each store closes its books at local midnight.' : '确认各门店按当地零点划分账期。',
           materials: en ? ['Month-end statement', 'Store time zones'] : ['月末账单', '门店时区表'],
-          requirements: en ? ['Report discrepancies by store and order ID.'] : ['按门店和订单编号列出差额。'],
-          feedback: en ? 'The last report omitted refunds posted after midnight.' : '上一版漏计了零点后入账的退款。',
+          outputFields: outputFields(en ? ['Report discrepancies by store and order ID.'] : ['按门店和订单编号列出差额。']),
+          handoff: en ? 'The last report omitted refunds posted after midnight.' : '上一版漏计了零点后入账的退款。',
           content: en
             ? 'Re-verify the month-end settlement totals.\n\nGoal: Check that each store closes its books at local midnight.\n\nRequirements:\n- Report discrepancies by store and order ID.\n\nPrevious round feedback: The last report omitted refunds posted after midnight.\n\nMaterials: Month-end statement; Store time zones.'
             : '重新复核月末结算汇总。\n\n目标：确认各门店按当地零点划分账期。\n\n要求：\n- 按门店和订单编号列出差额。\n\n上轮反馈：上一版漏计了零点后入账的退款。\n\n参考材料：月末账单、门店时区表。',
@@ -411,17 +415,19 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
         const tasks = demoPage(group.tasks, issueId === null ? null : cursor, ['tasks', scope, group.issueId], task => task.remoteTaskId);
         return { ...group, tasks: tasks.items, nextCursor: tasks.nextCursor };
       });
-      return { ...boardScope, groups, nextCursor: page.nextCursor };
+      return { ...boardScope, groups, execution: 'gateway', nextCursor: page.nextCursor };
     },
     async previewRemoteQueuedTask(locator) {
       checkScope(locator);
       const task = remoteTasks().find(({ item }) => item.remoteTaskId === locator.remoteTaskId && item.status === 'queued');
       if (!task?.preview) return missing();
-      return { ...boardScope, remoteTaskId: task.item.remoteTaskId, ...task.preview(), canExecute: false };
+      // The demo has no execution gateway, so every task only previews.
+      return { ...boardScope, remoteTaskId: task.item.remoteTaskId, ...task.preview(), execution: 'gateway' };
     },
     startRemoteQueuedTask() {
       return Promise.reject({ code: 'multica.node-delivery-unavailable', params: {} });
     },
+    async getLocalDeliveryState() { return null; },
     async listLocalPendingSubmissions(query) {
       if (query.workspaceId !== workspace.id || query.bindingGeneration !== bindingGeneration) missing();
       if (!pendingCategories.includes(query.category)) throw { code: 'demo.invalid-query', params: {} };

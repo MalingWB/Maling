@@ -16,6 +16,8 @@ use crate::multica_delivery::{
 /// are named by their stored reference and refilled by the store.
 #[derive(Debug, Default)]
 pub struct DraftInput {
+    /// Supplied by the trusted gateway, never by the IPC draft.
+    pub node_rules: crate::multica_delivery::NodeRules,
     pub conclusion: DraftConclusion,
     pub fields: BTreeMap<String, FieldValue>,
     /// Required by Fail and Blocked; ignored by Pass.
@@ -100,6 +102,10 @@ pub(super) fn merge(record: &DeliveryRecord, input: DraftInput) -> Result<Delive
             }
         }
     };
+    input
+        .node_rules
+        .validate(&draft)
+        .map_err(StoreError::NodeRule)?;
     if record.draft.as_ref() == Some(&draft) {
         return Err(StoreError::InvalidRevision);
     }

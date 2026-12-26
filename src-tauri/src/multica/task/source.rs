@@ -382,16 +382,19 @@ fn map_group(issue: DaemonTaskBoardIssue) -> RemoteTaskGroupVm {
     let tasks = issue
         .tasks
         .into_iter()
-        .map(|row| RemoteBoardTaskVm {
-            remote_task_id: row.task_id,
-            node_name: non_empty(row.node_name)
-                .or(non_empty(row.node_key))
-                .unwrap_or_default(),
-            round: row.round.unwrap_or(0),
-            agent_name: non_empty(row.agent_name)
-                .or(non_empty(row.agent_id))
-                .unwrap_or_default(),
-            status: row.status,
+        .map(|row| {
+            let node_name = non_empty(row.node_name).or_else(|| non_empty(row.node_key));
+            RemoteBoardTaskVm {
+                is_node_task: (node_name.is_some() || non_empty(row.node_id).is_some())
+                    .then_some(true),
+                remote_task_id: row.task_id,
+                node_name: node_name.unwrap_or_default(),
+                round: row.round.unwrap_or(0),
+                agent_name: non_empty(row.agent_name)
+                    .or_else(|| non_empty(row.agent_id))
+                    .unwrap_or_default(),
+                status: row.status,
+            }
         })
         .collect();
     RemoteTaskGroupVm {
@@ -504,13 +507,38 @@ pub(super) fn map_preview(
         .take(MATERIAL_LIMIT)
         .map(str::to_owned)
         .collect();
-    let feedback = non_empty(task.handoff_note_clean).or(non_empty(task.handoff_note));
+    // Only a complete node identity can be claimed by the delivery gateway. Ordinary
+    // assignments can also have kind=direct, and are preview-only.
+    let is_node_task = task.flow.as_ref().is_some_and(|flow| {
+        flow.run
+            .as_ref()
+            .and_then(|r| r.id.as_deref())
+            .is_some_and(|id| !id.trim().is_empty())
+            && flow
+                .node
+                .as_ref()
+                .and_then(|n| n.id.as_deref())
+                .is_some_and(|id| !id.trim().is_empty())
+            && flow
+                .round
+                .or(task.flow_round)
+                .is_some_and(|round| round > 0)
+    });
+    let output_fields = task
+        .flow
+        .and_then(|flow| flow.output_schema)
+        .filter(|value| !value.is_null())
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| MulticaError::NetworkFailed("invalid preview output fields".into()))?
+        .unwrap_or_default();
     Ok(Preview {
         goal,
         content,
         materials,
-        requirements: Vec::new(),
-        feedback,
+        output_fields,
+        handoff: non_empty(task.handoff_note),
+        is_node_task,
     })
 }
 

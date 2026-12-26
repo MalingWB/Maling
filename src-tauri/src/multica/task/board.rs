@@ -108,6 +108,8 @@ pub(crate) struct RemoteQueueLocator {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RemoteBoardTaskVm {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_node_task: Option<bool>,
     pub remote_task_id: String,
     pub node_name: String,
     pub round: u32,
@@ -142,6 +144,7 @@ pub(crate) struct BoardPage {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RemoteTaskBoardPageVm {
+    execution: Execution,
     workspace_id: String,
     binding_generation: u64,
     runtime_id: String,
@@ -174,13 +177,36 @@ pub(crate) struct RemoteTaskOptionsPageVm {
     page: OptionsPage,
 }
 
+#[derive(Serialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Execution {
+    Ready,
+    Capability,
+    Gateway,
+    Node,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct OutputField {
+    key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(rename(deserialize = "type"))]
+    kind: String,
+    #[serde(default)]
+    required: bool,
+}
+
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Preview {
     pub goal: String,
     pub content: String,
     pub materials: Vec<String>,
-    pub requirements: Vec<String>,
-    pub feedback: Option<String>,
+    pub output_fields: Vec<OutputField>,
+    pub handoff: Option<String>,
+    #[serde(skip)]
+    pub is_node_task: bool,
 }
 
 #[derive(Serialize)]
@@ -190,7 +216,7 @@ pub(crate) struct RemoteQueuePreviewVm {
     locator: RemoteQueueLocator,
     #[serde(flatten)]
     preview: Preview,
-    can_execute: bool,
+    execution: Execution,
 }
 
 fn ipc_error(error: MulticaError) -> CommandErrorVm {
@@ -204,7 +230,9 @@ async fn read<R: Runtime, T: Send + 'static>(
     generation: u64,
     registration_id: Option<String>,
     access: Access,
-    fetch: impl FnOnce(&dyn TaskBoardSource, &ReadBinding) -> Result<T, MulticaError> + Send + 'static,
+    fetch: impl FnOnce(&dyn TaskBoardSource, &ReadBinding, Execution) -> Result<T, MulticaError>
+    + Send
+    + 'static,
 ) -> CommandResult<T> {
     let unavailable = || ipc_error(MulticaError::NodeDeliveryUnavailable);
     let shared = bridge::shared_multica_state(&app).ok_or_else(unavailable)?;
@@ -282,7 +310,20 @@ async fn read<R: Runtime, T: Send + 'static>(
             return Err(MulticaError::NodeDeliveryUnavailable);
         }
         check(None)?;
-        let result = fetch(source.as_ref(), &binding);
+        // Use the same pinned registration as the data; never fetch a preview per row.
+        let execution =
+            if !registration.has_capability(crate::multica::client::RUNTIME_TASK_DELIVERY_V1) {
+                Execution::Capability
+            } else if !super::gateway::execution_enabled(
+                &app,
+                &binding.scope.workspace_id,
+                &binding.registration_id,
+            ) {
+                Execution::Gateway
+            } else {
+                Execution::Ready
+            };
+        let result = fetch(source.as_ref(), &binding, execution);
         check(match &result {
             Ok(_) => Some(false),
             Err(MulticaError::AuthFailed(_)) => Some(true),
@@ -388,7 +429,7 @@ pub(crate) async fn get_remote_task_board<R: Runtime>(
         query.binding_generation,
         query.registration_id.clone(),
         access,
-        move |source, binding| {
+        move |source, binding, execution| {
             let (observed, mut page) = source.board(binding, &query)?;
             if &observed != binding {
                 return Err(MulticaError::RuntimeOffline);
@@ -398,6 +439,7 @@ pub(crate) async fn get_remote_task_board<R: Runtime>(
             }
             page.retain_identifiable_tasks();
             Ok(RemoteTaskBoardPageVm {
+                execution,
                 workspace_id: observed.scope.workspace_id,
                 binding_generation: observed.generation,
                 runtime_id: observed.scope.runtime_id,
@@ -427,7 +469,7 @@ pub(crate) async fn get_remote_task_options<R: Runtime>(
         query.binding_generation,
         query.registration_id.clone(),
         Access::Required,
-        move |source, binding| {
+        move |source, binding, _| {
             let (observed, page) = source.options(binding, &query)?;
             if &observed != binding || page.project_id != query.project_id {
                 return Err(MulticaError::RuntimeOffline);
@@ -470,15 +512,13 @@ pub(crate) async fn preview_remote_queued_task<R: Runtime>(
     app: AppHandle<R>,
     locator: RemoteQueueLocator,
 ) -> CommandResult<RemoteQueuePreviewVm> {
-    let can_execute =
-        super::gateway::execution_enabled(&app, &locator.workspace_id, &locator.registration_id);
     read(
         app,
         locator.workspace_id.clone(),
         locator.binding_generation,
         Some(locator.registration_id.clone()),
         Access::Required,
-        move |source, binding| {
+        move |source, binding, execution| {
             if binding.scope.runtime_id != locator.runtime_id
                 || locator.remote_task_id.trim().is_empty()
             {
@@ -493,8 +533,12 @@ pub(crate) async fn preview_remote_queued_task<R: Runtime>(
             }
             Ok(RemoteQueuePreviewVm {
                 locator,
+                execution: if preview.is_node_task {
+                    execution
+                } else {
+                    Execution::Node
+                },
                 preview,
-                can_execute,
             })
         },
     )

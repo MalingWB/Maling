@@ -335,8 +335,6 @@ pub struct DaemonTask {
     #[serde(default)]
     pub handoff_note: Option<String>,
     #[serde(default)]
-    pub handoff_note_clean: Option<String>,
-    #[serde(default)]
     pub flow: Option<DaemonTaskFlow>,
     #[serde(default)]
     pub flow_node_key: Option<String>,
@@ -3909,7 +3907,7 @@ pub(crate) mod tests {
             "id":"task-1","runtime_id":"rt-1","workspace_id":"ws-1","issue_id":"issue-1",
             "issue_title":"Title","issue_description":"issue body","thread_name":"thread",
             "status":"queued","agent_id":"agent-1",
-            "handoff_note":"raw note","handoff_note_clean":"clean note",
+            "handoff_note":"raw note",
             "flow":{
                 "run":{"id":"run-1","seq":7},
                 "node":{"id":"node-1","key":"dev","name":"Develop","type":"agent-node","node_kind":"agent"},
@@ -3935,7 +3933,6 @@ pub(crate) mod tests {
         assert_eq!(task.status.as_deref(), Some("queued"));
         assert_eq!(task.agent_id.as_deref(), Some("agent-1"));
         assert_eq!(task.handoff_note.as_deref(), Some("raw note"));
-        assert_eq!(task.handoff_note_clean.as_deref(), Some("clean note"));
         assert_eq!(task.flow_node_key.as_deref(), Some("dev"));
         assert_eq!(task.flow_node_name.as_deref(), Some("Develop"));
         assert_eq!(task.flow_round, Some(2));
@@ -5680,7 +5677,6 @@ pub(crate) mod tests {
             .await
             .expect("preview with handoff_note only must parse");
         assert_eq!(task.handoff_note.as_deref(), Some("净化后的交接说明"));
-        assert_eq!(task.handoff_note_clean, None);
         assert_eq!(task.issue_attachments.len(), 1);
         let attachment = &task.issue_attachments[0];
         assert_eq!(attachment["id"], "att-1");

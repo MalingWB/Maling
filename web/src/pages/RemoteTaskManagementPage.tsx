@@ -19,17 +19,20 @@ import { RefreshSingleFlight } from '@/lib/refresh-single-flight';
 import { remoteTaskSourceLabel } from '@/lib/remote-sources';
 import { useEventDrivenRefresh } from '@/lib/use-event-driven-refresh';
 import type { MulticaSettingsVm } from '@/types';
+import type { RemoteTaskExecuteTarget } from '@/components/conversation/remoteTaskDraft';
 
 const MEMBERSHIP_INTERVAL_MS = 10_000;
 const WAKE_COALESCE_MS = 1_000;
 
 interface RemoteTaskManagementPageProps {
   onSelectRun: (projectId: string, taskId: string, runId: string) => void;
+  /** The user chose to execute a task: it becomes the home composer's draft. */
+  onExecuteTask: (target: RemoteTaskExecuteTarget) => void;
 }
 
 /** Settings own membership. The entire set of readers, cursors and temporary
  * inputs below a workspace is retired in the same render as a scope change. */
-export function RemoteTaskManagementPage({ onSelectRun }: RemoteTaskManagementPageProps) {
+export function RemoteTaskManagementPage({ onSelectRun, onExecuteTask }: RemoteTaskManagementPageProps) {
   const { t } = useTranslation();
   const readOnly = useReadOnlyExperience();
   const sourceLabel = remoteTaskSourceLabel(t, 'multica');
@@ -190,7 +193,7 @@ export function RemoteTaskManagementPage({ onSelectRun }: RemoteTaskManagementPa
       <RemoteTaskBoard key={JSON.stringify([settings.bindingGeneration, workspaceId])}
         bindingGeneration={settings.bindingGeneration} workspaceId={workspaceId} workspacePicker={picker}
         probeOnly={probeId === workspaceId} onProbeSuccess={acceptProbe}
-        onSelectRun={onSelectRun} onAccessLost={onAccessLost} refreshSettings={loadSettings} />
+        onSelectRun={onSelectRun} onExecuteTask={onExecuteTask} onAccessLost={onAccessLost} refreshSettings={loadSettings} />
     ) : <>
       {connected && workspaceId && <div data-testid="remote-board-toolbar" className="flex max-w-72 px-5 py-2">{picker}</div>}
       <div className="flex min-h-0 flex-1 flex-col items-center gap-3 overflow-y-auto px-5 py-12 text-center text-sm [overflow-wrap:anywhere]">

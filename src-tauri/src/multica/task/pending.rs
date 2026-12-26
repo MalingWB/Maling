@@ -4,12 +4,13 @@
 use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use gold_band::app::multica_task::{Gateway, Target};
 use gold_band::multica_delivery::local::{
     CreatedFact, DeliveryRecord, DeliveryStore, PendingCategory, PendingCursor, PendingScope,
     StoreError, Submission, SubmissionStep,
 };
 use gold_band::multica_delivery::{
-    BlockCategory, DefectSeverity, Delivery, FieldValue, FoundStage,
+    BlockCategory, DefectSeverity, Delivery, FieldValue, FoundStage, NodeRules,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime};
@@ -57,6 +58,8 @@ pub(crate) enum LocalPendingItemVm {
         updated_at: i64,
         /// The revision the user saw; a manual check is compared against it.
         revision: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        missing_result: Option<bool>,
         #[serde(flatten)]
         submission: SubmissionVm,
     },
@@ -115,13 +118,25 @@ pub(crate) struct DeliveryVm {
     pub submission: SubmissionVm,
 }
 
-pub(crate) fn delivery_vm(record: &DeliveryRecord) -> DeliveryVm {
+pub(super) fn outcome_vm(record: &DeliveryRecord) -> DeliveryVm {
     DeliveryVm {
         revision: record.revision,
         conclusion: record.draft.as_ref().map(conclusion_str),
         missing_result: record.has_missing_result(),
         confirmed: record.confirmed_revision == Some(record.revision),
         submission: submission_vm(&record.submission),
+    }
+}
+
+pub(super) fn delivery_vm(
+    state: &gold_band::multica_delivery::local::PendingRunState,
+) -> DeliveryVm {
+    DeliveryVm {
+        revision: state.revision,
+        conclusion: state.conclusion,
+        missing_result: state.conclusion.is_none(),
+        confirmed: state.confirmed,
+        submission: submission_vm(&state.submission),
     }
 }
 
@@ -204,14 +219,18 @@ pub(crate) struct LocalDeliveryDraftVm {
     confirmed: bool,
     submission: SubmissionVm,
     created: Vec<CreatedVm>,
+    can_fail: bool,
+    require_output: bool,
     /// Saving, confirming and submitting can run now.
     writable: bool,
 }
 
 pub(crate) fn draft_vm(
     record: &DeliveryRecord,
-    writable: bool,
+    rules: Option<NodeRules>,
 ) -> CommandResult<LocalDeliveryDraftVm> {
+    let writable = rules.is_some();
+    let rules = rules.unwrap_or_default();
     let corrupt = || coded("delivery.corrupt");
     let value = |key: &str| {
         record
@@ -336,6 +355,8 @@ pub(crate) fn draft_vm(
                 }),
             })
             .collect(),
+        can_fail: rules.can_fail,
+        require_output: rules.require_output,
         writable,
     })
 }
@@ -404,6 +425,7 @@ pub(crate) async fn list_local_pending_submissions<R: Runtime>(
     let category = match query.category.as_str() {
         "verify" => PendingCategory::Verify,
         "revise" => PendingCategory::Revise,
+        "draft" => PendingCategory::Draft,
         _ => return Err(conflict()),
     };
     let cursor = match query.cursor {
@@ -449,9 +471,27 @@ pub(crate) async fn list_local_pending_submissions<R: Runtime>(
             .ok()
             .flatten()
         };
-        store
-            .pending_submissions(current_scope, category, cursor.as_ref())
-            .map_err(|error| store_error(error, UNCLAIMED))
+        let mut page = store
+            .pending_submissions(&current_scope, category, cursor.as_ref())
+            .map_err(|error| store_error(error, UNCLAIMED))?;
+        if category == PendingCategory::Draft {
+            // Only a live claim can submit a draft. Keep the raw page boundary, even
+            // when every claim on this page has been retired. No per-row DB reads.
+            let gateway = app.try_state::<Arc<dyn Gateway>>();
+            page.items.retain(|row| {
+                gateway.as_ref().is_some_and(|gateway| {
+                    gateway.holds_claim(&Target {
+                        scope: scope.clone(),
+                        generation,
+                        remote_task_id: row.remote_task_id.clone(),
+                    })
+                })
+            });
+            if current_scope().is_none() {
+                return Err(coded(UNCLAIMED));
+            }
+        }
+        Ok(page)
     })
     .await
     .map_err(|_| ipc_error(MulticaError::NodeDeliveryUnavailable))??;
@@ -463,6 +503,7 @@ pub(crate) async fn list_local_pending_submissions<R: Runtime>(
                 remote_task_id: item.remote_task_id,
                 updated_at: item.updated_at,
                 revision: item.revision,
+                missing_result: (category == PendingCategory::Draft).then_some(item.missing_result),
                 submission: submission_vm(&submission),
             },
             Err(_) => LocalPendingItemVm::Corrupt {

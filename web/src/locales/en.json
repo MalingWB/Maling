@@ -1238,6 +1238,9 @@
       "invalid_request": "The execution parameters are invalid. Check your selections and try again.",
       "corrupt": "This delivery record could not be read. Refresh and try again.",
       "invalid_schema": "The current output protocol is invalid. You cannot continue submitting this draft.",
+      "node_cannot_fail": "A single-round node cannot accept a failed conclusion.",
+      "missing_output_note": "Enter a note for the result.",
+      "output_too_long": "Output fields and note cannot exceed 16000 characters in total.",
       "invalid_source": "The delivery source is no longer valid. Re-dispatch the task.",
       "confirmation_required": "Confirm the proposed defects before submitting.",
       "invalid_revision": "The content does not satisfy the rules. Check it and try again.",
@@ -3432,7 +3435,10 @@
       "forgeBindingTag": "Generate · {{title}}",
       "removeForgeBinding": "Remove workflow source",
       "forgeProjectMismatch": "The workflow source belongs to another project — switch back to it, or remove the source tag in the composer before sending",
-      "forgeRequiresDirect": "Generation sessions use Direct mode — switch to it before sending"
+      "forgeRequiresDirect": "Generation sessions use Direct mode — switch to it before sending",
+      "remoteTaskSubmit": "Claim and run",
+      "removeRemoteTask": "Remove remote task",
+      "remoteTaskRunMode": "Remote tasks use Direct or Workflow mode — switch to one of them before sending"
     },
     "branchPicker": {
       "label": "Branch",
@@ -3667,7 +3673,8 @@
       "unavailable": "The task board is temporarily unavailable.",
       "empty": "No matching tasks.",
       "optionsFailed": "Could not load options.",
-      "prepare": "Prepare to run",
+      "preview": "Preview",
+      "execute": "Execute",
       "openRun": "View session",
       "local": "Local execution",
       "history": "Local execution history",
@@ -3730,10 +3737,10 @@
       "staleResult": "The delivery draft has changed. Refresh to see the latest state."
     },
     "pending": {
-      "title": "Local pending",
       "tab": {
         "verify": "To verify",
-        "revise": "To revise"
+        "revise": "To revise",
+        "draft": "To submit"
       },
       "loading": "Loading local pending records…",
       "empty": "No local pending records.",
@@ -3744,7 +3751,7 @@
       "manualCheckAction": "Handle manually",
       "manualLabel": "Handling note",
       "manualPlaceholder": "Describe how it was handled",
-      "manualHint": "Once recorded, this item no longer appears under Local pending. The draft and the remote task status are not changed.",
+      "manualHint": "Recording this hides the reminder without changing the draft or the remote task status.",
       "manualRecording": "Recording…",
       "manualTooLong": "The handling note must not exceed 4096 bytes.",
       "state": {
@@ -3803,38 +3810,17 @@
       "materials": "Reference materials",
       "requirements": "Task requirements",
       "feedback": "Handoff note",
-      "project": "Local project",
-      "chooseProject": "Select a local project",
-      "noProjects": "No local projects available.",
-      "projectsFailed": "Could not load local projects.",
-      "mode": "Execution mode",
-      "direct": "Direct",
-      "workflow": "Workflow",
-      "supplement": "Additional instructions",
-      "supplementPlaceholder": "Enter additional instructions for this run",
-      "executionUnavailable": "Preview only. You can’t claim or run this task yet.",
-      "start": "Claim and run",
+      "supplementLabel": "Additional instructions:",
+      "execution": {
+        "capability": "The server has not enabled execution for this runtime. Preview only.",
+        "node": "This is not a workflow node task and cannot be run here. Handle it in Multica.",
+        "gateway": "The execution channel on this device is not ready. Confirm Multica is connected and try again."
+      },
       "content": "Task content",
-      "agent": "Provider",
-      "chooseAgent": "Select a Provider",
-      "noAgents": "No Provider is configured or available.",
-      "agentsFailed": "Could not load the Provider list.",
-      "template": "Workflow template",
-      "chooseTemplate": "Select a workflow template",
-      "noTemplates": "No workflow templates available.",
-      "templatesFailed": "Could not load workflow templates.",
-      "starting": "Running task…",
-      "startFailed": "Task execution did not complete.",
-      "resultTitle": "Execution result",
-      "resultSuccess": "Execution succeeded",
-      "resultFailure": "Execution failed",
-      "resultPaused": "Execution paused",
-      "resultAccepted": "Delivery accepted",
       "resultUnknown": "Submission result pending verification",
       "resultFailed": "Submission failed. Handle it, then try again.",
       "resultMissing": "Missing delivery draft confirmed",
-      "resultDraft": "Delivery draft generated, not yet submitted",
-      "resultNoDraft": "No delivery draft generated"
+      "resultDraft": "Delivery draft generated, not yet submitted"
     },
     "result": {
       "reviewAction": "Review and submit",

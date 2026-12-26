@@ -136,6 +136,8 @@ fn node_rules_refuse_fail_missing_note_and_oversized_output() {
     };
     assert_eq!(written.validate(&fail), Err(SchemaError::MissingNote));
     assert_eq!(written.validate(&pass), Err(SchemaError::MissingNote));
+    let blank = parse(json!({"conclusion":"pass","note":"  \n "})).unwrap();
+    assert_eq!(written.validate(&blank), Err(SchemaError::MissingNote));
     assert_eq!(written.validate(&noted), Ok(()));
     assert_eq!(written.validate(&blocked), Ok(()));
     let at_limit = "字".repeat(MAX_OUTPUT_CHARS);

@@ -1,7 +1,9 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronDown, History, Loader2, MessageSquare, RotateCw } from 'lucide-react';
-import { getRemoteExecutionHistory, getRemoteExecutionSummary, subscribeRemoteTaskUpdates } from '@/api';
+import {
+  getRemoteExecutionHistory, getRemoteExecutionSummary, subscribeRemoteTaskUpdates,
+} from '@/api';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
@@ -10,13 +12,16 @@ import { useEventDrivenRefresh } from '@/lib/use-event-driven-refresh';
 import { useStableCallbacks } from '@/hooks/use-stable-callbacks';
 import { cn } from '@/lib/utils';
 import type {
-  RemoteBoardFilter, RemoteBoardTaskVm, RemoteQueueLocator, RemoteTaskBoardQuery, RemoteTaskGroupVm, RemoteTaskVm,
+  RemoteBoardFilter, RemoteBoardTaskVm, RemoteQueueExecution, RemoteQueuePreviewVm, RemoteTaskBoardQuery, RemoteTaskGroupVm, RemoteTaskVm,
 } from '@/types';
-import { RemotePendingSubmissions } from './RemotePendingSubmissions';
+import { LocalPendingSection, PendingEntryView, type PendingActions } from './LocalPendingList';
 import { RemoteTaskOptions, TaskSearch } from './RemoteTaskFilters';
-import { RemoteTaskPreparationSheet } from './RemoteTaskPreparationSheet';
+import { RemoteDeliverySheet } from './RemoteDeliverySheet';
+import { RemoteTaskPreviewSheet } from './RemoteTaskPreviewSheet';
+import type { RemoteTaskExecuteTarget } from './remoteTaskDraft';
 import { mergeBoardPage, readBoardPage, type BoardWindow } from './remoteTaskBoardWindow';
 import { checkBoardScope, useTaskRead, type AccessLost, type BoardScope } from './remoteTaskReads';
+import { useLocalPending, type PendingEntry, type PendingScope, type Registration } from './useLocalPending';
 
 const FILTERS: RemoteBoardFilter[] = ['all', 'queued', 'running', 'finished'];
 const ISSUE_STATES = ['backlog', 'todo', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled'] as const;
@@ -24,15 +29,22 @@ const TASK_STATES = ['queued', 'dispatched', 'running', 'waiting_local_directory
 
 type Filters = Pick<RemoteTaskBoardQuery, 'filter' | 'projectId' | 'planId' | 'search'>;
 type SelectRun = (projectId: string, taskId: string, runId: string) => void;
-interface BoardIdentity { workspaceId: string; bindingGeneration: number; runtimeId: string; registrationId: string }
-// A stable empty list, so the pending section is not re-rendered before the first page.
-const NO_GROUPS: RemoteTaskGroupVm[] = [];
-interface PreparingTask { locator: RemoteQueueLocator; group: RemoteTaskGroupVm; task: RemoteBoardTaskVm; }
+type RowAction = (task: RemoteBoardTaskVm, intent: 'preview' | 'execute') => void;
+type Panel = { registration: Registration } & (
+  | { kind: 'preview' | 'execute'; task: RemoteBoardTaskVm; query: string }
+  | { kind: 'delivery'; entry: PendingEntry; revision: number; stage: 'edit' | 'review' }
+);
+
+function executionGate(task: RemoteBoardTaskVm, page: BoardWindow): RemoteQueueExecution {
+  return task.isNodeTask === false ? 'node' : page.execution ?? 'ready';
+}
 interface BoardProps extends BoardScope {
   workspacePicker: ReactNode;
   probeOnly: boolean;
   onProbeSuccess: () => void;
   onSelectRun: SelectRun;
+  /** The user chose to execute the task: it becomes the home composer's draft. */
+  onExecuteTask: (target: RemoteTaskExecuteTarget) => void;
   onAccessLost: AccessLost;
   refreshSettings: () => void;
 }
@@ -107,11 +119,11 @@ function useLocalRuns(scope: BoardScope, onAccessLost: AccessLost, enabled: bool
 }
 
 export function RemoteTaskBoard({ workspacePicker, workspaceId, bindingGeneration, probeOnly, onProbeSuccess,
-  onAccessLost: accessLost, onSelectRun: selectRun, refreshSettings }: BoardProps) {
+  onAccessLost: accessLost, onSelectRun: selectRun, onExecuteTask: executeTask, refreshSettings }: BoardProps) {
   const { t } = useTranslation();
   // The application re-renders on every task update and passes new functions;
-  // rows and the pending section still receive callbacks with one identity.
-  const { onAccessLost, onSelectRun } = useStableCallbacks({ onAccessLost: accessLost, onSelectRun: selectRun });
+  // rows and the pending views still receive callbacks with one identity.
+  const { onAccessLost, onSelectRun, onExecuteTask } = useStableCallbacks({ onAccessLost: accessLost, onSelectRun: selectRun, onExecuteTask: executeTask });
   const scope = useMemo(() => ({ workspaceId, bindingGeneration }), [workspaceId, bindingGeneration]);
   const [filters, setFilters] = useState<Filters>({ filter: 'all', projectId: null, search: '' });
   const query = useMemo(() => ({ ...scope, filter: filters.filter, projectId: filters.projectId,
@@ -123,39 +135,99 @@ export function RemoteTaskBoard({ workspacePicker, workspaceId, bindingGeneratio
   const page = board?.value;
   const busy = !board || board.status === 'loading';
   const [continuation, setContinuation] = useState<RemoteTaskBoardQuery | null>(null);
-  const [startedEpoch, setStartedEpoch] = useState(0);
-  const [preparing, setPreparing] = useState<PreparingTask | null>(null);
   const local = useLocalRuns(scope, onAccessLost, !probeOnly);
   useLayoutEffect(() => {
     if (probeOnly && page) onProbeSuccess();
   }, [probeOnly, page, onProbeSuccess]);
+  const [panel, setPanel] = useState<Panel | null>(null);
+  const [manual, setManual] = useState<PendingEntry | null>(null);
   const scopedFailure = useCallback<AccessLost>(reason => {
-    setPreparing(null);
+    setPanel(null);
+    setManual(null);
     if (reason === 'runtime') invalidate();
     else onAccessLost(reason);
   }, [invalidate, onAccessLost]);
-  // Rows only need the registration they belong to, not the whole window.
-  const registrationId = page?.registrationId;
-  const runtimeId = page?.runtimeId;
-  const identity = useMemo<BoardIdentity | null>(() => registrationId && runtimeId
-    ? { workspaceId, bindingGeneration, runtimeId, registrationId } : null,
-  [workspaceId, bindingGeneration, registrationId, runtimeId]);
-  // Resolving the group at click time keeps the callback stable and never
-  // hands the sheet a page older than the one currently shown.
-  const latest = useRef(page);
-  useLayoutEffect(() => { latest.current = page; });
-  const prepare = useCallback((task: RemoteBoardTaskVm) => {
-    const current = latest.current;
-    const group = current?.groups.find(candidate => candidate.tasks.some(row => row.remoteTaskId === task.remoteTaskId));
-    if (!current || !group) return;
-    setPreparing({
-      locator: {
-        workspaceId, bindingGeneration, runtimeId: current.runtimeId,
-        registrationId: current.registrationId, remoteTaskId: task.remoteTaskId,
-      },
-      group, task,
-    });
-  }, [workspaceId, bindingGeneration]);
+
+  // Remote filters do not change local scope. Registration replacement does, even if
+  // the same runtime id was reused. During a workspace access probe only B1 may be read.
+  const [options, setOptions] = useState<{ identity: Registration | null; epoch: number; localOnly?: boolean }>({ identity: null, epoch: 0 });
+  useLayoutEffect(() => { if (options.epoch) retireFlights(); }, [options.epoch, retireFlights]);
+  const unavailable = board?.status === 'unavailable';
+  const identity = probeOnly || unavailable ? null : options.identity;
+  // A transport error on the first board page does not revoke access to local deliveries.
+  // An explicit denial still unmounts this board; a lost runtime retires its readers.
+  if (unavailable && (options.identity || options.localOnly)) setOptions({ identity: null, epoch: options.epoch + 1 });
+  if (!probeOnly && board?.status === 'error' && !options.identity && !options.localOnly) {
+    setOptions({ ...options, localOnly: true });
+  }
+  if (page && (page.runtimeId !== options.identity?.runtimeId || page.registrationId !== options.identity?.registrationId)) {
+    setOptions({ identity: { ...scope, runtimeId: page.runtimeId, registrationId: page.registrationId },
+      epoch: options.identity ? options.epoch + 1 : options.epoch });
+    if (options.identity && filters.projectId !== null) {
+      setFilters({ filter: filters.filter, search: filters.search, projectId: null });
+    }
+  }
+  const active = !probeOnly && !unavailable && Boolean(identity || options.localOnly);
+  // First pages complete independently. Pin the first validated answer synchronously so a
+  // second answer from another runtime cannot be combined with it in the same render batch.
+  const pin = useRef(identity);
+  useLayoutEffect(() => { pin.current = identity; }, [identity, options.epoch]);
+  const { accept } = useStableCallbacks({
+    accept(next: Registration) {
+      if (pin.current) {
+        if (pin.current.runtimeId !== next.runtimeId || pin.current.registrationId !== next.registrationId) {
+          throw { code: 'multica.runtime-offline' };
+        }
+        return;
+      }
+      pin.current = next;
+      setOptions(previous => ({ ...previous, identity: next }));
+    },
+  });
+  // Establishing the initial pin does not invalidate local reads; only a replacement does.
+  const pendingScope = useMemo<PendingScope | null>(() => active ? {
+    ...scope, get registration() { return pin.current; }, accept,
+  } : null, [scope, active, options.epoch, accept]);
+  const pending = useLocalPending(pendingScope, scopedFailure);
+  const taskIndex = useMemo(() => {
+    const index = new Map<string, { group: RemoteTaskGroupVm; task: RemoteBoardTaskVm }>();
+    for (const group of page?.groups ?? []) {
+      for (const task of group.tasks) index.set(task.remoteTaskId, { group, task });
+    }
+    return index;
+  }, [page]);
+  const pendingActions = useStableCallbacks<PendingActions>({
+    openSheet(entry, stage) {
+      if (identity && entry.item.kind === 'submission' && entry === pending.byTask.get(entry.item.remoteTaskId)) {
+        setPanel({ kind: 'delivery', registration: identity, revision: entry.item.revision, stage, entry });
+      }
+    },
+    toggleManualCheck(entry) { setManual(old => old === entry ? null : entry); },
+    handled(entry) {
+      if (pending.byTask.get(entry.item.remoteTaskId) !== entry) return;
+      setManual(null);
+      pending.settle(entry);
+    },
+    onAccessLost: scopedFailure,
+  });
+  const selected = panel && panel.kind !== 'delivery' ? taskIndex.get(panel.task.remoteTaskId) : undefined;
+  // A replaced registration, filtered-out task or non-queued row retires the pending navigation.
+  if (panel && (panel.registration !== identity || (panel.kind !== 'delivery' && (
+    panel.query !== key || selected?.task.status !== 'queued' || selected.task !== panel.task)))) setPanel(null);
+  if (manual && pending.byTask.get(manual.item.remoteTaskId) !== manual) setManual(null);
+  const { selectTask, executeFromPreview } = useStableCallbacks({
+    selectTask(task: RemoteBoardTaskVm, kind: 'preview' | 'execute') {
+      if (!identity || !page || task.status !== 'queued' || taskIndex.get(task.remoteTaskId)?.task !== task) return;
+      if (kind === 'execute' && executionGate(task, page) !== 'ready') return;
+      setPanel({ kind, registration: identity, query: key, task });
+    },
+    executeFromPreview(preview: RemoteQueuePreviewVm) {
+      if (!selected || !page || !identity || preview.execution !== 'ready' || executionGate(selected.task, page) !== 'ready'
+        || preview.registrationId !== identity.registrationId || selected.task.remoteTaskId !== preview.remoteTaskId) return;
+      setPanel(null);
+      onExecuteTask({ preview, ...selected });
+    },
+  });
 
   const firstPage = useCallback((refresh = false, retained?: BoardWindow) => {
     setContinuation(null);
@@ -175,13 +247,14 @@ export function RemoteTaskBoard({ workspacePicker, workspaceId, bindingGeneratio
   }
 
   const pendingRefresh = useRef(false);
-  const refresh = (manual: boolean) => {
+  const refresh = (explicit: boolean) => {
     if (probeOnly || document.visibilityState !== 'visible') return;
-    if (manual) refreshSettings();
-    if (!manual && busy && continuation) pendingRefresh.current = true;
-    else if (manual || board?.status !== 'unavailable') void firstPage(true, manual ? undefined : page);
+    if (explicit) refreshSettings();
+    if (!explicit && busy && continuation) pendingRefresh.current = true;
+    else if (explicit || board?.status !== 'unavailable') void firstPage(true, explicit ? undefined : page);
     void local.refreshLive();
     if (local.history) local.refreshHistory();
+    pending.refresh();
   };
   useEffect(() => {
     if (!busy && pendingRefresh.current) {
@@ -207,39 +280,15 @@ export function RemoteTaskBoard({ workspacePicker, workspaceId, bindingGeneratio
     else if (id === workspaceId) historyChanged.current();
   })]);
 
-  // A changed registration retires both selectors even if the runtime ID was reused.
-  const registration = page && JSON.stringify([page.runtimeId, page.registrationId]);
-  const [options, setOptions] = useState({ registration: '', epoch: 0 });
-  useLayoutEffect(() => { if (options.epoch) retireFlights(); }, [options.epoch, retireFlights]);
-  if (registration && options.registration !== registration) {
-    setOptions({ registration, epoch: options.registration ? options.epoch + 1 : options.epoch });
-    if (options.registration && filters.projectId !== null) {
-      setFilters({ filter: filters.filter, search: filters.search, projectId: null });
-    }
-  }
+  const failed = board?.status === 'error';
+  const groupTarget = continuation?.issueId;
   const matched = useMemo(() => {
-    const ids = new Set<string>();
-    for (const group of page?.groups ?? []) {
-      for (const task of group.tasks) {
-        if (task.status !== 'queued' && TASK_STATES.some(status => status === task.status)) ids.add(task.remoteTaskId);
-      }
+    const ids = new Set(pending.byTask.keys());
+    for (const [id, { task }] of taskIndex) {
+      if (TASK_STATES.some(status => status === task.status)) ids.add(id);
     }
     return ids;
-  }, [page]);
-  const failed = board?.status === 'error';
-  const unavailable = board?.status === 'unavailable';
-  const groupTarget = continuation?.issueId;
-  // The open preparation sheet is pinned to the instance that opened it: a
-  // refresh may move the task out of queued, so the sheet lives above task rows.
-  useEffect(() => {
-    if (!preparing) return;
-    if (unavailable || (page && page.registrationId !== preparing.locator.registrationId)) setPreparing(null);
-  }, [unavailable, page, preparing]);
-  const onStarted = () => {
-    setStartedEpoch(value => value + 1);
-    void firstPage(true);
-    void local.refreshLive();
-  };
+  }, [taskIndex, pending.byTask]);
   // Only B1 can recheck a refusal. Keep its first page mounted when the gate
   // opens; options, local reads and task actions are not part of the probe.
   if (probeOnly) return <>
@@ -281,22 +330,22 @@ export function RemoteTaskBoard({ workspacePicker, workspaceId, bindingGeneratio
         </Button>
       </div>
       <TabsContent value={filters.filter} className="flex min-h-0 min-w-0 flex-col overflow-x-hidden overflow-y-auto px-5 pb-5 text-sm [overflow-wrap:anywhere] xl:px-6">
-        <RemotePendingSubmissions workspaceId={workspaceId}
-          bindingGeneration={bindingGeneration} registrationId={page?.registrationId}
-          refreshToken={startedEpoch} groups={page?.groups ?? NO_GROUPS} runs={local.runs} onSelectRun={onSelectRun}
-          onAccessLost={scopedFailure} />
+        {pendingScope && <LocalPendingSection pending={pending} actions={pendingActions} registration={identity}
+          displayed={taskIndex} runs={local.runs} onSelectRun={onSelectRun} manual={manual} />}
         <LocalRuns local={local} matched={matched} onSelectRun={onSelectRun} />
         {(filters.filter === 'finished' || filters.filter === 'all') && !unavailable && <p className="pt-3 text-xs text-muted-foreground">{t('remote.board.recent')}</p>}
         {busy && !page && <p role="status" className="flex items-center justify-center gap-2 py-10 text-muted-foreground">
           <Loader2 className="size-4 animate-spin" />{t('remote.board.loading')}
         </p>}
         {((failed && !continuation) || unavailable) && <BoardError unavailable={unavailable} retry={() => void firstPage()} />}
-        {page && <div key={registration} className="divide-y divide-border/60">
+        {page && identity && <div key={identity.registrationId} className="divide-y divide-border/60">
           {page.groups.map(group => <section key={group.issueId} data-testid={`remote-group-${group.issueId}`} className="min-w-0 py-4">
             <GroupHeader group={group} />
-            {group.tasks.map(task => <TaskRow key={task.remoteTaskId} task={task} identity={identity}
-              local={local.runs.get(task.remoteTaskId)} onSelectRun={onSelectRun} onAccessLost={scopedFailure}
-              onPrepare={prepare} />)}
+            {group.tasks.map(task => <TaskRow key={task.remoteTaskId} task={task} registration={identity}
+              local={local.runs.get(task.remoteTaskId)} onSelectRun={onSelectRun} gate={executionGate(task, page)}
+              onSelectTask={selectTask} executing={panel?.kind === 'execute' && panel.task === task}
+              pending={pending.byTask.get(task.remoteTaskId)} noteOpen={manual?.item.remoteTaskId === task.remoteTaskId}
+              pendingActions={pendingActions} />)}
             {group.nextCursor && (failed && groupTarget === group.issueId
               ? <BoardError issueId={group.issueId} retry={() => more(group.issueId, group.nextCursor!)} />
               : <Button variant="ghost" size="sm" disabled={busy} data-testid={`remote-more-tasks-${group.issueId}`}
@@ -314,8 +363,18 @@ export function RemoteTaskBoard({ workspacePicker, workspaceId, bindingGeneratio
             </Button>)}
       </TabsContent>
     </Tabs>
-    {preparing && <RemoteTaskPreparationSheet locator={preparing.locator} group={preparing.group} task={preparing.task}
-      onClose={() => setPreparing(null)} onAccessLost={scopedFailure} onStarted={onStarted} />}
+    {panel?.kind === 'delivery' ? <RemoteDeliverySheet
+      key={JSON.stringify([panel.registration.registrationId, panel.entry.item.remoteTaskId, panel.revision])}
+      locator={{ ...panel.registration, remoteTaskId: panel.entry.item.remoteTaskId }}
+      identity={taskIndex.get(panel.entry.item.remoteTaskId)} revision={panel.revision} stage={panel.stage}
+      onClose={() => setPanel(null)} onStale={() => { setPanel(null); pending.refresh(); }}
+      onSaved={delivery => pending.settle(panel.entry, delivery)} onSubmitted={delivery => pending.settle(panel.entry, delivery)}
+      onAccessLost={scopedFailure} />
+      : selected && panel && page && <RemoteTaskPreviewSheet
+        key={JSON.stringify([panel.registration.registrationId, selected.task.remoteTaskId])}
+        locator={{ ...panel.registration, remoteTaskId: selected.task.remoteTaskId }} group={selected.group} task={selected.task}
+        intent={panel.kind} gate={executionGate(selected.task, page)} onClose={() => setPanel(null)}
+        onAccessLost={scopedFailure} onExecute={executeFromPreview} />}
   </>;
 }
 
@@ -345,28 +404,41 @@ const GroupHeader = memo(function GroupHeader({ group }: { group: RemoteTaskGrou
 
 /** Rows receive only what their own render reads. A background refresh keeps
  * the objects of rows it did not change, so the memo below skips them. */
-const TaskRow = memo(function TaskRow({ task, identity, local, onSelectRun, onAccessLost, onPrepare }: {
-  task: RemoteBoardTaskVm; identity: BoardIdentity | null; local?: RemoteTaskVm;
-  onSelectRun: SelectRun; onAccessLost: AccessLost; onPrepare: (task: RemoteBoardTaskVm) => void;
+const TaskRow = memo(function TaskRow({ task, registration, local, onSelectRun, onSelectTask, executing, gate,
+  pending, noteOpen, pendingActions }: {
+  task: RemoteBoardTaskVm; registration: Registration; local?: RemoteTaskVm;
+  onSelectRun: SelectRun; onSelectTask: RowAction; executing: boolean; gate: RemoteQueueExecution;
+  pending?: PendingEntry; noteOpen: boolean; pendingActions: PendingActions;
 }) {
   const { t } = useTranslation();
   const { remoteTaskId } = task;
   const status = TASK_STATES.find(item => item === task.status) ?? 'unknown';
-  const queued = status === 'queued' && !!remoteTaskId.trim() && !!identity;
-  return <div data-testid={`remote-task-${remoteTaskId}`} className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1.5 rounded-md px-2 py-2 hover:bg-muted/40">
-    <div className="flex min-w-0 flex-[1_1_16rem] flex-wrap items-baseline gap-x-3 gap-y-1">
-      <span className="min-w-0 flex-[1_1_9rem]">{task.nodeName}</span>
-      {task.round > 0 && <span className="text-xs tabular-nums text-muted-foreground">{t('remote.queue.round', { round: task.round })}</span>}
-      <span className="min-w-0 flex-[1_1_6rem] text-xs text-muted-foreground">{task.agentName}</span>
+  const queued = status === 'queued' && !!remoteTaskId.trim();
+  return <div data-testid={`remote-task-${remoteTaskId}`} className="min-w-0 rounded-md px-2 py-2 hover:bg-muted/40">
+    <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1.5">
+      <div className="flex min-w-0 flex-[1_1_16rem] flex-wrap items-baseline gap-x-3 gap-y-1">
+        <span className="min-w-0 flex-[1_1_9rem]">{task.nodeName || remoteTaskId}</span>
+        {task.round > 0 && <span className="text-xs tabular-nums text-muted-foreground">{t('remote.queue.round', { round: task.round })}</span>}
+        <span className="min-w-0 flex-[1_1_6rem] text-xs text-muted-foreground">{task.agentName}</span>
+      </div>
+      <Badge variant={status === 'failed' ? 'destructive' : 'secondary'} className="max-w-full whitespace-normal text-xs font-normal">
+        {t(`remote.board.status.${status}`)}
+      </Badge>
+      {queued && <>
+        {gate !== 'ready' && <span className="text-xs text-muted-foreground">{t(`remote.queue.execution.${gate}`)}</span>}
+        <Button type="button" variant="outline" size="sm" data-testid={`remote-preview-${remoteTaskId}`} aria-haspopup="dialog"
+          onClick={() => onSelectTask(task, 'preview')}>{t('remote.board.preview')}</Button>
+        <Button type="button" size="sm" data-testid={`remote-execute-${remoteTaskId}`} disabled={executing || gate !== 'ready'}
+          aria-busy={executing} onClick={() => onSelectTask(task, 'execute')}>
+          {executing && <Loader2 className="animate-spin" />}{t('remote.board.execute')}</Button>
+      </>}
+      {status !== 'unknown' && local && <Button type="button" size="sm" variant="ghost" data-testid={`remote-open-${remoteTaskId}`}
+        onClick={() => onSelectRun(local.projectId!, local.localTaskId!, local.runId!)}><MessageSquare />{t('remote.board.openRun')}</Button>}
     </div>
-    <Badge variant={status === 'failed' ? 'destructive' : 'secondary'} className="max-w-full whitespace-normal text-xs font-normal">
-      {t(`remote.board.status.${status}`)}
-    </Badge>
-    {queued ? <Button type="button" variant="outline" size="sm" data-testid={`remote-prepare-${remoteTaskId}`} aria-haspopup="dialog"
-        onClick={() => onPrepare(task)}>
-        {t('remote.board.prepare')}</Button>
-      : status !== 'unknown' && local && <Button type="button" size="sm" variant="ghost" data-testid={`remote-open-${remoteTaskId}`}
-      onClick={() => onSelectRun(local.projectId!, local.localTaskId!, local.runId!)}><MessageSquare />{t('remote.board.openRun')}</Button>}
+    {pending && <div data-testid={`local-pending-item-${remoteTaskId}`}
+      className="mt-1.5 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-l-2 border-border/60 py-1 pl-3">
+      <PendingEntryView entry={pending} registration={registration} noteOpen={noteOpen} actions={pendingActions} />
+    </div>}
   </div>;
 });
 

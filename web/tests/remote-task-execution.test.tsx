@@ -2,230 +2,200 @@
 import { act } from 'react';
 import { beforeEach, describe, expect, it } from 'vitest';
 import i18n from '@/i18n';
-import type { LocalPendingItemVm, LocalPendingPageVm, LocalPendingQuery, StartRemoteTaskVm } from '@/types';
+import type { LocalPendingPageVm, RemoteQueuePreviewVm } from '@/types';
 import {
-  byId, click, contains, deferred, fillDirect, group, locator, outcome, page, press, project, reads, readyPreview, renderPage,
-  respond, scope, select, started, startTask, submission, typeInto,
+  absent, byId, click, deferred, draft, group, locator, other, page, press, reads, readyPreview, renderPage,
+  respond, scope, select, submission, unmountPage,
 } from './remote-task-board-fixture';
 
 const preview = reads.previewRemoteQueuedTask;
-const start = reads.startRemoteQueuedTask;
 const pending = reads.listLocalPendingSubmissions;
-const sheet = () => byId('remote-queue-sheet');
-/** The delivery entries the result area offers, in order. */
-const entries = () => [...byId('remote-queue-result').querySelectorAll('button')].map(button => button.dataset.testid);
-const accepted = started({ runStatus: 'completed', runOutcome: 'success', delivery: outcome({ conclusion: 'pass', submission: { state: 'accepted' } }) });
-const pendingPage = (query: LocalPendingQuery, items: LocalPendingItemVm[], nextCursor: string | null = null): LocalPendingPageVm =>
-  respond(query, items, { nextCursor });
-const pendingItem = (remoteTaskId: string): LocalPendingItemVm => submission(remoteTaskId);
+const execute = () => click(byId('remote-execute-two'));
+const refresh = () => act(async () => reads.subscribeRemoteTaskUpdates.mock.calls.at(-1)![0]());
 
-describe('queued task execution preparation', () => {
-  beforeEach(() => {
-    reads.getConversationWorkspaces.mockResolvedValue([project]);
-    preview.mockResolvedValue(readyPreview);
+describe('queued task execution through conversation home', () => {
+  beforeEach(() => { preview.mockResolvedValue(readyPreview); });
+
+  it('hands off the selected task and untouched source to the composer without claiming or loading configuration', async () => {
+    const detail = { ...readyPreview, content: '  original\n', handoff: 'Only test refunds' };
+    preview.mockResolvedValue(detail);
+    const { onExecuteTask } = await renderPage();
+    expect(preview).not.toHaveBeenCalled();
+    await execute();
+    expect(preview).toHaveBeenCalledExactlyOnceWith(locator);
+    expect(onExecuteTask).toHaveBeenCalledExactlyOnceWith({ preview: detail, group, task: group.tasks[1] });
+    expect(absent('remote-queue-sheet')).toBe(true);
+    for (const read of [reads.getConversationWorkspaces, reads.getAgentRegistry, reads.getWorkflowTemplates, reads.startRemoteQueuedTask]) {
+      expect(read).not.toHaveBeenCalled();
+    }
   });
 
-  it('shows the task content and keeps start disabled when the local gateway is unavailable', async () => {
-    preview.mockResolvedValue({ ...readyPreview, canExecute: false });
+  it('uses the already loaded preview when choosing execute inside it', async () => {
+    const { onExecuteTask } = await renderPage();
+    await click(byId('remote-preview-two'));
+    expect(byId('remote-queue-execute').textContent).toBe(i18n.t('remote.board.execute'));
+    await click(byId('remote-queue-execute'));
+    expect(preview).toHaveBeenCalledExactlyOnceWith(locator);
+    expect(onExecuteTask).toHaveBeenCalledExactlyOnceWith({ preview: readyPreview, group, task: group.tasks[1] });
+    expect(absent('remote-queue-sheet')).toBe(true);
+    expect(reads.startRemoteQueuedTask).not.toHaveBeenCalled();
+  });
+
+  it.each(['node', 'capability', 'gateway'] as const)('explains %s on the row before any preview read', async reason => {
+    const tasks = group.tasks.map(task => ({ ...task, isNodeTask: reason !== 'node' }));
+    reads.getRemoteTaskBoard.mockResolvedValue({ ...page, groups: [{ ...group, tasks }], execution: reason === 'node' ? 'ready' : reason });
+    const { onExecuteTask } = await renderPage();
+    expect(byId('remote-execute-two').matches(':disabled')).toBe(true);
+    expect(byId('remote-task-two').textContent).toContain(i18n.t(`remote.queue.execution.${reason}`));
+    await execute();
+    expect(preview).not.toHaveBeenCalled();
+    await click(byId('remote-preview-two'));
+    expect(byId('remote-queue-content').textContent).toContain(readyPreview.content);
+    expect(absent('remote-queue-execute')).toBe(true);
+    expect(onExecuteTask).not.toHaveBeenCalled();
+  });
+
+  it.each(['node', 'capability', 'gateway'] as const)('shows %s from a refused execution preview without fetching the same detail twice', async execution => {
+    preview.mockResolvedValue({ ...readyPreview, execution });
+    const { onExecuteTask } = await renderPage();
+    await execute();
+    expect(byId('remote-queue-unavailable').textContent).toBe(i18n.t(`remote.queue.execution.${execution}`));
+    expect(preview).toHaveBeenCalledExactlyOnceWith(locator);
+    expect(onExecuteTask).not.toHaveBeenCalled();
+    expect(absent('remote-queue-execute')).toBe(true);
+  });
+
+  it('reconciles the runtime gate and node identity even when a continued board reports no other changes', async () => {
+    reads.getRemoteTaskBoard.mockResolvedValueOnce({ ...page, nextCursor: 'more' })
+      .mockResolvedValueOnce({ ...page, groups: [] })
+      .mockResolvedValueOnce({ ...page, execution: 'capability' })
+      .mockResolvedValueOnce({ ...page, execution: 'ready', groups: [{ ...group, tasks: [group.tasks[0], { ...group.tasks[1], isNodeTask: false }] }] });
     await renderPage();
-    await fillDirect();
-    expect(byId('remote-queue-content').textContent).toContain('task prompt body');
-    expect(sheet().textContent).toContain(i18n.t('remote.queue.executionUnavailable'));
-    expect(byId('remote-queue-start').matches(':disabled')).toBe(true);
-    await click(byId('remote-queue-start'));
-    expect(start).not.toHaveBeenCalled();
+    await click(byId('remote-more-groups'));
+    expect(byId('remote-execute-two').matches(':disabled')).toBe(false);
+    await refresh();
+    expect(byId('remote-execute-two').matches(':disabled')).toBe(true);
+    expect(byId('remote-task-two').textContent).toContain(i18n.t('remote.queue.execution.capability'));
+    await refresh();
+    expect(byId('remote-execute-one').matches(':disabled')).toBe(false);
+    expect(byId('remote-execute-two').matches(':disabled')).toBe(true);
+    expect(byId('remote-task-two').textContent).toContain(i18n.t('remote.queue.execution.node'));
+    expect(preview).not.toHaveBeenCalled();
   });
 
-  it('starts a direct task from the drawer and refreshes the board and local pending', async () => {
-    start.mockResolvedValue(accepted);
-    await renderPage();
-    await click(byId('remote-prepare-two'));
-    await act(async () => {});
-    expect(byId('remote-queue-content').textContent).toContain('task prompt body');
-    expect(byId('remote-queue-start').matches(':disabled')).toBe(true);
-    await select('remote-queue-project', project.name);
-    expect(byId('remote-queue-start').matches(':disabled')).toBe(true);
-    await select('remote-queue-agent', 'Agent A');
-    expect(byId('remote-queue-start').matches(':disabled')).toBe(false);
-    await typeInto(byId('remote-queue-supplement'), 'Local supplement');
-    const boardCalls = reads.getRemoteTaskBoard.mock.calls.length;
-    const pendingCalls = pending.mock.calls.length;
-    await click(byId('remote-queue-start'));
-    expect(start).toHaveBeenCalledTimes(1);
-    expect(start.mock.calls[0][0]).toEqual({
-      locator, projectId: 'local-project', mode: 'direct', content: 'task prompt body',
-      supplement: 'Local supplement', agentType: 'agent-a',
-    });
-    // An accepted delivery has nothing left to open from the result.
-    contains(byId('remote-queue-result').textContent, [i18n.t('remote.queue.resultAccepted'), i18n.t('remote.queue.resultSuccess')]);
-    expect(entries()).toEqual([]);
-    expect(reads.getRemoteTaskBoard).toHaveBeenCalledTimes(boardCalls + 1);
-    expect(pending).toHaveBeenCalledTimes(pendingCalls + 1);
-  });
-
-  it('loads templates only after switching to Workflow mode and reports an unknown submission with its stop', async () => {
-    start.mockResolvedValue(started({
-      runStatus: 'completed', runOutcome: 'success',
-      delivery: outcome({ conclusion: 'fail', submission: {
-        state: 'unknown', step: 'upload', field: 'report', detail: { code: 'delivery.upload_unknown', field: 'report' },
-      } }),
-    }));
-    await renderPage();
-    await click(byId('remote-prepare-two'));
-    await act(async () => {});
-    expect(reads.getWorkflowTemplates).not.toHaveBeenCalled();
-    await select('remote-queue-mode', 'Workflow');
-    expect(reads.getWorkflowTemplates).toHaveBeenCalledTimes(1);
-    expect(byId('remote-queue-template')).toBeTruthy();
-    await select('remote-queue-project', project.name);
-    await select('remote-queue-template', 'Tpl One');
-    await click(byId('remote-queue-start'));
-    expect(start).toHaveBeenCalledTimes(1);
-    const request = start.mock.calls[0][0];
-    expect(request).toMatchObject({
-      locator, projectId: 'local-project', mode: 'workflow', content: 'task prompt body', workflowTemplateId: 'tpl-1',
-    });
-    expect(request).not.toHaveProperty('agentType');
-    contains(byId('remote-queue-result').textContent, [i18n.t('remote.queue.resultUnknown'),
-      i18n.t('errors.delivery.upload_unknown', { field: 'report' })]);
-    // Both entries stay: the draft can still be changed or reviewed before a retry.
-    expect(entries()).toEqual(['remote-result-edit', 'remote-result-review-submit']);
-  });
-
-  it('shows a localized conflict, re-enables start and shows the draft after retrying', async () => {
-    const retried = started({ runStatus: 'completed', runOutcome: 'success', delivery: outcome({ conclusion: 'pass' }) });
-    start.mockRejectedValueOnce({ code: 'delivery.conflict', params: {} }).mockResolvedValueOnce(retried);
-    await startTask(retried, 'Retry me');
-    expect(start).toHaveBeenCalledTimes(1);
-    contains(byId('remote-queue-error').textContent, [i18n.t('remote.queue.startFailed'), i18n.t('errors.delivery.conflict')]);
-    expect(byId('remote-queue-start').matches(':disabled')).toBe(false);
-    expect(document.querySelector('[data-testid="remote-queue-result"]')).toBeNull();
-    await click(byId('remote-queue-start'));
-    expect(start).toHaveBeenCalledTimes(2);
-    expect(byId('remote-queue-result').textContent).toContain(i18n.t('remote.queue.resultDraft'));
-    expect(entries()).toEqual(['remote-result-edit', 'remote-result-review-submit']);
-    expect(document.querySelector('[data-testid="remote-queue-error"]')).toBeNull();
-  });
-
-  it.each<[string, StartRemoteTaskVm, string, string[]]>([
-    // A missing draft has nothing to review: the editor takes the old supplement entry's place.
-    ['missing result', started({ runStatus: 'completed', runOutcome: 'success', delivery: outcome({ missingResult: true }) }),
-      'remote.queue.resultMissing', ['remote-result-edit']],
-    ['no draft', started({ runStatus: 'completed', runOutcome: 'success', delivery: null }), 'remote.queue.resultNoDraft', []],
-    ['failed outcome', started({ runStatus: 'completed', runOutcome: 'failure', delivery: outcome({ conclusion: null }) }), 'remote.queue.resultFailure', []],
-  ])('maps %s to its result status and entries', async (_name, result, key, expected) => {
-    await startTask(result);
-    expect(byId('remote-queue-result').textContent).toContain(i18n.t(key));
-    expect(entries()).toEqual(expected);
-  });
-
-  it('disables repeated starts while a start is in flight and shows the result after it resolves', async () => {
-    const inFlight = deferred<StartRemoteTaskVm>();
-    start.mockReturnValueOnce(inFlight.promise);
-    await renderPage();
-    await fillDirect('Wait');
-    await click(byId('remote-queue-start'));
-    expect(start).toHaveBeenCalledTimes(1);
-    const button = byId('remote-queue-start');
+  it('coalesces repeated clicks and shows progress on that task until navigation', async () => {
+    const request = deferred<RemoteQueuePreviewVm>();
+    preview.mockReturnValue(request.promise);
+    const { onExecuteTask } = await renderPage(true);
+    const button = byId('remote-execute-two');
+    await act(async () => { button.click(); button.click(); });
     expect(button.matches(':disabled')).toBe(true);
-    expect(button.textContent).toContain(i18n.t('remote.queue.starting'));
-    await click(button);
-    expect(start).toHaveBeenCalledTimes(1);
-    await act(async () => inFlight.resolve(accepted));
-    expect(byId('remote-queue-result').textContent).toContain(i18n.t('remote.queue.resultAccepted'));
-    expect(byId('remote-queue-start').textContent).not.toContain(i18n.t('remote.queue.starting'));
+    expect(button.getAttribute('aria-busy')).toBe('true');
+    expect(absent('remote-queue-sheet')).toBe(true);
+    expect(preview).toHaveBeenCalledExactlyOnceWith(locator);
+    await act(async () => request.resolve(readyPreview));
+    expect(onExecuteTask).toHaveBeenCalledTimes(1);
+    expect(button.matches(':disabled')).toBe(false);
   });
 
-  it('keeps the sheet in flight and shows the result after a board refresh removes the queued row', async () => {
-    const inFlight = deferred<StartRemoteTaskVm>();
-    start.mockReturnValueOnce(inFlight.promise);
-    const refreshed = { ...page, groups: [{ ...group, tasks: group.tasks.filter(task => task.remoteTaskId !== 'two') }] };
-    let boardRefreshed = false;
-    reads.getRemoteTaskBoard.mockImplementation(async () => (boardRefreshed ? refreshed : page));
-    await renderPage();
-    await fillDirect('Keep me');
-    const listener = reads.subscribeRemoteTaskUpdates.mock.calls[0][0];
-    await click(byId('remote-queue-start'));
-    boardRefreshed = true;
-    await act(async () => {
-      listener(undefined, undefined);
-      await Promise.resolve();
-      await Promise.resolve();
+  it('retries a failed execution read without a second automatic read', async () => {
+    preview.mockRejectedValueOnce({ code: 'multica.network-failed' });
+    const { onExecuteTask } = await renderPage();
+    await execute();
+    expect(preview).toHaveBeenCalledTimes(1);
+    expect(byId('remote-queue-sheet').querySelector('[role="alert"]')?.textContent).toContain(i18n.t('remote.queue.previewFailed'));
+    await click([...byId('remote-queue-sheet').querySelectorAll('button')].find(button => button.textContent === i18n.t('common.retry'))!);
+    expect(preview.mock.calls).toEqual([[locator], [locator]]);
+    expect(onExecuteTask).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['removed', 'running', 'registration', 'workspace', 'filter', 'unmounted'] as const)(
+    'does not navigate on a late preview after the target was retired: %s', async reason => {
+      const request = deferred<RemoteQueuePreviewVm>();
+      preview.mockReturnValue(request.promise);
+      const { onExecuteTask } = await renderPage();
+      await execute();
+      if (reason === 'unmounted') await unmountPage();
+      else if (reason === 'workspace') {
+        reads.getRemoteTaskBoard.mockResolvedValue({ ...page, workspaceId: other.id });
+        await select('remote-board-workspace', other.name);
+      } else if (reason === 'filter') await press(byId('remote-filter-queued'), 'Enter');
+      else {
+        reads.getRemoteTaskBoard.mockResolvedValue(reason === 'registration' ? { ...page, registrationId: 'replacement' }
+          : { ...page, groups: reason === 'removed' ? [] : [{ ...group, tasks: [{ ...group.tasks[1], status: 'running' }] }] });
+        await refresh();
+      }
+      await act(async () => request.resolve(readyPreview));
+      expect(onExecuteTask).not.toHaveBeenCalled();
+      expect(absent('remote-queue-sheet')).toBe(true);
+      expect(reads.startRemoteQueuedTask).not.toHaveBeenCalled();
     });
-    expect(document.querySelector('[data-testid="remote-task-two"]')).toBeNull();
-    expect(byId('remote-queue-start').textContent).toContain(i18n.t('remote.queue.starting'));
-    await act(async () => inFlight.resolve(accepted));
-    expect(byId('remote-queue-result').textContent).toContain(i18n.t('remote.queue.resultAccepted'));
+
+  it('drops the old execution intent if a different task is previewed', async () => {
+    const stale = deferred<RemoteQueuePreviewVm>();
+    preview.mockReturnValueOnce(stale.promise).mockResolvedValueOnce({ ...readyPreview, remoteTaskId: 'one', goal: 'New request' });
+    const { onExecuteTask } = await renderPage();
+    await execute();
+    await click(byId('remote-preview-one'));
+    await act(async () => stale.resolve(readyPreview));
+    expect(onExecuteTask).not.toHaveBeenCalled();
+    expect(byId('remote-queue-sheet').textContent).toContain('New request');
+    expect(preview).toHaveBeenCalledTimes(2);
   });
 
-  it('keeps pending rows visible during the post-start refresh and recovers after a failed refresh', async () => {
-    start.mockResolvedValue(accepted);
-    const refresh = deferred<LocalPendingPageVm>();
-    let verifyCalls = 0;
+  it('does not let a late execution take over a delivery sheet', async () => {
+    const stale = deferred<RemoteQueuePreviewVm>();
+    preview.mockReturnValueOnce(stale.promise);
+    pending.mockImplementation(async query => respond(query, query.category === 'verify' ? [submission('other')] : []));
+    reads.reviewLocalDelivery.mockResolvedValue(draft('other'));
+    const { onExecuteTask } = await renderPage();
+    await execute();
+    await click(byId('local-pending-view-other'));
+    await act(async () => stale.resolve(readyPreview));
+    expect(onExecuteTask).not.toHaveBeenCalled();
+    expect(byId('remote-delivery-sheet')).toBeTruthy();
+    expect(absent('remote-queue-sheet')).toBe(true);
+  });
+
+  it('keeps existing rows during a failed local refresh and retries only that category', async () => {
+    const next = deferred<LocalPendingPageVm>();
+    let count = 0;
     pending.mockImplementation(async query => {
-      if (query.category !== 'verify') return pendingPage(query, []);
-      verifyCalls += 1;
-      if (verifyCalls === 1) return pendingPage(query, [pendingItem('before')], 'p1');
-      if (verifyCalls === 2) return refresh.promise;
-      return pendingPage(query, [pendingItem('after')]);
+      if (query.category !== 'verify') return respond(query, []);
+      if (++count === 1) return respond(query, [submission('before')], { nextCursor: 'p1' });
+      if (count === 2) return next.promise;
+      return respond(query, [submission('after')]);
     });
     await renderPage();
+    await refresh();
     expect(byId('local-pending-item-before')).toBeTruthy();
-    await fillDirect();
-    await click(byId('remote-queue-start'));
-    expect(verifyCalls).toBe(2);
-    expect(byId('local-pending-item-before')).toBeTruthy();
-    expect(byId('local-pending').textContent).not.toContain(i18n.t('remote.pending.loading'));
     expect(byId('local-pending-more').matches(':disabled')).toBe(true);
-    await click(byId('local-pending-more'));
-    expect(verifyCalls).toBe(2);
-    expect(reads.getRemoteExecutionSummary.mock.calls.length).toBeGreaterThan(1);
-    await act(async () => {
-      refresh.reject({ code: 'multica.network-failed', params: {} });
-      await Promise.resolve();
-      await Promise.resolve();
-    });
+    await act(async () => next.reject({ code: 'multica.network-failed' }));
     expect(byId('local-pending-item-before')).toBeTruthy();
     expect(byId('local-pending').textContent).toContain(i18n.t('remote.pending.loadFailed'));
+    const before = pending.mock.calls.length;
     await click(byId('local-pending-refresh-retry'));
-    expect(verifyCalls).toBe(3);
+    expect(pending.mock.calls.length).toBe(before + 1);
+    expect(count).toBe(3);
     expect(byId('local-pending-item-after')).toBeTruthy();
-    expect(document.querySelector('[data-testid="local-pending-item-before"]')).toBeNull();
-    expect(document.querySelector('[data-testid="local-pending-refresh-retry"]')).toBeNull();
+    expect(absent('local-pending-item-before')).toBe(true);
   });
 
-  it('reissues an in-flight loading tab after start and drops stale caches from other tabs', async () => {
-    start.mockResolvedValue(accepted);
+  it('coalesces a refresh burst behind a pending first read and retires stale results', async () => {
     const stale = deferred<LocalPendingPageVm>();
     let verifyCalls = 0;
-    let reviseCalls = 0;
     pending.mockImplementation(async query => {
-      if (query.category === 'revise') {
-        reviseCalls += 1;
-        return pendingPage(query, [pendingItem(`revise-${reviseCalls}`)]);
-      }
-      verifyCalls += 1;
-      if (verifyCalls === 1) return stale.promise;
-      return pendingPage(query, [pendingItem('fresh')]);
+      if (query.category !== 'verify') return respond(query, []);
+      if (++verifyCalls === 1) return stale.promise;
+      return respond(query, [submission('fresh')]);
     });
     await renderPage();
+    await refresh();
+    await refresh();
     expect(verifyCalls).toBe(1);
-    await press(byId('local-pending-tab-revise'), 'Enter');
-    expect(reviseCalls).toBe(1);
-    expect(byId('local-pending-item-revise-1')).toBeTruthy();
-    await press(byId('local-pending-tab-verify'), 'Enter');
-    await fillDirect();
-    await click(byId('remote-queue-start'));
+    await act(async () => stale.resolve(respond({ ...scope, category: 'verify', cursor: null }, [submission('stale')])));
     expect(verifyCalls).toBe(2);
+    expect(absent('local-pending-item-stale')).toBe(true);
     expect(byId('local-pending-item-fresh')).toBeTruthy();
-    await act(async () => {
-      stale.resolve(pendingPage({ ...scope, category: 'verify', cursor: null }, [pendingItem('stale')]));
-      await Promise.resolve();
-    });
-    expect(document.querySelector('[data-testid="local-pending-item-stale"]')).toBeNull();
-    expect(byId('local-pending-item-fresh')).toBeTruthy();
-    await press(byId('local-pending-tab-revise'), 'Enter');
-    expect(reviseCalls).toBe(2);
-    expect(byId('local-pending-item-revise-2')).toBeTruthy();
   });
 });

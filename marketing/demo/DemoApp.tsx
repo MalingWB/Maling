@@ -187,7 +187,7 @@ function PerfRemoteTaskPage({ language, onSelectRun }: { language: PreferencesVm
   // Each task update also re-renders the application, which hands the page a
   // new callback; the demo page mirrors that on the same event.
   useEffect(() => perfProbe ? subscribePerfParentRedraw(() => redraw(value => value + 1)) : undefined, []);
-  const page = <RemoteTaskManagementPage key={language} onSelectRun={(projectId, taskId, runId) => onSelectRun(projectId, taskId, runId)} />;
+  const page = <RemoteTaskManagementPage key={language} onSelectRun={(projectId, taskId, runId) => onSelectRun(projectId, taskId, runId)} onExecuteTask={() => {}} />;
   const probe = perfProbe;
   return probe ? <Profiler id="remote-board" onRender={perfOnRender}><PerfMountMark />{page}</Profiler> : page;
 }

@@ -1,51 +1,38 @@
-//! Desktop execution entry for one previewed queued remote task.
-//!
-//! Authorization is pinned to the registration that issued the preview; the
-//! trusted `Gateway` still owns admission and transport. A failed run is never
-//! replayed automatically.
+//! Start one previewed task. The response is the confirmed local conversation
+//! identity, not a prediction of the later execution or delivery outcome.
 
 use std::sync::Arc;
 
 use gold_band::{
     app::{
-        CONVERSATION_SOURCE_DESKTOP, CreateConversationTaskCommand,
-        multica_task::{Gateway, Outcome, Target},
+        CreateConversationTaskCommand,
+        multica_task::{Gateway, Target},
     },
-    config::{ConversationDirectConfig, ConversationRunMode},
-    domain::{RunOutcome, RunStatus},
     multica_delivery::local::{PendingScope, StoreError},
+    provider::ConversationPromptInput,
 };
-use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, Runtime};
+use serde::Deserialize;
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 
-use super::{Access, MulticaError, board::RemoteQueueLocator, bridge, pending, with_registration};
+use super::{
+    Access, Launch, MulticaError, board::RemoteQueueLocator, bridge, pending, with_registration,
+};
 use crate::{
-    commands::{CommandErrorVm, CommandResult, command_error},
+    commands::{self, CommandErrorVm, CommandResult, command_error},
     multica::client::RUNTIME_TASK_DELIVERY_V1,
     state::DesktopState,
+    view_models_conversation::{
+        ConversationCreateInputVm, ConversationRunLocatorVm, conversation_create_command,
+    },
 };
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct StartRemoteTaskRequest {
     pub locator: RemoteQueueLocator,
-    pub project_id: String,
-    pub mode: String,
-    pub content: String,
-    #[serde(default)]
-    pub supplement: String,
-    pub agent_type: Option<String>,
-    pub workflow_template_id: Option<String>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct StartRemoteTaskVm {
-    remote_task_id: String,
-    run_id: String,
-    run_status: &'static str,
-    run_outcome: Option<&'static str>,
-    delivery: Option<pending::DeliveryVm>,
+    /// The original issue description, before the user edited the composer.
+    pub source_content: String,
+    pub input: ConversationCreateInputVm,
 }
 
 fn ipc_error(error: MulticaError) -> CommandErrorVm {
@@ -66,204 +53,182 @@ fn start_error(error: anyhow::Error) -> CommandErrorVm {
     command_error(error)
 }
 
-fn start_vm(outcome: Outcome) -> StartRemoteTaskVm {
-    let Outcome { task, run, record } = outcome;
-    let run_status = match run.status {
-        RunStatus::Running => "running",
-        RunStatus::Paused => "paused",
-        RunStatus::Completed => "completed",
-    };
-    let run_outcome = run.outcome.map(|outcome| match outcome {
-        RunOutcome::Success => "success",
-        RunOutcome::Failure => "failure",
-        RunOutcome::Killed => "killed",
-    });
-    StartRemoteTaskVm {
-        remote_task_id: task.remote_task_id,
-        run_id: run.id,
-        run_status,
-        run_outcome,
-        delivery: record.as_ref().map(pending::delivery_vm),
+/// Only the ordinary local Direct and saved Workflow choices can accompany a
+/// remote task. In particular, the caller cannot supply backend hidden sections.
+pub(super) fn remote_command(
+    input: &ConversationCreateInputVm,
+) -> CommandResult<CreateConversationTaskCommand> {
+    if input.project_id.trim().is_empty()
+        || input.content.trim().is_empty()
+        || input.connection_id.is_some()
+        || input.scheduled_task_id.is_some()
+        || input.scheduled_content_fingerprint.is_some()
+        || input.auto_config.is_some()
+        || input.workflow_authoring.is_some()
+        || input.first_prompt_hidden_sections.is_some()
+        || input.forge_source_task_id.is_some()
+        || input.forge_source_session.is_some()
+        || input.forge_source_items.is_some()
+        || input.forge_source_template_id.is_some()
+    {
+        return Err(invalid_request());
     }
+    match input.run_mode.as_str() {
+        "direct" if input.direct_config.is_some() && input.workflow_template_id.is_none() => {}
+        "workflow" if input.workflow_template_id.is_some() && input.direct_config.is_none() => {}
+        _ => return Err(invalid_request()),
+    }
+    conversation_create_command(input).map_err(start_error)
 }
 
-/// Reject missing agents or templates against the selected project's own
-/// configuration before any admission work starts.
-async fn validate_command_target<R: Runtime>(
-    app: &AppHandle<R>,
-    project_id: &str,
-    run_mode: ConversationRunMode,
-    agent_type: Option<&str>,
-    workflow_template_id: Option<&str>,
-) -> CommandResult<()> {
-    let app = app.clone();
-    let project_id = project_id.to_owned();
-    let agent_type = agent_type.map(str::to_owned);
-    let workflow_template_id = workflow_template_id.map(str::to_owned);
+/// Run the same project/agent/template and prompt validation as local creation
+/// before claiming. File reads and workflow resolution stay off the IPC thread.
+async fn prepare<R: Runtime>(
+    app: AppHandle<R>,
+    input: ConversationCreateInputVm,
+) -> CommandResult<CreateConversationTaskCommand> {
     tauri::async_runtime::spawn_blocking(move || {
+        let command = remote_command(&input)?;
         let desktop = app
             .try_state::<DesktopState>()
             .ok_or_else(|| ipc_error(MulticaError::NodeDeliveryUnavailable))?;
-        let worker = crate::commands::resolve_command_app(&desktop, Some(&project_id))
-            .map_err(|_| invalid_request())?;
-        if worker.paths.project_id != project_id {
+        let prompt = ConversationPromptInput {
+            display_text: input.content.clone(),
+            quotes: input.quotes.clone(),
+            role: input.role.clone(),
+            workspace_files: input.workspace_files.clone(),
+            context_connections: Vec::new(),
+        };
+        commands::validate_conversation_prompt_input(&prompt, input.attachment_paths.as_deref())?;
+        if !prompt.workspace_files.is_empty() {
+            let worker = commands::resolve_command_app(&desktop, Some(&input.project_id))?;
+            tauri::async_runtime::block_on(commands::validate_prompt_workspace_files(
+                &worker,
+                commands::PromptWorkspaceTarget::ProjectRoot,
+                &prompt,
+                command.attachment_paths.len(),
+            ))?;
+        }
+        let validation = tauri::async_runtime::block_on(
+            crate::commands_conversation::validate_conversation_create(desktop, input),
+        )
+        .map_err(|error| {
+            if error.code == "workspace.not-found" {
+                invalid_request()
+            } else {
+                error
+            }
+        })?;
+        if !validation.valid {
             return Err(invalid_request());
         }
-        match run_mode {
-            ConversationRunMode::Direct => {
-                let Some(agent_type) = agent_type.as_deref() else {
-                    return Err(invalid_request());
-                };
-                if !worker
-                    .config
-                    .agents
-                    .keys()
-                    .any(|key| key.as_str() == agent_type)
-                {
-                    return Err(invalid_request());
-                }
-            }
-            ConversationRunMode::Workflow => {
-                let Some(template_id) = workflow_template_id.as_deref() else {
-                    return Err(invalid_request());
-                };
-                let store = worker.workflow_templates().map_err(|_| invalid_request())?;
-                if !store
-                    .templates
-                    .iter()
-                    .any(|template| template.id == template_id)
-                {
-                    return Err(invalid_request());
-                }
-            }
-            ConversationRunMode::Auto => return Err(invalid_request()),
-        }
-        Ok(())
+        Ok(command)
     })
     .await
     .map_err(|_| ipc_error(MulticaError::NodeDeliveryUnavailable))?
-}
-
-fn non_empty(value: Option<&str>) -> Option<String> {
-    value
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
 }
 
 #[tauri::command]
 pub(crate) async fn start_remote_queued_task<R: Runtime>(
     app: AppHandle<R>,
     request: StartRemoteTaskRequest,
-) -> CommandResult<StartRemoteTaskVm> {
+) -> CommandResult<ConversationRunLocatorVm> {
+    let StartRemoteTaskRequest {
+        locator,
+        source_content,
+        input,
+    } = request;
     let gateway = app
         .try_state::<Arc<dyn Gateway>>()
         .map(|state| state.inner().clone())
         .ok_or_else(|| ipc_error(MulticaError::NodeDeliveryUnavailable))?;
     let shared = bridge::shared_multica_state(&app)
         .ok_or_else(|| ipc_error(MulticaError::NodeDeliveryUnavailable))?;
-    let (origin, registration) = with_registration(
-        &app,
-        &shared,
-        &request.locator.workspace_id,
-        request.locator.binding_generation,
-        Access::Required,
-        |origin, registration, _| (origin, registration),
-    )
-    .map_err(ipc_error)?;
-    if request.locator.runtime_id != registration.runtime_id
-        || request.locator.registration_id != registration.registration_id
+    let pin = || {
+        with_registration(
+            &app,
+            &shared,
+            &locator.workspace_id,
+            locator.binding_generation,
+            Access::Required,
+            |origin, registration, _| (origin, registration),
+        )
+        .map_err(ipc_error)
+    };
+    let (origin, registration) = pin()?;
+    if locator.runtime_id != registration.runtime_id
+        || locator.registration_id != registration.registration_id
     {
         return Err(ipc_error(MulticaError::RuntimeOffline));
     }
     if !registration.has_capability(RUNTIME_TASK_DELIVERY_V1) {
         return Err(ipc_error(MulticaError::NodeDeliveryUnavailable));
     }
-    if request.locator.remote_task_id.trim().is_empty()
-        || request.project_id.trim().is_empty()
-        || request.content.trim().is_empty()
-    {
+    if locator.remote_task_id.trim().is_empty() {
         return Err(invalid_request());
     }
-    let run_mode = match request.mode.as_str() {
-        "direct" => ConversationRunMode::Direct,
-        "workflow" => ConversationRunMode::Workflow,
-        _ => return Err(invalid_request()),
-    };
-    let agent_type = match run_mode {
-        ConversationRunMode::Direct => {
-            Some(non_empty(request.agent_type.as_deref()).ok_or_else(invalid_request)?)
-        }
-        _ => None,
-    };
-    let workflow_template_id = match run_mode {
-        ConversationRunMode::Workflow => {
-            Some(non_empty(request.workflow_template_id.as_deref()).ok_or_else(invalid_request)?)
-        }
-        _ => None,
-    };
-    validate_command_target(
-        &app,
-        &request.project_id,
-        run_mode,
-        agent_type.as_deref(),
-        workflow_template_id.as_deref(),
-    )
-    .await?;
-    // Validation awaited a blocking pool worker. Re-pin the registration so a
-    // replacement while it ran cannot turn this request into a new execution.
-    let (current_origin, current) = with_registration(
-        &app,
-        &shared,
-        &request.locator.workspace_id,
-        request.locator.binding_generation,
-        Access::Required,
-        |origin, current, _| (origin, current),
-    )
-    .map_err(ipc_error)?;
+    let project_id = input.project_id.clone();
+    let command = prepare(app.clone(), input).await?;
+    let (current_origin, current) = pin()?;
     if current_origin != origin || !Arc::ptr_eq(&current, &registration) {
         return Err(ipc_error(MulticaError::RuntimeOffline));
-    }
-    let mut command = CreateConversationTaskCommand::new(
-        CONVERSATION_SOURCE_DESKTOP,
-        request.content.clone(),
-        run_mode,
-    );
-    match run_mode {
-        ConversationRunMode::Direct => {
-            command.direct_config = Some(ConversationDirectConfig {
-                agent_type: agent_type.ok_or_else(invalid_request)?,
-                model_id: None,
-                permission_mode: None,
-                auto_accept: false,
-                config_options: Default::default(),
-                model_bound_overrides: Default::default(),
-            });
-        }
-        ConversationRunMode::Workflow => {
-            command.workflow_template_id = workflow_template_id;
-        }
-        ConversationRunMode::Auto => return Err(invalid_request()),
     }
     let target = Target {
         scope: PendingScope {
             origin,
-            workspace_id: request.locator.workspace_id.clone(),
-            runtime_id: registration.runtime_id.clone(),
+            workspace_id: locator.workspace_id.clone(),
+            runtime_id: locator.runtime_id.clone(),
         },
-        generation: request.locator.binding_generation,
-        remote_task_id: request.locator.remote_task_id.clone(),
+        generation: locator.binding_generation,
+        remote_task_id: locator.remote_task_id.clone(),
     };
-    let outcome = super::run(
-        &app,
-        request.project_id.as_str(),
-        target,
-        command,
-        Some(request.supplement.as_str()),
-        gateway,
-    )
-    .await
-    .map_err(start_error)?;
-    bridge::emit_remote_tasks_updated(&app);
-    Ok(start_vm(outcome))
+    // Keep the original Arc through the blocking-pool queue wait. The worker
+    // rechecks that exact instance at admission, registration, start and bind.
+    let (started, receipt) = tokio::sync::oneshot::channel();
+    let launch = Launch {
+        registration: registration.clone(),
+        source_content,
+        started,
+    };
+    let worker = tauri::async_runtime::spawn(async move {
+        let result = super::run_pinned(app.clone(), project_id, target, command, launch, gateway)
+            .await
+            .map_err(start_error);
+        // The IPC may already have returned. Let listeners re-read the durable
+        // state on both outcomes, without sending diagnostics, tokens or prompts.
+        let current = with_registration(
+            &app,
+            &shared,
+            &locator.workspace_id,
+            locator.binding_generation,
+            Access::Required,
+            |_, active, _| Arc::ptr_eq(&active, &registration),
+        )
+        .unwrap_or(false);
+        if current {
+            let event = match &result {
+                Ok(outcome) => serde_json::json!({
+                    "origin": null, "locator": locator, "runId": outcome.run.id,
+                    "runStatus": outcome.run.status, "runOutcome": outcome.run.outcome,
+                    "delivery": outcome.record.as_ref().map(pending::outcome_vm),
+                }),
+                Err(error) => {
+                    serde_json::json!({"origin": null, "locator": locator, "errorCode": error.code})
+                }
+            };
+            let _ = app.emit(crate::remote::REMOTE_TASKS_UPDATED_EVENT, event);
+        } else {
+            bridge::emit_remote_tasks_updated(&app);
+        }
+        result.map(|_| ())
+    });
+    match receipt.await {
+        Ok(locator) => Ok(locator),
+        // The sender was dropped before launch, so the worker holds the precise
+        // admission error. Never replay claim/start to manufacture a receipt.
+        Err(_) => match worker.await {
+            Ok(Err(error)) => Err(error),
+            _ => Err(ipc_error(MulticaError::NodeDeliveryUnavailable)),
+        },
+    }
 }

@@ -496,6 +496,9 @@ fn board_page_issue_mode_returns_single_group_without_page_cursor() {
         Some("next-task-cursor")
     );
     assert_eq!(page.groups[0].tasks[0].remote_task_id, REMOTE);
+    // Optional B1 node fields can be absent. Only a preview can then rule out execution.
+    let task = serde_json::to_value(&page.groups[0].tasks[0]).unwrap();
+    assert!(task.get("isNodeTask").is_none());
     assert_eq!(page.next_cursor, None);
 }
 
@@ -560,8 +563,11 @@ fn preview_task() -> DaemonTask {
         issue_description: Some("  body\nline 2  ".into()),
         thread_name: Some("Thread".into()),
         status: Some("queued".into()),
-        handoff_note: Some("raw note".into()),
-        handoff_note_clean: Some("clean note".into()),
+        handoff_note: Some("clean note".into()),
+        flow: Some(serde_json::from_value(json!({
+            "run":{"id":"r"},"node":{"id":"dev"},"round":1,
+            "output_schema":[{"key":"report","name":"Report","type":"file","required":true,"options":[]}]
+        })).unwrap()),
         issue_attachments: vec![
             json!({"filename": "a.txt", "name": "ignored.txt"}),
             json!({"filename": "  ", "name": "b.txt"}),
@@ -576,7 +582,7 @@ fn preview_task() -> DaemonTask {
 }
 
 #[test]
-fn preview_maps_authoritative_fields_materials_and_clean_feedback() {
+fn preview_maps_authoritative_fields_materials_and_handoff() {
     let preview = map_preview(&binding(), REMOTE, preview_task()).expect("mapped queued preview");
     assert_eq!(preview.goal, "Thread");
     assert_eq!(preview.content, "  body\nline 2  ");
@@ -589,8 +595,12 @@ fn preview_maps_authoritative_fields_materials_and_clean_feedback() {
             "d.txt".to_owned(),
         ]
     );
-    assert!(preview.requirements.is_empty());
-    assert_eq!(preview.feedback.as_deref(), Some("clean note"));
+    assert!(preview.is_node_task);
+    assert_eq!(
+        json!(preview.output_fields),
+        json!([{"key":"report","name":"Report","kind":"file","required":true}])
+    );
+    assert_eq!(preview.handoff.as_deref(), Some("clean note"));
 }
 
 #[test]
@@ -607,7 +617,6 @@ fn preview_empty_fields_and_fallbacks_are_valid() {
             thread_name: Some("  ".into()),
             status: Some("queued".into()),
             handoff_note: Some("raw note".into()),
-            handoff_note_clean: Some(" ".into()),
             ..Default::default()
         },
     )
@@ -615,7 +624,7 @@ fn preview_empty_fields_and_fallbacks_are_valid() {
     assert_eq!(fallback.goal, "Issue title");
     assert_eq!(fallback.content, "");
     assert!(fallback.materials.is_empty());
-    assert_eq!(fallback.feedback.as_deref(), Some("raw note"));
+    assert_eq!(fallback.handoff.as_deref(), Some("raw note"));
 
     let empty = map_preview(
         &binding(),
@@ -632,8 +641,9 @@ fn preview_empty_fields_and_fallbacks_are_valid() {
     assert_eq!(empty.goal, "");
     assert_eq!(empty.content, "");
     assert!(empty.materials.is_empty());
-    assert!(empty.requirements.is_empty());
-    assert_eq!(empty.feedback, None);
+    assert!(!empty.is_node_task);
+    assert!(empty.output_fields.is_empty());
+    assert_eq!(empty.handoff, None);
 }
 
 #[test]

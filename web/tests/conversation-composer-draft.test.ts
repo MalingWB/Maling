@@ -55,6 +55,32 @@ describe('ConversationComposer draft cross-page retention', () => {
     expect(createInitialConversationComposerDraft()).toEqual({ content: '', attachments: [], workspaceFiles: [], quotes: [], forge: null, submission: { kind: 'send' } });
   });
 
+  it('keeps an editable remote task distinct from scheduled tasks and Forge, including across workspace changes', () => {
+    const remoteTask = {
+      locator: { workspaceId: 'ws', runtimeId: 'rt', registrationId: 'reg', bindingGeneration: 1, remoteTaskId: 'remote' },
+      sourceContent: 'unchanged source', title: 'GB-1 · dev',
+    };
+    const prefill = { type: 'prefillRemoteTask', content: 'from board', remoteTask } as const;
+    const initial = createInitialConversationComposerDraft();
+    const withConfig = conversationComposerDraftReducer(initial, { type: 'selectDirect', projectId: 'one', config: { agentType: 'codex' } });
+    const bound = conversationComposerDraftReducer(withConfig, prefill);
+    const edited = conversationComposerDraftReducer(bound, { type: 'setContent', content: 'edited' });
+    expect(edited.submission).toEqual({ kind: 'remote-task', binding: remoteTask });
+    expect(edited.directSelectionsByProject?.get('one')?.agentType).toBe('codex');
+    expect(conversationComposerDraftReducer(edited, { type: 'changeWorkspace', projectId: 'two' })).toBe(edited);
+    expect(conversationComposerDraftReducer(edited, { type: 'enterScheduledTask' })).toBe(edited);
+    expect(conversationComposerDraftReducer(edited, { type: 'exitScheduledTask' })).toBe(edited);
+    const forge = { type: 'prefillForge', content: 'forge', forge: { sourceProjectId: 'one', title: 'workflow' } } as const;
+    expect(conversationComposerDraftReducer(edited, forge)).toBe(edited);
+    for (const occupied of [edited, conversationComposerDraftReducer(initial, forge),
+      conversationComposerDraftReducer(initial, { type: 'enterScheduledTask' })]) {
+      expect(conversationComposerDraftReducer(occupied, prefill)).toBe(occupied);
+    }
+    expect(conversationComposerDraftReducer(edited, { type: 'clearRemoteTask' })).toMatchObject({
+      content: 'edited', submission: { kind: 'send' },
+    });
+  });
+
   it('prefillForge replaces the ordinary draft and its attachments', () => {
     const state: ConversationComposerDraftState = {
       content: '旧正文',
@@ -304,6 +330,8 @@ describe('ConversationComposer draft cross-page retention', () => {
       changeWorkspace,
       prefillForge: vi.fn(),
       clearForge: vi.fn(),
+      prefillRemoteTask: vi.fn(),
+      clearRemoteTask: vi.fn(),
       enterScheduledTask: vi.fn(),
       setScheduledTaskConfig: vi.fn(),
       exitScheduledTask: vi.fn(),

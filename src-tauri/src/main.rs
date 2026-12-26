@@ -806,6 +806,7 @@ fn run() -> anyhow::Result<()> {
             multica::task::board::preview_remote_queued_task,
             multica::task::execute::start_remote_queued_task,
             multica::task::pending::list_local_pending_submissions,
+            multica::task::delivery_actions::get_local_delivery_state,
             multica::task::delivery_actions::review_local_delivery,
             multica::task::delivery_actions::save_local_delivery,
             multica::task::delivery_actions::confirm_local_delivery_defects,

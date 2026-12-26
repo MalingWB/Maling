@@ -8,6 +8,7 @@ import { AppProviders } from '@/components/AppProviders';
 import i18n from '@/i18n';
 import type { ConversationRunModeVm, ForgeSpecVm } from '@/types';
 import { forgeHistoryFixture } from './helpers/forge-history-fixture';
+import * as runModeValidation from '@/lib/run-mode-validation';
 
 vi.mock('@/components/GraphView', () => ({ GraphView: () => null }));
 // jsdom has no Web Workers; graph geometry is independent of project targeting.
@@ -134,6 +135,114 @@ async function pickQuickWorkspace(name: string) {
   await click(option!);
   expect(quickWorkspace()).toBe(name);
 }
+
+async function mountRemoteBoard(atlas: ConversationRunModeVm = initialModes.atlas) {
+  const workspace = { id: 'team', name: 'Team', slug: 'team', provider: 'claude-acp' };
+  const scope = { workspaceId: workspace.id, bindingGeneration: 0, runtimeId: 'runtime', registrationId: 'reg' };
+  const locator = { ...scope, remoteTaskId: 'remote-1' };
+  vi.spyOn(browserApi, 'getMulticaSettings').mockResolvedValue({
+    ...await browserApi.getMulticaSettings(), enabled: true, connected: true, patSet: true, daemonIdSet: true,
+    bindingGeneration: scope.bindingGeneration, workspaces: [workspace], activeWorkspaceId: workspace.id,
+  });
+  vi.spyOn(browserApi, 'getRemoteTaskBoard').mockResolvedValue({
+    ...scope, nextCursor: null, execution: 'ready', groups: [{
+      issueId: 'issue', issueKey: 'GB-7', issueTitle: 'Refunds', issueStatus: 'in_progress', projectName: null, nextCursor: null,
+      tasks: [{ remoteTaskId: locator.remoteTaskId, nodeName: 'Design', round: 2, agentName: 'Designer', status: 'queued', isNodeTask: true }],
+    }],
+  });
+  vi.spyOn(browserApi, 'getRemoteTaskOptions').mockResolvedValue({ ...scope, projectId: null, items: [], nextCursor: null });
+  vi.spyOn(browserApi, 'listLocalPendingSubmissions').mockImplementation(async query => ({
+    ...scope, category: query.category, items: [], nextCursor: null,
+  }));
+  vi.spyOn(browserApi, 'getRemoteExecutionSummary').mockResolvedValue({ ...scope, syncComplete: true, tasks: [] });
+  const sourceContent = '  Body from the server\r\n';
+  vi.spyOn(browserApi, 'previewRemoteQueuedTask').mockResolvedValue({
+    ...locator, goal: 'Refunds', materials: [], outputFields: [], handoff: 'Handoff with prior work', content: sourceContent, execution: 'ready',
+  });
+  const start = vi.spyOn(browserApi, 'startRemoteQueuedTask');
+  const create = vi.spyOn(browserApi, 'createConversationRun');
+  const config = { agentType: 'claude-acp', modelId: 'glm-5.2-hs', permissionMode: 'ask', autoAccept: true };
+  await mount('/chat/remote-tasks', workspaces, { atlas, ledger: { mode: 'direct', directConfig: config } });
+  const execute = () => click(element('[data-testid="remote-execute-remote-1"]'));
+  const send = () => labelledButton(i18n.t('conversation.composer.remoteTaskSubmit'), element(composer));
+  const text = () => (element(`${composer} textarea`) as HTMLTextAreaElement).value;
+  return { locator, sourceContent, config, start, create, execute, send, text };
+}
+
+it('previews into an editable home draft; only send claims the task, with the full selected project config', async () => {
+  const { locator, sourceContent, config, start, create, execute, send, text } = await mountRemoteBoard();
+  await execute();
+  expect(location.pathname).toBe('/chat');
+  expect(element(composer).textContent).toContain('GB-7 · Design');
+  expect(text()).toContain('Body from the server');
+  expect(text()).toContain('Handoff with prior work');
+  expect(text()).toContain(i18n.t('remote.queue.supplementLabel'));
+  expect(labelledButton(i18n.t('conversation.home.auto'), element(composer)).disabled).toBe(true);
+  expect(element(composer).querySelector(`[aria-label="${i18n.t('scheduled.composer.moreSendOptions')}"]`)).toBeNull();
+  expect(start).not.toHaveBeenCalled();
+  await typeDraft('Edited requirement and additional instructions');
+  await pickQuickWorkspace('Ledger');
+  expect(text()).toBe('Edited requirement and additional instructions');
+  start.mockRejectedValueOnce({ code: 'delivery.conflict', params: {} });
+  await act(async () => { const button = send(); button.click(); button.click(); });
+  expect(start).toHaveBeenCalledExactlyOnceWith({ locator, sourceContent, input: expect.objectContaining({
+    projectId: 'ledger', content: text(), runMode: 'direct', directConfig: expect.objectContaining(config),
+  }) });
+  expect(start.mock.calls[0][0].input).not.toHaveProperty('remoteTask');
+  expect(text()).toBe('Edited requirement and additional instructions');
+  expect(send().disabled).toBe(false);
+  vi.spyOn(browserApi, 'getConversationRun').mockReturnValue(new Promise(() => {}));
+  start.mockResolvedValueOnce({ projectId: 'ledger', taskId: 'accepted', taskUuid: 'uuid', runId: 'run-001' });
+  await click(send());
+  expect(location.pathname).toBe('/chat/projects/ledger/tasks/accepted/runs/run-001');
+  expect(create).not.toHaveBeenCalled();
+});
+
+it('validates a Workflow draft and forwards its template instead of falling through to ordinary creation', async () => {
+  const validation = vi.spyOn(runModeValidation, 'validateWorkflowTemplateForConversationStartWithFreshProfiles').mockResolvedValue([]);
+  const { locator, start, create, execute, send } = await mountRemoteBoard({ mode: 'workflow', workflowTemplateId: 'default' });
+  start.mockRejectedValue({ code: 'delivery.conflict', params: {} });
+  await execute();
+  await typeDraft('Recheck the review comments');
+  await click(send());
+  expect(validation.mock.calls[0][0]).toBe('default');
+  expect(start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    locator, input: expect.objectContaining({ projectId: 'atlas', runMode: 'workflow', workflowTemplateId: 'default', content: 'Recheck the review comments' }),
+  }));
+  expect(create).not.toHaveBeenCalled();
+});
+
+it('keeps an occupied draft, and removing a task tag switches back to an ordinary send', async () => {
+  const { start, create, execute, text } = await mountRemoteBoard();
+  await execute();
+  await typeDraft('Keep this edit');
+  await click(labelledButton(i18n.t('conversation.composer.removeRemoteTask'), element(composer)));
+  expect(text()).toBe('Keep this edit');
+  expect(labelledButton(i18n.t('acp.send'), element(composer))).toBeDefined();
+  await navigate('/chat/remote-tasks');
+  await execute();
+  expect(location.pathname).toBe('/chat/remote-tasks');
+  expect(document.body.textContent).toContain(i18n.t('acp.promptQueue.editDraftOccupied'));
+  await navigate('/chat');
+  expect(text()).toBe('Keep this edit');
+  expect(start).not.toHaveBeenCalled();
+  expect(create).not.toHaveBeenCalled();
+});
+
+it('does not redirect a user who left the composer before the start receipt arrived', async () => {
+  const { start, create, execute, send } = await mountRemoteBoard();
+  await execute();
+  await pickQuickWorkspace('Ledger');
+  const receipt = { projectId: 'ledger', taskId: 'accepted', taskUuid: 'uuid', runId: 'run-001' };
+  let finish!: () => void;
+  start.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(receipt); }));
+  await click(send());
+  expect(start).toHaveBeenCalledTimes(1);
+  await navigate('/chat/agents');
+  await act(async () => finish());
+  expect(location.pathname).toBe('/chat/agents');
+  expect(create).not.toHaveBeenCalled();
+});
 
 async function browseWorkflow() {
   const tab = labelledButton(i18n.t('runMode.workflowSection'), element(toolbar));

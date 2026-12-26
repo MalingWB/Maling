@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import i18n from '@/i18n';
 // The fixture registers the API mock; import it before anything that reads it.
 import {
-  byId, countRenders, localTask, page as fixturePage, reads, renderPage, scope, unmountPage,
+  byId, countRenders, localTask, page as fixturePage, reads, renderPage, respond, scope, submission, unmountPage,
 } from './remote-task-board-fixture';
 import { mergeBoardPage } from '@/components/conversation/remoteTaskBoardWindow';
 import { TooltipProvider } from '@/components/ui/tooltip';
@@ -121,6 +121,7 @@ describe('remote board window keeps row identity across background refreshes', (
 describe('remote board re-renders only the rows a task update changed', () => {
   it('renders no task row, header or pending section for an update that returns identical data', async () => {
     const renders = countRenders();
+    reads.listLocalPendingSubmissions.mockImplementation(async query => respond(query, query.category === 'verify' ? [submission('one')] : []));
     reads.getRemoteTaskBoard.mockImplementation(async () => freshBoard());
     reads.getRemoteExecutionSummary.mockImplementation(summaryWith([runFor('two')]));
     await renderPage();
@@ -134,11 +135,12 @@ describe('remote board re-renders only the rows a task update changed', () => {
     expect(renders.rows).toBe(mounted.rows);
     expect(renders.headers).toBe(mounted.headers);
     expect(renders.pending).toBe(mounted.pending);
-    unmountPage();
+    await unmountPage();
   });
 
   it('renders exactly the changed row and its group header', async () => {
     const renders = countRenders();
+    reads.listLocalPendingSubmissions.mockImplementation(async query => respond(query, query.category === 'verify' ? [submission('one')] : []));
     reads.getRemoteTaskBoard.mockImplementation(async () => freshBoard());
     reads.getRemoteExecutionSummary.mockImplementation(summaryWith([runFor('two')]));
     await renderPage();
@@ -151,15 +153,16 @@ describe('remote board re-renders only the rows a task update changed', () => {
     await backgroundUpdate();
     expect(renders.rows).toBe(mounted.rows + 1);
     expect(renders.headers).toBe(mounted.headers + 1);
-    // The pending section reads the board groups, so a changed group re-renders it.
+    expect(renders.pending).toBe(mounted.pending);
     expect(byId('remote-task-two')?.textContent).toContain(i18n.t('remote.board.status.running'));
-    expect(document.querySelector('[data-testid="remote-prepare-two"]')).toBeNull();
-    expect(byId('remote-prepare-one')).toBeTruthy();
-    unmountPage();
+    expect(document.querySelector('[data-testid="remote-preview-two"]')).toBeNull();
+    expect(byId('remote-preview-one')).toBeTruthy();
+    await unmountPage();
   });
 
   it('renders no task row when the application re-renders the page with new callbacks', async () => {
     const renders = countRenders();
+    reads.listLocalPendingSubmissions.mockImplementation(async query => respond(query, query.category === 'verify' ? [submission('one')] : []));
     const running = freshBoard();
     running.groups[0].tasks[1].status = 'running';
     reads.getRemoteTaskBoard.mockImplementation(async () => structuredClone(running));
@@ -173,7 +176,7 @@ describe('remote board re-renders only the rows a task update changed', () => {
       // The application creates this function on every render, as on a task
       // update; each one reports the render that created it.
       const render = ++rendersSoFar;
-      return <TooltipProvider><RemoteTaskManagementPage onSelectRun={(...args) => { calls.push([render, ...args]); }} /></TooltipProvider>;
+      return <TooltipProvider><RemoteTaskManagementPage onSelectRun={(...args) => { calls.push([render, ...args]); }} onExecuteTask={() => {}} /></TooltipProvider>;
     }
     const host = document.body.appendChild(document.createElement('div'));
     const root: Root = createRoot(host);

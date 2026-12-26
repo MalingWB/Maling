@@ -43,6 +43,8 @@ pub enum StoreError {
     InvalidClaim,
     #[error("delivery.invalid_schema")]
     InvalidSchema,
+    #[error("delivery.{0}")]
+    NodeRule(super::SchemaError),
     #[error("delivery.invalid_source")]
     InvalidSource,
     #[error("delivery.confirmation_required")]

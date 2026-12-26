@@ -62,6 +62,21 @@ pub trait Gateway: Send + Sync + 'static {
     /// Requires both write protection and capability negotiation on this generation.
     fn ready(&self, target: &Target) -> bool;
     fn claim_queued(&self, target: &Target) -> Option<Claim>;
+    /// Local-only lookups of the active registration. None of these grants write authority.
+    fn registered_task(
+        &self,
+        _project_id: &str,
+        _task_uuid: &str,
+        _run_uuid: &str,
+    ) -> Option<Target> {
+        None
+    }
+    fn holds_claim(&self, target: &Target) -> bool {
+        self.node_rules(target).is_some()
+    }
+    fn node_rules(&self, _target: &Target) -> Option<NodeRules> {
+        None
+    }
     /// Best-effort release of a claimed task that was never started.
     /// Called only after a successful claim and before a confirmed start.
     /// It must not release or roll back a task once start was confirmed, and
@@ -165,16 +180,14 @@ impl Drop for ReleaseGuard {
     }
 }
 
-/// The command is the trusted local configuration for the previewed content,
-/// not a command supplied by the remote task. Never displace a desktop queue
-/// owner or rebind another remote execution.
-/// The desktop may attach observers only after start and binding succeed.
-/// Their guard lives through the foreground drive, never through submission.
+/// `source_content` is the original preview; `command` carries the user's final
+/// prompt and local choices. Only a confirmed, committed and bound execution may
+/// publish a locator. The worker owns execution and settlement after that point.
 pub fn run<Guard>(
     app: &App,
     target: Target,
-    mut command: CreateConversationTaskCommand,
-    supplement: Option<&str>,
+    command: &CreateConversationTaskCommand,
+    source_content: &str,
     gateway: Arc<dyn Gateway>,
     on_started: impl FnOnce(App, &RunState, &DeliveryTask, &str, Option<&[u8]>) -> (App, Guard),
 ) -> Result<Outcome> {
@@ -198,18 +211,12 @@ pub fn run<Guard>(
     // task to the remote queue instead of leaving it dispatched but unstarted.
     let mut release_guard = ReleaseGuard::new(Arc::clone(&gateway), target.clone());
     ensure!(
-        claim.target == target && claim.content == command.content,
+        claim.target == target && claim.content == source_content,
         StoreError::InvalidClaim
     );
-    // Claim content is compared with the previewed content first; only then is
-    // the user's supplement appended to the public prompt body.
-    if let Some(supplement) = supplement.filter(|text| !text.trim().is_empty()) {
-        command.content.push_str("\n\n");
-        command.content.push_str(supplement);
-    }
     checked_schema(claim.output_schema.as_deref())?;
     let worker = app.clone_for_background().with_remote_execution();
-    let (local, prepared) = worker.prepare_conversation_run(&command)?;
+    let (local, prepared) = worker.prepare_conversation_run(command)?;
     let initial = prepared.run();
     ensure!(
         initial.task_id == local.task_id() && initial.task_uuid.as_deref() == local.task_uuid(),

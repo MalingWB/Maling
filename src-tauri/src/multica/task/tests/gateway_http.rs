@@ -2,11 +2,10 @@
 //! real ACP direct execution -> conclusion over the expected wire paths.
 
 use super::*;
-use crate::commands::CommandResult;
 use crate::multica::task::{
-    board::RemoteQueueLocator,
-    execute::{StartRemoteTaskRequest, start_remote_queued_task},
+    execute::start_remote_queued_task,
     gateway::{HttpGateway, TokenKey, apply_registration},
+    tests::execute::{completion, direct_request as start_request},
 };
 use gold_band::{
     acp::client,
@@ -52,29 +51,6 @@ fn fixture_adapter(exe: String, fixture: &str) -> AcpAdapterConfig {
         .to_vec(),
         display_name: AGENT.into(),
         env: [("GOLD_BAND_DOCTOR_FIXTURE".into(), fixture.into())].into(),
-    }
-}
-
-fn start_request(
-    target: &Target,
-    registration_id: &str,
-    project: &str,
-    content: &str,
-) -> StartRemoteTaskRequest {
-    StartRemoteTaskRequest {
-        locator: RemoteQueueLocator {
-            workspace_id: target.scope.workspace_id.clone(),
-            binding_generation: target.generation,
-            runtime_id: target.scope.runtime_id.clone(),
-            registration_id: registration_id.into(),
-            remote_task_id: target.remote_task_id.clone(),
-        },
-        project_id: project.into(),
-        mode: "direct".into(),
-        content: content.into(),
-        supplement: String::new(),
-        agent_type: Some(AGENT.into()),
-        workflow_template_id: None,
     }
 }
 
@@ -338,8 +314,15 @@ async fn http_gateway_claims_starts_executes_and_submits_pass_over_contract_http
         &project,
         "direct fixture request",
     );
-    request.supplement = "extra context".into();
-    let result = start_remote_queued_task(app.handle().clone(), request).await;
+    request.input.content.push_str("\n\nextra context");
+    let settle = completion(&app, &request);
+    let started = start_remote_queued_task(app.handle().clone(), request)
+        .await
+        .expect("real HTTP gateway should confirm the start");
+    assert_eq!(started.project_id, project);
+    assert!(started.task_uuid.is_some());
+    let vm = settle.await;
+    assert_eq!(vm["runId"], started.run_id);
 
     let mut task_id = None;
     let mut collected = Vec::new();
@@ -356,8 +339,7 @@ async fn http_gateway_claims_starts_executes_and_submits_pass_over_contract_http
     direct.unwrap();
     workspace.unwrap();
 
-    let vm = json!(result.expect("real HTTP gateway run should succeed"));
-    assert_eq!(vm["remoteTaskId"], REMOTE);
+    assert_eq!(vm["locator"]["remoteTaskId"], REMOTE);
     assert_eq!(vm["runStatus"], "completed");
     assert_eq!(vm["runOutcome"], "success");
     assert_eq!(vm["delivery"]["revision"], 2);
@@ -473,8 +455,7 @@ async fn http_gateway_claim_content_mismatch_releases_over_contract_http() {
         &project,
         "direct fixture request",
     );
-    let result: CommandResult<crate::multica::task::execute::StartRemoteTaskVm> =
-        start_remote_queued_task(app.handle().clone(), request).await;
+    let result = start_remote_queued_task(app.handle().clone(), request).await;
     let error = result.err().expect("content mismatch must fail");
     assert_eq!(error.code, "delivery.invalid_claim");
     let requests = server.join().unwrap();

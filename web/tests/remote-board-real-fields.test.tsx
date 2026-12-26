@@ -15,7 +15,7 @@ function optionItems(prefix: string, start: number, count: number): OptionItem[]
 }
 
 describe('remote board real fields', () => {
-  it('renders a deferred task as a known status without a preparation action', async () => {
+  it('renders a deferred task as a known status without a preview action', async () => {
     const deferredTask = {
       remoteTaskId: 'deferred-one', nodeName: 'Retry payment', round: 0, agentName: 'Agent D', status: 'deferred',
     };
@@ -24,8 +24,8 @@ describe('remote board real fields', () => {
     const row = byId('remote-task-deferred-one');
     expect(row.textContent).toContain(i18n.t('remote.board.status.deferred'));
     expect(row.textContent).not.toContain(i18n.t('remote.board.status.unknown'));
-    expect(row.querySelector('[data-testid^="remote-prepare-"]')).toBeNull();
-    expect(document.querySelector('[data-testid^="remote-prepare-"]')).toBeNull();
+    expect(row.querySelector('[data-testid^="remote-preview-"]')).toBeNull();
+    expect(document.querySelector('[data-testid^="remote-preview-"]')).toBeNull();
   });
 
   it('hides round zero on task rows, pending labels and the draft identity while keeping positive rounds', async () => {
@@ -34,7 +34,7 @@ describe('remote board real fields', () => {
       { remoteTaskId: 'round-two', nodeName: 'Second node', round: 2, agentName: 'Agent Two', status: 'running' },
     ];
     reads.getRemoteTaskBoard.mockResolvedValue({ ...page, groups: [{ ...group, tasks }] });
-    reads.listLocalPendingSubmissions.mockImplementation(async query => respond(query, [submission('round-zero'), submission('round-two')]));
+    reads.listLocalPendingSubmissions.mockImplementation(async query => respond(query, query.category === 'verify' ? [submission('round-zero'), submission('round-two')] : []));
     reads.reviewLocalDelivery.mockImplementation(async request => draft(request.locator.remoteTaskId, { writable: false }));
     await renderPage();
     const zeroRow = byId('remote-task-round-zero').textContent;
@@ -43,8 +43,9 @@ describe('remote board real fields', () => {
     contains(byId('remote-task-round-two').textContent, [round(2), 'Second node']);
     const zeroPending = byId('local-pending-item-round-zero').textContent;
     expect(zeroPending).not.toContain(round(0));
-    contains(zeroPending, [group.issueTitle, 'Zero node']);
-    contains(byId('local-pending-item-round-two').textContent, [round(2)]);
+    expect(byId('remote-task-round-zero').contains(byId('local-pending-item-round-zero'))).toBe(true);
+    expect(byId('remote-task-round-two').contains(byId('local-pending-item-round-two'))).toBe(true);
+    expect(byId('remote-task-round-two').textContent?.split(round(2))).toHaveLength(2);
 
     await click(byId('local-pending-view-round-zero'));
     await act(async () => {});
@@ -62,24 +63,24 @@ describe('remote board real fields', () => {
     contains(byId('remote-delivery-sheet').textContent, [round(2)]);
   });
 
-  it('hides round zero in the preparation sheet while keeping positive rounds', async () => {
+  it('hides round zero in the preview sheet while keeping positive rounds', async () => {
     const tasks = [
       { remoteTaskId: 'prep-zero', nodeName: 'Zero node', round: 0, agentName: 'Agent Zero', status: 'queued' },
       { remoteTaskId: 'prep-two', nodeName: 'Two node', round: 2, agentName: 'Agent Two', status: 'queued' },
     ];
     reads.getRemoteTaskBoard.mockResolvedValue({ ...page, groups: [{ ...group, tasks }] });
     reads.previewRemoteQueuedTask.mockImplementation(async locator => ({
-      ...locator, goal: 'Goal', content: 'Body', materials: [], requirements: [], feedback: null, canExecute: false,
+      ...locator, goal: 'Goal', content: 'Body', materials: [], outputFields: [], handoff: null, execution: 'gateway',
     }));
     await renderPage();
-    await click(byId('remote-prepare-prep-zero'));
+    await click(byId('remote-preview-prep-zero'));
     await act(async () => {});
     const sheet = byId('remote-queue-sheet');
     expect(sheet.textContent).not.toContain(round(0));
     expect(sheet.textContent).toContain('Zero node');
     await press(sheet, 'Escape');
     expect(document.querySelector('[data-testid="remote-queue-sheet"]')).toBeNull();
-    await click(byId('remote-prepare-prep-two'));
+    await click(byId('remote-preview-prep-two'));
     await act(async () => {});
     expect(byId('remote-queue-sheet').textContent).toContain(round(2));
   });

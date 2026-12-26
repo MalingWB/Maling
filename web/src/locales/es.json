@@ -1234,6 +1234,9 @@
       "invalid_request": "Los parámetros de ejecución no son válidos. Revisa las opciones seleccionadas y vuelve a intentarlo.",
       "corrupt": "No se pudo leer este registro de entrega. Actualiza la vista y vuelve a intentarlo.",
       "invalid_schema": "El protocolo de salida actual no es válido. No se puede continuar el envío.",
+      "node_cannot_fail": "Este nodo solo admite una ronda y no permite enviar un resultado no aprobado.",
+      "missing_output_note": "Escribe una nota sobre el resultado.",
+      "output_too_long": "Los campos de salida y la nota no pueden superar los 16000 caracteres en total.",
       "invalid_source": "El origen de la entrega ya no es válido. Vuelve a enviar la tarea.",
       "confirmation_required": "Confirma los defectos propuestos antes de enviar.",
       "invalid_revision": "El contenido no cumple las reglas. Revísalo y vuelve a intentarlo.",
@@ -3432,7 +3435,10 @@
       "forgeBindingTag": "Generación · {{title}}",
       "removeForgeBinding": "Desvincular generación",
       "forgeProjectMismatch": "El origen de generación pertenece a otro proyecto — vuelve a él o quita la marca de generación del campo de entrada antes de enviar",
-      "forgeRequiresDirect": "Las sesiones de generación usan el modo Direct — cámbialo antes de enviar"
+      "forgeRequiresDirect": "Las sesiones de generación usan el modo Direct — cámbialo antes de enviar",
+      "remoteTaskSubmit": "Asumir y ejecutar",
+      "removeRemoteTask": "Quitar tarea remota",
+      "remoteTaskRunMode": "Las tareas remotas usan el modo Direct o Workflow — cámbialo antes de enviar"
     },
     "branchPicker": {
       "label": "Rama",
@@ -3667,7 +3673,8 @@
       "unavailable": "El tablero de tareas no está disponible temporalmente.",
       "empty": "No hay tareas que coincidan con los filtros.",
       "optionsFailed": "No se pudieron cargar las opciones.",
-      "prepare": "Preparar ejecución",
+      "preview": "Vista previa",
+      "execute": "Ejecutar",
       "openRun": "Ver sesión",
       "local": "Ejecución local",
       "history": "Historial de ejecuciones de este equipo",
@@ -3730,10 +3737,10 @@
       "staleResult": "El borrador de entrega ha cambiado. Actualiza para ver el estado más reciente."
     },
     "pending": {
-      "title": "Pendientes locales",
       "tab": {
         "verify": "Por verificar",
-        "revise": "Por revisar"
+        "revise": "Por revisar",
+        "draft": "Por enviar"
       },
       "loading": "Cargando pendientes locales…",
       "empty": "No hay pendientes locales.",
@@ -3744,7 +3751,7 @@
       "manualCheckAction": "Gestión manual",
       "manualLabel": "Nota de gestión",
       "manualPlaceholder": "Describe cómo se gestionó",
-      "manualHint": "Al registrarlo, este elemento deja de aparecer en las pendientes locales. El borrador y el estado de la tarea remota no cambian.",
+      "manualHint": "Al registrarlo, se oculta el aviso sin modificar el borrador ni el estado de la tarea remota.",
       "manualRecording": "Registrando…",
       "manualTooLong": "La nota de gestión no puede superar 4096 bytes.",
       "state": {
@@ -3803,38 +3810,17 @@
       "materials": "Materiales de referencia",
       "requirements": "Requisitos de la tarea",
       "feedback": "Nota de traspaso",
-      "project": "Proyecto local",
-      "chooseProject": "Selecciona un proyecto local",
-      "noProjects": "No hay proyectos locales disponibles.",
-      "projectsFailed": "No se pudo cargar la lista de proyectos locales.",
-      "mode": "Modo de ejecución",
-      "direct": "Direct",
-      "workflow": "Workflow",
-      "supplement": "Instrucciones adicionales",
-      "supplementPlaceholder": "Introduce instrucciones adicionales para esta ejecución",
-      "executionUnavailable": "Solo puedes ver la vista previa. Aún no puedes asumir ni ejecutar la tarea.",
-      "start": "Asumir y ejecutar",
+      "supplementLabel": "Instrucciones adicionales:",
+      "execution": {
+        "capability": "El servidor no habilitó la ejecución para este runtime. Solo puedes ver la vista previa.",
+        "node": "No es una tarea de nodo del flujo de trabajo y no puede ejecutarse aquí. Gestiónala en Multica.",
+        "gateway": "El canal de ejecución de este equipo no está listo. Confirma que Multica está conectado y vuelve a intentarlo."
+      },
       "content": "Contenido de la tarea",
-      "agent": "Provider",
-      "chooseAgent": "Selecciona un Provider",
-      "noAgents": "No se ha configurado ningún Provider disponible.",
-      "agentsFailed": "No se pudo cargar la lista de Providers.",
-      "template": "Plantilla de flujo de trabajo",
-      "chooseTemplate": "Selecciona una plantilla de flujo de trabajo",
-      "noTemplates": "No hay plantillas de flujo de trabajo disponibles.",
-      "templatesFailed": "No se pudieron cargar las plantillas de flujo de trabajo.",
-      "starting": "Ejecutando la tarea…",
-      "startFailed": "La ejecución de la tarea no se completó.",
-      "resultTitle": "Resultado de la ejecución",
-      "resultSuccess": "Ejecución exitosa",
-      "resultFailure": "Ejecución fallida",
-      "resultPaused": "Ejecución en pausa",
-      "resultAccepted": "Entrega aceptada",
       "resultUnknown": "Resultado del envío pendiente de verificar",
       "resultFailed": "Envío fallido. Resuélvelo y vuelve a intentarlo.",
       "resultMissing": "Ausencia de borrador de entrega confirmada",
-      "resultDraft": "Borrador de entrega generado, aún no enviado",
-      "resultNoDraft": "No se generó ningún borrador de entrega"
+      "resultDraft": "Borrador de entrega generado, aún no enviado"
     },
     "connect": {
       "body": "A punto de conectar con:",

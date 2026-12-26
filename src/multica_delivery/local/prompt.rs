@@ -179,6 +179,8 @@ mod tests {
         ] {
             let section = render_section(template, Path::new("turn"), b"[]", &[], &single).unwrap();
             assert!(!section.content.contains("- `fail`"), "{}", section.content);
+            // A single-round prompt may mention fail only in the explicit prohibition.
+            assert_eq!(section.content.matches("`fail`").count(), 1);
             for marker in [refusal, written, "16000"] {
                 assert!(section.content.contains(marker), "missing {marker}");
             }

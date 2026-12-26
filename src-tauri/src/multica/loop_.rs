@@ -186,44 +186,30 @@ async fn register_workspace(
         .first()
         .ok_or_else(|| MulticaError::RegisterFailed("register returned no runtime".into()))?;
     let runtime_id = row.id.clone();
-    // The reply belongs to the session only if that session is still the current one. A
-    // binding is a lock guard: it is taken and dropped here and never lives across an await.
-    drop(sync.current_binding(session)?);
-    let recover = shared.lock().ok().is_some_and(|mut guard| {
-        guard.set_runtime_id_with_capabilities(
-            &workspace.id,
-            &runtime_id,
-            row.enabled_capabilities.clone(),
-        );
-        // A runtime this process registers for the first time has no execution here, so
-        // anything the server still shows as running on it was lost to a restart or a crash.
-        // The server takes those tasks back and retries them; the call is idempotent.
-        guard.recovered_runtimes.insert(runtime_id.clone())
-    });
+    if runtime_id.trim().is_empty() {
+        return Err(MulticaError::RegisterFailed("empty runtime id".into()));
+    }
+    // The workspace maintenance flight serializes registration. Never publish a
+    // runtime that recovery could still sweep, or hold a state lock across HTTP.
+    let recover = {
+        let _binding = sync.current_binding(session)?;
+        let state = shared.lock().map_err(|_| MulticaError::RuntimeOffline)?;
+        !state.recovered_runtimes.contains(&runtime_id)
+    };
     if recover {
-        recover_orphans(client, &runtime_id, &shared).await;
+        let reply = client.recover_orphan_tasks(&runtime_id).await?;
+        tracing::info!(%runtime_id, orphaned = reply.orphaned, retried = reply.retried,
+            "multica orphan tasks recovered");
     }
+    let _binding = sync.current_binding(session)?;
+    let mut state = shared.lock().map_err(|_| MulticaError::RuntimeOffline)?;
+    state.recovered_runtimes.insert(runtime_id.clone());
+    state.set_runtime_id_with_capabilities(
+        &workspace.id,
+        &runtime_id,
+        row.enabled_capabilities.clone(),
+    );
     Ok(runtime_id)
-}
-
-/// Asks the server to take back the tasks a runtime still shows as running. On failure the
-/// runtime is forgotten, so its next registration asks again.
-async fn recover_orphans(client: &MulticaClient, runtime_id: &str, shared: &SharedMulticaState) {
-    match client.recover_orphan_tasks(runtime_id).await {
-        Ok(reply) => tracing::info!(
-            runtime_id = %runtime_id,
-            orphaned = reply.orphaned,
-            retried = reply.retried,
-            "multica orphan tasks recovered"
-        ),
-        Err(error) => {
-            // Nothing was recovered: the next registration of this runtime asks again.
-            if let Ok(mut guard) = shared.lock() {
-                guard.recovered_runtimes.remove(runtime_id);
-            }
-            tracing::warn!(runtime_id = %runtime_id, %error, "multica orphan recovery failed");
-        }
-    }
 }
 
 /// 连接建立后即时镜像成员资格 + 注册所有已绑定 workspace（`connect_multica` 触发）。
@@ -306,6 +292,11 @@ pub fn start_multica_loop<R: Runtime>(app: AppHandle<R>) -> tauri::async_runtime
 /// 不在启动路径重复一份。
 async fn run_startup_registration<R: Runtime>(app: &AppHandle<R>) {
     let sync = app.state::<WorkspaceSync>();
+    // Connect and heartbeat maintenance already own this permit when they register.
+    // If a connect won the race it performs registration; heartbeat fills any gaps.
+    let Ok(_flight) = sync.flight.try_lock() else {
+        return;
+    };
     let Ok(session) = sync.binding().map(|g| *g) else {
         return;
     };
@@ -2144,6 +2135,10 @@ mod tests {
                 "{line}"
             );
             assert!(body.is_empty(), "{body:?}");
+            assert!(
+                shared.lock().unwrap().runtime_id("ws").is_none(),
+                "must not admit new claims during recovery"
+            );
             send_response(stream, "200 OK", r#"{"orphaned":2,"retried":2}"#).await;
         };
         let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {

@@ -20,7 +20,7 @@ function mergeGroup(group: RemoteTaskGroupVm, next: RemoteTaskGroupVm) {
 
 // Listing every field is required: a field missing here would stop updating a row or header.
 const TASK_FIELDS = {
-  remoteTaskId: true, nodeName: true, round: true, agentName: true, status: true,
+  remoteTaskId: true, nodeName: true, round: true, agentName: true, status: true, isNodeTask: true,
 } as const satisfies Record<keyof RemoteBoardTaskVm, true>;
 const GROUP_FIELDS = {
   issueId: true, issueKey: true, issueTitle: true, issueStatus: true, issueStatusName: true,
@@ -63,7 +63,7 @@ function refreshWindow(previous: BoardWindow, page: BoardWindow): BoardWindow {
     changed ||= merged !== group;
     return merged;
   });
-  return changed ? { ...previous, groups } : previous;
+  return changed || previous.execution !== page.execution ? { ...previous, groups, execution: page.execution } : previous;
 }
 
 /** A background refresh of the first page follows the server's order and
@@ -72,7 +72,7 @@ function refreshFirstPage(previous: BoardWindow, page: BoardWindow): BoardWindow
   const before = new Map(previous.groups.map(group => [group.issueId, group]));
   const groups = page.groups.map(group => reconcile(before.get(group.issueId), group));
   const unchanged = groups.length === previous.groups.length && groups.every((group, index) => group === previous.groups[index]);
-  return unchanged && page.nextCursor === previous.nextCursor ? previous : { ...page, groups };
+  return unchanged && page.nextCursor === previous.nextCursor && page.execution === previous.execution ? previous : { ...page, groups };
 }
 
 export async function readBoardPage(query: RemoteTaskBoardQuery): Promise<BoardWindow> {

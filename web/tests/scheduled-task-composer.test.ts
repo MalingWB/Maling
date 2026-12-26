@@ -8,10 +8,11 @@ import { displayAppError } from '@/i18n';
 describe('scheduled task composer entry', () => {
   it('disables only the scheduled primary action when the prompt is empty', () => {
     const source = readFileSync(fileURLToPath(new URL('../src/components/conversation/ConversationComposer.tsx', import.meta.url)), 'utf8');
-    expect(source).toContain('const canCreateScheduledTask = canSubmit && Boolean(onCreateScheduledTask);');
+    expect(source).toContain('const canCreateScheduledTask = canSubmit && Boolean(onCreateScheduledTask) && remoteTaskDraft === null;');
     expect(source).toContain('disabled={!canCreateScheduledTask}');
     expect(source).toContain('if (!canCreateScheduledTask || !onCreateScheduledTask) return;');
-    expect(source).toContain('disabled={busy || submittingAttachments || !onCreateScheduledTask}');
+    expect(source).toContain('disabled={busy || pendingSubmit || !onCreateScheduledTask}');
+    expect(source).toContain('{!remoteTaskDraft && <DropdownMenu>');
   });
 
   it('keeps send and schedule as compact split buttons with symmetric mode switching', () => {

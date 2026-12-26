@@ -1234,6 +1234,9 @@
       "invalid_request": "Parâmetros de execução inválidos. Verifique as opções selecionadas e tente novamente.",
       "corrupt": "Não foi possível ler este registro de entrega. Atualize e tente novamente.",
       "invalid_schema": "O protocolo de saída atual é inválido. Não é possível continuar o envio.",
+      "node_cannot_fail": "Este nó tem apenas uma rodada e não aceita a conclusão de reprovação.",
+      "missing_output_note": "Preencha a nota do resultado.",
+      "output_too_long": "Os campos de saída e a nota não podem exceder 16000 caracteres no total.",
       "invalid_source": "A origem da entrega não é mais válida. Reenvie a tarefa.",
       "confirmation_required": "Confirme os defeitos propostos antes de enviar.",
       "invalid_revision": "O conteúdo não atende às regras. Verifique e tente novamente.",
@@ -3432,7 +3435,10 @@
       "forgeBindingTag": "Geração · {{title}}",
       "removeForgeBinding": "Desvincular geração",
       "forgeProjectMismatch": "A origem da geração pertence a outro projeto — volte para ele ou remova a marca de geração no campo de entrada antes de enviar",
-      "forgeRequiresDirect": "Sessões de geração usam o modo Direct — alterne para ele antes de enviar"
+      "forgeRequiresDirect": "Sessões de geração usam o modo Direct — alterne para ele antes de enviar",
+      "remoteTaskSubmit": "Assumir e executar",
+      "removeRemoteTask": "Remover tarefa remota",
+      "remoteTaskRunMode": "Tarefas remotas usam o modo Direct ou Workflow — alterne para um deles antes de enviar"
     },
     "branchPicker": {
       "label": "Branch",
@@ -3667,7 +3673,8 @@
       "unavailable": "O quadro de tarefas está temporariamente indisponível.",
       "empty": "Nenhuma tarefa corresponde aos filtros.",
       "optionsFailed": "Não foi possível carregar as opções.",
-      "prepare": "Preparar execução",
+      "preview": "Visualizar",
+      "execute": "Executar",
       "openRun": "Ver sessão",
       "local": "Execução local",
       "history": "Histórico de execuções deste dispositivo",
@@ -3730,10 +3737,10 @@
       "staleResult": "O rascunho de entrega foi alterado. Atualize para ver o estado mais recente."
     },
     "pending": {
-      "title": "Pendências locais",
       "tab": {
         "verify": "A verificar",
-        "revise": "A revisar"
+        "revise": "A revisar",
+        "draft": "A enviar"
       },
       "loading": "Carregando pendências locais…",
       "empty": "Não há pendências locais.",
@@ -3744,7 +3751,7 @@
       "manualCheckAction": "Tratamento manual",
       "manualLabel": "Observação do tratamento",
       "manualPlaceholder": "Descreva como foi tratado",
-      "manualHint": "Depois de registrada, este item não aparece mais nas pendências locais. O rascunho e o status da tarefa remota não são alterados.",
+      "manualHint": "Registrar oculta o aviso sem alterar o rascunho nem o status da tarefa remota.",
       "manualRecording": "Registrando…",
       "manualTooLong": "A observação do tratamento não pode exceder 4096 bytes.",
       "state": {
@@ -3803,38 +3810,17 @@
       "materials": "Materiais de referência",
       "requirements": "Requisitos da tarefa",
       "feedback": "Nota de repasse",
-      "project": "Projeto local",
-      "chooseProject": "Selecione um projeto local",
-      "noProjects": "Nenhum projeto local disponível.",
-      "projectsFailed": "Não foi possível carregar a lista de projetos locais.",
-      "mode": "Modo de execução",
-      "direct": "Direct",
-      "workflow": "Workflow",
-      "supplement": "Instruções adicionais",
-      "supplementPlaceholder": "Insira instruções adicionais para esta execução",
-      "executionUnavailable": "No momento, só é possível visualizar a tarefa. Ainda não é possível assumi-la ou executá-la.",
-      "start": "Assumir e executar",
+      "supplementLabel": "Instruções adicionais:",
+      "execution": {
+        "capability": "O servidor não habilitou a execução para este runtime. Só é possível visualizar.",
+        "node": "Esta não é uma tarefa de nó do fluxo de trabalho e não pode ser executada aqui. Trate-a no Multica.",
+        "gateway": "O canal de execução desta máquina não está pronto. Confirme que o Multica está conectado e tente novamente."
+      },
       "content": "Conteúdo da tarefa",
-      "agent": "Provider",
-      "chooseAgent": "Selecione um Provider",
-      "noAgents": "Nenhum Provider disponível foi configurado.",
-      "agentsFailed": "Não foi possível carregar a lista de Providers.",
-      "template": "Template de fluxo de trabalho",
-      "chooseTemplate": "Selecione um template de fluxo de trabalho",
-      "noTemplates": "Nenhum template de fluxo de trabalho disponível.",
-      "templatesFailed": "Não foi possível carregar os templates de fluxo de trabalho.",
-      "starting": "Executando a tarefa…",
-      "startFailed": "A execução da tarefa não foi concluída.",
-      "resultTitle": "Resultado da execução",
-      "resultSuccess": "Execução bem-sucedida",
-      "resultFailure": "Falha na execução",
-      "resultPaused": "Execução pausada",
-      "resultAccepted": "Entrega aceita",
       "resultUnknown": "Resultado do envio pendente de verificação",
       "resultFailed": "Falha no envio. Resolva e tente novamente.",
       "resultMissing": "Ausência de rascunho de entrega confirmada",
-      "resultDraft": "Rascunho de entrega gerado, ainda não enviado",
-      "resultNoDraft": "Nenhum rascunho de entrega gerado"
+      "resultDraft": "Rascunho de entrega gerado, ainda não enviado"
     },
     "connect": {
       "body": "Prestes a conectar a:",

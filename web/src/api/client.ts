@@ -118,6 +118,7 @@ import type {
   LocalDeliveryReviewRequest,
   SaveLocalDeliveryRequest,
   RemoteQueueLocator,
+  LocalRunDeliveryVm,
   RemoteQueuePreviewVm,
   StartRemoteTaskRequest,
   StartRemoteTaskVm,
@@ -707,6 +708,8 @@ export interface RuntimeApi {
   confirmLocalDeliveryDefects(request: LocalDeliveryReviewRequest): Promise<LocalDeliveryDraftVm>;
   revokeLocalDeliveryDefects(request: LocalDeliveryReviewRequest): Promise<LocalDeliveryDraftVm>;
   submitLocalDelivery(request: LocalDeliveryReviewRequest): Promise<LocalDeliveryDraftVm>;
+  /** 当前会话的待处理交付；无匹配的运行或领取上下文时为 null。 */
+  getLocalDeliveryState(run: ConversationRunLocatorVm): Promise<LocalRunDeliveryVm | null>;
   getRemoteExecutionSummary(workspaceId: string): Promise<RemoteExecutionSummaryVm>;
   getRemoteExecutionHistory(workspaceId: string): Promise<RemoteExecutionSummaryVm>;
   /// 移出终态行的「最近完成」本地历史条目（真删除，刷新不复活）；不存在时幂等成功。
@@ -819,7 +822,7 @@ export interface RuntimeApi {
   startWorkspaceFileWatch(root: WorkspaceRootRef): Promise<void>;
   stopWorkspaceFileWatch(root: WorkspaceRootRef): Promise<void>;
   subscribeWorkspaceFileChanges?(listener: (event: WorkspaceFileChangedEventVm) => void): Promise<() => void>;
-  subscribeRemoteTaskUpdates?(listener: (origin?: string | null, historyWorkspaceId?: string) => void): Promise<() => void>;
+  subscribeRemoteTaskUpdates?(listener: (origin?: string | null, historyWorkspaceId?: string, errorCode?: string) => void): Promise<() => void>;
   subscribeRemoteSourceSettingsUpdates?(listener: () => void): Promise<() => void>;
   /// multica 被动安装落地（M5-cr）：runtime-assets push-install 成功落库后触发，按 assetType
   /// 重拉对应列表；仅桌面端实现（浏览器桩永不触发）。

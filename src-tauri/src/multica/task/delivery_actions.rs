@@ -8,10 +8,11 @@ use std::sync::Arc;
 
 use gold_band::app::multica_task::{Gateway, Target};
 use gold_band::multica_delivery::local::{
-    DeliveryRecord, DeliveryStore, DraftConclusion, DraftInput, PendingScope, SubmissionAuthority,
+    DeliveryRecord, DeliveryStore, DraftConclusion, DraftInput, PendingScope, StoreError,
+    SubmissionAuthority,
 };
 use gold_band::multica_delivery::{
-    BlockCategory, DefectSeverity, FieldValue, FoundStage, NewDefect,
+    BlockCategory, DefectSeverity, FieldValue, FoundStage, NewDefect, NodeRules,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime};
@@ -214,10 +215,18 @@ fn ready_gateway<R: Runtime>(pinned: &Pinned<R>) -> CommandResult<Arc<dyn Gatewa
     Ok(gateway)
 }
 
-/// Whether saving, confirming and submitting can run now: the gateway is ready for the
-/// task and still holds its claim. Both are local, non-blocking lookups.
-fn writable(gateway: &Arc<dyn Gateway>, target: &Target, record: &DeliveryRecord) -> bool {
-    gateway.ready(target) && gateway.live(target, &record.task, record.output_schema.as_deref())
+/// The editor and both write paths must use the current claim's rules, never IPC values.
+fn writable_rules(
+    gateway: &Arc<dyn Gateway>,
+    target: &Target,
+    record: &DeliveryRecord,
+) -> Option<NodeRules> {
+    if !gateway.ready(target)
+        || !gateway.live(target, &record.task, record.output_schema.as_deref())
+    {
+        return None;
+    }
+    gateway.node_rules(target)
 }
 
 /// The store opens on a blocking worker. A panicked worker surfaces as unavailable;
@@ -253,7 +262,7 @@ fn unique_ids(raw: Vec<String>) -> CommandResult<Vec<Uuid>> {
 }
 
 /// Step 4 of a save: shape only. Content rules belong to the store.
-fn parse_draft(input: DraftInputVm) -> CommandResult<DraftInput> {
+fn parse_draft(input: DraftInputVm, node_rules: NodeRules) -> CommandResult<DraftInput> {
     let invalid = || pending::invalid_request();
     let DraftInputVm {
         conclusion,
@@ -292,6 +301,7 @@ fn parse_draft(input: DraftInputVm) -> CommandResult<DraftInput> {
         _ => return Err(invalid()),
     };
     Ok(DraftInput {
+        node_rules,
         conclusion,
         fields,
         reason,
@@ -323,6 +333,134 @@ fn parse_draft(input: DraftInputVm) -> CommandResult<DraftInput> {
     })
 }
 
+#[derive(Serialize)]
+pub(crate) struct LocalRunDeliveryVm {
+    locator: RemoteQueueLocator,
+    delivery: pending::DeliveryVm,
+}
+
+/// Resolve a run of a registered local project, then ask the live gateway for its
+/// remote task. A display id alone never identifies a task or grants access.
+#[tauri::command]
+pub(crate) async fn get_local_delivery_state<R: Runtime>(
+    app: AppHandle<R>,
+    run: crate::view_models_conversation::ConversationRunLocatorVm,
+) -> CommandResult<Option<LocalRunDeliveryVm>> {
+    use crate::multica::transcript::safe_component;
+    use gold_band::domain::{RunOutcome, RunStatus};
+    use gold_band::runtime::RunState;
+    if !safe_component(&run.task_id) || !safe_component(&run.run_id) {
+        return Ok(None);
+    }
+    let Some(task_uuid) = run.task_uuid.filter(|id| !id.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let Some(gateway) = app
+        .try_state::<Arc<dyn Gateway>>()
+        .map(|g| g.inner().clone())
+    else {
+        return Ok(None);
+    };
+    blocking(move || {
+        let desktop = app.try_state::<DesktopState>().ok_or_else(unavailable)?;
+        let Ok(local) = crate::commands::resolve_command_app(&desktop, Some(&run.project_id))
+        else {
+            return Ok(None);
+        };
+        if local.paths.project_id != run.project_id
+            || local.paths.validate_project_manifest().is_err()
+            || crate::conversation_workspace::validate_runtime_workspace_access(
+                &run.project_id,
+                local.paths.repo_root.as_str(),
+            )
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let Ok(task) = local.task_show(&run.task_id) else {
+            return Ok(None);
+        };
+        if task.id != run.task_id || task.uuid.as_ref() != Some(&task_uuid) {
+            return Ok(None);
+        }
+        // Do not use run_status: this is a read, not a legacy state migration.
+        let Ok(snapshot) = gold_band::storage::read_json::<RunState>(
+            &local.paths.run_file(&run.task_id, &run.run_id),
+        ) else {
+            return Ok(None);
+        };
+        if snapshot.id != run.run_id
+            || snapshot.task_id != run.task_id
+            || snapshot.task_uuid != task.uuid
+            || snapshot.execution.remote_managed != Some(true)
+            || snapshot.status != RunStatus::Completed
+            || snapshot.outcome != Some(RunOutcome::Success)
+        {
+            return Ok(None);
+        }
+        let Some(run_uuid) = snapshot.uuid else {
+            return Ok(None);
+        };
+        let Some(target) = gateway.registered_task(&run.project_id, &task_uuid, &run_uuid) else {
+            return Ok(None);
+        };
+        let shared = bridge::shared_multica_state(&app).ok_or_else(unavailable)?;
+        let (origin, registration) = with_registration(
+            &app,
+            &shared,
+            &target.scope.workspace_id,
+            target.generation,
+            Access::Required,
+            |origin, registration, _| (origin, registration),
+        )
+        .map_err(pending::ipc_error)?;
+        if target.scope.origin != origin
+            || target.scope.runtime_id != registration.runtime_id
+            || !registration.has_capability(RUNTIME_TASK_DELIVERY_V1)
+            || !gateway.holds_claim(&target)
+        {
+            return Ok(None);
+        }
+        let locator = RemoteQueueLocator {
+            workspace_id: target.scope.workspace_id.clone(),
+            binding_generation: target.generation,
+            runtime_id: target.scope.runtime_id.clone(),
+            registration_id: registration.registration_id.clone(),
+            remote_task_id: target.remote_task_id.clone(),
+        };
+        let pinned = Pinned {
+            app: app.clone(),
+            shared,
+            registration,
+            scope: target.scope.clone(),
+            generation: target.generation,
+            remote_task_id: target.remote_task_id.clone(),
+        };
+        let store = DeliveryStore::open(&local.paths).map_err(pending::delivery_action_error)?;
+        let Some(state) = store
+            .pending_run_state(pinned.current(), &target.remote_task_id)
+            .map_err(pending::delivery_action_error)?
+        else {
+            return Ok(None);
+        };
+        let owner = &state.task.owner;
+        if owner.project_id != run.project_id
+            || owner.task_uuid != task_uuid
+            || owner.run_uuid != run_uuid
+            || state.source.locator.task_id != run.task_id
+            || state.source.locator.run_id != run.run_id
+            || !gateway.holds_claim(&target)
+        {
+            return Ok(None);
+        }
+        Ok(Some(LocalRunDeliveryVm {
+            locator,
+            delivery: pending::delivery_vm(&state),
+        }))
+    })
+    .await
+}
+
 #[tauri::command]
 pub(crate) async fn review_local_delivery<R: Runtime>(
     app: AppHandle<R>,
@@ -340,7 +478,9 @@ pub(crate) async fn review_local_delivery<R: Runtime>(
         let target = pinned.target();
         Ok(pending::draft_vm(
             &record,
-            ready_gateway(&pinned).is_ok_and(|gateway| writable(&gateway, &target, &record)),
+            ready_gateway(&pinned)
+                .ok()
+                .and_then(|gateway| writable_rules(&gateway, &target, &record)),
         )?)
     })
     .await
@@ -353,11 +493,13 @@ pub(crate) async fn save_local_delivery<R: Runtime>(
 ) -> CommandResult<LocalDeliveryDraftVm> {
     let pinned = pin(&app, &request.locator)?;
     check_target(&pinned.remote_task_id, request.revision)?;
-    let draft = parse_draft(request.draft)?;
     let gateway = ready_gateway(&pinned)?;
     blocking(move || {
         let store = open_store(&pinned.app)?;
         let record = pinned.load(&store)?;
+        let rules = writable_rules(&gateway, &pinned.target(), &record)
+            .ok_or_else(|| pending::delivery_action_error(StoreError::InvalidClaim))?;
+        let draft = parse_draft(request.draft, rules)?;
         store
             .save(
                 &record.task,
@@ -369,7 +511,7 @@ pub(crate) async fn save_local_delivery<R: Runtime>(
         let saved = pinned.load(&store)?;
         Ok(pending::draft_vm(
             &saved,
-            writable(&gateway, &pinned.target(), &saved),
+            writable_rules(&gateway, &pinned.target(), &saved),
         )?)
     })
     .await
@@ -396,7 +538,7 @@ async fn change_defects<R: Runtime>(
         let saved = pinned.load(&store)?;
         Ok(pending::draft_vm(
             &saved,
-            writable(&gateway, &pinned.target(), &saved),
+            writable_rules(&gateway, &pinned.target(), &saved),
         )?)
     })
     .await
@@ -430,6 +572,18 @@ pub(crate) async fn submit_local_delivery<R: Runtime>(
         let store = open_store(&pinned.app)?;
         let record = pinned.load(&store)?;
         let target = pinned.target();
+        if record.revision != request.revision {
+            return Err(pending::conflict());
+        }
+        let rules = writable_rules(&gateway, &target, &record)
+            .ok_or_else(|| pending::delivery_action_error(StoreError::InvalidClaim))?;
+        // An old draft can predate the admission check. Refuse it before the store
+        // can verify, upload a file, or create an irreversible defect.
+        if let Some(draft) = &record.draft {
+            rules
+                .validate(draft)
+                .map_err(|error| pending::delivery_action_error(StoreError::NodeRule(error)))?;
+        }
         store
             .submit(
                 &record.task,
@@ -444,7 +598,7 @@ pub(crate) async fn submit_local_delivery<R: Runtime>(
         let saved = pinned.load(&store)?;
         Ok(pending::draft_vm(
             &saved,
-            writable(&gateway, &target, &saved),
+            writable_rules(&gateway, &target, &saved),
         )?)
     })
     .await?;

@@ -50,7 +50,7 @@ export function DeliveryRevisionForm({ draft, busy, error, onSave, onBack, onCle
       <section className="space-y-2">
         <Label>{t('remote.pending.conclusionLabel')}</Label>
         <div role="group" aria-label={t('remote.pending.conclusionLabel')} className="flex flex-wrap gap-2">
-          {CONCLUSIONS.map(value => (
+          {CONCLUSIONS.filter(value => value !== 'fail' || draft.canFail !== false).map(value => (
             <Button key={value} type="button" size="sm" variant={form.conclusion === value ? 'default' : 'outline'}
               aria-pressed={form.conclusion === value} data-testid={`remote-delivery-conclusion-${value}`}
               disabled={busy || (lockedConclusion(draft) && value !== 'fail') || (lockedBlocked(draft) && value === 'blocked')}
@@ -83,8 +83,8 @@ export function DeliveryRevisionForm({ draft, busy, error, onSave, onBack, onCle
       <DeliveryAttachments attachments={draft.attachments} />
 
       {!blocked && <div className="space-y-2">
-        <Label htmlFor="remote-delivery-note">{t('remote.pending.noteLabel')}</Label>
-        <Textarea id="remote-delivery-note" data-testid="remote-delivery-note" className="resize-y" {...text('note')} />
+        <Label htmlFor="remote-delivery-note">{t('remote.pending.noteLabel')}{draft.requireOutput && ' *'}</Label>
+        <Textarea id="remote-delivery-note" data-testid="remote-delivery-note" aria-required={draft.requireOutput} className="resize-y" {...text('note')} />
       </div>}
 
       {fail && <>

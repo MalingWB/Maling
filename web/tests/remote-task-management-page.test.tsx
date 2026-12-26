@@ -90,6 +90,7 @@ describe('remote task connection and membership', () => {
     expect(reads.getMulticaSettings).toHaveBeenCalledTimes(1);
     expect(board).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(scope));
     expect(reads.getRemoteTaskOptions).toHaveBeenCalledTimes(1);
+    expect(reads.listLocalPendingSubmissions).toHaveBeenCalledTimes(3);
     expect(summary).toHaveBeenCalledExactlyOnceWith(space.id);
     expect(history).not.toHaveBeenCalled();
   });
@@ -242,11 +243,13 @@ describe('task events and authorized local session links', () => {
     await tasksChanged();
     expect(host.textContent).toContain(i18n.t('remote.taskManagement.workspaceInaccessible'));
     reads.getRemoteTaskOptions.mockClear().mockRejectedValue(denied);
+    reads.listLocalPendingSubmissions.mockClear();
     summary.mockClear().mockResolvedValue({ ...scope, syncComplete: false, tasks: [] });
     await click(button(i18n.t('common.retry')));
     expect(board).toHaveBeenCalledTimes(3);
     expect(reads.getRemoteTaskOptions).not.toHaveBeenCalled();
     expect(summary).not.toHaveBeenCalled();
+    expect(reads.listLocalPendingSubmissions).not.toHaveBeenCalled();
     expect(host.textContent).not.toContain(group.issueTitle);
     expect(host.textContent).not.toContain(localTask.title);
     reads.getMulticaSettings.mockResolvedValue(settings);

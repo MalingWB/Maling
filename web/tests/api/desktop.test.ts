@@ -19,7 +19,10 @@ const dialogMocks = vi.hoisted(() => ({
   save: vi.fn<() => Promise<string | null>>(() => Promise.resolve(null)),
 }));
 
+const eventMocks = vi.hoisted(() => ({ listen: vi.fn() }));
+vi.mock('@tauri-apps/api/event', () => eventMocks);
 vi.mock('../../src/api/shared', () => ({
+  isTauriRuntime: () => true,
   invokeCommand: vi.fn(() => Promise.resolve({
     profiles: [],
     preferences: { wallpapers: { recentWallpapers: [] } },
@@ -96,6 +99,26 @@ describe('desktopApi', () => {
       ['get_remote_task_board', { query: unscheduled }],
       ['get_remote_task_board', { query: more }],
       ['preview_remote_queued_task', { locator }],
+    ]);
+  });
+  it('forwards a terminal worker failure code without exposing raw diagnostics', async () => {
+    const listener = vi.fn();
+    eventMocks.listen.mockResolvedValueOnce(() => {});
+    const close = await desktopApi.subscribeRemoteTaskUpdates!(listener);
+    const receive = eventMocks.listen.mock.calls.at(-1)![1];
+    receive({ payload: { origin: null, errorCode: 'delivery.file', diagnostics: 'private' } });
+    expect(listener).toHaveBeenCalledExactlyOnceWith(null, undefined, 'delivery.file');
+    close();
+  });
+  it('keeps edited input separate from the claim check and resolves delivery by local run', async () => {
+    const locator = { workspaceId: 'ws', registrationId: 'reg', bindingGeneration: 2, runtimeId: 'rt', remoteTaskId: 'remote' };
+    const input = { projectId: 'p', runMode: 'direct' as const, content: 'edited text' };
+    const request = { locator, input, sourceContent: 'original' };
+    const run = { projectId: 'p', taskId: 't', taskUuid: 'uuid', runId: 'r' };
+    await desktopApi.startRemoteQueuedTask(request);
+    await desktopApi.getLocalDeliveryState(run);
+    expect(vi.mocked(invokeCommand).mock.calls).toStrictEqual([
+      ['start_remote_queued_task', { request }], ['get_local_delivery_state', { run }],
     ]);
   });
   it('reads execution and history separately and binds local removal to its original locator', async () => {

@@ -119,8 +119,15 @@ export function canEdit(draft: LocalDeliveryDraftVm) {
   return draft.writable && draft.submission.state !== 'sending' && draft.submission.state !== 'accepted';
 }
 
+function nodeAllows(draft: LocalDeliveryDraftVm, conclusion: DraftFormState['conclusion'], note?: string) {
+  if (conclusion === 'blocked') return true;
+  if (conclusion === 'fail' && draft.canFail === false) return false;
+  return !draft.requireOutput || !!note?.trim();
+}
+
 export function canSubmit(draft: LocalDeliveryDraftVm) {
-  return canEdit(draft) && !draft.missingResult && (draft.defects.length === 0 || draft.confirmed);
+  return canEdit(draft) && !draft.missingResult && !!draft.conclusion
+    && nodeAllows(draft, draft.conclusion, draft.note) && (draft.defects.length === 0 || draft.confirmed);
 }
 
 /** A stop as the shared error display reads it; file stops share one message. */
@@ -225,7 +232,8 @@ export function evaluateDraft(draft: LocalDeliveryDraftVm, form: DraftFormState)
       && form.blockIssueId.trim() !== '' && !blockIssueValid);
   const input = buildDraftInput(draft, form);
   return {
-    valid: partValid && locksValid && fields.every(([field, raw]) => fieldValueValid(field, raw)),
+    valid: partValid && locksValid && nodeAllows(draft, conclusion, form.note)
+      && fields.every(([field, raw]) => fieldValueValid(field, raw)),
     hasFormatIssue,
     changed: canonical(input) !== canonical(buildDraftInput(draft, createFormState(draft))),
     input,

@@ -23,7 +23,10 @@ describe('Multica requirements localization', () => {
       expect(board.status.completed).toBe(board.filter.finished);
       expect(board.status.failed).not.toBe(board.status.completed);
       expect(board.unavailable).not.toBe(board.empty);
-      expect([queue.direct, queue.workflow]).toEqual(['Direct', 'Workflow']);
+      expect(board.preview).not.toBe(board.execute);
+      expect(new Set(Object.values(queue.execution)).size).toBe(3);
+      expect(queue.feedback).not.toBe(queue.goal);
+      expect(board).not.toHaveProperty('prepare');
     }
   });
 });

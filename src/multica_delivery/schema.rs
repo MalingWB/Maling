@@ -118,7 +118,7 @@ impl NodeRules {
             // A block carries no completion output.
             Delivery::Blocked { .. } => return Ok(()),
         };
-        if self.require_output && note.is_none() {
+        if self.require_output && note.is_none_or(|text| text.trim().is_empty()) {
             return Err(SchemaError::MissingNote);
         }
         let characters = |text: &str| text.chars().count();

@@ -877,6 +877,10 @@ export function listLocalPendingSubmissions(query: LocalPendingQuery) {
   return getRuntimeApi().listLocalPendingSubmissions(query);
 }
 
+export function getLocalDeliveryState(run: ConversationRunLocatorVm) {
+  return getRuntimeApi().getLocalDeliveryState(run);
+}
+
 export function recordLocalManualCheck(request: RecordLocalManualCheckRequest) {
   return getRuntimeApi().recordLocalManualCheck(request);
 }
@@ -1297,7 +1301,7 @@ export function subscribeWorkspaceFileChanges(listener: Parameters<NonNullable<R
   return getRuntimeApi().subscribeWorkspaceFileChanges?.(listener) ?? Promise.resolve(() => {});
 }
 
-export function subscribeRemoteTaskUpdates(listener: (origin?: string | null, historyWorkspaceId?: string) => void) {
+export function subscribeRemoteTaskUpdates(listener: (origin?: string | null, historyWorkspaceId?: string, errorCode?: string) => void) {
   return getRuntimeApi().subscribeRemoteTaskUpdates?.(listener) ?? Promise.resolve(() => {});
 }
 

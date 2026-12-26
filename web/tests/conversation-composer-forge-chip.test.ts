@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { shouldBackspaceClearForgeBinding, type ForgeBindingBackspaceInput } from '../src/lib/conversation-composer-forge-chip';
+import { shouldBackspaceClearComposerBinding, type ComposerBindingBackspaceInput } from '../src/lib/conversation-composer-binding';
 
 const adornmentSource = readFileSync(
   fileURLToPath(new URL('../src/components/conversation/ComposerLeadingAdornment.tsx', import.meta.url)),
@@ -15,10 +15,10 @@ const adornmentSource = readFileSync(
  * 交互策略模拟「chip 是正文首个 token」——仅光标停在正文最前且无选区时，Backspace 才删 chip，
  * 其余情况让位给正常删字，避免误删。
  */
-function input(overrides: Partial<ForgeBindingBackspaceInput> = {}): ForgeBindingBackspaceInput {
+function input(overrides: Partial<ComposerBindingBackspaceInput> = {}): ComposerBindingBackspaceInput {
   return {
     key: 'Backspace',
-    forgeActive: true,
+    bindingActive: true,
     hasCommittedSlashCommand: false,
     selectionStart: 0,
     selectionEnd: 0,
@@ -26,45 +26,45 @@ function input(overrides: Partial<ForgeBindingBackspaceInput> = {}): ForgeBindin
   };
 }
 
-describe('shouldBackspaceClearForgeBinding', () => {
+describe('shouldBackspaceClearComposerBinding', () => {
   it('deletes the chip when cursor sits at the very start with no selection', () => {
-    expect(shouldBackspaceClearForgeBinding(input())).toBe(true);
+    expect(shouldBackspaceClearComposerBinding(input())).toBe(true);
   });
 
   it('deletes the chip even when content is non-empty (cursor at start)', () => {
     // 正文非空、但光标在最前：Backspace 在此处本就是 no-op，劫持删 chip。
-    expect(shouldBackspaceClearForgeBinding(input({ selectionStart: 0, selectionEnd: 0 }))).toBe(true);
+    expect(shouldBackspaceClearComposerBinding(input({ selectionStart: 0, selectionEnd: 0 }))).toBe(true);
   });
 
   it('does not delete when the key is not Backspace', () => {
-    expect(shouldBackspaceClearForgeBinding(input({ key: 'Delete' }))).toBe(false);
-    expect(shouldBackspaceClearForgeBinding(input({ key: 'Enter' }))).toBe(false);
+    expect(shouldBackspaceClearComposerBinding(input({ key: 'Delete' }))).toBe(false);
+    expect(shouldBackspaceClearComposerBinding(input({ key: 'Enter' }))).toBe(false);
   });
 
   it('does not delete when there is no forge binding', () => {
-    expect(shouldBackspaceClearForgeBinding(input({ forgeActive: false }))).toBe(false);
+    expect(shouldBackspaceClearComposerBinding(input({ bindingActive: false }))).toBe(false);
   });
 
   it('does not delete when a slash command is committed (slash takes priority)', () => {
-    expect(shouldBackspaceClearForgeBinding(input({ hasCommittedSlashCommand: true }))).toBe(false);
+    expect(shouldBackspaceClearComposerBinding(input({ hasCommittedSlashCommand: true }))).toBe(false);
   });
 
   it('does not delete when the cursor is in the middle of the content', () => {
-    expect(shouldBackspaceClearForgeBinding(input({ selectionStart: 3, selectionEnd: 3 }))).toBe(false);
+    expect(shouldBackspaceClearComposerBinding(input({ selectionStart: 3, selectionEnd: 3 }))).toBe(false);
   });
 
   it('does not delete when the cursor is at the end of the content', () => {
-    expect(shouldBackspaceClearForgeBinding(input({ selectionStart: 10, selectionEnd: 10 }))).toBe(false);
+    expect(shouldBackspaceClearComposerBinding(input({ selectionStart: 10, selectionEnd: 10 }))).toBe(false);
   });
 
   it('does not delete when a selection spans text (even starting at 0)', () => {
     // 全选/部分选区时 Backspace 应删选区文本，而非误删 chip。
-    expect(shouldBackspaceClearForgeBinding(input({ selectionStart: 0, selectionEnd: 5 }))).toBe(false);
-    expect(shouldBackspaceClearForgeBinding(input({ selectionStart: 2, selectionEnd: 5 }))).toBe(false);
+    expect(shouldBackspaceClearComposerBinding(input({ selectionStart: 0, selectionEnd: 5 }))).toBe(false);
+    expect(shouldBackspaceClearComposerBinding(input({ selectionStart: 2, selectionEnd: 5 }))).toBe(false);
   });
 
   it('treats a missing textarea (selection -1) as non-deleting (defensive)', () => {
-    expect(shouldBackspaceClearForgeBinding(input({ selectionStart: -1, selectionEnd: -1 }))).toBe(false);
+    expect(shouldBackspaceClearComposerBinding(input({ selectionStart: -1, selectionEnd: -1 }))).toBe(false);
   });
 });
 

@@ -14,21 +14,59 @@ use gold_band::{
 };
 use serde_json::json;
 
+/// Use the IPC request shape, including the same Direct configuration as the composer.
+pub(super) fn direct_request(
+    target: &Target,
+    registration_id: &str,
+    project: &str,
+    content: &str,
+) -> StartRemoteTaskRequest {
+    let locator = RemoteQueueLocator {
+        workspace_id: target.scope.workspace_id.clone(),
+        binding_generation: target.generation,
+        runtime_id: target.scope.runtime_id.clone(),
+        registration_id: registration_id.into(),
+        remote_task_id: target.remote_task_id.clone(),
+    };
+    serde_json::from_value(json!({
+        "locator": locator,
+        "sourceContent": content,
+        "input": {
+            "projectId": project,
+            "runMode": "direct",
+            "content": content,
+            "directConfig": { "agentType": AGENT }
+        }
+    }))
+    .unwrap()
+}
+
 fn start_request(target: &Target, registration_id: &str, project: &str) -> StartRemoteTaskRequest {
-    StartRemoteTaskRequest {
-        locator: RemoteQueueLocator {
-            workspace_id: target.scope.workspace_id.clone(),
-            binding_generation: target.generation,
-            runtime_id: target.scope.runtime_id.clone(),
-            registration_id: registration_id.into(),
-            remote_task_id: target.remote_task_id.clone(),
-        },
-        project_id: project.into(),
-        mode: "direct".into(),
-        content: "direct fixture request".into(),
-        supplement: String::new(),
-        agent_type: Some(AGENT.into()),
-        workflow_template_id: None,
+    direct_request(target, registration_id, project, "direct fixture request")
+}
+
+/// Subscribe before invoking the command: even a very short run can settle before IPC returns.
+/// Only the terminal update of this exact registration/task may release the fixture.
+pub(super) fn completion(
+    app: &tauri::App<MockRuntime>,
+    request: &StartRemoteTaskRequest,
+) -> impl std::future::Future<Output = serde_json::Value> + use<> {
+    use tauri::Listener;
+    let expected = json!(request.locator);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    app.listen_any(crate::remote::REMOTE_TASKS_UPDATED_EVENT, move |event| {
+        let Ok(payload) = serde_json::from_str::<serde_json::Value>(event.payload()) else {
+            return;
+        };
+        if payload.get("locator") == Some(&expected) {
+            let _ = tx.try_send(payload);
+        }
+    });
+    async move {
+        tokio::time::timeout(WAIT, rx.recv())
+            .await
+            .expect("worker failed to settle")
+            .unwrap()
     }
 }
 
@@ -44,6 +82,8 @@ struct MockGateway {
     claims: AtomicUsize,
     calls: Mutex<Vec<&'static str>>,
     registered_task: OnceLock<String>,
+    finish: Mutex<Option<mpsc::Receiver<()>>>,
+    refuse_start: bool,
 }
 
 impl MockGateway {
@@ -55,6 +95,8 @@ impl MockGateway {
             claims: AtomicUsize::new(0),
             calls: Mutex::new(Vec::new()),
             registered_task: OnceLock::new(),
+            finish: Mutex::new(None),
+            refuse_start: false,
         })
     }
 }
@@ -99,7 +141,7 @@ impl Gateway for MockGateway {
             return false;
         }
         self.calls.lock().unwrap().push("start");
-        true
+        !self.refuse_start
     }
 
     fn live(&self, target: &Target, task: &DeliveryTask, schema: Option<&[u8]>) -> bool {
@@ -113,9 +155,111 @@ impl Gateway for MockGateway {
         if target != &self.target || request.task.owner.project_id != self.project_id {
             return SubmissionReply::Rejected;
         }
+        if let Some(finish) = self.finish.lock().unwrap().take() {
+            finish
+                .recv_timeout(WAIT)
+                .expect("claim IPC waited for the delivery to finish");
+        }
         self.calls.lock().unwrap().push("send");
         SubmissionReply::Accepted
     }
+}
+
+#[test]
+fn remote_command_preserves_composer_choices_and_rejects_the_old_wire_shape() {
+    let input = json!({
+        "projectId":"project", "runMode":"direct", "content":"edited",
+        "directConfig": {
+            "agentType":AGENT, "modelId":"chosen", "permissionMode":"ask",
+            "autoAccept":true, "configOptions":{"effort":"high"},
+            "modelBoundOverrides":{"chosen":{"effort":"high"}}
+        },
+        "workLocation":"worktree", "selectedBranch":"topic"
+    });
+    let command = crate::multica::task::execute::remote_command(
+        &serde_json::from_value(input.clone()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(json!(command.direct_config), input["directConfig"]);
+    assert_eq!(command.content, "edited");
+    assert_eq!(command.selected_branch.as_deref(), Some("topic"));
+    assert_eq!(json!(command.work_location), input["workLocation"]);
+    assert!(
+        serde_json::from_value::<StartRemoteTaskRequest>(json!({
+            "locator": { "workspaceId":"ws", "bindingGeneration":0, "runtimeId":"runtime",
+                "registrationId":"registration", "remoteTaskId":REMOTE },
+            "sourceContent":"preview", "input": input, "supplement":"legacy"
+        }))
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn replacement_after_preflight_cannot_claim_for_the_old_preview() {
+    let Some(home) = isolated_home() else { return };
+    let (app, project, target) = desktop(home);
+    let shared = app.state::<SharedMulticaState>();
+    let registration = shared.lock().unwrap().runtime_ids["ws"].clone();
+    let gateway = MockGateway::new(&target, &project, INPUT);
+    let (started, receipt) = tokio::sync::oneshot::channel();
+    let launch = crate::multica::task::Launch {
+        registration,
+        source_content: INPUT.into(),
+        started,
+    };
+    shared.lock().unwrap().set_runtime_id_with_capabilities(
+        "ws",
+        "runtime",
+        vec![RUNTIME_TASK_DELIVERY_V1.to_string()],
+    );
+    assert!(
+        crate::multica::task::run_pinned(
+            app.handle().clone(),
+            project,
+            target,
+            command(),
+            launch,
+            gateway.clone(),
+        )
+        .await
+        .is_err()
+    );
+    assert!(receipt.await.is_err());
+    assert_eq!(gateway.claims.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn refused_start_returns_the_error_instead_of_a_conversation_locator() {
+    let Some(home) = isolated_home() else { return };
+    let (app, project, target) = desktop(home);
+    let registration_id = app
+        .state::<SharedMulticaState>()
+        .lock()
+        .unwrap()
+        .runtime_ids["ws"]
+        .registration_id
+        .clone();
+    let request = start_request(&target, &registration_id, &project);
+    let mut gateway = MockGateway::new(&target, &project, &request.source_content);
+    Arc::get_mut(&mut gateway).unwrap().refuse_start = true;
+    app.manage::<Arc<dyn Gateway>>(gateway.clone());
+    let settled = completion(&app, &request);
+    expect_error(
+        start_remote_queued_task(app.handle().clone(), request).await,
+        "delivery.invalid_claim",
+    );
+    assert_eq!(settled.await["errorCode"], "delivery.invalid_claim");
+    assert_eq!(
+        *gateway.calls.lock().unwrap(),
+        ["claim", "register", "start"]
+    );
+    assert!(
+        !app.state::<SharedMulticaState>()
+            .lock()
+            .unwrap()
+            .active_runs
+            .contains_key(REMOTE)
+    );
 }
 
 #[tokio::test]
@@ -169,19 +313,38 @@ async fn start_remote_task_requires_gateway_valid_registration_and_request() {
     );
 
     let mut auto_mode = start_request(&target, &registration_id, &project);
-    auto_mode.mode = "auto".into();
+    auto_mode.input.run_mode = "auto".into();
     expect_error(
         start_remote_queued_task(handle.clone(), auto_mode).await,
         "delivery.invalid_request",
     );
 
-    for agent_type in [
-        None,
-        Some("  ".to_owned()),
-        Some("missing-agent".to_owned()),
-    ] {
+    let unsupported: &[fn(&mut crate::view_models_conversation::ConversationCreateInputVm)] = &[
+        |input| input.connection_id = Some("conn".into()),
+        |input| input.forge_source_task_id = Some("other".into()),
+        |input| input.forge_source_items = Some(Vec::new()),
+        |input| input.forge_source_template_id = Some("tpl".into()),
+        |input| input.scheduled_task_id = Some("scheduled".into()),
+        |input| input.scheduled_content_fingerprint = Some("digest".into()),
+        |input| input.first_prompt_hidden_sections = Some(Vec::new()),
+        |input| input.workflow_template_id = Some("tpl".into()),
+    ];
+    for modify in unsupported {
         let mut invalid = start_request(&target, &registration_id, &project);
-        invalid.agent_type = agent_type;
+        modify(&mut invalid.input);
+        expect_error(
+            start_remote_queued_task(handle.clone(), invalid).await,
+            "delivery.invalid_request",
+        );
+    }
+
+    for agent_type in [None, Some("  "), Some("missing-agent")] {
+        let mut invalid = start_request(&target, &registration_id, &project);
+        if let Some(id) = agent_type {
+            invalid.input.direct_config.as_mut().unwrap().agent_type = id.into();
+        } else {
+            invalid.input.direct_config = None;
+        }
         expect_error(
             start_remote_queued_task(handle.clone(), invalid).await,
             "delivery.invalid_request",
@@ -194,9 +357,9 @@ async fn start_remote_task_requires_gateway_valid_registration_and_request() {
         Some("missing-template".to_owned()),
     ] {
         let mut invalid = start_request(&target, &registration_id, &project);
-        invalid.mode = "workflow".into();
-        invalid.agent_type = None;
-        invalid.workflow_template_id = template_id;
+        invalid.input.run_mode = "workflow".into();
+        invalid.input.direct_config = None;
+        invalid.input.workflow_template_id = template_id;
         expect_error(
             start_remote_queued_task(handle.clone(), invalid).await,
             "delivery.invalid_request",
@@ -204,7 +367,7 @@ async fn start_remote_task_requires_gateway_valid_registration_and_request() {
     }
 
     let mut unknown_project = start_request(&target, &registration_id, &project);
-    unknown_project.project_id = "missing-project".into();
+    unknown_project.input.project_id = "missing-project".into();
     expect_error(
         start_remote_queued_task(handle.clone(), unknown_project).await,
         "delivery.invalid_request",
@@ -218,14 +381,14 @@ async fn start_remote_task_requires_gateway_valid_registration_and_request() {
     );
 
     let mut empty_project = start_request(&target, &registration_id, &project);
-    empty_project.project_id.clear();
+    empty_project.input.project_id.clear();
     expect_error(
         start_remote_queued_task(handle.clone(), empty_project).await,
         "delivery.invalid_request",
     );
 
     let mut empty_content = start_request(&target, &registration_id, &project);
-    empty_content.content.clear();
+    empty_content.input.content.clear();
     expect_error(
         start_remote_queued_task(handle.clone(), empty_content).await,
         "delivery.invalid_request",
@@ -273,7 +436,7 @@ async fn start_remote_task_requires_enabled_delivery_capability() {
     // The gate passes once the capability is enabled; the invalid request then
     // reaches its own validation error.
     let mut invalid = start_request(&target, &registration_id, &project);
-    invalid.agent_type = None;
+    invalid.input.direct_config = None;
     expect_error(
         start_remote_queued_task(handle.clone(), invalid).await,
         "delivery.invalid_request",
@@ -356,11 +519,25 @@ async fn start_direct_remote_task_executes_and_reports_submission() {
     let erased: Arc<dyn Gateway> = gateway.clone();
     app.manage(erased);
     let mut request = start_request(&target, &registration_id, &project);
-    request.content = "direct fixture request".into();
-    request.supplement = "only local note".into();
-    request.agent_type = Some(AGENT.into());
+    request.input.content = "edited request + handoff + only local note".into();
+    let (release, hold) = mpsc::channel();
+    *gateway.finish.lock().unwrap() = Some(hold);
+    let settled = completion(&app, &request);
 
-    let result = start_remote_queued_task(app.handle().clone(), request).await;
+    let started = start_remote_queued_task(app.handle().clone(), request)
+        .await
+        .unwrap();
+    assert_eq!(started.project_id, project);
+    assert_eq!(&started.task_id, gateway.registered_task.get().unwrap());
+    assert!(started.task_uuid.is_some());
+    // The command returned while the transport is still fenced by this gate.
+    assert_eq!(
+        *gateway.calls.lock().unwrap(),
+        ["claim", "register", "start"]
+    );
+    release.send(()).unwrap();
+    let vm = settled.await;
+    assert_eq!(vm["runId"], started.run_id);
     let direct = gateway
         .registered_task
         .get()
@@ -369,8 +546,7 @@ async fn start_direct_remote_task_executes_and_reports_submission() {
     let workspace = client::close_workspace_connections_bounded(&paths.repo_root);
     direct.unwrap();
     workspace.unwrap();
-    let vm = json!(result.unwrap());
-    assert_eq!(vm["remoteTaskId"], REMOTE);
+    assert_eq!(vm["locator"]["remoteTaskId"], REMOTE);
     assert_eq!(vm["runStatus"], "completed");
     assert_eq!(vm["runOutcome"], "success");
     assert_eq!(vm["delivery"]["revision"], 2);
@@ -383,7 +559,8 @@ async fn start_direct_remote_task_executes_and_reports_submission() {
         ["claim", "register", "start", "send"]
     );
     let wire = std::fs::read_to_string(paths.repo_root.join("wire-prompt.json")).unwrap();
-    assert!(wire.contains("direct fixture request"), "{wire}");
+    assert!(wire.contains("edited request + handoff"), "{wire}");
+    assert!(!wire.contains("direct fixture request"), "{wire}");
     assert!(wire.contains("only local note"), "{wire}");
     for event in events.try_iter() {
         deliver_test_event(app.handle(), event, || {}).await;
@@ -438,13 +615,21 @@ async fn start_workflow_remote_task_uses_saved_template_and_reports_submission()
     let erased: Arc<dyn Gateway> = gateway.clone();
     app.manage(erased);
     let mut request = start_request(&target, &registration_id, &project);
-    request.mode = "workflow".into();
-    request.content = "workflow fixture request".into();
-    request.supplement = "workflow local note".into();
-    request.agent_type = None;
-    request.workflow_template_id = Some(template_id);
+    request.input.run_mode = "workflow".into();
+    request.source_content = "workflow fixture request".into();
+    request.input.content = "workflow local note".into();
+    request.input.direct_config = None;
+    request.input.workflow_template_id = Some(template_id);
+    let settled = completion(&app, &request);
 
-    let result = start_remote_queued_task(app.handle().clone(), request).await;
+    let started = start_remote_queued_task(app.handle().clone(), request)
+        .await
+        .unwrap();
+    assert_eq!(started.project_id, project);
+    assert_eq!(&started.task_id, gateway.registered_task.get().unwrap());
+    assert!(started.task_uuid.is_some());
+    let vm = settled.await;
+    assert_eq!(vm["runId"], started.run_id);
     let direct = gateway
         .registered_task
         .get()
@@ -453,8 +638,7 @@ async fn start_workflow_remote_task_uses_saved_template_and_reports_submission()
     let workspace = client::close_workspace_connections_bounded(&paths.repo_root);
     direct.unwrap();
     workspace.unwrap();
-    let vm = json!(result.unwrap());
-    assert_eq!(vm["remoteTaskId"], REMOTE);
+    assert_eq!(vm["locator"]["remoteTaskId"], REMOTE);
     assert_eq!(vm["runStatus"], "completed");
     assert_eq!(vm["runOutcome"], "success");
     assert_eq!(vm["delivery"]["revision"], 2);

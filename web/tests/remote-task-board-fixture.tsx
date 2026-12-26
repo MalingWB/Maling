@@ -6,9 +6,8 @@ import i18n from '@/i18n';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { RemoteTaskManagementPage } from '@/pages/RemoteTaskManagementPage';
 import type {
-  AgentRegistryVm, ConversationWorkspaceVm, LocalDeliveryDraftVm, LocalPendingItemVm, LocalPendingPageVm, LocalPendingQuery,
+  LocalDeliveryDraftVm, LocalPendingItemVm, LocalPendingPageVm, LocalPendingQuery,
   MulticaSettingsVm, RemoteDeliveryOutcomeVm, RemoteQueuePreviewVm, RemoteTaskBoardPageVm, RemoteTaskGroupVm, RemoteTaskVm,
-  StartRemoteTaskVm, WorkflowTemplate, WorkflowTemplateStore,
 } from '@/types';
 
 vi.mock('@/api');
@@ -38,7 +37,7 @@ export function submission(remoteTaskId: string, overrides: Partial<SubmissionIt
 export function respond(query: LocalPendingQuery, items: LocalPendingItemVm[], options: { nextCursor?: string | null; registrationId?: string } = {}): LocalPendingPageVm {
   return {
     workspaceId: query.workspaceId, bindingGeneration: query.bindingGeneration, runtimeId: page.runtimeId,
-    registrationId: options.registrationId ?? page.registrationId, category: query.category,
+    registrationId: options.registrationId ?? query.registrationId ?? page.registrationId, category: query.category,
     items, nextCursor: options.nextCursor ?? null,
   };
 }
@@ -48,18 +47,15 @@ export const localTask: RemoteTaskVm = {
   projectId: 'local-project', localTaskId: 'local-task', runId: 'run-a', lastActivityAt: null, kind: null,
 };
 export const unavailable = { code: 'multica.node-delivery-unavailable', params: {} };
-export const project: ConversationWorkspaceVm = { projectId: 'local-project', name: 'Repo', workspacePath: '' };
-/** Task "two" of the fixture page, the one the preparation tests run. */
+/** Task "two" of the fixture page, the one the preview tests select. */
 export const locator = { ...scope, runtimeId: page.runtimeId, registrationId: page.registrationId, remoteTaskId: 'two' };
 export const readyPreview: RemoteQueuePreviewVm = {
-  ...locator, goal: 'Check refunds', materials: ['API notes'], requirements: ['Cover retries'], feedback: null, content: 'task prompt body', canExecute: true,
+  ...locator, goal: 'Check refunds', materials: ['API notes'], outputFields: [], handoff: null, content: 'task prompt body', execution: 'ready',
 };
 export const absent = (id: string) => document.querySelector(`[data-testid="${id}"]`) === null;
 export const contains = (text: string | null | undefined, expected: string[]) => { for (const part of expected) expect(text, part).toContain(part); };
 export const outcome = (overrides: Partial<RemoteDeliveryOutcomeVm> = {}): RemoteDeliveryOutcomeVm =>
   ({ revision: 3, conclusion: 'pass', missingResult: false, confirmed: false, submission: { state: 'none' }, ...overrides });
-export const started = (overrides: Partial<StartRemoteTaskVm> = {}): StartRemoteTaskVm =>
-  ({ remoteTaskId: 'two', runId: 'run-1', runStatus: 'running', runOutcome: null, delivery: outcome(), ...overrides });
 /** A writable pass draft that was never submitted; tests override the conclusion, stop and facts they need. */
 export function draft(remoteTaskId: string, overrides: Partial<LocalDeliveryDraftVm> = {}): LocalDeliveryDraftVm {
   return {
@@ -67,16 +63,6 @@ export function draft(remoteTaskId: string, overrides: Partial<LocalDeliveryDraf
     confirmed: false, submission: { state: 'none' }, created: [], writable: true, ...overrides,
   };
 }
-export const agentRegistry: AgentRegistryVm = {
-  agents: [{ agentType: 'agent-a', displayName: 'Agent A', command: 'agent-a', args: [], env: [], iconKey: 'agent-a',
-    primaryAgentDir: '/agents/agent-a', projectPrimaryAgentDir: null, compatibleAgentDirs: [], supportsSystemPrompt: true,
-    externalSessionSyncSupported: false, externalSessionSyncEnabled: false }],
-  catalog: [],
-};
-export const workflowTemplates: WorkflowTemplateStore = {
-  version: '1', lastUsedTemplateId: null, lastCreatedWorkflow: null,
-  templates: [{ id: 'tpl-1', name: 'Tpl One', isBuiltIn: false, workflow: {}, modelBindings: {}, createdAt: '', updatedAt: '' } as unknown as WorkflowTemplate],
-};
 export function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (reason: unknown) => void;
@@ -105,7 +91,7 @@ beforeEach(() => {
   reads.subscribeRemoteTaskUpdates.mockResolvedValue(() => {});
   reads.subscribeRemoteSourceSettingsUpdates.mockResolvedValue(() => {});
   reads.getRemoteTaskBoard.mockResolvedValue(page);
-  reads.getRemoteTaskOptions.mockImplementation(async query => ({ ...query, registrationId: page.registrationId, items: [], nextCursor: null }));
+  reads.getRemoteTaskOptions.mockImplementation(async query => ({ ...query, registrationId: query.registrationId ?? page.registrationId, items: [], nextCursor: null }));
   reads.listLocalPendingSubmissions.mockImplementation(async query => respond(query, []));
   // The delivery commands: each test decides which of them answer.
   for (const write of [reads.recordLocalManualCheck, reads.reviewLocalDelivery, reads.saveLocalDelivery,
@@ -113,8 +99,6 @@ beforeEach(() => {
   for (const read of [reads.getRemoteExecutionSummary, reads.getRemoteExecutionHistory]) {
     read.mockImplementation(async workspaceId => ({ ...scope, workspaceId, syncComplete: true, tasks: [] }));
   }
-  reads.getAgentRegistry.mockResolvedValue(agentRegistry);
-  reads.getWorkflowTemplates.mockResolvedValue(workflowTemplates);
   reads.openExternalUrl.mockResolvedValue(undefined);
 });
 
@@ -129,9 +113,10 @@ afterEach(() => {
 
 export async function renderPage(strict = false) {
   const onSelectRun = vi.fn();
-  const view = <TooltipProvider><RemoteTaskManagementPage onSelectRun={onSelectRun} /></TooltipProvider>;
+  const onExecuteTask = vi.fn();
+  const view = <TooltipProvider><RemoteTaskManagementPage onSelectRun={onSelectRun} onExecuteTask={onExecuteTask} /></TooltipProvider>;
   await act(async () => root.render(strict ? <StrictMode>{view}</StrictMode> : view));
-  return { host, onSelectRun };
+  return { host, onSelectRun, onExecuteTask };
 }
 
 export async function unmountPage() {
@@ -161,23 +146,6 @@ export const typeInto = (el: HTMLElement, value: string) => act(async () => {
   Object.getOwnPropertyDescriptor(prototype, 'value')!.set!.call(el, value);
   el.dispatchEvent(new Event('input', { bubbles: true }));
 });
-/** Opens the preparation sheet of task "two" and fills it for a direct run. */
-export async function fillDirect(supplement = '') {
-  await click(byId('remote-prepare-two'));
-  await act(async () => {});
-  await select('remote-queue-project', project.name);
-  await select('remote-queue-agent', 'Agent A');
-  if (supplement) await typeInto(byId('remote-queue-supplement'), supplement);
-}
-/** Renders the page, runs task "two" directly and leaves its execution result on screen. */
-export async function startTask(result: StartRemoteTaskVm, supplement = '') {
-  reads.startRemoteQueuedTask.mockResolvedValue(result);
-  reads.getConversationWorkspaces.mockResolvedValue([project]);
-  reads.previewRemoteQueuedTask.mockResolvedValue(readyPreview);
-  await renderPage();
-  await fillDirect(supplement);
-  await click(byId('remote-queue-start'));
-}
 /** Lets queued reads, refreshes and subscriptions run out before the next step. */
 export const settle = () => act(async () => { await new Promise<void>(resolve => setTimeout(resolve, 60)); });
 /** Counts task rows, group headers and the pending section through the keys that only they translate. */

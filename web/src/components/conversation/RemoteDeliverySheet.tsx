@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { useTranslation } from 'react-i18next';
 import { Loader2, Pencil } from 'lucide-react';
 import { useStableCallbacks } from '@/hooks/use-stable-callbacks';
+import { RefreshSingleFlight } from '@/lib/refresh-single-flight';
 import { cn } from '@/lib/utils';
 import {
   confirmLocalDeliveryDefects, revokeLocalDeliveryDefects, reviewLocalDelivery, saveLocalDelivery, submitLocalDelivery,
@@ -62,6 +63,7 @@ export function RemoteDeliverySheet(props: RemoteDeliverySheetProps) {
   // The entry names the revision to read first. A save hands back a newer draft, but the entry stays
   // the same, so a parent reporting that new revision must not make the sheet read again.
   const [target] = useState(() => ({ locator: props.locator, revision: props.revision }));
+  const [reads] = useState(() => new RefreshSingleFlight());
   const [state, setState] = useState<SheetState>({ stage: 'loading', draft: null, error: null, action: null });
   // Handlers read the draft from here, never from the render that created them: a write or a
   // reread after a save names the new revision, not the one the sheet was opened with.
@@ -88,7 +90,8 @@ export function RemoteDeliverySheet(props: RemoteDeliverySheetProps) {
     setState(previous => ({ ...previous, stage: 'loading', error: carried, action: null }));
     void (async () => {
       try {
-        const draft = await reviewLocalDelivery({ ...target, revision: latest.current.draft?.revision ?? target.revision });
+        const revision = latest.current.draft?.revision ?? target.revision;
+        const draft = await reads.run(String(revision), () => reviewLocalDelivery({ ...target, revision }), settled);
         if (!mountedRef.current || current !== sequenceRef.current) return;
         setState({ stage: requested === 'edit' && canEdit(draft) ? 'edit' : 'review', draft, error: carried, action: null });
         if (settled) handlers.onSubmitted(deliveryOutcome(draft));
@@ -104,7 +107,7 @@ export function RemoteDeliverySheet(props: RemoteDeliverySheetProps) {
         readFailure(error, handlers.onAccessLost);
       }
     })();
-  }, [target, handlers]);
+  }, [target, handlers, reads]);
 
   useEffect(() => { load(entry); }, [entry, load]);
 

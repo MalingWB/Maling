@@ -35,17 +35,17 @@ describe('demo management read contracts', () => {
     expect(groups.map(g => g.issueKey)).toEqual(['GB-201', 'GB-202']);
     const [refund] = groups;
     expect(refund.tasks.map(task => task.status)).toEqual(['queued', 'queued']);
-    for (const field of ['goal', 'materials', 'requirements', 'feedback']) expect(refund.tasks[0]).not.toHaveProperty(field);
+    for (const field of ['goal', 'materials', 'outputFields', 'handoff']) expect(refund.tasks[0]).not.toHaveProperty(field);
     const locator = { ...scope, registrationId, runtimeId, remoteTaskId: refund.tasks[0].remoteTaskId };
     const preview = await api.previewRemoteQueuedTask(locator);
     expect(preview).toMatchObject({
       ...locator, goal: expect.any(String), materials: expect.arrayContaining([expect.any(String)]),
-      requirements: expect.arrayContaining([expect.any(String)]), feedback: expect.any(String),
-      content: expect.any(String), canExecute: false,
+      outputFields: expect.arrayContaining([expect.objectContaining({ key: 'field-1', kind: 'text', required: true })]),
+      handoff: expect.any(String), content: expect.any(String), execution: 'gateway',
     });
     await expect(api.previewRemoteQueuedTask({ ...locator, registrationId: 'retired' })).rejects.toMatchObject({ code: 'demo.resource-not-found' });
     await expect(api.startRemoteQueuedTask({
-      locator, projectId: 'default', mode: 'direct', content: preview.content, supplement: '', agentType: 'agent-a',
+      locator, sourceContent: preview.content, input: { projectId: 'default', runMode: 'direct', content: preview.content },
     })).rejects.toEqual({ code: 'multica.node-delivery-unavailable', params: {} });
     const moreTasks = await api.getRemoteTaskBoard({ ...query, registrationId, cursor: refund.nextCursor, issueId: refund.issueId });
     expect(moreTasks.groups.map(g => [g.issueId, g.tasks.map(t => t.status)])).toEqual([[refund.issueId, ['failed']]]);
@@ -81,6 +81,7 @@ describe('demo management read contracts', () => {
   it('serves isolated local pending categories and rejects out-of-scope requests or mismatched cursors', async () => {
     const api = createDemoApi();
     const query: LocalPendingQuery = { workspaceId: 'demo-team', bindingGeneration: 0, category: 'verify', cursor: null };
+    await expect(api.listLocalPendingSubmissions({ ...query, category: 'draft' })).resolves.toMatchObject({ category: 'draft', items: [], nextCursor: null });
     const verify = await api.listLocalPendingSubmissions(query);
     expect(verify).toMatchObject({
       workspaceId: 'demo-team', bindingGeneration: 0, runtimeId: 'demo-runtime', registrationId: 'demo-registration', category: 'verify',
@@ -209,7 +210,7 @@ describe('demo management read contracts', () => {
     await expect(browserApi.submitLocalDelivery(request)).rejects.toEqual(unavailable);
     await expect(browserApi.startRemoteQueuedTask({
       locator: { workspaceId: 'ws', bindingGeneration: 0, runtimeId: 'rt', registrationId: 'reg', remoteTaskId: 'task' },
-      projectId: 'project', mode: 'direct', content: 'prompt', supplement: '', agentType: 'agent-a',
+      sourceContent: 'prompt', input: { projectId: 'project', runMode: 'direct', content: 'revised prompt' },
     })).rejects.toEqual({ code: 'multica.node-delivery-unavailable', params: {} });
   });
   it('reads fake source control and run files while rejecting arbitrary paths and writes', async () => {

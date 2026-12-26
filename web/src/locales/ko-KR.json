@@ -1234,6 +1234,9 @@
       "invalid_request": "실행 매개변수가 유효하지 않습니다. 선택 항목을 확인한 후 다시 시도하세요.",
       "corrupt": "이 전달 레코드를 읽을 수 없습니다. 새로 고친 후 다시 시도하세요.",
       "invalid_schema": "현재 출력 프로토콜이 유효하지 않아 계속 제출할 수 없습니다.",
+      "node_cannot_fail": "이 노드는 한 번만 실행되므로 불합격을 제출할 수 없습니다.",
+      "missing_output_note": "결과 메모를 입력하세요.",
+      "output_too_long": "출력 필드와 메모는 합계 16000자를 초과할 수 없습니다.",
       "invalid_source": "현재 전달 출처가 유효하지 않습니다. 작업을 다시 배포하세요.",
       "confirmation_required": "제출하기 전에 추가 예정 결함을 확인하세요.",
       "invalid_revision": "내용이 규칙을 충족하지 않습니다. 확인 후 다시 시도하세요.",
@@ -3432,7 +3435,10 @@
       "forgeBindingTag": "생성 · {{title}}",
       "removeForgeBinding": "생성 바인딩 해제",
       "forgeProjectMismatch": "생성 소스가 다른 프로젝트에 속합니다. 해당 프로젝트로 전환하거나 입력창의 생성 표시를 제거한 뒤 전송하세요",
-      "forgeRequiresDirect": "생성 세션은 Direct 모드를 사용합니다. 전환한 뒤 전송하세요"
+      "forgeRequiresDirect": "생성 세션은 Direct 모드를 사용합니다. 전환한 뒤 전송하세요",
+      "remoteTaskSubmit": "작업 맡고 실행",
+      "removeRemoteTask": "원격 작업 제거",
+      "remoteTaskRunMode": "원격 작업은 Direct 또는 Workflow 모드를 사용합니다. 전환한 뒤 전송하세요"
     },
     "branchPicker": {
       "label": "브랜치",
@@ -3667,7 +3673,8 @@
       "unavailable": "현재 작업 보드를 사용할 수 없습니다.",
       "empty": "조건에 맞는 작업이 없습니다.",
       "optionsFailed": "옵션을 불러오지 못했습니다.",
-      "prepare": "실행 준비",
+      "preview": "미리 보기",
+      "execute": "실행",
       "openRun": "세션 보기",
       "local": "이 기기에서 실행",
       "history": "이 기기의 실행 기록",
@@ -3730,10 +3737,10 @@
       "staleResult": "전달 초안이 변경되었습니다. 새로고침하여 최신 상태를 확인하세요."
     },
     "pending": {
-      "title": "이 기기의 대기 항목",
       "tab": {
         "verify": "확인 대기",
-        "revise": "수정 대기"
+        "revise": "수정 대기",
+        "draft": "제출 대기"
       },
       "loading": "이 기기의 대기 항목을 불러오는 중…",
       "empty": "이 기기에 대기 항목이 없습니다.",
@@ -3744,7 +3751,7 @@
       "manualCheckAction": "수동 처리",
       "manualLabel": "처리 메모",
       "manualPlaceholder": "처리 내용을 입력하세요",
-      "manualHint": "기록하면 이 항목은 이 기기의 대기 항목에 더 이상 표시되지 않습니다. 초안과 원격 작업 상태는 변경되지 않습니다.",
+      "manualHint": "기록하면 이 알림이 숨겨집니다. 초안과 원격 작업 상태는 변경되지 않습니다.",
       "manualRecording": "기록 중…",
       "manualTooLong": "처리 메모는 4096바이트를 초과할 수 없습니다.",
       "state": {
@@ -3803,38 +3810,17 @@
       "materials": "참고 자료",
       "requirements": "작업 요구 사항",
       "feedback": "인계 메모",
-      "project": "로컬 프로젝트",
-      "chooseProject": "로컬 프로젝트 선택",
-      "noProjects": "로컬 프로젝트가 없습니다.",
-      "projectsFailed": "로컬 프로젝트 목록을 불러오지 못했습니다.",
-      "mode": "실행 모드",
-      "direct": "Direct",
-      "workflow": "Workflow",
-      "supplement": "추가 설명",
-      "supplementPlaceholder": "이번 실행에 대한 추가 설명을 입력하세요",
-      "executionUnavailable": "현재는 미리 보기만 가능합니다. 아직 작업을 맡거나 실행할 수 없습니다.",
-      "start": "작업 맡고 실행",
+      "supplementLabel": "추가 설명:",
+      "execution": {
+        "capability": "서버가 이 런타임에 실행을 허용하지 않았습니다. 미리 보기만 가능합니다.",
+        "node": "워크플로 노드 작업이 아니므로 여기서는 실행할 수 없습니다. Multica에서 처리하세요.",
+        "gateway": "이 기기의 실행 경로가 준비되지 않았습니다. Multica에 연결한 뒤 다시 시도하세요."
+      },
       "content": "작업 내용",
-      "agent": "Provider",
-      "chooseAgent": "Provider 선택",
-      "noAgents": "사용 가능한 Provider가 구성되어 있지 않습니다.",
-      "agentsFailed": "Provider 목록을 불러오지 못했습니다.",
-      "template": "워크플로 템플릿",
-      "chooseTemplate": "워크플로 템플릿 선택",
-      "noTemplates": "워크플로 템플릿이 없습니다.",
-      "templatesFailed": "워크플로 템플릿을 불러오지 못했습니다.",
-      "starting": "작업 실행 중…",
-      "startFailed": "작업 실행이 완료되지 않았습니다.",
-      "resultTitle": "실행 결과",
-      "resultSuccess": "실행 성공",
-      "resultFailure": "실행 실패",
-      "resultPaused": "실행 일시 정지됨",
-      "resultAccepted": "결과물이 수락되었습니다",
       "resultUnknown": "제출 결과 확인 대기 중",
       "resultFailed": "제출에 실패했습니다. 처리한 후 다시 시도하세요.",
       "resultMissing": "결과물 초안이 없음을 확인했습니다",
-      "resultDraft": "결과물 초안이 생성되었지만 아직 제출되지 않았습니다",
-      "resultNoDraft": "결과물 초안이 생성되지 않았습니다"
+      "resultDraft": "결과물 초안이 생성되었지만 아직 제출되지 않았습니다"
     },
     "connect": {
       "body": "다음 주소로 연결합니다:",

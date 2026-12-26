@@ -1234,6 +1234,9 @@
       "invalid_request": "執行參數無效，請檢查所選項目後再試。",
       "corrupt": "無法讀取該交付記錄，請重新整理後再試。",
       "invalid_schema": "目前輸出協議無效，無法繼續提交。",
+      "node_cannot_fail": "此節點只有一輪，無法提交不通過。",
+      "missing_output_note": "請填寫產出備註。",
+      "output_too_long": "產出欄位與備註合計不得超過 16000 個字元。",
       "invalid_source": "目前交付來源無效，請重新派發任務。",
       "confirmation_required": "請先完成擬新增缺陷確認後再提交。",
       "invalid_revision": "內容不符合規則，請檢查後再試。",
@@ -3432,7 +3435,10 @@
       "forgeBindingTag": "產生 · {{title}}",
       "removeForgeBinding": "解除產生綁定",
       "forgeProjectMismatch": "產生來源屬於其他專案，請切換回該專案，或移除輸入框中的產生標記後再傳送",
-      "forgeRequiresDirect": "產生對話需要使用 Direct 模式，請切換後再傳送"
+      "forgeRequiresDirect": "產生對話需要使用 Direct 模式，請切換後再傳送",
+      "remoteTaskSubmit": "認領並執行",
+      "removeRemoteTask": "移除遠端任務",
+      "remoteTaskRunMode": "遠端任務僅支援 Direct 或 Workflow 模式，請切換後再傳送"
     },
     "branchPicker": {
       "label": "分支",
@@ -3667,7 +3673,8 @@
       "unavailable": "任務看板暫時無法使用",
       "empty": "目前沒有符合條件的任務",
       "optionsFailed": "無法載入選項",
-      "prepare": "準備執行",
+      "preview": "預覽",
+      "execute": "執行",
       "openRun": "查看工作階段",
       "local": "本機執行",
       "history": "本機執行記錄",
@@ -3730,10 +3737,10 @@
       "staleResult": "交付稿已變更，請重新整理後查看最新狀態。"
     },
     "pending": {
-      "title": "本機待處理",
       "tab": {
         "verify": "待核實",
-        "revise": "待修訂"
+        "revise": "待修訂",
+        "draft": "待提交"
       },
       "loading": "正在載入本機待處理記錄…",
       "empty": "目前沒有本機待處理記錄",
@@ -3744,7 +3751,7 @@
       "manualCheckAction": "人工處理",
       "manualLabel": "處理備註",
       "manualPlaceholder": "說明處理情況",
-      "manualHint": "記錄後該項不再出現在本機待處理，不變更稿件與遠端任務狀態。",
+      "manualHint": "記錄後不再提示此項，不會變更交付草稿或遠端任務狀態。",
       "manualRecording": "正在記錄…",
       "manualTooLong": "處理備註不能超過 4096 位元組。",
       "state": {
@@ -3803,38 +3810,17 @@
       "materials": "參考資料",
       "requirements": "任務要求",
       "feedback": "交接說明",
-      "project": "本機專案",
-      "chooseProject": "選擇本機專案",
-      "noProjects": "目前沒有本機專案",
-      "projectsFailed": "無法載入本機專案清單",
-      "mode": "執行模式",
-      "direct": "Direct",
-      "workflow": "Workflow",
-      "supplement": "補充說明",
-      "supplementPlaceholder": "輸入本次執行的補充說明",
-      "executionUnavailable": "目前僅可預覽，暫時無法認領並執行任務",
-      "start": "認領並執行",
+      "supplementLabel": "補充說明：",
+      "execution": {
+        "capability": "伺服器未為目前的執行環境開通執行能力，只能預覽。",
+        "node": "這不是流程節點任務，碼靈無法執行，請在 Multica 上處理。",
+        "gateway": "本機執行通道尚未就緒，請確認已連線 Multica 後再試。"
+      },
       "content": "任務內容",
-      "agent": "Provider",
-      "chooseAgent": "選擇 Provider",
-      "noAgents": "尚未設定可用的 Provider",
-      "agentsFailed": "無法載入 Provider 清單",
-      "template": "工作流範本",
-      "chooseTemplate": "選擇工作流範本",
-      "noTemplates": "目前沒有工作流範本",
-      "templatesFailed": "無法載入工作流範本",
-      "starting": "正在執行任務…",
-      "startFailed": "任務執行未完成",
-      "resultTitle": "執行結果",
-      "resultSuccess": "執行成功",
-      "resultFailure": "執行失敗",
-      "resultPaused": "執行已暫停",
-      "resultAccepted": "交付已受理",
       "resultUnknown": "提交結果待核實",
       "resultFailed": "提交失敗，需處理後重試",
       "resultMissing": "確認缺稿",
-      "resultDraft": "已產生交付稿，尚未提交",
-      "resultNoDraft": "未產生交付稿"
+      "resultDraft": "已產生交付稿，尚未提交"
     },
     "connect": {
       "body": "即將連線到以下網址：",
