@@ -3802,7 +3802,7 @@
       "goal": "작업 목표",
       "materials": "참고 자료",
       "requirements": "작업 요구 사항",
-      "feedback": "반려 사유",
+      "feedback": "인계 메모",
       "project": "로컬 프로젝트",
       "chooseProject": "로컬 프로젝트 선택",
       "noProjects": "로컬 프로젝트가 없습니다.",

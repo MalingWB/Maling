@@ -8,8 +8,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    fmt,
-    io,
+    fmt, io,
     pin::Pin,
     sync::{
         Arc, Mutex,
@@ -452,11 +451,34 @@ pub(super) enum SubmissionBody {
     Blocked(BlockIssueBody),
 }
 
+impl SubmissionBody {
+    /// Names the claimed node in every conclusion form (2026-12-25 reference 3.5).
+    pub(super) fn set_node_id(&mut self, node_id: &str) {
+        let target = match self {
+            Self::Complete(body) => &mut body.node_id,
+            Self::RoundFail(body) => &mut body.node_id,
+            Self::Blocked(body) => &mut body.node_id,
+        };
+        target.clear();
+        target.push_str(node_id);
+    }
+
+    /// The node this conclusion names.
+    pub(super) fn node_id(&self) -> &str {
+        match self {
+            Self::Complete(body) => &body.node_id,
+            Self::RoundFail(body) => &body.node_id,
+            Self::Blocked(body) => &body.node_id,
+        }
+    }
+}
+
 /// Pure delivery → conclusion body mapping. A fail with unregistered local
 /// defects must never be submitted (the store clears defects before sending).
 pub(super) fn map_submission(delivery: &Delivery) -> Option<SubmissionBody> {
     match delivery {
         Delivery::Pass { fields, note } => Some(SubmissionBody::Complete(FlowCompleteBody {
+            node_id: String::new(),
             fields: fields_to_json(fields),
             note: note.clone().unwrap_or_default(),
         })),
@@ -471,6 +493,7 @@ pub(super) fn map_submission(delivery: &Delivery) -> Option<SubmissionBody> {
                 return None;
             }
             Some(SubmissionBody::RoundFail(FlowRoundFailBody {
+                node_id: String::new(),
                 reason: reason.clone(),
                 bug_ids: bug_ids.iter().map(|id| id.to_string()).collect(),
                 fields: fields_to_json(fields),
@@ -482,6 +505,7 @@ pub(super) fn map_submission(delivery: &Delivery) -> Option<SubmissionBody> {
             // block_category / block_reason / block_issue_id. The exact status
             // literal is pending confirmation during internal integration.
             Some(SubmissionBody::Blocked(BlockIssueBody {
+                node_id: String::new(),
                 status: "blocked".to_owned(),
                 block_category: match category {
                     BlockCategory::Upstream => "upstream",
@@ -1024,9 +1048,8 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
             self.remove_claim(target);
             return false;
         };
-        let outcome = tauri::async_runtime::block_on(
-            client.daemon_start_task(&target.scope.runtime_id, &target.remote_task_id),
-        );
+        let outcome =
+            tauri::async_runtime::block_on(client.daemon_start_task(&target.remote_task_id));
         let action = match outcome {
             DaemonWriteOutcome::Accepted => StartAction::Confirmed,
             _ => {
@@ -1056,6 +1079,45 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
                 false
             }
         }
+    }
+
+    fn fail(&self, target: &Target, task: &DeliveryTask, error: &str, reason: &str) -> bool {
+        let key = TokenKey::from_target(target);
+        let registration_id = {
+            let Ok(mut table) = self.claims.lock() else {
+                return false;
+            };
+            let Some(stored) = table.get_mut(&key, Instant::now()) else {
+                return false;
+            };
+            // Only a confirmed start is reported; a task claimed but not started is released.
+            if !started_task_matches(stored, target, task) {
+                drop(table);
+                self.remove_claim(target);
+                return false;
+            }
+            stored.registration_id.clone()
+        };
+        match self.registration_check(target, &registration_id) {
+            Ok(()) => {}
+            Err(RegistrationError::Mismatch) => {
+                self.remove_claim(target);
+                return false;
+            }
+            // Nothing was sent; the shared state could not be read, so the claim stays.
+            Err(RegistrationError::Unavailable) => return false,
+        }
+        // The execution has ended, so its claim has no further use whatever the
+        // server answers. The request is made once, with the daemon token.
+        self.remove_claim(target);
+        let Some(client) = self.client() else {
+            return false;
+        };
+        tauri::async_runtime::block_on(client.daemon_fail_task(
+            &target.remote_task_id,
+            error,
+            reason,
+        )) == DaemonWriteOutcome::Accepted
     }
 
     fn live(&self, target: &Target, task: &DeliveryTask, schema: Option<&[u8]>) -> bool {
@@ -1106,28 +1168,30 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
         }
         // Local preflight refusals and non-Accepted replies keep the in-memory
         // claim (direction 1) so a same-process manual continuation can retry.
-        let Some(body) = map_submission(request.delivery) else {
+        let Some(mut body) = map_submission(request.delivery) else {
             return SubmissionReply::Unknown;
         };
+        // An empty node id would rely on the caller having exactly one active node.
+        body.set_node_id(&request.task.flow_node_id);
         let Some(client) = self.client() else {
             return SubmissionReply::Unknown;
         };
         let task_client = client.with_token(token);
+        let workspace_id = &request.task.owner.workspace_id;
         let mut retries = 0;
         let outcome = loop {
             let outcome = match &body {
-                SubmissionBody::Complete(body) => {
-                    tauri::async_runtime::block_on(task_client.flow_complete(&issue_id, body))
-                }
+                SubmissionBody::Complete(body) => tauri::async_runtime::block_on(
+                    task_client.flow_complete(workspace_id, &issue_id, body),
+                ),
                 SubmissionBody::RoundFail(body) => tauri::async_runtime::block_on(
-                    task_client.flow_round_conclusion(&issue_id, body),
+                    task_client.flow_round_conclusion(workspace_id, &issue_id, body),
                 ),
                 SubmissionBody::Blocked(body) => tauri::async_runtime::block_on(
-                    task_client.update_issue_blocked(&issue_id, body),
+                    task_client.update_issue_blocked(workspace_id, &issue_id, body),
                 ),
             };
-            if outcome != DaemonWriteOutcome::LockTimeout || retries >= LOCK_TIMEOUT_MAX_RETRIES
-            {
+            if outcome != DaemonWriteOutcome::LockTimeout || retries >= LOCK_TIMEOUT_MAX_RETRIES {
                 break outcome;
             }
             std::thread::sleep(Duration::from_millis(
@@ -1248,9 +1312,8 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
         // Stream the frozen file in bounded chunks instead of loading up to
         // 100 MiB into memory. Local read failures before or during transport
         // surface as a failed request (Unknown), which is never replayed.
-        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, io::Error>>(
-            UPLOAD_STREAM_QUEUE_CHUNKS,
-        );
+        let (tx, rx) =
+            tokio::sync::mpsc::channel::<Result<Vec<u8>, io::Error>>(UPLOAD_STREAM_QUEUE_CHUNKS);
         let cancelled = Arc::new(AtomicBool::new(false));
         let outcome = std::thread::scope(|scope| {
             let producer_cancelled = Arc::clone(&cancelled);
@@ -1275,7 +1338,9 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
                 let mut buffer = vec![0_u8; UPLOAD_STREAM_CHUNK_BYTES];
                 let mut remaining = length;
                 while remaining > 0 {
-                    let want = buffer.len().min(usize::try_from(remaining).unwrap_or(usize::MAX));
+                    let want = buffer
+                        .len()
+                        .min(usize::try_from(remaining).unwrap_or(usize::MAX));
                     match reader.read(&mut buffer[..want]) {
                         Ok(0) => {
                             let _ = send(Err(io::Error::new(

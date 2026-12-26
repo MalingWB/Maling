@@ -3802,7 +3802,7 @@
       "goal": "Task goal",
       "materials": "Reference materials",
       "requirements": "Task requirements",
-      "feedback": "Reason for rejection",
+      "feedback": "Handoff note",
       "project": "Local project",
       "chooseProject": "Select a local project",
       "noProjects": "No local projects available.",

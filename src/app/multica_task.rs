@@ -99,6 +99,39 @@ pub trait Gateway: Send + Sync + 'static {
     ) -> CreateDefectReply {
         CreateDefectReply::Unknown
     }
+    /// Reports a confirmed-start execution that ended in a technical failure. The
+    /// server takes the node back; it is never a business "fail" conclusion. Sent
+    /// at most once per execution: an ambiguous reply is not replayed. True only
+    /// when the server definitively accepted the report.
+    fn fail(&self, _target: &Target, _task: &DeliveryTask, _error: &str, _reason: &str) -> bool {
+        false
+    }
+}
+
+/// The server's `failure_reason` of an execution that did not succeed. It decides
+/// whether the node is retried; a killed run is a process timeout.
+fn failure_reason(outcome: Option<RunOutcome>) -> &'static str {
+    match outcome {
+        Some(RunOutcome::Killed) => "timeout",
+        _ => "agent_error",
+    }
+}
+
+/// What stopped the execution, as the server shows it: the node and the pause
+/// reason, never a diagnostic that could carry local paths or credentials.
+fn stopped_text(run: &RunState) -> String {
+    let node = run
+        .current_node
+        .clone()
+        .unwrap_or_else(|| "execution".to_owned());
+    let reason = run
+        .pause_reason
+        .and_then(|reason| serde_json::to_value(reason).ok())
+        .and_then(|value| value.as_str().map(str::to_owned));
+    match reason {
+        Some(reason) => format!("{node}: {reason}"),
+        None => node,
+    }
 }
 
 /// Releases a claimed but unstarted task when a failure path unwinds, and stays
@@ -237,14 +270,35 @@ pub fn run(
                 Ok(worker)
             }
         });
+    // A managed run cannot be continued locally. Once the start is confirmed, an
+    // execution that does not end in success is final for this execution, a
+    // pause included: the server has to take the node back. The report goes out
+    // only while this execution still holds its claim; the gateway repeats that
+    // check under its own lock right before the request.
+    let report = |stopped: &str, reason: &str| {
+        let schema = claim.output_schema.as_deref();
+        if gateway.live(&target, &task, schema) {
+            gateway.fail(&target, &task, stopped, reason);
+        }
+    };
     let worker = match bound {
         Ok(worker) => worker,
         Err(error) => {
             accepted.fail_before_drive(app, &error);
+            report("execution could not be driven", "agent_error");
             return Err(error);
         }
     };
-    let run = run_prepared_run_foreground(&worker, &task_id, accepted)?;
+    let run = match run_prepared_run_foreground(&worker, &task_id, accepted) {
+        Ok(run) => run,
+        Err(error) => {
+            report("execution did not finish", "agent_error");
+            return Err(error);
+        }
+    };
+    if run.status != RunStatus::Completed || run.outcome != Some(RunOutcome::Success) {
+        report(&stopped_text(&run), failure_reason(run.outcome));
+    }
     let mut record = store.load(&task.owner, &task.remote_task_id)?;
     if let Some(row) = &record {
         ensure!(

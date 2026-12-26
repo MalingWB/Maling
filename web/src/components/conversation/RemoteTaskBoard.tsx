@@ -338,7 +338,7 @@ const GroupHeader = memo(function GroupHeader({ group }: { group: RemoteTaskGrou
     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
       {group.projectName && <span>{group.projectName}</span>}
       {group.planName !== undefined && <span>{group.planName ?? t('remote.board.unscheduled')}</span>}
-      <span>{status ? t(`remote.taskManagement.issueStatus.${status}`) : group.issueStatus}</span>
+      <span>{group.issueStatusName ?? (status ? t(`remote.taskManagement.issueStatus.${status}`) : group.issueStatus)}</span>
     </div>
   </header>;
 });

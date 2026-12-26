@@ -3802,7 +3802,7 @@
       "goal": "Objetivo da tarefa",
       "materials": "Materiais de referência",
       "requirements": "Requisitos da tarefa",
-      "feedback": "Motivo da devolução",
+      "feedback": "Nota de repasse",
       "project": "Projeto local",
       "chooseProject": "Selecione um projeto local",
       "noProjects": "Nenhum projeto local disponível.",

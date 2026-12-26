@@ -105,17 +105,15 @@ pub struct RegisterRequest {
     pub runtimes: Vec<RuntimeSpec>,
 }
 
-/// A1 能力协商标识：注册时在 `metadata.capabilities` 声明；服务端认识并启用后会在注册
-/// 响应 `enabled_capabilities` 中回显（2026-12-22 契约答复 一.2.2）。生效面：claim/pending/
-/// 单条预览以净化版 `handoff_note_clean` 替换 `handoff_note`，claim 的 skill 列表剔除
-/// `multica-flow-nodes`。
+/// A1 能力协商标识。能力只能通过请求头 [`CLIENT_CAPABILITIES`] 声明：服务端在注册时读取
+/// `X-Client-Capabilities` 并落库，注册请求体没有能力字段。服务端认识并启用后会在注册
+/// 响应 `enabled_capabilities` 中回显（2026-12-25 参考 3.1）。生效面：claim/pending/单条
+/// 预览的 `handoff_note` 换成净化版，claim 的 skill 列表剔除 `multica-flow-nodes`。
 pub(crate) const RUNTIME_TASK_DELIVERY_V1: &str = "runtime-task-delivery-v1";
 
-/// runtime 注册元数据：能力声明（服务端只启用其认识的键，未知键仅存档）。
-#[derive(Debug, Serialize)]
-pub struct RuntimeSpecMetadata {
-    pub capabilities: Vec<String>,
-}
+/// 本 daemon 声明的全部能力，随每个请求发送；服务端只在注册时读取。
+const CLIENT_CAPABILITIES: &str =
+    "runtime-assets-skill-v1, runtime-assets-workflow-roles-v1, runtime-task-delivery-v1";
 
 /// 单个执行 runtime。`type` = provider 路由键（如 `claude-acp`，**服务端 runtime 行唯一键
 /// `(workspace_id, daemon_id, provider)` 的一部分，一经绑定不可变**——换值 = 服务端新建
@@ -129,8 +127,6 @@ pub struct RuntimeSpec {
     pub version: String,
     /// runtime 就绪状态（`"ready"`）。
     pub status: String,
-    /// 能力协商声明（`metadata.capabilities`）。
-    pub metadata: RuntimeSpecMetadata,
 }
 
 /// 注册响应：返回本 daemon 的 runtime 列表（含 server 分配的 runtime_id）。
@@ -373,8 +369,12 @@ pub(crate) enum DaemonWriteOutcome {
 }
 
 /// `POST /api/issues/{issue_id}/flow/complete` body（FlowOutput：fields + note 全空 = 无输出提交）。
+/// 三个结论体的 `node_id` 都是领取到的节点 id；为空时服务端取调用者执行的唯一活跃节点
+/// （2026-12-25 参考 3.5）。
 #[derive(Debug, Default, Serialize)]
 pub(crate) struct FlowCompleteBody {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub node_id: String,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub fields: std::collections::BTreeMap<String, serde_json::Value>,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -385,6 +385,8 @@ pub(crate) struct FlowCompleteBody {
 /// 空数组表示 issue 名下全部 open 缺陷）。
 #[derive(Debug, Default, Serialize)]
 pub(crate) struct FlowRoundFailBody {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub node_id: String,
     pub reason: String,
     pub bug_ids: Vec<String>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -396,6 +398,8 @@ pub(crate) struct FlowRoundFailBody {
 /// `PUT /api/issues/{issue_id}` 受阻状态分支 body（status + block 三字段）。
 #[derive(Debug, Default, Serialize)]
 pub(crate) struct BlockIssueBody {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub node_id: String,
     pub status: String,
     pub block_category: String,
     pub block_reason: String,
@@ -828,11 +832,19 @@ fn daemon_headers() -> reqwest::header::HeaderMap {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
         "x-client-capabilities",
-        reqwest::header::HeaderValue::from_static(
-            "runtime-assets-skill-v1, runtime-assets-workflow-roles-v1",
-        ),
+        reqwest::header::HeaderValue::from_static(CLIENT_CAPABILITIES),
     );
     headers
+}
+
+/// The file part of an upload carries its file name and declares its type from
+/// that name; the server keeps the type on the attachment (2026-12-25 reference 3.6).
+fn upload_file_part(part: reqwest::multipart::Part, filename: &str) -> reqwest::multipart::Part {
+    let mime = gold_band::provider::file_mime_type(std::path::Path::new(filename));
+    // The helper builds its types with `mime_guess`, which always yields a valid one.
+    part.file_name(filename.to_owned())
+        .mime_str(&mime)
+        .expect("a MIME type guessed from the file name parses")
 }
 
 /// 进程级共享的 `reqwest::Client`（连接池/TLS 上下文复用）。
@@ -1341,14 +1353,27 @@ impl MulticaClient {
         }
     }
 
-    /// `POST /api/daemon/runtimes/{runtime_id}/tasks/{task_id}/start` —— 启动确认（单次请求）。
-    pub(crate) async fn daemon_start_task(
-        &self,
-        runtime_id: &str,
-        task_id: &str,
-    ) -> DaemonWriteOutcome {
-        let path = format!("/api/daemon/runtimes/{runtime_id}/tasks/{task_id}/start");
+    /// `POST /api/daemon/tasks/{task_id}/start` —— 启动确认（单次请求）。路径按 2026-12-25
+    /// 参考 3.2：任务本身指明所属 Runtime，路径里不再带 runtime 段。
+    pub(crate) async fn daemon_start_task(&self, task_id: &str) -> DaemonWriteOutcome {
+        let path = format!("/api/daemon/tasks/{task_id}/start");
         self.empty_write_post(&path).await
+    }
+
+    /// `POST /api/daemon/tasks/{task_id}/fail` —— 已确认启动的执行没有成功结束时上报技术
+    /// 失败。用 daemon 令牌、单次请求、不重放；结果不明不重发。
+    pub(crate) async fn daemon_fail_task(
+        &self,
+        task_id: &str,
+        error: &str,
+        failure_reason: &str,
+    ) -> DaemonWriteOutcome {
+        let path = format!("/api/daemon/tasks/{task_id}/fail");
+        let body = FailRequest {
+            error: error.to_owned(),
+            failure_reason: failure_reason.to_owned(),
+        };
+        self.daemon_post_json(&path, &body).await
     }
 
     /// `POST /api/daemon/runtimes/{runtime_id}/tasks/{task_id}/release` —— 释放（幂等，单次请求）。
@@ -1402,34 +1427,38 @@ impl MulticaClient {
     /// `POST /api/issues/{issue_id}/flow/complete` —— 通过结论。
     ///
     /// 使用 `self.token` 作为 Bearer（任务令牌调用方须用 [`with_token`](Self::with_token)，
-    /// 不自动回退/混用 PAT）；单次请求，仅 409 解析错误体区分锁超时/锚点失配。
+    /// 不自动回退/混用 PAT），并带 `X-Workspace-ID`（2026-12-25 参考 3.5）；单次请求，
+    /// 仅 409 解析错误体区分锁超时/锚点失配。
     pub(crate) async fn flow_complete(
         &self,
+        workspace_id: &str,
         issue_id: &str,
         body: &FlowCompleteBody,
     ) -> DaemonWriteOutcome {
         let path = format!("/api/issues/{issue_id}/flow/complete");
-        self.daemon_post_json(&path, body).await
+        self.member_post_json(workspace_id, &path, body).await
     }
 
     /// `POST /api/issues/{issue_id}/flow/round-conclusion` —— 不通过结论（认证同 [`flow_complete`]）。
     pub(crate) async fn flow_round_conclusion(
         &self,
+        workspace_id: &str,
         issue_id: &str,
         body: &FlowRoundFailBody,
     ) -> DaemonWriteOutcome {
         let path = format!("/api/issues/{issue_id}/flow/round-conclusion");
-        self.daemon_post_json(&path, body).await
+        self.member_post_json(workspace_id, &path, body).await
     }
 
     /// `PUT /api/issues/{issue_id}` —— 受阻（认证同 [`flow_complete`]；只提交状态 + block 三字段）。
     pub(crate) async fn update_issue_blocked(
         &self,
+        workspace_id: &str,
         issue_id: &str,
         body: &BlockIssueBody,
     ) -> DaemonWriteOutcome {
         let path = format!("/api/issues/{issue_id}");
-        self.daemon_put_json(&path, body).await
+        self.member_put_json(workspace_id, &path, body).await
     }
 
     /// 单次空 body POST（Bearer self.token，不加 `X-Workspace-ID`）。
@@ -1451,22 +1480,36 @@ impl MulticaClient {
         }
     }
 
-    /// 单次 JSON POST → [`DaemonWriteOutcome`]（不套 `map_status`，仅 409 解析错误体）。
+    /// daemon 面的单次 JSON POST → [`DaemonWriteOutcome`]：Bearer self.token，不带
+    /// `X-Workspace-ID`；不套 `map_status`，仅 409 解析错误体。
     async fn daemon_post_json<T: Serialize + ?Sized>(
         &self,
         path: &str,
         body: &T,
     ) -> DaemonWriteOutcome {
-        self.write_json_outcome(Method::POST, path, body).await
+        self.write_json_outcome(Method::POST, path, None, body)
+            .await
     }
 
-    /// 单次 JSON PUT → [`DaemonWriteOutcome`]（不套 `map_status`，仅 409 解析错误体）。
-    async fn daemon_put_json<T: Serialize + ?Sized>(
+    /// 成员面的单次 JSON 写请求（三类结论）：Bearer self.token + `X-Workspace-ID`。
+    async fn member_post_json<T: Serialize + ?Sized>(
         &self,
+        workspace_id: &str,
         path: &str,
         body: &T,
     ) -> DaemonWriteOutcome {
-        self.write_json_outcome(Method::PUT, path, body).await
+        self.write_json_outcome(Method::POST, path, Some(workspace_id), body)
+            .await
+    }
+
+    async fn member_put_json<T: Serialize + ?Sized>(
+        &self,
+        workspace_id: &str,
+        path: &str,
+        body: &T,
+    ) -> DaemonWriteOutcome {
+        self.write_json_outcome(Method::PUT, path, Some(workspace_id), body)
+            .await
     }
 
     /// 单次 JSON 写请求：Bearer self.token；2xx/明确拒绝/Unknown 按状态码，
@@ -1476,11 +1519,15 @@ impl MulticaClient {
         &self,
         method: Method,
         path: &str,
+        workspace_id: Option<&str>,
         body: &T,
     ) -> DaemonWriteOutcome {
         let mut req = self.http.request(method, self.url(path));
         if let Some(t) = self.token.as_deref().filter(|t| !t.is_empty()) {
             req = req.bearer_auth(t);
+        }
+        if let Some(workspace_id) = workspace_id {
+            req = req.header("X-Workspace-ID", workspace_id);
         }
         let resp = match req.json(body).send().await {
             Ok(resp) => resp,
@@ -1632,7 +1679,7 @@ impl MulticaClient {
             .text("issue_id", issue_id.to_owned())
             .part(
                 "file",
-                reqwest::multipart::Part::bytes(bytes).file_name(filename.to_owned()),
+                upload_file_part(reqwest::multipart::Part::bytes(bytes), filename),
             );
         self.send_upload_form(workspace_id, form).await
     }
@@ -1653,11 +1700,13 @@ impl MulticaClient {
         R: tokio::io::AsyncRead + Send + Unpin + 'static,
     {
         let stream = tokio_util::io::ReaderStream::new(reader);
-        let part = reqwest::multipart::Part::stream_with_length(
-            reqwest::Body::wrap_stream(stream),
-            length,
-        )
-        .file_name(filename.to_owned());
+        let part = upload_file_part(
+            reqwest::multipart::Part::stream_with_length(
+                reqwest::Body::wrap_stream(stream),
+                length,
+            ),
+            filename,
+        );
         let form = reqwest::multipart::Form::new()
             .text("issue_id", issue_id.to_owned())
             .part("file", part);
@@ -2461,9 +2510,6 @@ pub(crate) mod tests {
                 runtime_type: "claude-acp".into(),
                 version: "0.1.0".into(),
                 status: "ready".into(),
-                metadata: RuntimeSpecMetadata {
-                    capabilities: vec![RUNTIME_TASK_DELIVERY_V1.to_string()],
-                },
             }],
         };
         let json = serde_json::to_value(&req).unwrap();
@@ -2475,10 +2521,14 @@ pub(crate) mod tests {
         assert_eq!(json["runtimes"][0]["name"], "Gold Band");
         assert_eq!(json["runtimes"][0]["type"], "claude-acp");
         assert_eq!(json["runtimes"][0]["status"], "ready");
-        // A1 能力协商：每 runtime 携带 metadata.capabilities 声明（契约答复 一.2.1）。
+        // The register body has no capability field: the server ignores one.
         assert_eq!(
-            json["runtimes"][0]["metadata"],
-            json!({ "capabilities": [RUNTIME_TASK_DELIVERY_V1] })
+            json["runtimes"][0]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            ["name", "type", "version", "status"]
         );
     }
 
@@ -2918,6 +2968,52 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn register_declares_capabilities_in_the_client_capabilities_header() {
+        let (base, server) = mock_http_responses(vec![(
+            200,
+            r#"{"runtimes":[{"id":"r1","enabled_capabilities":["runtime-task-delivery-v1"]}]}"#,
+        )]);
+        // The real shared HTTP pool: the header is a client-level default.
+        let client = MulticaClient::new(base, Some("daemon-token".into())).unwrap();
+        let response = client
+            .register(&RegisterRequest {
+                workspace_id: "ws".into(),
+                daemon_id: "d".into(),
+                device_name: "desktop".into(),
+                cli_version: "test".into(),
+                runtimes: vec![RuntimeSpec {
+                    name: "MALING".into(),
+                    runtime_type: "claude-acp".into(),
+                    version: "test".into(),
+                    status: "ready".into(),
+                }],
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            response.runtimes[0].enabled_capabilities,
+            vec![RUNTIME_TASK_DELIVERY_V1.to_string()]
+        );
+        let call = server.join().unwrap().remove(0);
+        let (headers, body) = call.split_once("\r\n\r\n").unwrap();
+        // The server reads the declaration from this header only (2026-12-25
+        // reference 3.1); a capabilities field in the JSON body is ignored.
+        let lower = headers.to_ascii_lowercase();
+        let header = lower
+            .lines()
+            .find_map(|line| line.strip_prefix("x-client-capabilities: "))
+            .unwrap_or_default();
+        assert!(
+            header
+                .split(',')
+                .map(str::trim)
+                .any(|item| item == RUNTIME_TASK_DELIVERY_V1),
+            "X-Client-Capabilities: {header}"
+        );
+        assert!(!body.contains("metadata"), "register body: {body}");
+    }
+
+    #[tokio::test]
     async fn runtime_skill_default_transport_negotiates_and_uses_only_asset_endpoints() {
         let (base, server) = mock_http_responses(vec![
             (200, r#"{"runtimes":[{"id":"r1"}]}"#),
@@ -2998,7 +3094,7 @@ pub(crate) mod tests {
                 headers
                     .lines()
                     .find_map(|s| s.strip_prefix("x-client-capabilities: ")),
-                Some("runtime-assets-skill-v1, runtime-assets-workflow-roles-v1")
+                Some(CLIENT_CAPABILITIES)
             );
             assert!(headers.contains("authorization: bearer daemon-token"));
         }
@@ -3520,7 +3616,8 @@ pub(crate) mod tests {
             task_page(20..40, Some(40)),
             task_page(40..60, None),
         ];
-        let (base, handle) = mock_http_responses(bodies.iter().cloned().map(|body| (200u16, body)).collect());
+        let (base, handle) =
+            mock_http_responses(bodies.iter().cloned().map(|body| (200u16, body)).collect());
         let client = test_client(base);
         let mut results = Vec::new();
         for (cursor, task_cursor) in [
@@ -3547,23 +3644,35 @@ pub(crate) mod tests {
             assert!(response.issues.len() <= 20);
             assert!(response.issues.iter().all(|issue| issue.tasks.len() <= 20));
             let decode = std::time::Instant::now();
-            let decoded: DaemonTaskBoardResponse = serde_json::from_str(&bodies[results.len()]).unwrap();
+            let decoded: DaemonTaskBoardResponse =
+                serde_json::from_str(&bodies[results.len()]).unwrap();
             let decode = decode.elapsed();
             assert_eq!(
-                decoded.issues.iter().map(|issue| issue.tasks.len()).sum::<usize>(),
+                decoded
+                    .issues
+                    .iter()
+                    .map(|issue| issue.tasks.len())
+                    .sum::<usize>(),
                 tasks
             );
             results.push((bodies[results.len()].len(), tasks, elapsed, decode));
         }
         let requests = handle.join().unwrap();
-        assert_eq!(requests.len(), bodies.len(), "one board request per page, nothing else");
+        assert_eq!(
+            requests.len(),
+            bodies.len(),
+            "one board request per page, nothing else"
+        );
         for request in &requests {
             assert!(
                 request.starts_with("GET /api/daemon/runtimes/rt-1/task-board?"),
                 "{request}"
             );
         }
-        let (bytes, tasks): (usize, usize) = results.iter().map(|item| (item.0, item.1)).fold((0, 0), |(a, b), item| (a + item.0, b + item.1));
+        let (bytes, tasks): (usize, usize) = results
+            .iter()
+            .map(|item| (item.0, item.1))
+            .fold((0, 0), |(a, b), item| (a + item.0, b + item.1));
         let first = &results[0];
         eprintln!(
             "perf board tasks={total} groups={groups} first_screen: requests=1 bytes={} rows={} client_call={:?} decode={:?}",
@@ -3572,10 +3681,17 @@ pub(crate) mod tests {
         for (index, item) in results.iter().enumerate() {
             eprintln!(
                 "perf board page={} bytes={} rows={} client_call={:?} decode={:?}",
-                index + 1, item.0, item.1, item.2, item.3
+                index + 1,
+                item.0,
+                item.1,
+                item.2,
+                item.3
             );
         }
-        eprintln!("perf board three_group_pages_plus_two_task_pages: requests={} bytes={bytes} rows={tasks}", results.len());
+        eprintln!(
+            "perf board three_group_pages_plus_two_task_pages: requests={} bytes={bytes} rows={tasks}",
+            results.len()
+        );
     }
     #[tokio::test]
     async fn daemon_task_board_encodes_query_and_parses_full_response() {
@@ -4074,7 +4190,7 @@ pub(crate) mod tests {
         // with_token 复制连接配置并替换 Bearer；原 PAT 不再出现在任何请求头。
         let (base, handle) = mock_http_responses(vec![(200, "{}")]);
         let client = test_client(base).with_token("mat_task_token_123");
-        let outcome = client.daemon_start_task("rt-1", "task-1").await;
+        let outcome = client.daemon_start_task("task-1").await;
         assert_eq!(outcome, DaemonWriteOutcome::Accepted);
         let requests = handle.join().unwrap();
         assert_eq!(requests.len(), 1);
@@ -4194,10 +4310,10 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn daemon_start_release_prepare_lease_map_statuses_without_retry() {
         macro_rules! check {
-            ($endpoint:ident, $path:expr, $status:expr, $expected:pat) => {{
+            ($endpoint:ident, ($($arg:expr),*), $path:expr, $status:expr, $expected:pat) => {{
                 let (base, handle) =
                     mock_http_responses(vec![($status, r#"{"error":"sensitive detail"}"#)]);
-                let outcome = test_client(base).$endpoint("rt-1", "task-1").await;
+                let outcome = test_client(base).$endpoint($($arg),*).await;
                 assert!(
                     matches!(outcome, $expected),
                     "status {} -> {:?}",
@@ -4221,29 +4337,73 @@ pub(crate) mod tests {
             }};
         }
         macro_rules! check_endpoint {
-            ($endpoint:ident, $path:expr) => {
-                check!($endpoint, $path, 200, DaemonWriteOutcome::Accepted);
+            ($endpoint:ident, $args:tt, $path:expr) => {
+                check!($endpoint, $args, $path, 200, DaemonWriteOutcome::Accepted);
                 for status in [400u16, 409, 422, 503] {
-                    check!($endpoint, $path, status, DaemonWriteOutcome::Rejected);
+                    check!(
+                        $endpoint,
+                        $args,
+                        $path,
+                        status,
+                        DaemonWriteOutcome::Rejected
+                    );
                 }
                 for status in [408u16, 429, 500] {
-                    check!($endpoint, $path, status, DaemonWriteOutcome::Unknown);
+                    check!($endpoint, $args, $path, status, DaemonWriteOutcome::Unknown);
                 }
             };
         }
 
         check_endpoint!(
             daemon_start_task,
-            "/api/daemon/runtimes/rt-1/tasks/task-1/start"
+            ("task-1"),
+            "/api/daemon/tasks/task-1/start"
         );
         check_endpoint!(
             daemon_release_task,
+            ("rt-1", "task-1"),
             "/api/daemon/runtimes/rt-1/tasks/task-1/release"
         );
         check_endpoint!(
             daemon_prepare_lease,
+            ("rt-1", "task-1"),
             "/api/daemon/runtimes/rt-1/tasks/task-1/prepare-lease"
         );
+    }
+
+    #[tokio::test]
+    async fn daemon_fail_task_reports_once_with_the_daemon_token() {
+        for (status, expected) in [
+            (200u16, DaemonWriteOutcome::Accepted),
+            (404, DaemonWriteOutcome::Rejected),
+            (409, DaemonWriteOutcome::Rejected),
+            (503, DaemonWriteOutcome::Rejected),
+            (500, DaemonWriteOutcome::Unknown),
+        ] {
+            let (base, handle) = mock_http_responses(vec![(status, "not json")]);
+            let outcome = test_client(base)
+                .daemon_fail_task("task-1", "dev", "agent_error")
+                .await;
+            assert_eq!(outcome, expected, "status {status}");
+            let requests = handle.join().unwrap();
+            assert_eq!(requests.len(), 1, "single attempt, no replay");
+            let request = &requests[0];
+            assert!(
+                request.starts_with("POST /api/daemon/tasks/task-1/fail HTTP/1.1\r\n"),
+                "{request}"
+            );
+            let lower = request.to_lowercase();
+            assert!(
+                lower.contains("authorization: bearer pat-test"),
+                "{request}"
+            );
+            assert!(!lower.contains("x-workspace-id"), "{request}");
+            let body: serde_json::Value = serde_json::from_str(request_body(request)).unwrap();
+            assert_eq!(
+                body,
+                json!({"error": "dev", "failure_reason": "agent_error"})
+            );
+        }
     }
 
     #[tokio::test]
@@ -4312,15 +4472,17 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn flow_complete_uses_task_token_and_serializes_body_conditionally() {
-        // fields/note 非空：均出现在 JSON body；Bearer 为 mat_，不携带旧 PAT。
+        // fields/note/node_id 非空：均出现在 JSON body；Bearer 为 mat_、带 X-Workspace-ID，不携带旧 PAT。
         let mut fields = std::collections::BTreeMap::new();
         fields.insert("summary".to_string(), json!("done"));
         let (base, handle) = mock_http_responses(vec![(200, r#"{"issue":{"id":"issue-1"}}"#)]);
         let client = test_client(base).with_token("mat_flow_token");
         let outcome = client
             .flow_complete(
+                "ws-1",
                 "issue-1",
                 &FlowCompleteBody {
+                    node_id: "node-1".into(),
                     fields,
                     note: "all good".into(),
                 },
@@ -4340,15 +4502,18 @@ pub(crate) mod tests {
             "{request}"
         );
         assert!(!lower.contains("pat-test"), "{request}");
-        assert!(!lower.contains("x-workspace-id"), "{request}");
+        assert!(lower.contains("x-workspace-id: ws-1"), "{request}");
         let body: serde_json::Value = serde_json::from_str(request_body(request)).unwrap();
-        assert_eq!(body, json!({"fields":{"summary":"done"},"note":"all good"}));
+        assert_eq!(
+            body,
+            json!({"node_id":"node-1","fields":{"summary":"done"},"note":"all good"})
+        );
 
         // 空 fields / 空 note：两个字段都省略（body 为空对象）。
         let (base, handle) = mock_http_responses(vec![(200, "{}")]);
         let client = test_client(base).with_token("mat_flow_token");
         let outcome = client
-            .flow_complete("issue-1", &FlowCompleteBody::default())
+            .flow_complete("ws-1", "issue-1", &FlowCompleteBody::default())
             .await;
         assert_eq!(outcome, DaemonWriteOutcome::Accepted);
         let requests = handle.join().unwrap();
@@ -4366,7 +4531,7 @@ pub(crate) mod tests {
                     mock_http_responses(vec![($status, "not json response body")]);
                 let client = test_client(base).with_token("mat_flow_token");
                 let outcome = client
-                    .flow_complete("issue-1", &FlowCompleteBody::default())
+                    .flow_complete("ws-1","issue-1", &FlowCompleteBody::default())
                     .await;
                 assert_eq!(outcome, $expected, "status {}", $status);
                 let requests = handle.join().unwrap();
@@ -4405,8 +4570,14 @@ pub(crate) mod tests {
                 r#"{"error":"另一個操作正在處理這張任務的流程,請稍後重試"}"#,
                 DaemonWriteOutcome::LockTimeout,
             ),
-            (r#"{"error":"无进行中的流程"}"#, DaemonWriteOutcome::Rejected),
-            (r#"{"error":"some future conflict message"}"#, DaemonWriteOutcome::Rejected),
+            (
+                r#"{"error":"无进行中的流程"}"#,
+                DaemonWriteOutcome::Rejected,
+            ),
+            (
+                r#"{"error":"some future conflict message"}"#,
+                DaemonWriteOutcome::Rejected,
+            ),
             (r#"{"unexpected":true}"#, DaemonWriteOutcome::Rejected),
             ("", DaemonWriteOutcome::Rejected),
             ("not json", DaemonWriteOutcome::Rejected),
@@ -4416,18 +4587,16 @@ pub(crate) mod tests {
             let (base, handle) = mock_http_responses(vec![(409, body)]);
             let client = test_client(base).with_token("mat_flow_token");
             let outcome = client
-                .flow_complete("issue-1", &FlowCompleteBody::default())
+                .flow_complete("ws-1", "issue-1", &FlowCompleteBody::default())
                 .await;
             assert_eq!(outcome, expected, "body={body}");
             assert_eq!(handle.join().unwrap().len(), 1, "client never retries");
         }
-        let (base, handle) = mock_http_responses(vec![(
-            409,
-            r#"{"error":"任务已变更,本次提交不再有效"}"#,
-        )]);
+        let (base, handle) =
+            mock_http_responses(vec![(409, r#"{"error":"任务已变更,本次提交不再有效"}"#)]);
         let outcome = test_client(base)
             .with_token("mat_flow_token")
-            .flow_round_conclusion("issue-1", &FlowRoundFailBody::default())
+            .flow_round_conclusion("ws-1", "issue-1", &FlowRoundFailBody::default())
             .await;
         assert_eq!(outcome, DaemonWriteOutcome::AnchorMismatch);
         assert_eq!(handle.join().unwrap().len(), 1);
@@ -4437,7 +4606,7 @@ pub(crate) mod tests {
         )]);
         let outcome = test_client(base)
             .with_token("mat_flow_token")
-            .update_issue_blocked("issue-1", &BlockIssueBody::default())
+            .update_issue_blocked("ws-1", "issue-1", &BlockIssueBody::default())
             .await;
         assert_eq!(outcome, DaemonWriteOutcome::LockTimeout);
         assert_eq!(handle.join().unwrap().len(), 1);
@@ -4451,8 +4620,10 @@ pub(crate) mod tests {
         let client = test_client(base).with_token("mat_round_token");
         let outcome = client
             .flow_round_conclusion(
+                "ws-1",
                 "issue-1",
                 &FlowRoundFailBody {
+                    node_id: "node-1".into(),
                     reason: "missing target".into(),
                     bug_ids: vec!["bug-1".into(), "bug-2".into()],
                     fields,
@@ -4474,10 +4645,12 @@ pub(crate) mod tests {
             "{request}"
         );
         assert!(!lower.contains("pat-test"), "{request}");
+        assert!(lower.contains("x-workspace-id: ws-1"), "{request}");
         let body: serde_json::Value = serde_json::from_str(request_body(request)).unwrap();
         assert_eq!(
             body,
             json!({
+                "node_id": "node-1",
                 "reason": "missing target",
                 "bug_ids": ["bug-1", "bug-2"],
                 "fields": {"detail": {"k": 1}},
@@ -4490,8 +4663,10 @@ pub(crate) mod tests {
         let client = test_client(base).with_token("mat_round_token");
         let outcome = client
             .flow_round_conclusion(
+                "ws-1",
                 "issue-1",
                 &FlowRoundFailBody {
+                    node_id: String::new(),
                     reason: "failed".into(),
                     bug_ids: vec![],
                     fields: Default::default(),
@@ -4515,7 +4690,7 @@ pub(crate) mod tests {
                 let (base, handle) = mock_http_responses(vec![($status, "not json response body")]);
                 let client = test_client(base).with_token("mat_round_token");
                 let outcome = client
-                    .flow_round_conclusion("issue-1", &FlowRoundFailBody::default())
+                    .flow_round_conclusion("ws-1", "issue-1", &FlowRoundFailBody::default())
                     .await;
                 assert_eq!(outcome, $expected, "status {}", $status);
                 let requests = handle.join().unwrap();
@@ -4544,8 +4719,10 @@ pub(crate) mod tests {
 
         let outcome = client
             .update_issue_blocked(
+                "ws-1",
                 "issue-1",
                 &BlockIssueBody {
+                    node_id: "node-1".into(),
                     status: "blocked".into(),
                     block_category: "issue".into(),
                     block_reason: "waiting on upstream issue".into(),
@@ -4557,8 +4734,10 @@ pub(crate) mod tests {
 
         let outcome = client
             .update_issue_blocked(
+                "ws-1",
                 "issue-1",
                 &BlockIssueBody {
+                    node_id: String::new(),
                     status: "blocked".into(),
                     block_category: "other".into(),
                     block_reason: "environment".into(),
@@ -4570,8 +4749,10 @@ pub(crate) mod tests {
 
         let outcome = client
             .update_issue_blocked(
+                "ws-1",
                 "issue-1",
                 &BlockIssueBody {
+                    node_id: String::new(),
                     status: "blocked".into(),
                     block_category: "other".into(),
                     block_reason: "bad".into(),
@@ -4594,13 +4775,14 @@ pub(crate) mod tests {
                 "{request}"
             );
             assert!(!lower.contains("pat-test"), "{request}");
-            assert!(!lower.contains("x-workspace-id"), "{request}");
+            assert!(lower.contains("x-workspace-id: ws-1"), "{request}");
         }
         let first_body: serde_json::Value =
             serde_json::from_str(request_body(&requests[0])).unwrap();
         assert_eq!(
             first_body,
             json!({
+                "node_id": "node-1",
                 "status": "blocked",
                 "block_category": "issue",
                 "block_reason": "waiting on upstream issue",
@@ -5109,7 +5291,10 @@ pub(crate) mod tests {
         let requests = handle.join().unwrap();
         assert_eq!(requests.len(), 1);
         let body = request_body(&requests[0]);
-        assert!(body.contains("name=\"file\"; filename=\"empty.txt\""), "{body}");
+        assert!(
+            body.contains("name=\"file\"; filename=\"empty.txt\""),
+            "{body}"
+        );
         assert!(body.contains("issue-3333"), "{body}");
     }
 
@@ -5162,6 +5347,8 @@ pub(crate) mod tests {
             "{body}"
         );
         assert!(body.contains("<html>report</html>"), "{body}");
+        // The server keeps the type declared on the file part (reference 3.6).
+        assert!(body.contains("Content-Type: text/html"), "{body}");
         assert!(!body.contains("name=\"task_id\""), "{body}");
         assert!(!body.contains("name=\"comment_id\""), "{body}");
         assert!(!body.contains("name=\"chat_session_id\""), "{body}");

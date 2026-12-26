@@ -101,7 +101,7 @@ fn board_query_forwards_filters_and_selects_cursor_layers() {
         Some("11111111-1111-1111-1111-111111111111")
     );
     assert_eq!(group_page.release_plan_id.as_deref(), Some(PLAN));
-    assert_eq!(group_page.q.as_deref(), Some(" GB-201 "));
+    assert_eq!(group_page.q.as_deref(), Some("201"));
     assert_eq!(group_page.limit, Some(20));
     assert_eq!(group_page.cursor, None);
     assert_eq!(group_page.task_cursor, None);
@@ -123,7 +123,7 @@ fn board_query_forwards_filters_and_selects_cursor_layers() {
         Some("11111111-1111-1111-1111-111111111111")
     );
     assert_eq!(issue_page.release_plan_id.as_deref(), Some(PLAN));
-    assert_eq!(issue_page.q.as_deref(), Some(" GB-201 "));
+    assert_eq!(issue_page.q.as_deref(), Some("201"));
     assert_eq!(issue_page.limit, Some(20));
 
     let mut missing_cursor = board_query(RemoteBoardFilter::All);
@@ -142,6 +142,60 @@ fn board_query_drops_empty_search_and_project() {
     let wire = board_wire_query(&query).expect("valid query").0;
     assert!(wire.project_id.is_none());
     assert!(wire.q.is_none());
+}
+
+#[test]
+fn board_query_searches_the_number_of_a_displayed_issue_key() {
+    // The board shows keys such as GB-201. The server reads `q` as an issue
+    // number only when it is purely numeric, and as a title substring otherwise.
+    for (input, expected) in [
+        (" GB-201 ", "201"),
+        ("36085", "36085"),
+        ("码灵改造测试", "码灵改造测试"),
+        ("GB-201 支持退款", "GB-201 支持退款"),
+        ("A-1-B", "A-1-B"),
+    ] {
+        let mut query = board_query(RemoteBoardFilter::All);
+        query.search = input.into();
+        let wire = board_wire_query(&query).expect("valid query").0;
+        assert_eq!(wire.q.as_deref(), Some(expected), "{input:?}");
+    }
+}
+
+#[test]
+fn board_page_reports_a_custom_status_by_category_and_display_name() {
+    // A workspace status is custom when its id is not one of the categories.
+    let response = DaemonTaskBoardResponse {
+        runtime_id: Some("runtime".into()),
+        issues: vec![
+            DaemonTaskBoardIssue {
+                issue_id: "custom".into(),
+                status: Some("in_development".into()),
+                status_category: Some("in_progress".into()),
+                status_name: Some("开发中".into()),
+                ..Default::default()
+            },
+            DaemonTaskBoardIssue {
+                issue_id: "builtin".into(),
+                status: Some("in_progress".into()),
+                status_category: Some("in_progress".into()),
+                status_name: Some("In Progress".into()),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let page = map_board_page(&binding(), &board_query(RemoteBoardFilter::All), response)
+        .expect("mapped page");
+    let custom = &page.groups[0];
+    assert_eq!(custom.issue_status, "in_progress");
+    assert_eq!(custom.issue_status_name.as_deref(), Some("开发中"));
+    let builtin = &page.groups[1];
+    assert_eq!(builtin.issue_status, "in_progress");
+    assert_eq!(
+        builtin.issue_status_name, None,
+        "a builtin status is translated locally"
+    );
 }
 
 #[test]
@@ -392,7 +446,8 @@ fn board_page_maps_groups_plan_states_tasks_and_cursors() {
     assert_eq!(second.issue_id, "issue-2");
     assert_eq!(second.issue_key, None);
     assert_eq!(second.issue_title, "issue-2");
-    assert_eq!(second.issue_status, "todo");
+    // The category decides what the board shows, not the workspace status id.
+    assert_eq!(second.issue_status, "backlog");
     assert_eq!(second.project_name.as_deref(), Some("Project"));
     assert_eq!(second.plan_name, None);
     assert_eq!(second.next_cursor.as_deref(), Some("tasks-2"));

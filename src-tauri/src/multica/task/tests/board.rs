@@ -152,6 +152,7 @@ impl TaskBoardSource for Source {
                 issue_key: Some("GB-201".into()),
                 issue_title: "title".into(),
                 issue_status: "review".into(),
+                issue_status_name: None,
                 project_name: Some("project".into()),
                 plan_name: query
                     .plan_id

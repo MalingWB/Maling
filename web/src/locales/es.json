@@ -3802,7 +3802,7 @@
       "goal": "Objetivo de la tarea",
       "materials": "Materiales de referencia",
       "requirements": "Requisitos de la tarea",
-      "feedback": "Motivo de la devolución",
+      "feedback": "Nota de traspaso",
       "project": "Proyecto local",
       "chooseProject": "Selecciona un proyecto local",
       "noProjects": "No hay proyectos locales disponibles.",

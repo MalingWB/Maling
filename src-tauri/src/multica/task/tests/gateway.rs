@@ -651,6 +651,37 @@ fn blocked_submission_maps_all_categories() {
     );
 }
 
+/// Every conclusion names the claimed node (2026-12-25 reference 3.5).
+#[test]
+fn submission_body_names_the_claimed_node_in_every_form() {
+    let pass = Delivery::Pass {
+        fields: DeliveryFields::new(),
+        note: None,
+    };
+    let mut body = map_submission(&pass).unwrap();
+    body.set_node_id("node-1");
+    assert_eq!(body.node_id(), "node-1");
+
+    let fail = Delivery::Fail {
+        fields: DeliveryFields::new(),
+        note: None,
+        reason: "reason".into(),
+        defects: vec![],
+        bug_ids: vec![],
+    };
+    let mut body = map_submission(&fail).unwrap();
+    body.set_node_id("node-1");
+    assert_eq!(body.node_id(), "node-1");
+
+    let blocked = Delivery::Blocked {
+        category: BlockCategory::Other,
+        reason: "reason".into(),
+    };
+    let mut body = map_submission(&blocked).unwrap();
+    body.set_node_id("node-1");
+    assert_eq!(body.node_id(), "node-1");
+}
+
 #[test]
 fn send_refuses_unknown_claim_and_unsubmitted_defects_without_network() {
     let app = tauri::test::mock_app();
@@ -736,7 +767,10 @@ fn send_refuses_unknown_claim_and_unsubmitted_defects_without_network() {
         "runtime",
         vec![RUNTIME_TASK_DELIVERY_V1.to_string()],
     );
-    assert_ne!(shared.lock().unwrap().runtime_ids["ws"].registration_id, registration_id);
+    assert_ne!(
+        shared.lock().unwrap().runtime_ids["ws"].registration_id,
+        registration_id
+    );
     assert!(!gateway.live(&target, &task, Some(b"[]")));
     assert_eq!(
         gateway.send(&target, request_with(&task, &pass)),

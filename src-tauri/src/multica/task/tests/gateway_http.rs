@@ -253,8 +253,7 @@ async fn http_gateway_claims_starts_executes_and_submits_pass_over_contract_http
         requests[0]
     );
     assert!(
-        requests[1]
-            .starts_with("POST /api/daemon/runtimes/runtime/tasks/remote-task/start HTTP/1.1"),
+        requests[1].starts_with("POST /api/daemon/tasks/remote-task/start HTTP/1.1"),
         "{}",
         requests[1]
     );
@@ -275,11 +274,13 @@ async fn http_gateway_claims_starts_executes_and_submits_pass_over_contract_http
         header(&requests[2], "authorization"),
         Some("Bearer mat_http_fixture")
     );
-    assert!(
-        request_body(&requests[2]).contains("\"note\"") || request_body(&requests[2]) == "{}",
-        "{}",
-        requests[2]
-    );
+    // Reference 3.5: a conclusion names its workspace and node.
+    assert_eq!(header(&requests[2], "x-workspace-id"), Some("ws"));
+    let conclusion: serde_json::Value = serde_json::from_str(request_body(&requests[2])).unwrap();
+    assert_eq!(conclusion["node_id"], "node-1", "{conclusion}");
+    // The fixture pass carries no fields, so the node id and maybe a note remain.
+    assert!(conclusion.get("fields").is_none(), "{conclusion}");
+    assert!(conclusion.get("bug_ids").is_none(), "{conclusion}");
     assert!(!request_body(&requests[2]).contains("mat_http_fixture"));
     assert!(
         !requests
@@ -713,6 +714,49 @@ fn http_gateway_retries_409_lock_timeout_then_accepts() {
     }
 }
 
+/// A managed run that stops short of success reports it once, with the daemon
+/// token: the server takes the node back and the task token stops working.
+#[test]
+fn http_gateway_reports_a_failed_execution_once_with_the_daemon_token() {
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let (base, server) = mock_http(vec![
+        (200, claim_response("direct fixture request")),
+        (200, "{}".into()),
+    ]);
+    let (gateway, target, task, _) = claim_pass_gateway(home, base);
+    assert!(
+        gateway.fail(&target, &task, "dev", "agent_error"),
+        "the server accepted the failure report"
+    );
+    assert!(
+        !gateway.live(&target, &task, Some(b"[]")),
+        "a failed execution keeps no authority to deliver"
+    );
+    assert!(
+        !gateway.fail(&target, &task, "dev", "agent_error"),
+        "a failure is reported at most once"
+    );
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    let request = &requests[1];
+    assert!(
+        request.starts_with("POST /api/daemon/tasks/remote-task/fail HTTP/1.1"),
+        "{request}"
+    );
+    assert_eq!(
+        header(request, "authorization"),
+        Some("Bearer fixture-only")
+    );
+    assert!(
+        request_body(request).contains("\"failure_reason\":\"agent_error\""),
+        "{request}"
+    );
+    assert!(!request.contains("mat_http_fixture"), "{request}");
+}
+
 #[test]
 fn http_gateway_stops_after_bounded_lock_timeouts_without_unknown() {
     let Some(home) = isolated_home() else {
@@ -750,10 +794,7 @@ fn http_gateway_anchor_mismatch_stops_and_clears_claim_without_retry() {
     };
     let (base, server) = mock_http(vec![
         (200, claim_response("direct fixture request")),
-        (
-            409,
-            r#"{"error":"任务已变更,本次提交不再有效"}"#.to_owned(),
-        ),
+        (409, r#"{"error":"任务已变更,本次提交不再有效"}"#.to_owned()),
     ]);
     let (gateway, target, task, delivery) = claim_pass_gateway(home, base);
     let reply = gateway.send(
@@ -814,7 +855,9 @@ fn http_gateway_upload_early_response_does_not_wait_for_producer() {
         let headers = read_headers(&mut upload);
         assert!(headers.starts_with("POST /api/upload-file HTTP/1.1"));
         upload
-            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
             .unwrap();
         let _ = upload.shutdown(std::net::Shutdown::Both);
     });
@@ -834,7 +877,10 @@ fn http_gateway_upload_early_response_does_not_wait_for_producer() {
             reader: &mut reader,
         },
     );
-    assert!(matches!(reply, UploadReply::Rejected | UploadReply::Unknown));
+    assert!(matches!(
+        reply,
+        UploadReply::Rejected | UploadReply::Unknown
+    ));
     assert!(
         started.elapsed() < Duration::from_secs(5),
         "early response must cancel producer promptly: {:?}",
@@ -880,9 +926,8 @@ mod process_memory {
         };
         // SAFETY: the handle is the pseudo-handle of this process and the
         // struct pointer stays valid with its declared size for the call.
-        let ok = unsafe {
-            K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb)
-        };
+        let ok =
+            unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
         assert_ne!(ok, 0, "K32GetProcessMemoryInfo failed");
         (counters.working_set_size, counters.pagefile_usage)
     }
@@ -1032,7 +1077,8 @@ fn gateway_upload_streams_a_large_attachment_with_bounded_memory() {
             }
             let _ = progress.try_send(file_bytes);
         }
-        let reply = r#"{"id":"44444444-4444-4444-8444-444444444444","filename":"perf-attachment.bin"}"#;
+        let reply =
+            r#"{"id":"44444444-4444-4444-8444-444444444444","filename":"perf-attachment.bin"}"#;
         write!(
             upload,
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
@@ -1095,7 +1141,9 @@ fn gateway_upload_streams_a_large_attachment_with_bounded_memory() {
     });
     let (file_bytes, hash, elapsed) = finished_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     server.join().unwrap();
-    assert!(matches!(reply, UploadReply::Confirmed(confirmation) if confirmation.attachment_id == Uuid::parse_str("44444444-4444-4444-8444-444444444444").unwrap() && confirmation.field == "report"));
+    assert!(
+        matches!(reply, UploadReply::Confirmed(confirmation) if confirmation.attachment_id == Uuid::parse_str("44444444-4444-4444-8444-444444444444").unwrap() && confirmation.field == "report")
+    );
     assert_eq!(file_bytes, bytes);
     assert_eq!(hash, expected.0, "the streamed bytes differ from the file");
     assert!(writer < Duration::from_secs(2), "writer waited {writer:?}");

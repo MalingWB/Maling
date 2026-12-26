@@ -3802,7 +3802,7 @@
       "goal": "タスクの目標",
       "materials": "参考資料",
       "requirements": "タスクの要件",
-      "feedback": "差し戻し理由",
+      "feedback": "引き継ぎ情報",
       "project": "ローカルプロジェクト",
       "chooseProject": "ローカルプロジェクトを選択",
       "noProjects": "ローカルプロジェクトがありません。",

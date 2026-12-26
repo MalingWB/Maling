@@ -12721,6 +12721,7 @@ mod tests {
                     | "direct-delivery-blocked"
                     | "direct-delivery-retry"
                     | "direct-delivery-follow-up"
+                    | "direct-delivery-error"
             ) && frame["method"] == "session/prompt"
             {
                 let prompt = &frame["params"]["prompt"];
@@ -12805,6 +12806,9 @@ mod tests {
                         }})
                     );
                     json!({"result":{"stopReason":"error"}})
+                } else if stall_method == "direct-delivery-error" {
+                    // The Agent itself breaks off: no draft and no business conclusion.
+                    json!({"error":{"code":-32603,"message":"fixture execution failure"}})
                 } else {
                     json!({"result":{"stopReason":"end_turn"}})
                 }

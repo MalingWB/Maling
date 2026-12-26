@@ -122,6 +122,9 @@ pub(crate) struct RemoteTaskGroupVm {
     pub issue_key: Option<String>,
     pub issue_title: String,
     pub issue_status: String,
+    /// The workspace's own name of a custom status; absent for builtin statuses.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue_status_name: Option<String>,
     pub project_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan_name: Option<Option<String>>,

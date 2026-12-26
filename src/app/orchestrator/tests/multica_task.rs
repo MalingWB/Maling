@@ -60,6 +60,8 @@ struct Remote {
     registered: OnceLock<(String, String, DeliveryTask)>,
     intent: OnceLock<Submission>,
     verify_unavailable: bool,
+    /// Every failure report with its reason, in order.
+    failures: Mutex<Vec<(String, String)>>,
 }
 
 impl Remote {
@@ -96,6 +98,7 @@ impl Remote {
             registered: OnceLock::new(),
             intent: OnceLock::new(),
             verify_unavailable: false,
+            failures: Mutex::new(Vec::new()),
         }
     }
 
@@ -230,6 +233,18 @@ impl Gateway for Remote {
         SubmissionReply::Accepted
     }
 
+    fn fail(&self, target: &Target, task: &DeliveryTask, error: &str, reason: &str) -> bool {
+        self.check_target(target);
+        assert_eq!(task, self.task());
+        assert!(!error.trim().is_empty(), "the report names what stopped");
+        self.failures
+            .lock()
+            .unwrap()
+            .push((error.to_owned(), reason.to_owned()));
+        self.calls.lock().unwrap().push("fail");
+        true
+    }
+
     fn verify(
         &self,
         target: &Target,
@@ -292,6 +307,35 @@ fn is_invalid_claim(result: &anyhow::Result<Outcome>) -> bool {
             .and_then(|error| error.downcast_ref::<StoreError>()),
         Some(StoreError::InvalidClaim)
     )
+}
+
+/// A managed run that stops short of success cannot be continued locally, so
+/// the server has to take the node back: the production entry reports it once.
+#[test]
+fn unsuccessful_execution_reports_the_task_failure() {
+    let (_temp, app, command, remote) =
+        configured_remote("direct-delivery-error", direct_command(), |_| {});
+    let result = remote.execute(&app, command, None);
+    if let Ok(outcome) = &result {
+        assert_ne!(
+            (outcome.run.status, outcome.run.outcome),
+            (RunStatus::Completed, Some(RunOutcome::Success))
+        );
+    }
+    assert_eq!(
+        remote.release_count(),
+        0,
+        "a started execution is never released"
+    );
+    assert_eq!(remote.trail(), "ready claim register start live fail");
+    let reasons: Vec<String> = remote
+        .failures
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, reason)| reason.clone())
+        .collect();
+    assert_eq!(reasons, ["agent_error"]);
 }
 
 /// The production entry submits the draft its own Run published and reports the

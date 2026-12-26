@@ -285,6 +285,12 @@ impl<R: Runtime> Gateway for DesktopGateway<R> {
         self.binding.active(&self.app, &self.shared) && self.gateway.start(target, task)
     }
 
+    fn fail(&self, target: &Target, task: &DeliveryTask, error: &str, reason: &str) -> bool {
+        // A report is a remote write: it needs the same live claim as a delivery.
+        self.binding.active(&self.app, &self.shared)
+            && self.gateway.fail(target, task, error, reason)
+    }
+
     fn live(&self, target: &Target, task: &DeliveryTask, schema: Option<&[u8]>) -> bool {
         self.binding.active(&self.app, &self.shared)
             && self.gateway.live(target, task, schema)

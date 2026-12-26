@@ -36,6 +36,16 @@ describe('task board', () => {
     expect(reads.getRemoteExecutionHistory).not.toHaveBeenCalled();
   });
 
+  it('shows the workspace name of a custom status and translates builtin ones', async () => {
+    board.mockResolvedValue({ ...page, groups: [
+      { ...group, issueId: 'custom', issueStatus: 'in_progress', issueStatusName: '开发中' },
+      { ...group, issueId: 'builtin', issueStatus: 'blocked' },
+    ] });
+    await renderPage();
+    expect(byId('remote-group-custom').textContent).toContain('开发中');
+    expect(byId('remote-group-builtin').textContent).toContain(i18n.t('remote.taskManagement.issueStatus.blocked'));
+  });
+
   it('reuses a pending all query after switching all → queued → all on the same board', async () => {
     const pending = deferred<RemoteTaskBoardPageVm>();
     board.mockReturnValueOnce(pending.promise).mockResolvedValueOnce({ ...page, groups: [] });

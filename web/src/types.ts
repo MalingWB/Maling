@@ -203,6 +203,8 @@ export interface RemoteTaskGroupVm {
   issueKey: string | null;
   issueTitle: string;
   issueStatus: string;
+  /// 工作空间自定义状态在服务端的显示名；内置状态缺省，由前端按类别翻译。
+  issueStatusName?: string;
   projectName: string | null;
   /// 缺省表示计划信息不可用，null 表示未排期。
   planName?: string | null;

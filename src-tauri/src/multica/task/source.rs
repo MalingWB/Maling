@@ -204,7 +204,7 @@ pub(super) fn board_wire_query(
             status_group,
             project_id: non_empty(query.project_id.clone()),
             release_plan_id,
-            q: non_empty(Some(query.search.clone())),
+            q: search_query(&query.search),
             limit: Some(GROUP_LIMIT as u32),
             cursor,
             task_cursor,
@@ -212,6 +212,39 @@ pub(super) fn board_wire_query(
         unscheduled_only,
     ))
 }
+
+/// What the server receives for the search box (2026-12-25 reference 3.7): `q`
+/// is an issue number only when purely numeric, and a title substring otherwise.
+/// The board shows keys such as `WHRD-36085`, so a bare key searches its number.
+pub(super) fn search_query(search: &str) -> Option<String> {
+    let trimmed = search.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.split_once('-') {
+        Some((prefix, number))
+            if !prefix.is_empty()
+                && prefix.bytes().all(|byte| byte.is_ascii_alphabetic())
+                && !number.is_empty()
+                && number.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            Some(number.to_owned())
+        }
+        _ => Some(trimmed.to_owned()),
+    }
+}
+
+/// The status categories a workspace status can inherit from (2026-12-25
+/// reference 4). An id outside this list is a status the workspace defined itself.
+const ISSUE_STATUS_CATEGORIES: [&str; 7] = [
+    "backlog",
+    "todo",
+    "in_progress",
+    "in_review",
+    "blocked",
+    "done",
+    "cancelled",
+];
 
 fn ensure_board_runtime(
     binding: &ReadBinding,
@@ -330,9 +363,16 @@ fn map_group(issue: DaemonTaskBoardIssue) -> RemoteTaskGroupVm {
     let issue_title = non_empty(issue.title)
         .or(issue_key.clone())
         .unwrap_or_else(|| issue_id.clone());
-    let issue_status = non_empty(issue.status)
-        .or(non_empty(issue.status_category))
+    // The category is what the board translates; a status id outside the categories
+    // is the workspace's own and is shown by the name the server gives for it.
+    let raw_status = non_empty(issue.status);
+    let issue_status = non_empty(issue.status_category)
+        .or(raw_status.clone())
         .unwrap_or_default();
+    let issue_status_name = match (raw_status, non_empty(issue.status_name)) {
+        (Some(raw), Some(name)) if !ISSUE_STATUS_CATEGORIES.contains(&raw.as_str()) => Some(name),
+        _ => None,
+    };
     let project_name = non_empty(issue.project_name);
     // null/empty plan id = unscheduled; id without name = unresolvable plan.
     let plan_name = match non_empty(issue.release_plan_id) {
@@ -359,6 +399,7 @@ fn map_group(issue: DaemonTaskBoardIssue) -> RemoteTaskGroupVm {
         issue_key,
         issue_title,
         issue_status,
+        issue_status_name,
         project_name,
         plan_name,
         tasks,

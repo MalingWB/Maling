@@ -23,7 +23,8 @@ const TASK_FIELDS = {
   remoteTaskId: true, nodeName: true, round: true, agentName: true, status: true,
 } as const satisfies Record<keyof RemoteBoardTaskVm, true>;
 const GROUP_FIELDS = {
-  issueId: true, issueKey: true, issueTitle: true, issueStatus: true, projectName: true, planName: true,
+  issueId: true, issueKey: true, issueTitle: true, issueStatus: true, issueStatusName: true,
+  projectName: true, planName: true,
 } as const satisfies Record<keyof Omit<RemoteTaskGroupVm, 'tasks' | 'nextCursor'>, true>;
 const TASK_KEYS = Object.keys(TASK_FIELDS) as (keyof RemoteBoardTaskVm)[];
 const GROUP_KEYS = Object.keys(GROUP_FIELDS) as (keyof RemoteTaskGroupVm)[];
