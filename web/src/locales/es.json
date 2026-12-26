@@ -3800,6 +3800,23 @@
         "production": "Producción"
       }
     },
+    "flow": {
+      "title": "Progreso del flujo",
+      "loading": "Cargando flujo…",
+      "unavailable": "No se pudo cargar el flujo",
+      "empty": "Este requisito no tiene flujo",
+      "noteRequired": "Se requiere una nota del resultado",
+      "pending": "Sin iniciar",
+      "ready": "Esperando asignación",
+      "dispatched": "Asignado",
+      "running": "En ejecución",
+      "done": "Completado",
+      "skipped": "Omitido",
+      "cancelled": "Cancelado",
+      "held": "En pausa",
+      "blocked": "Bloqueado",
+      "unknown": "Desconocido"
+    },
     "queue": {
       "unavailable": "La vista previa de la tarea no está disponible temporalmente.",
       "preview": "Vista previa de la tarea",

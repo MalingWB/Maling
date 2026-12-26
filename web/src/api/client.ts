@@ -119,6 +119,8 @@ import type {
   SaveLocalDeliveryRequest,
   RemoteQueueLocator,
   LocalRunDeliveryVm,
+  RemoteIssueLocator,
+  RemoteIssueProgressVm,
   RemoteQueuePreviewVm,
   StartRemoteTaskRequest,
   StartRemoteTaskVm,
@@ -699,6 +701,7 @@ export interface RuntimeApi {
   requestMulticaWorkspaceSync(): Promise<void>;
   getRemoteTaskBoard(query: RemoteTaskBoardQuery): Promise<RemoteTaskBoardPageVm>;
   getRemoteTaskOptions(query: RemoteTaskOptionsQuery): Promise<RemoteTaskOptionsPageVm>;
+  getRemoteIssueProgress(locator: RemoteIssueLocator): Promise<RemoteIssueProgressVm>;
   previewRemoteQueuedTask(locator: RemoteQueueLocator): Promise<RemoteQueuePreviewVm>;
   startRemoteQueuedTask(request: StartRemoteTaskRequest): Promise<StartRemoteTaskVm>;
   listLocalPendingSubmissions(query: LocalPendingQuery): Promise<LocalPendingPageVm>;

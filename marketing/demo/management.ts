@@ -417,6 +417,23 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
       });
       return { ...boardScope, groups, execution: 'gateway', nextCursor: page.nextCursor };
     },
+    async getRemoteIssueProgress(locator) {
+      if (locator.workspaceId !== workspace.id || locator.bindingGeneration !== bindingGeneration
+        || locator.registrationId !== boardScope.registrationId || locator.runtimeId !== boardScope.runtimeId) missing();
+      const en = language() === 'en';
+      const rows = remoteTasks().filter(row => row.issue.issueId === locator.issueId);
+      if (!rows.length) return missing();
+      const nodes: import('../../web/src/types').RemoteFlowNodeVm[] = rows.map(({ item }) => ({
+        id: item.remoteTaskId, name: item.nodeName, executor: item.agentName, round: item.round,
+        state: item.status === 'queued' ? 'dispatched' : item.status === 'completed' ? 'done' : item.status === 'failed' ? 'cancelled' : item.status,
+        held: false, requireOutput: false, outputFields: [],
+      }));
+      if (rows.some(({item}) => item.remoteTaskId === 'demo-refund-api')) nodes.push({
+        id: 'refund-verification', name: en ? 'Testing' : '测试', state: 'pending', round: 1, held: false, requireOutput: true, outputFields: [],
+        instructions: en ? 'Verify the refund after implementation.' : '开发完成后核对退款结果。',
+      });
+      return { ...locator, nodes };
+    },
     async previewRemoteQueuedTask(locator) {
       checkScope(locator);
       const task = remoteTasks().find(({ item }) => item.remoteTaskId === locator.remoteTaskId && item.status === 'queued');

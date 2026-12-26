@@ -3800,6 +3800,23 @@
         "production": "生产"
       }
     },
+    "flow": {
+      "title": "流程进度",
+      "loading": "正在读取流程…",
+      "unavailable": "暂时无法读取流程",
+      "empty": "此需求暂无流程",
+      "noteRequired": "需要填写产出备注",
+      "pending": "待开始",
+      "ready": "等待派发",
+      "dispatched": "已派发",
+      "running": "执行中",
+      "done": "已完成",
+      "skipped": "已跳过",
+      "cancelled": "已取消",
+      "held": "已挂起",
+      "blocked": "受阻",
+      "unknown": "状态未知"
+    },
     "queue": {
       "unavailable": "任务预览暂不可用",
       "preview": "任务预览",

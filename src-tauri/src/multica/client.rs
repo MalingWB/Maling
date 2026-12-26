@@ -1602,6 +1602,36 @@ impl MulticaClient {
             .map_err(|e| MulticaError::NetworkFailed(format!("GET {path} failed: {e}")))
     }
 
+    /// An explicit expansion uses a member read, never a task-token write or a board-wide fetch.
+    pub(crate) async fn issue_progress_body(
+        &self,
+        workspace: &str,
+        issue: uuid::Uuid,
+    ) -> Result<Vec<u8>, MulticaError> {
+        const MAX_ISSUE_BYTES: usize = 4 * 1024 * 1024;
+        let path = format!("/api/issues/{issue}");
+        let mut response = self.member_get(&path, workspace).await?;
+        // A single hidden issue is not a workspace-wide denial.
+        if matches!(response.status().as_u16(), 403 | 404) {
+            return Err(MulticaError::TaskNotFound);
+        }
+        map_status(&path, response.status())?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| MulticaError::NetworkFailed("issue read failed".into()))?
+        {
+            if bytes.len() + chunk.len() > MAX_ISSUE_BYTES {
+                return Err(MulticaError::NetworkFailed(
+                    "issue exceeds preview budget".into(),
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+
     /// `GET /api/issues/{issue_id}` —— 详情读面（成员面，单次请求不重试）。
     ///
     /// 2xx 解析裸 IssueResponse；404（不存在或不可见）→ `Ok(None)`；401 → TokenInvalid；
@@ -4939,6 +4969,35 @@ pub(crate) mod tests {
             parent_issue_id: "22222222-2222-2222-2222-222222222222".into(),
             attachment_ids: vec!["33333333-3333-3333-3333-333333333333".into()],
             allow_duplicate: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn issue_progress_uses_one_scoped_read_and_keeps_refusals_local() {
+        let issue = uuid::Uuid::new_v4();
+        let (base, server) =
+            mock_http_responses(vec![(200, "{}"), (403, "private"), (401, "private")]);
+        let client = test_client(base);
+        assert_eq!(
+            client.issue_progress_body("ws", issue).await.unwrap(),
+            b"{}"
+        );
+        assert!(matches!(
+            client.issue_progress_body("ws", issue).await,
+            Err(MulticaError::TaskNotFound)
+        ));
+        assert!(matches!(
+            client.issue_progress_body("ws", issue).await,
+            Err(MulticaError::TokenInvalid(_))
+        ));
+        for request in server.join().unwrap() {
+            assert!(request.starts_with(&format!("GET /api/issues/{issue} HTTP/1.1")));
+            assert!(request.to_ascii_lowercase().contains("x-workspace-id: ws"));
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer pat-test")
+            );
         }
     }
 

@@ -338,6 +338,22 @@ export interface RemoteOutputFieldVm {
 /** 本机能否执行这条任务；不是 ready 时其余取值说明原因。 */
 export type RemoteQueueExecution = 'ready' | 'capability' | 'node' | 'gateway';
 
+export type RemoteIssueLocator = Omit<RemoteQueueLocator, 'remoteTaskId'> & { issueId: string };
+export interface RemoteFlowNodeVm {
+  id: string;
+  name: string;
+  state: string;
+  round: number;
+  held: boolean;
+  blockedCategory?: string | null;
+  executor?: string | null;
+  reason?: string | null;
+  instructions?: string | null;
+  requireOutput: boolean;
+  outputFields: RemoteOutputFieldVm[];
+}
+export interface RemoteIssueProgressVm extends RemoteIssueLocator { nodes: RemoteFlowNodeVm[] }
+
 export interface RemoteQueuePreviewVm extends RemoteQueueLocator {
   goal: string;
   materials: string[];

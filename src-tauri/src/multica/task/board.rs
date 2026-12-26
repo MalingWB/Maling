@@ -9,6 +9,8 @@ use tauri::{AppHandle, Manager, Runtime};
 use super::{Access, MulticaError, bridge, with_registration};
 use crate::commands::{CommandErrorVm, CommandResult};
 
+pub(crate) mod progress;
+
 pub(crate) const GROUP_LIMIT: usize = 20;
 pub(crate) const TASK_LIMIT: usize = 20;
 pub(crate) const OPTION_LIMIT: usize = 50;
@@ -47,6 +49,11 @@ pub(crate) trait TaskBoardSource: Send + Sync + 'static {
         binding: &ReadBinding,
         query: &RemoteTaskOptionsQuery,
     ) -> Result<(ReadBinding, OptionsPage), MulticaError>;
+    fn progress(
+        &self,
+        binding: &ReadBinding,
+        issue: uuid::Uuid,
+    ) -> Result<Vec<progress::Node>, MulticaError>;
     /// Resolve only the named task if still queued in this registration.
     fn preview(
         &self,
@@ -325,6 +332,7 @@ async fn read<R: Runtime, T: Send + 'static>(
             };
         let result = fetch(source.as_ref(), &binding, execution);
         check(match &result {
+            _ if matches!(access, Access::IssueDetail) => None,
             Ok(_) => Some(false),
             Err(MulticaError::AuthFailed(_)) => Some(true),
             _ => None,

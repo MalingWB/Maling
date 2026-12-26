@@ -3800,6 +3800,23 @@
         "production": "本番"
       }
     },
+    "flow": {
+      "title": "フローの進捗",
+      "loading": "フローを読み込み中…",
+      "unavailable": "フローを読み込めません",
+      "empty": "この要件にはフローがありません",
+      "noteRequired": "成果のメモが必要です",
+      "pending": "未開始",
+      "ready": "割り当て待ち",
+      "dispatched": "割り当て済み",
+      "running": "実行中",
+      "done": "完了",
+      "skipped": "スキップ済み",
+      "cancelled": "キャンセル済み",
+      "held": "保留中",
+      "blocked": "ブロック中",
+      "unknown": "不明"
+    },
     "queue": {
       "unavailable": "現在、タスクをプレビューできません。",
       "preview": "タスクのプレビュー",

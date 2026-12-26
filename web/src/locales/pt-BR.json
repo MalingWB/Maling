@@ -3800,6 +3800,23 @@
         "production": "Produção"
       }
     },
+    "flow": {
+      "title": "Progresso do fluxo",
+      "loading": "Carregando fluxo…",
+      "unavailable": "Não foi possível carregar o fluxo",
+      "empty": "Este requisito não tem fluxo",
+      "noteRequired": "É necessário preencher a nota do resultado",
+      "pending": "Não iniciado",
+      "ready": "Aguardando atribuição",
+      "dispatched": "Atribuído",
+      "running": "Em execução",
+      "done": "Concluído",
+      "skipped": "Ignorado",
+      "cancelled": "Cancelado",
+      "held": "Suspenso",
+      "blocked": "Bloqueado",
+      "unknown": "Desconhecido"
+    },
     "queue": {
       "unavailable": "A prévia da tarefa está temporariamente indisponível.",
       "preview": "Prévia da tarefa",

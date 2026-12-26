@@ -3800,6 +3800,23 @@
         "production": "正式"
       }
     },
+    "flow": {
+      "title": "流程進度",
+      "loading": "正在讀取流程…",
+      "unavailable": "暫時無法讀取流程",
+      "empty": "此需求尚無流程",
+      "noteRequired": "需要填寫產出備註",
+      "pending": "待開始",
+      "ready": "等待指派",
+      "dispatched": "已指派",
+      "running": "執行中",
+      "done": "已完成",
+      "skipped": "已略過",
+      "cancelled": "已取消",
+      "held": "已暫停",
+      "blocked": "受阻",
+      "unknown": "狀態不明"
+    },
     "queue": {
       "unavailable": "暫時無法預覽任務",
       "preview": "任務預覽",

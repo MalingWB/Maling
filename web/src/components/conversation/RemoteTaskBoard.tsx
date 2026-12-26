@@ -17,6 +17,7 @@ import type {
 import { LocalPendingSection, PendingEntryView, type PendingActions } from './LocalPendingList';
 import { RemoteTaskOptions, TaskSearch } from './RemoteTaskFilters';
 import { RemoteDeliverySheet } from './RemoteDeliverySheet';
+import { RemoteIssueProgress } from './RemoteIssueProgress';
 import { RemoteTaskPreviewSheet } from './RemoteTaskPreviewSheet';
 import type { RemoteTaskExecuteTarget } from './remoteTaskDraft';
 import { mergeBoardPage, readBoardPage, type BoardWindow } from './remoteTaskBoardWindow';
@@ -189,6 +190,8 @@ export function RemoteTaskBoard({ workspacePicker, workspaceId, bindingGeneratio
     ...scope, get registration() { return pin.current; }, accept,
   } : null, [scope, active, options.epoch, accept]);
   const pending = useLocalPending(pendingScope, scopedFailure);
+  const [expandedIssue, setExpandedIssue] = useState<string | null>(null);
+  if (expandedIssue && !page?.groups.some(group => group.issueId === expandedIssue)) setExpandedIssue(null);
   const taskIndex = useMemo(() => {
     const index = new Map<string, { group: RemoteTaskGroupVm; task: RemoteBoardTaskVm }>();
     for (const group of page?.groups ?? []) {
@@ -340,7 +343,12 @@ export function RemoteTaskBoard({ workspacePicker, workspaceId, bindingGeneratio
         {((failed && !continuation) || unavailable) && <BoardError unavailable={unavailable} retry={() => void firstPage()} />}
         {page && identity && <div key={identity.registrationId} className="divide-y divide-border/60">
           {page.groups.map(group => <section key={group.issueId} data-testid={`remote-group-${group.issueId}`} className="min-w-0 py-4">
-            <GroupHeader group={group} />
+            <div className="flex flex-wrap items-start justify-between gap-x-3">
+              <GroupHeader group={group} />
+              <RemoteIssueProgress open={expandedIssue === group.issueId} onSelect={setExpandedIssue}
+                completedRead={!continuation && board?.status === 'ready' ? board : undefined}
+                locator={{ ...identity, issueId: group.issueId }} onAccessLost={scopedFailure} />
+            </div>
             {group.tasks.map(task => <TaskRow key={task.remoteTaskId} task={task} registration={identity}
               local={local.runs.get(task.remoteTaskId)} onSelectRun={onSelectRun} gate={executionGate(task, page)}
               onSelectTask={selectTask} executing={panel?.kind === 'execute' && panel.task === task}

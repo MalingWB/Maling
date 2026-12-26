@@ -3,7 +3,7 @@ export function resolveRightWorkspaceFileTarget(source: import('./types').Prompt
 export function revealRightWorkspaceFile(source: import('./types').PromptWorkspaceFileRef) { return getRuntimeApi().revealRightWorkspaceFile(source); }
 import { AGENT_MODEL_CONFIG_UPDATED_EVENT } from './lib/agent-diagnostic-update';
 import type { RuntimeApi } from './api/client';
-import type { ConversationRunLocatorVm, CreateWorkspaceEntryInput, DetachedWindowKind, DetachedWindowVm, FeishuScanMode, LocalDeliveryReviewRequest, LocalPendingQuery, RecordLocalManualCheckRequest, RecentConnectionVm, RemoteQueueLocator, RemoteSkillPullEventVm, RemoteTaskBoardQuery, RemoteTaskOptionsQuery, ResolvedColorScheme, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, SaveLocalDeliveryRequest, ServerConnectionInput, ServerConnectionVm, StartRemoteTaskRequest, TerminalEventVm, TerminalHistorySnapshotVm, TerminalSessionVm, WorkspaceRootRef } from './types';
+import type { ConversationRunLocatorVm, CreateWorkspaceEntryInput, DetachedWindowKind, DetachedWindowVm, FeishuScanMode, LocalDeliveryReviewRequest, LocalPendingQuery, RecordLocalManualCheckRequest, RecentConnectionVm, RemoteIssueLocator, RemoteQueueLocator, RemoteSkillPullEventVm, RemoteTaskBoardQuery, RemoteTaskOptionsQuery, ResolvedColorScheme, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, SaveLocalDeliveryRequest, ServerConnectionInput, ServerConnectionVm, StartRemoteTaskRequest, TerminalEventVm, TerminalHistorySnapshotVm, TerminalSessionVm, WorkspaceRootRef } from './types';
 
 export { isTauriRuntime } from './api/shared';
 export function readProjectMemory(projectId: string) { return getRuntimeApi().readProjectMemory(projectId); }
@@ -863,6 +863,10 @@ export function getRemoteTaskBoard(query: RemoteTaskBoardQuery) {
 
 export function getRemoteTaskOptions(query: RemoteTaskOptionsQuery) {
   return getRuntimeApi().getRemoteTaskOptions(query);
+}
+
+export function getRemoteIssueProgress(locator: RemoteIssueLocator) {
+  return getRuntimeApi().getRemoteIssueProgress(locator);
 }
 
 export function previewRemoteQueuedTask(locator: RemoteQueueLocator) {

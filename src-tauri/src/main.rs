@@ -801,6 +801,7 @@ fn run() -> anyhow::Result<()> {
             disconnect_multica,
             cancel_multica_connect,
             save_multica_connection_address,
+            multica::task::board::progress::get_remote_issue_progress,
             multica::task::board::get_remote_task_board,
             multica::task::board::get_remote_task_options,
             multica::task::board::preview_remote_queued_task,

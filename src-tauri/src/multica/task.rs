@@ -210,6 +210,7 @@ pub(super) struct Binding {
 #[derive(Clone, Copy)]
 enum Access {
     Required,
+    IssueDetail,
     BoardProbe,
 }
 

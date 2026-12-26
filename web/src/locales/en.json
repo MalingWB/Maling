@@ -3800,6 +3800,23 @@
         "production": "Production"
       }
     },
+    "flow": {
+      "title": "Workflow progress",
+      "loading": "Loading workflow…",
+      "unavailable": "Could not load workflow",
+      "empty": "No workflow for this requirement",
+      "noteRequired": "An output note is required",
+      "pending": "Not started",
+      "ready": "Awaiting dispatch",
+      "dispatched": "Dispatched",
+      "running": "Running",
+      "done": "Done",
+      "skipped": "Skipped",
+      "cancelled": "Cancelled",
+      "held": "On hold",
+      "blocked": "Blocked",
+      "unknown": "Unknown"
+    },
     "queue": {
       "unavailable": "Task preview is temporarily unavailable.",
       "preview": "Task preview",

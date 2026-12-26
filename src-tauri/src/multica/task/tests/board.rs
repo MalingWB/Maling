@@ -233,6 +233,15 @@ impl TaskBoardSource for Source {
         ))
     }
 
+    fn progress(
+        &self,
+        _: &ReadBinding,
+        _: uuid::Uuid,
+    ) -> Result<Vec<crate::multica::task::board::progress::Node>, MulticaError> {
+        self.read();
+        Ok(vec![])
+    }
+
     fn preview(&self, _: &ReadBinding, task: &str) -> Result<(Target, Preview), MulticaError> {
         self.read();
         if task == "denied" {
@@ -563,6 +572,48 @@ async fn task_board_project_options_are_unpaginated_and_bounded_at_500() {
     assert_eq!(many["items"].as_array().unwrap().len(), 200);
     assert_eq!(many.get("nextCursor"), Some(&serde_json::Value::Null));
     error(options(handle.clone(), paged("projects-501")).await, RETRY);
+}
+
+#[tokio::test]
+async fn issue_progress_rechecks_registration_and_never_fetches_a_stale_locator() {
+    use crate::multica::task::board::progress::{IssueLocator, get_remote_issue_progress};
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let (app, _, target) = desktop(home);
+    let source = Source::new(target);
+    app.manage::<Arc<dyn TaskBoardSource>>(source.clone());
+    let handle = app.handle();
+    let page = json!(board(handle.clone(), query("")).await.unwrap());
+    let issue = uuid::Uuid::new_v4();
+    let request = IssueLocator {
+        workspace_id: "ws".into(),
+        binding_generation: 0,
+        runtime_id: "runtime".into(),
+        registration_id: page["registrationId"].as_str().unwrap().into(),
+        issue_id: issue.to_string(),
+    };
+    assert_eq!(source.reads.load(SeqCst), 1);
+    let detail = json!(
+        get_remote_issue_progress(handle.clone(), request.clone())
+            .await
+            .unwrap()
+    );
+    assert_eq!(detail["issueId"], issue.to_string());
+    assert_eq!(detail["nodes"], json!([]));
+    let shared = app.state::<SharedMulticaState>().inner().clone();
+    *source.during_read.lock().unwrap() = Some(Box::new(move || {
+        shared.lock().unwrap().set_runtime_id("ws", "runtime");
+    }));
+    error(
+        get_remote_issue_progress(handle.clone(), request.clone()).await,
+        STALE,
+    );
+    error(
+        get_remote_issue_progress(handle.clone(), request).await,
+        STALE,
+    );
+    assert_eq!(source.reads.load(SeqCst), 3);
 }
 
 #[tokio::test]

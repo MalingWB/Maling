@@ -101,6 +101,11 @@ describe('desktopApi', () => {
       ['preview_remote_queued_task', { locator }],
     ]);
   });
+  it('passes only a scoped issue identity for an expanded workflow', async () => {
+    const locator = { workspaceId: 'ws', bindingGeneration: 7, runtimeId: 'rt', registrationId: 'reg', issueId: 'e52a3e84-7358-452e-aad0-558ed04a4109' };
+    await desktopApi.getRemoteIssueProgress(locator);
+    expect(invokeCommand).toHaveBeenCalledExactlyOnceWith('get_remote_issue_progress', { locator });
+  });
   it('forwards a terminal worker failure code without exposing raw diagnostics', async () => {
     const listener = vi.fn();
     eventMocks.listen.mockResolvedValueOnce(() => {});

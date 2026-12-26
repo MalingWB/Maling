@@ -148,6 +148,18 @@ impl TaskBoardSource for HttpTaskBoardSource {
         Ok((binding.clone(), page))
     }
 
+    fn progress(
+        &self,
+        binding: &ReadBinding,
+        issue: uuid::Uuid,
+    ) -> Result<Vec<super::board::progress::Node>, MulticaError> {
+        let bytes = tauri::async_runtime::block_on(
+            self.client()?
+                .issue_progress_body(&binding.scope.workspace_id, issue),
+        )?;
+        super::board::progress::parse(&bytes, &binding.scope.workspace_id, issue)
+    }
+
     fn preview(
         &self,
         binding: &ReadBinding,
