@@ -12,7 +12,7 @@ use gold_band::{
     acp::client,
     config::RemoteRetryOwner,
     multica_delivery::{
-        DefectSeverity, Delivery, FoundStage, NewDefect,
+        BlockCategory, DefectSeverity, Delivery, FoundStage, NewDefect,
         local::{
             CreateDefectReply, CreateDefectRequest, ResourceRef, SubmissionReply,
             SubmissionRequest, UploadReply, UploadRequest, VerificationRequest,
@@ -712,6 +712,57 @@ fn http_gateway_retries_409_lock_timeout_then_accepts() {
             "{request}"
         );
     }
+}
+
+/// A blocked round stays with its executor until the block clears. Ending the task releases
+/// the local execution, and the server dispatches a new task when the round resumes.
+#[test]
+fn http_gateway_blocked_conclusion_ends_the_task_for_the_daemon_token() {
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let (base, server) = mock_http(vec![
+        (200, claim_response("direct fixture request")),
+        (200, "{}".into()),
+        (200, "{}".into()),
+    ]);
+    let (gateway, target, task, _) = claim_pass_gateway(home, base);
+    let blocked = Delivery::Blocked {
+        category: BlockCategory::Upstream,
+        reason: "waiting upstream".into(),
+    };
+    let reply = gateway.send(
+        &target,
+        SubmissionRequest {
+            task: &task,
+            revision: 2,
+            operation_id: Uuid::new_v4(),
+            delivery: &blocked,
+        },
+    );
+    assert_eq!(reply, SubmissionReply::Accepted);
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    assert!(
+        requests[1].starts_with("PUT /api/issues/issue-1 HTTP/1.1"),
+        "{}",
+        requests[1]
+    );
+    assert!(
+        requests[2].starts_with("POST /api/daemon/tasks/remote-task/complete HTTP/1.1"),
+        "{}",
+        requests[2]
+    );
+    assert_eq!(
+        header(&requests[1], "authorization"),
+        Some("Bearer mat_http_fixture")
+    );
+    assert_eq!(
+        header(&requests[2], "authorization"),
+        Some("Bearer fixture-only")
+    );
+    assert!(!requests[2].contains("mat_http_fixture"), "{}", requests[2]);
 }
 
 /// A managed run that stops short of success reports it once, with the daemon

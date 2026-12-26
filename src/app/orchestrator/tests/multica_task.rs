@@ -10,7 +10,7 @@ use crate::app::CreateConversationTaskCommand;
 use crate::app::multica_task::{Claim, Gateway, Outcome, Target, run};
 use crate::config::RemoteTranscriptOrigin;
 use crate::multica_delivery::{
-    BlockCategory, Delivery,
+    BlockCategory, Delivery, NodeRules,
     local::{
         DeliveryRecord, DeliveryStore, DeliveryTask, PendingScope, ResourceBinding, Stop,
         StoreError, Submission, SubmissionReply, SubmissionRequest, SubmissionState,
@@ -89,6 +89,7 @@ impl Remote {
                 flow_round: 1,
                 content: command.content.clone(),
                 output_schema: None,
+                node_rules: NodeRules::default(),
             },
             calls: Mutex::new(Vec::new()),
             releases: Mutex::new(0),
@@ -489,6 +490,76 @@ fn successful_direct_without_a_draft_never_sends() {
     assert_eq!(record.submission.state, SubmissionState::None);
     assert_eq!(remote.trail(), "ready claim register start live");
     assert_eq!(remote.release_count(), 0);
+}
+
+/// The server refuses "fail" on a node with a single round. The prompt withholds that
+/// choice, and a draft that uses it is never published or sent.
+#[test]
+fn single_round_node_is_not_offered_fail_and_its_fail_draft_stays_unpublished() {
+    let (_temp, app, command, remote) =
+        configured_remote("direct-delivery-fail", direct_command(), |remote| {
+            remote.claim.node_rules.can_fail = false;
+        });
+    let outcome = remote.execute(&app, command, None).unwrap();
+    assert_eq!(outcome.run.status, RunStatus::Completed);
+    assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
+    let record = outcome.record.unwrap();
+    assert!(
+        record.draft.is_none(),
+        "refused conclusion published: {:?}",
+        record.draft
+    );
+    assert_eq!(record.submission.state, SubmissionState::None);
+    assert_eq!(remote.trail(), "ready claim register start live");
+    let wire = std::fs::read_to_string(app.paths.repo_root.join("wire-prompt.json")).unwrap();
+    assert!(wire.contains("does not accept `fail`"), "{wire}");
+}
+
+/// A node that requires a written result rejects a draft without a note before publication.
+#[test]
+fn node_requiring_output_rejects_a_draft_without_a_note() {
+    let (_temp, app, command, remote) =
+        configured_remote("direct-delivery", direct_command(), |remote| {
+            remote.claim.node_rules.require_output = true;
+        });
+    let outcome = remote.execute(&app, command, None).unwrap();
+    assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
+    let record = outcome.record.unwrap();
+    assert!(
+        record.draft.is_none(),
+        "noteless draft published: {:?}",
+        record.draft
+    );
+    assert_eq!(remote.trail(), "ready claim register start live");
+    let wire = std::fs::read_to_string(app.paths.repo_root.join("wire-prompt.json")).unwrap();
+    assert!(wire.contains("must include a nonblank `note`"), "{wire}");
+}
+
+/// A conclusion longer than the server accepts is not published either.
+#[test]
+fn oversized_output_is_not_published() {
+    let (_temp, app, command, remote) =
+        configured_remote("direct-delivery-long", direct_command(), |_| {});
+    let outcome = remote.execute(&app, command, None).unwrap();
+    assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
+    let record = outcome.record.unwrap();
+    assert!(record.draft.is_none(), "oversized draft published");
+    assert_eq!(remote.trail(), "ready claim register start live");
+}
+
+/// With the default rules nothing is withheld: the same fixtures publish as before.
+#[test]
+fn default_rules_keep_fail_and_noteless_pass_publishable() {
+    let (_, _, outcome) = execute("direct-delivery-fail", |_| {});
+    assert!(matches!(
+        outcome.record.unwrap().draft,
+        Some(Delivery::Fail { .. })
+    ));
+    let (_, _, outcome) = execute("direct-delivery", |_| {});
+    assert!(matches!(
+        outcome.record.unwrap().draft,
+        Some(Delivery::Pass { .. })
+    ));
 }
 
 #[test]

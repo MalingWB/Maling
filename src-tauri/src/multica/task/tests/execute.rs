@@ -76,6 +76,7 @@ impl Gateway for MockGateway {
             flow_round: 1,
             content: self.content.clone(),
             output_schema: None,
+            node_rules: gold_band::multica_delivery::NodeRules::default(),
         })
     }
 

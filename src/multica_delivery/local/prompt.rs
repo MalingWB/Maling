@@ -5,7 +5,9 @@ use super::{
     files::{Attachment, MAX_ATTACHMENT_BYTES, MAX_MATERIALS_BYTES},
 };
 use crate::config::DesktopLanguage;
-use crate::multica_delivery::{MAX_DELIVERY_BYTES, MAX_LOCAL_ATTACHMENTS, MAX_NEW_DEFECTS};
+use crate::multica_delivery::{
+    MAX_DELIVERY_BYTES, MAX_LOCAL_ATTACHMENTS, MAX_NEW_DEFECTS, MAX_OUTPUT_CHARS, NodeRules,
+};
 use crate::prompts::{self, RUNTIME_REMOTE_TASK_DELIVERY, RUNTIME_REMOTE_TASK_MATERIALS};
 use crate::provider::{PromptHiddenSection, file_mime_type};
 
@@ -56,6 +58,7 @@ impl DeliveryTurn {
             self.path(),
             self.schema_json(),
             self.material_entries().map(|(_, attachment)| attachment),
+            &self.rules,
         )
     }
 }
@@ -65,6 +68,7 @@ fn render_section<'a>(
     directory: &Path,
     schema_json: &[u8],
     materials: impl IntoIterator<Item = &'a Attachment>,
+    rules: &NodeRules,
 ) -> Result<PromptHiddenSection, DeliveryPromptError> {
     // Never serialize the private manifest, snapshot location or file digests.
     let summaries: Vec<_> = materials
@@ -95,6 +99,9 @@ fn render_section<'a>(
             "max_defects": MAX_NEW_DEFECTS,
             "max_attachments": MAX_LOCAL_ATTACHMENTS,
             "attachment_mib": MAX_ATTACHMENT_BYTES / (1024 * 1024),
+            "can_fail": rules.can_fail,
+            "require_output": rules.require_output,
+            "output_chars": MAX_OUTPUT_CHARS,
         }),
     )
     .map_err(|_| DeliveryPromptError::Render)?;
@@ -117,7 +124,14 @@ mod tests {
             RUNTIME_REMOTE_TASK_DELIVERY.zh_cn,
             RUNTIME_REMOTE_TASK_DELIVERY.en,
         ] {
-            let section = render_section(template, Path::new(dir), schema.as_bytes(), &[]).unwrap();
+            let section = render_section(
+                template,
+                Path::new(dir),
+                schema.as_bytes(),
+                &[],
+                &NodeRules::default(),
+            )
+            .unwrap();
             assert_eq!(section.content.matches(dir).count(), 1);
             assert_eq!(section.content.matches(schema).count(), 1);
             for marker in [
@@ -144,6 +158,38 @@ mod tests {
         }
     }
 
+    /// A node with a single round does not offer `fail`; a node that requires output says so.
+    #[test]
+    fn delivery_template_follows_the_node_rules() {
+        let single = NodeRules {
+            can_fail: false,
+            require_output: true,
+        };
+        for (template, refusal, written) in [
+            (
+                RUNTIME_REMOTE_TASK_DELIVERY.zh_cn,
+                "不能提交 `fail`",
+                "必须写非空 `note`",
+            ),
+            (
+                RUNTIME_REMOTE_TASK_DELIVERY.en,
+                "does not accept `fail`",
+                "must include a nonblank `note`",
+            ),
+        ] {
+            let section = render_section(template, Path::new("turn"), b"[]", &[], &single).unwrap();
+            assert!(!section.content.contains("- `fail`"), "{}", section.content);
+            for marker in [refusal, written, "16000"] {
+                assert!(section.content.contains(marker), "missing {marker}");
+            }
+            let open = NodeRules::default();
+            let section = render_section(template, Path::new("turn"), b"[]", &[], &open).unwrap();
+            assert!(section.content.contains("- `fail`"), "{}", section.content);
+            assert!(!section.content.contains(refusal), "{}", section.content);
+            assert!(!section.content.contains(written), "{}", section.content);
+        }
+    }
+
     #[test]
     fn delivery_template_falls_back_to_english_except_for_simplified_chinese() {
         let prompt = RUNTIME_REMOTE_TASK_DELIVERY;
@@ -165,11 +211,18 @@ mod tests {
     fn delivery_prompt_rejects_missing_variables_and_invalid_encoding() {
         let dir = Path::new("turn");
         assert_eq!(
-            render_section("{{ unknown }}", dir, b"[]", &[]).unwrap_err(),
+            render_section("{{ unknown }}", dir, b"[]", &[], &NodeRules::default()).unwrap_err(),
             DeliveryPromptError::Render
         );
         assert_eq!(
-            render_section(RUNTIME_REMOTE_TASK_DELIVERY.en, dir, &[0xff], &[]).unwrap_err(),
+            render_section(
+                RUNTIME_REMOTE_TASK_DELIVERY.en,
+                dir,
+                &[0xff],
+                &[],
+                &NodeRules::default(),
+            )
+            .unwrap_err(),
             DeliveryPromptError::InvalidSchemaEncoding
         );
     }

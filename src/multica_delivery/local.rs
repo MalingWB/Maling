@@ -10,7 +10,8 @@ use rusqlite::{Connection, OptionalExtension, params, types::ValueRef};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Delivery, MAX_DELIVERY_BYTES, MAX_LOCAL_ATTACHMENTS, OutputSchema, parse_delivery_v1, valid_key,
+    Delivery, MAX_DELIVERY_BYTES, MAX_LOCAL_ATTACHMENTS, NodeRules, OutputSchema,
+    parse_delivery_v1, valid_key,
 };
 use crate::acp::{events::AcpLifecycleHeader, interaction::AcpPromptInteractionIdentity};
 use crate::config::RemoteRetryOwner;
@@ -157,10 +158,17 @@ pub struct DeliveryTurn {
     output: files::OutputDir,
     schema: OutputSchema,
     output_schema: Option<Vec<u8>>,
+    rules: NodeRules,
     materials: Vec<Arc<FrozenMaterials>>,
 }
 
 impl DeliveryTurn {
+    /// What the server lets the claimed node conclude; shapes the prompt and the freeze check.
+    pub(crate) fn with_rules(mut self, rules: NodeRules) -> Self {
+        self.rules = rules;
+        self
+    }
+
     pub(crate) fn with_materials(
         mut self,
         materials: Arc<FrozenMaterials>,
@@ -557,6 +565,7 @@ impl DeliveryStore {
             output,
             schema,
             output_schema: output_schema.map(<[u8]>::to_vec),
+            rules: NodeRules::default(),
             materials: Vec::new(),
         })
     }

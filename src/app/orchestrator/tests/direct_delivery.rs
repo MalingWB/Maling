@@ -190,29 +190,37 @@ fn run_direct_follow_ups(app: &App, run: &RunState, claim: &DeliveryTask) -> Res
             let writer = writer.clone();
             app.clone_for_background()
                 .as_turn()
-                .with_direct_follow_up_delivery(run, owner, task, None, revision, move |_| {
-                    let mut live = live.lock().unwrap();
-                    let observed = live.clone();
-                    let mut writer = writer.lock().unwrap();
-                    if let Some(conn) = writer.as_ref() {
-                        if observed.is_some() {
-                            // The initial read succeeds, but ownership expires before writer admission.
-                            *live = None;
-                            conn.execute_batch("ROLLBACK").unwrap();
-                        } else {
-                            // The recheck must already be inside the delivery write transaction.
-                            let err = conn
-                                .execute_batch("BEGIN IMMEDIATE")
-                                .expect_err("claim rechecked before writer admission");
-                            assert_eq!(
-                                err.sqlite_error_code(),
-                                Some(rusqlite::ErrorCode::DatabaseBusy)
-                            );
-                            *writer = None;
+                .with_direct_follow_up_delivery(
+                    run,
+                    owner,
+                    task,
+                    None,
+                    crate::multica_delivery::NodeRules::default(),
+                    revision,
+                    move |_| {
+                        let mut live = live.lock().unwrap();
+                        let observed = live.clone();
+                        let mut writer = writer.lock().unwrap();
+                        if let Some(conn) = writer.as_ref() {
+                            if observed.is_some() {
+                                // The initial read succeeds, but ownership expires before writer admission.
+                                *live = None;
+                                conn.execute_batch("ROLLBACK").unwrap();
+                            } else {
+                                // The recheck must already be inside the delivery write transaction.
+                                let err = conn
+                                    .execute_batch("BEGIN IMMEDIATE")
+                                    .expect_err("claim rechecked before writer admission");
+                                assert_eq!(
+                                    err.sqlite_error_code(),
+                                    Some(rusqlite::ErrorCode::DatabaseBusy)
+                                );
+                                *writer = None;
+                            }
                         }
-                    }
-                    observed
-                })
+                        observed
+                    },
+                )
         };
         let before = load();
         let current = if operation == "chat" {
@@ -380,9 +388,14 @@ fn run_direct_first_turn(case: Case) {
     if bound {
         let live = current_claim.clone();
         app = app
-            .with_delivery(prepared.run(), claim.clone(), None, 0, move |_| {
-                live.lock().unwrap().clone()
-            })
+            .with_delivery(
+                prepared.run(),
+                claim.clone(),
+                None,
+                crate::multica_delivery::NodeRules::default(),
+                0,
+                move |_| live.lock().unwrap().clone(),
+            )
             .unwrap();
     }
     let app = app.with_inline_lifecycle_subscriber(Arc::new(move |event| {

@@ -7,7 +7,7 @@ use serde::{Deserialize, Deserializer};
 use url::Url;
 use uuid::Uuid;
 
-use super::{Delivery, FieldValue};
+use super::{Delivery, FieldValue, NodeRules};
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -95,6 +95,48 @@ pub enum SchemaError {
     MissingField { key: String },
     #[error("invalid_output_field")]
     InvalidField { key: String },
+    #[error("node_cannot_fail")]
+    NodeCannotFail,
+    #[error("missing_output_note")]
+    MissingNote,
+    #[error("output_too_long")]
+    OutputTooLong,
+}
+
+/// Checks a draft against what the server lets the claimed node conclude, so that a
+/// conclusion the server would refuse is never published.
+impl NodeRules {
+    pub fn validate(&self, delivery: &Delivery) -> Result<(), SchemaError> {
+        let (fields, note) = match delivery {
+            Delivery::Pass { fields, note } => (fields, note.as_deref()),
+            Delivery::Fail { fields, note, .. } => {
+                if !self.can_fail {
+                    return Err(SchemaError::NodeCannotFail);
+                }
+                (fields, note.as_deref())
+            }
+            // A block carries no completion output.
+            Delivery::Blocked { .. } => return Ok(()),
+        };
+        if self.require_output && note.is_none() {
+            return Err(SchemaError::MissingNote);
+        }
+        let characters = |text: &str| text.chars().count();
+        let written = note.map_or(0, characters)
+            + fields
+                .values()
+                .map(|value| match value {
+                    FieldValue::Number(number) => number.to_string().chars().count(),
+                    FieldValue::Text(text)
+                    | FieldValue::File(text)
+                    | FieldValue::Material(text) => characters(text),
+                })
+                .sum::<usize>();
+        if written > super::MAX_OUTPUT_CHARS {
+            return Err(SchemaError::OutputTooLong);
+        }
+        Ok(())
+    }
 }
 
 impl TryFrom<Vec<Definition>> for OutputSchema {

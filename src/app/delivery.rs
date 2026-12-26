@@ -32,6 +32,7 @@ use crate::{
     dsl::{ValidatedWorkflow, validate_workflow_snapshot},
     execution_plan::load_workflow_projection,
     multica_delivery::{
+        NodeRules,
         local::{
             DeliveryCompletion, DeliveryControl, DeliveryFinish, DeliveryInvocation,
             DeliverySource, DeliveryStore, DeliveryTask, DeliveryTurn, DirectDeliveryTurn,
@@ -58,6 +59,7 @@ pub(super) struct Binding {
     mode: ConversationRunMode,
     task: DeliveryTask,
     output_schema: Option<Vec<u8>>,
+    rules: NodeRules,
     current_claim: Box<dyn Fn(&RunState) -> Option<DeliveryTask> + Send + Sync>,
     store: DeliveryStore,
     candidate: Mutex<Candidate>,
@@ -207,6 +209,7 @@ impl App {
         run: &RunState,
         task: DeliveryTask,
         output_schema: Option<Vec<u8>>,
+        rules: NodeRules,
         expected_revision: u64,
         current_claim: impl Fn(&RunState) -> Option<DeliveryTask> + Send + Sync + 'static,
     ) -> Result<Self> {
@@ -214,6 +217,7 @@ impl App {
             run,
             task,
             output_schema,
+            rules,
             expected_revision,
             current_claim,
             None,
@@ -228,6 +232,7 @@ impl App {
         owner: AcpLifecycleOwner,
         task: DeliveryTask,
         output_schema: Option<Vec<u8>>,
+        rules: NodeRules,
         expected_revision: u64,
         current_claim: impl Fn(&RunState) -> Option<DeliveryTask> + Send + Sync + 'static,
     ) -> Result<Self> {
@@ -235,6 +240,7 @@ impl App {
             run,
             task,
             output_schema,
+            rules,
             expected_revision,
             current_claim,
             Some(owner),
@@ -246,6 +252,7 @@ impl App {
         run: &RunState,
         task: DeliveryTask,
         output_schema: Option<Vec<u8>>,
+        rules: NodeRules,
         expected_revision: u64,
         current_claim: impl Fn(&RunState) -> Option<DeliveryTask> + Send + Sync + 'static,
         follow_up: Option<AcpLifecycleOwner>,
@@ -366,6 +373,7 @@ impl App {
             mode,
             task,
             output_schema,
+            rules,
             current_claim: Box::new(live_claim),
             store: DeliveryStore::open(&self.paths)?,
             staged: Mutex::new(None),
@@ -978,7 +986,8 @@ impl DeliveryHandle {
             (turn, candidate.frozen.take())
         };
         drop(retired);
-        let mut turn = turn;
+        // The prompt offers, and the freeze check enforces, what this node allows.
+        let mut turn = turn.with_rules(binding.rules);
         for set in materials {
             turn = turn.with_materials(set)?;
         }

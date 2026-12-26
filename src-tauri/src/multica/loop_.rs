@@ -186,15 +186,44 @@ async fn register_workspace(
         .first()
         .ok_or_else(|| MulticaError::RegisterFailed("register returned no runtime".into()))?;
     let runtime_id = row.id.clone();
-    let _binding = sync.current_binding(session)?;
-    if let Ok(mut guard) = shared.lock() {
+    // The reply belongs to the session only if that session is still the current one. A
+    // binding is a lock guard: it is taken and dropped here and never lives across an await.
+    drop(sync.current_binding(session)?);
+    let recover = shared.lock().ok().is_some_and(|mut guard| {
         guard.set_runtime_id_with_capabilities(
             &workspace.id,
             &runtime_id,
             row.enabled_capabilities.clone(),
         );
+        // A runtime this process registers for the first time has no execution here, so
+        // anything the server still shows as running on it was lost to a restart or a crash.
+        // The server takes those tasks back and retries them; the call is idempotent.
+        guard.recovered_runtimes.insert(runtime_id.clone())
+    });
+    if recover {
+        recover_orphans(client, &runtime_id, &shared).await;
     }
     Ok(runtime_id)
+}
+
+/// Asks the server to take back the tasks a runtime still shows as running. On failure the
+/// runtime is forgotten, so its next registration asks again.
+async fn recover_orphans(client: &MulticaClient, runtime_id: &str, shared: &SharedMulticaState) {
+    match client.recover_orphan_tasks(runtime_id).await {
+        Ok(reply) => tracing::info!(
+            runtime_id = %runtime_id,
+            orphaned = reply.orphaned,
+            retried = reply.retried,
+            "multica orphan tasks recovered"
+        ),
+        Err(error) => {
+            // Nothing was recovered: the next registration of this runtime asks again.
+            if let Ok(mut guard) = shared.lock() {
+                guard.recovered_runtimes.remove(runtime_id);
+            }
+            tracing::warn!(runtime_id = %runtime_id, %error, "multica orphan recovery failed");
+        }
+    }
 }
 
 /// 连接建立后即时镜像成员资格 + 注册所有已绑定 workspace（`connect_multica` 触发）。
@@ -1461,6 +1490,14 @@ mod tests {
                         if line.starts_with("GET /api/workspaces ") {
                             before_list();
                             send_response(stream, "200 OK", r#"[{"id":"keep","name":"keep"},{"id":"new","name":"new"}]"#).await;
+                        } else if line.contains("/recover-orphans ") {
+                            // The first registration of a runtime asks for lost tasks.
+                            send_response(
+                                stream,
+                                "200 OK",
+                                r#"{"orphaned":0,"retried":0}"#,
+                            )
+                            .await;
                         } else {
                             assert!(line.starts_with("POST /api/daemon/register "), "{line}");
                             let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -2079,6 +2116,65 @@ mod tests {
         .unwrap();
         assert!(matches!(result, Err(MulticaError::ConnectCancelled)));
         assert!(shared.lock().unwrap().runtime_id("ws").is_none());
+    }
+
+    /// A runtime this process registers for the first time has no execution here, so the
+    /// server has to take back whatever it still shows as running on it. Once per runtime.
+    #[tokio::test]
+    async fn first_registration_of_a_runtime_asks_the_server_to_recover_orphans() {
+        use super::{WorkspaceSync, register_workspace};
+        let (listener, client) = loopback_client().await;
+        let sync = WorkspaceSync::default();
+        let shared = crate::multica::shared_state();
+        let session = *sync.binding().unwrap();
+        let ws = super::RemoteWorkspaceRef {
+            id: "ws".into(),
+            name: "Workspace".into(),
+            slug: "ws".into(),
+            provider: "provider".into(),
+        };
+        let register = register_workspace(&client, &ws, "daemon", &shared, false, &sync, session);
+        let server = async {
+            let (line, _, stream) = read_request(&listener).await;
+            assert!(line.starts_with("POST /api/daemon/register "), "{line}");
+            send_response(stream, "200 OK", r#"{"runtimes":[{"id":"runtime-1"}]}"#).await;
+            let (line, body, stream) = read_request(&listener).await;
+            assert!(
+                line.starts_with("POST /api/daemon/runtimes/runtime-1/recover-orphans "),
+                "{line}"
+            );
+            assert!(body.is_empty(), "{body:?}");
+            send_response(stream, "200 OK", r#"{"orphaned":2,"retried":2}"#).await;
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(register, server)
+        })
+        .await
+        .expect("loopback fixture stalled");
+        assert_eq!(result.unwrap(), "runtime-1");
+
+        // Registering the same runtime again asks nothing more.
+        let register = register_workspace(&client, &ws, "daemon", &shared, false, &sync, session);
+        let server = async {
+            let (line, _, stream) = read_request(&listener).await;
+            assert!(line.starts_with("POST /api/daemon/register "), "{line}");
+            send_response(stream, "200 OK", r#"{"runtimes":[{"id":"runtime-1"}]}"#).await;
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(register, server)
+        })
+        .await
+        .expect("loopback fixture stalled");
+        result.unwrap();
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(300),
+                read_request(&listener)
+            )
+            .await
+            .is_err(),
+            "a later registration must not ask for recovery again"
+        );
     }
 
     /// M5-cx 契约：心跳间隔 3s 与 multica 侧心跳优化对齐（拉取式通道下操作等待 avg ~1.5s /

@@ -51,16 +51,21 @@ fn turns_are_isolated_and_only_committed_snapshots_survive() {
     fs::write(output.path().join(RESULT), REPORT).unwrap();
     let retry = OutputDir::create(root).unwrap();
     assert_ne!(output.path(), retry.path());
-    assert!(retry.freeze(root, &schema(), None).unwrap().is_none());
+    assert!(
+        retry
+            .freeze(root, &schema(), &NodeRules::default(), None)
+            .unwrap()
+            .is_none()
+    );
     assert!(matches!(
-        output.freeze(root, &schema(), None),
+        output.freeze(root, &schema(), &NodeRules::default(), None),
         Err(StoreError::File(FileError::Io(io::ErrorKind::NotFound)))
     ));
     let source = output.path().join(FILES).join("a");
     fs::write(&source, b"one").unwrap();
     fs::create_dir(output.path().join(FILES).join("ignored")).unwrap();
     let rollback = output
-        .freeze(root, &schema(), None)
+        .freeze(root, &schema(), &NodeRules::default(), None)
         .unwrap()
         .expect("result");
     let path = rollback.dir.as_ref().unwrap().path.clone();
@@ -69,7 +74,7 @@ fn turns_are_isolated_and_only_committed_snapshots_survive() {
     assert!(!path.exists());
 
     let frozen = output
-        .freeze(root, &schema(), None)
+        .freeze(root, &schema(), &NodeRules::default(), None)
         .unwrap()
         .expect("result");
     assert_eq!(frozen.result, REPORT.as_bytes());
@@ -121,7 +126,7 @@ fn turns_are_isolated_and_only_committed_snapshots_survive() {
 fn bounded_result_uses_strict_m0_and_does_not_guess_material_locations() {
     let (root, output) = turn();
     let path = output.path().join(RESULT);
-    let freeze = || output.freeze(root.path(), &schema(), None);
+    let freeze = || output.freeze(root.path(), &schema(), &NodeRules::default(), None);
     fs::write(&path, br#"{"conclusion":"pass","conclusion":"pass"}"#).unwrap();
     assert!(matches!(
         freeze(),
@@ -310,6 +315,7 @@ fn final_freeze_preflights_mixed_inputs_before_reading_selected_materials() {
         output.freeze(
             root.path(),
             &schema(),
+            &NodeRules::default(),
             Some((set.id().unwrap(), &set.attachments[0])),
         )
     };
@@ -367,7 +373,7 @@ fn rejects_non_regular_files_links_and_directory_substitution() {
     let path = files.join("a");
     let outside = root.path().join("other");
     fs::write(&outside, b"external").unwrap();
-    let freeze = || output.freeze(root.path(), &schema(), None);
+    let freeze = || output.freeze(root.path(), &schema(), &NodeRules::default(), None);
     let result_link = root.path().join("result-link");
     fs::hard_link(output.path().join(RESULT), &result_link).unwrap();
     assert!(matches!(
@@ -466,7 +472,7 @@ fn hundred_mib_boundary_is_streamed_and_overflows_fail_before_copy() {
         .unwrap()
         .set_len(MAX_ATTACHMENT_BYTES + 1)
         .unwrap();
-    let freeze = || output.freeze(root.path(), &schema(), None);
+    let freeze = || output.freeze(root.path(), &schema(), &NodeRules::default(), None);
     assert!(matches!(
         freeze(),
         Err(StoreError::File(FileError::AttachmentLimit { .. }))

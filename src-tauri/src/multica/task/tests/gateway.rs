@@ -11,6 +11,7 @@ use gold_band::{
     config::{RemoteRetryOwner, RemoteTranscriptOrigin},
     multica_delivery::{
         BlockCategory, DefectSeverity, Delivery, DeliveryFields, FieldValue, FoundStage, NewDefect,
+        NodeRules,
         local::{
             CreateDefectReply, CreateDefectRequest, DeliveryTask, PendingScope, ResourceRef,
             SubmissionReply, SubmissionRequest, UploadReply, UploadRequest, VerificationError,
@@ -419,6 +420,39 @@ fn claim_mapping_serializes_explicit_output_schema() {
     let expected = serde_json::to_vec(&schema).unwrap();
     assert_eq!(claim.output_schema.as_deref(), Some(expected.as_slice()));
     assert_eq!(stored.schema.as_deref(), Some(expected.as_slice()));
+}
+
+/// The claim says what the node allows: a node with a single round cannot conclude "fail",
+/// and a node may require a written result (2026-12-26 reference: rounds_max, require_output).
+#[test]
+fn claim_mapping_takes_the_node_rules_from_the_claim() {
+    let rules = |rounds_max: Option<u32>, require_output: Option<bool>| {
+        let mut task = daemon_task();
+        let flow = task.flow.as_mut().unwrap();
+        flow.rounds_max = rounds_max;
+        flow.require_output = require_output;
+        map_claim(&target(), task, Instant::now(), CLAIM_TTL)
+            .unwrap()
+            .0
+            .node_rules
+    };
+    assert_eq!(
+        rules(Some(1), None),
+        NodeRules {
+            can_fail: false,
+            require_output: false,
+        }
+    );
+    assert_eq!(
+        rules(Some(5), Some(true)),
+        NodeRules {
+            can_fail: true,
+            require_output: true,
+        }
+    );
+    // Zero rounds means unlimited, and without a limit nothing is withheld.
+    assert!(rules(Some(0), None).can_fail);
+    assert!(rules(None, None).can_fail);
 }
 
 #[test]

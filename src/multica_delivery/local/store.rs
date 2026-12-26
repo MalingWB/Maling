@@ -316,9 +316,12 @@ impl DeliveryStore {
             return Err(StoreError::Conflict);
         }
         check_root(&self.root)?;
-        let files = turn
-            .output
-            .freeze(&self.root, &turn.schema, turn.material_entries())?;
+        let files = turn.output.freeze(
+            &self.root,
+            &turn.schema,
+            &turn.rules,
+            turn.material_entries(),
+        )?;
         Ok(FrozenDelivery {
             root: self.root.clone(),
             key,

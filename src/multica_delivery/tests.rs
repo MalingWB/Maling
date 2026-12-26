@@ -111,6 +111,43 @@ fn blocked_has_no_completion_fields_and_only_issue_takes_an_id() {
     );
 }
 
+/// The node rules refuse what the server would refuse, before anything is published.
+#[test]
+fn node_rules_refuse_fail_missing_note_and_oversized_output() {
+    let fail =
+        parse(json!({"conclusion":"fail","reason":"missed the goal","bug_ids":[ID]})).unwrap();
+    let pass = parse(json!({"conclusion":"pass"})).unwrap();
+    let noted = parse(json!({"conclusion":"pass","note":"done"})).unwrap();
+    let blocked =
+        parse(json!({"conclusion":"blocked","category":"upstream","reason":"waiting"})).unwrap();
+    let single_round = NodeRules {
+        can_fail: false,
+        require_output: false,
+    };
+    assert_eq!(
+        single_round.validate(&fail),
+        Err(SchemaError::NodeCannotFail)
+    );
+    assert_eq!(single_round.validate(&pass), Ok(()));
+    assert_eq!(single_round.validate(&blocked), Ok(()));
+    let written = NodeRules {
+        can_fail: true,
+        require_output: true,
+    };
+    assert_eq!(written.validate(&fail), Err(SchemaError::MissingNote));
+    assert_eq!(written.validate(&pass), Err(SchemaError::MissingNote));
+    assert_eq!(written.validate(&noted), Ok(()));
+    assert_eq!(written.validate(&blocked), Ok(()));
+    let at_limit = "字".repeat(MAX_OUTPUT_CHARS);
+    let fits = parse(json!({"conclusion":"pass","note":at_limit})).unwrap();
+    let over = parse(json!({"conclusion":"pass","note":format!("{at_limit}字")})).unwrap();
+    assert_eq!(NodeRules::default().validate(&fits), Ok(()));
+    assert_eq!(
+        NodeRules::default().validate(&over),
+        Err(SchemaError::OutputTooLong)
+    );
+}
+
 #[test]
 fn rejects_invalid_conclusions_and_blank_reasons() {
     for input in [

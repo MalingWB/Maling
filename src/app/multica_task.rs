@@ -16,7 +16,7 @@ use crate::{
     config::{ConversationRunMode, RemoteRetryOwner},
     domain::{RunOutcome, RunStatus},
     multica_delivery::{
-        Delivery,
+        Delivery, NodeRules,
         local::{
             CreateDefectReply, CreateDefectRequest, DeliveryRecord, DeliveryStore, DeliveryTask,
             PendingScope, StoreError, SubmissionAuthority, SubmissionReply, SubmissionRequest,
@@ -44,6 +44,7 @@ pub struct Claim {
     pub flow_round: u32,
     pub content: String,
     pub output_schema: Option<Vec<u8>>,
+    pub node_rules: NodeRules,
 }
 
 pub struct Outcome {
@@ -259,6 +260,7 @@ pub fn run(
             initial,
             task.clone(),
             claim.output_schema.clone(),
+            claim.node_rules,
             // No turn of this run has begun yet.
             0,
             live,

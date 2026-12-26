@@ -234,6 +234,7 @@ impl Gateway for Remote {
             flow_round: 1,
             content: INPUT.into(),
             output_schema: None,
+            node_rules: gold_band::multica_delivery::NodeRules::default(),
         })
     }
 

@@ -90,9 +90,14 @@ fn auto_command() -> CreateConversationTaskCommand {
 }
 
 fn bind(app: App, run: &RunState, claim: DeliveryTask) -> App {
-    app.with_delivery(run, claim.clone(), None, 0, move |live| {
-        (live.uuid.as_ref() == Some(&claim.owner.run_uuid)).then(|| claim.clone())
-    })
+    app.with_delivery(
+        run,
+        claim.clone(),
+        None,
+        crate::multica_delivery::NodeRules::default(),
+        0,
+        move |live| (live.uuid.as_ref() == Some(&claim.owner.run_uuid)).then(|| claim.clone()),
+    )
     .unwrap()
 }
 
@@ -350,9 +355,14 @@ fn workflow_claim_revoked_before_acp_session_lock_prevents_publication() {
         *current.lock().unwrap() = Some(claim.clone());
         let live = current.clone();
         let app = app
-            .with_delivery(parent, claim, None, 0, move |_| {
-                live.lock().unwrap().clone()
-            })
+            .with_delivery(
+                parent,
+                claim,
+                None,
+                crate::multica_delivery::NodeRules::default(),
+                0,
+                move |_| live.lock().unwrap().clone(),
+            )
             .unwrap();
         let revoke = current.clone();
         let parent_id = parent.id.clone();
@@ -587,10 +597,17 @@ fn staged_fixture_with_claim(
     run_fixture_with(temp, script, &command, |app, run, claim| {
         let schema = br#"[{"key":"report","name":"Report","type":"file","required":true}]"#;
         let app = app
-            .with_delivery(run, claim.clone(), Some(schema.to_vec()), 0, move |live| {
-                (live.uuid.as_ref() == Some(&claim.owner.run_uuid) && current())
-                    .then(|| claim.clone())
-            })
+            .with_delivery(
+                run,
+                claim.clone(),
+                Some(schema.to_vec()),
+                crate::multica_delivery::NodeRules::default(),
+                0,
+                move |live| {
+                    (live.uuid.as_ref() == Some(&claim.owner.run_uuid) && current())
+                        .then(|| claim.clone())
+                },
+            )
             .unwrap();
         if script == "delivery-workflow-materials-direrror" {
             app.delivery.as_ref().unwrap().fail_next_materials_dir();
@@ -839,7 +856,14 @@ fn unbound_runs_carry_no_delivery_section() {
             if fixture == "delivery-auto" {
                 let error = app
                     .clone_for_background()
-                    .with_delivery(run, claim, None, 0, |_| None)
+                    .with_delivery(
+                        run,
+                        claim,
+                        None,
+                        crate::multica_delivery::NodeRules::default(),
+                        0,
+                        |_| None,
+                    )
                     .err()
                     .expect("an AUTO run must not be bound to a remote delivery");
                 assert!(matches!(

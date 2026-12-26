@@ -407,6 +407,7 @@ mod tests {
             mode: ConversationRunMode::Workflow,
             task: task.clone(),
             output_schema: None,
+            rules: NodeRules::default(),
             current_claim: Box::new(move |_| Some(task.clone())),
             staged: Default::default(),
             candidate: Mutex::new(Candidate {

@@ -23,6 +23,7 @@ use gold_band::{
     config::RuntimeConfig,
     multica_delivery::{
         BlockCategory, DefectSeverity, Delivery, DeliveryFields, FieldValue, FoundStage, NewDefect,
+        NodeRules,
         local::{
             CreateDefectReply, CreateDefectRequest, DefectConfirmation, DeliveryTask,
             ResourceBinding, ResourceRef, SubmissionReply, SubmissionRequest, UploadConfirmation,
@@ -321,6 +322,12 @@ pub(super) fn map_claim(
     let issue_id = non_empty(issue_id).ok_or(ClaimRejection::MissingIssue)?;
     let token = non_empty(auth_token).ok_or(ClaimRejection::MissingToken)?;
     let flow = flow.ok_or(ClaimRejection::MissingFlow)?;
+    // A node with a single round cannot conclude "fail"; zero rounds means unlimited. Without
+    // a limit from the server nothing is withheld.
+    let node_rules = NodeRules {
+        can_fail: flow.rounds_max != Some(1),
+        require_output: flow.require_output.unwrap_or(false),
+    };
     let flow_run_id =
         non_empty(flow.run.and_then(|run| run.id)).ok_or(ClaimRejection::MissingFlowRun)?;
     let flow_node_id =
@@ -347,6 +354,7 @@ pub(super) fn map_claim(
         flow_round: round,
         content: issue_description.unwrap_or_default(),
         output_schema: schema.clone(),
+        node_rules,
     };
     let stored = StoredClaim {
         token,
@@ -1208,6 +1216,13 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
         let reply = submission_reply(outcome);
         if !retain_claim_after_send(reply) {
             self.remove_claim(target);
+        }
+        // A blocked round stays with its executor until the block clears. Ending the task
+        // releases this runtime; the server then dispatches a new task when the round resumes.
+        if outcome == DaemonWriteOutcome::Accepted && matches!(body, SubmissionBody::Blocked(_)) {
+            let released =
+                tauri::async_runtime::block_on(client.daemon_complete_task(&target.remote_task_id));
+            tracing::info!(task = %target.remote_task_id, ?released, "multica blocked task released");
         }
         reply
     }

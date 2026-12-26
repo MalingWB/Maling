@@ -12722,6 +12722,7 @@ mod tests {
                     | "direct-delivery-retry"
                     | "direct-delivery-follow-up"
                     | "direct-delivery-error"
+                    | "direct-delivery-long"
             ) && frame["method"] == "session/prompt"
             {
                 let prompt = &frame["params"]["prompt"];
@@ -12732,6 +12733,7 @@ mod tests {
                         | "direct-delivery-fail"
                         | "direct-delivery-fail-defects"
                         | "direct-delivery-blocked"
+                        | "direct-delivery-long"
                 );
                 let retry = stall_method == "direct-delivery-retry";
                 let follow_up = stall_method == "direct-delivery-follow-up";
@@ -12780,6 +12782,11 @@ mod tests {
                             "conclusion":"blocked",
                             "category":"upstream",
                             "reason":"fixture blocked"
+                        }),
+                        // Longer than the server accepts for fields and note together.
+                        "direct-delivery-long" => json!({
+                            "conclusion":"pass",
+                            "note":"x".repeat(16_001)
                         }),
                         _ => json!({"conclusion":"pass"}),
                     };

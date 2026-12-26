@@ -21,6 +21,8 @@ mod tests;
 pub const MAX_DELIVERY_BYTES: usize = 256 * 1024;
 pub const MAX_LOCAL_ATTACHMENTS: usize = 10;
 pub const MAX_NEW_DEFECTS: usize = 20;
+/// The server accepts at most this many characters in a conclusion's fields and note together.
+pub const MAX_OUTPUT_CHARS: usize = 16_000;
 
 pub type DeliveryFields = BTreeMap<String, FieldValue>;
 
@@ -91,6 +93,25 @@ impl Delivery {
         match self {
             Self::Pass { fields, .. } | Self::Fail { fields, .. } => Some(fields),
             Self::Blocked { .. } => None,
+        }
+    }
+}
+
+/// What the server lets the claimed node conclude, fixed when the task is dispatched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeRules {
+    /// A node with a single round cannot conclude "fail"; the server refuses it there.
+    pub can_fail: bool,
+    /// The node requires a written result: "pass" and "fail" then need a note.
+    pub require_output: bool,
+}
+
+impl Default for NodeRules {
+    /// Nothing is withheld when the server did not say.
+    fn default() -> Self {
+        Self {
+            can_fail: true,
+            require_output: false,
         }
     }
 }

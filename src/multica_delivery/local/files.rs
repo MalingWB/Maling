@@ -11,7 +11,7 @@ use uuid::{Uuid, Variant};
 
 use super::StoreError;
 use crate::multica_delivery::{
-    DeliveryError, FieldValue, MAX_DELIVERY_BYTES, MAX_LOCAL_ATTACHMENTS, OutputSchema,
+    DeliveryError, FieldValue, MAX_DELIVERY_BYTES, MAX_LOCAL_ATTACHMENTS, NodeRules, OutputSchema,
     SchemaError, parse_delivery_v1, safe_file_name,
 };
 
@@ -287,6 +287,7 @@ impl OutputDir {
         &self,
         root: &Path,
         schema: &OutputSchema,
+        rules: &NodeRules,
         materials: impl IntoIterator<Item = (&'a str, &'a Attachment)> + Clone,
     ) -> Result<Option<Frozen>, StoreError> {
         self.check_anchors(root)?;
@@ -308,6 +309,7 @@ impl OutputDir {
             |bytes| {
                 let delivery = parse_delivery_v1(bytes).map_err(FileError::Delivery)?;
                 schema.validate(&delivery)?;
+                rules.validate(&delivery)?;
                 let mut inputs = Vec::new();
                 for (field, value) in delivery.fields().into_iter().flatten() {
                     let (name, source, material_digest) = match value {

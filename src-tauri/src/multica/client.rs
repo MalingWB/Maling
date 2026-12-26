@@ -306,6 +306,8 @@ pub struct DaemonTaskFlow {
     #[serde(default)]
     pub rounds_max: Option<u32>,
     #[serde(default)]
+    pub require_output: Option<bool>,
+    #[serde(default)]
     pub output_schema: Option<serde_json::Value>,
 }
 
@@ -412,6 +414,16 @@ pub(crate) struct BlockIssueBody {
 struct DaemonClaimResponse {
     #[serde(default)]
     task: Option<DaemonTask>,
+}
+
+/// `POST /api/daemon/runtimes/{runtime_id}/recover-orphans` 响应：收回的孤儿任务数，
+/// 以及其中已安排自动重试的数量。
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct RecoverOrphansReply {
+    #[serde(default)]
+    pub orphaned: u64,
+    #[serde(default)]
+    pub retried: u64,
 }
 
 /// `GET /api/daemon/tasks/{task_id}/status` 响应（缺失/非字符串 → 反序列化失败）。
@@ -1376,6 +1388,38 @@ impl MulticaClient {
         self.daemon_post_json(&path, &body).await
     }
 
+    /// `POST /api/daemon/tasks/{task_id}/complete` —— 结束任务（daemon 令牌，单次请求）。
+    /// 受阻结论受理后用它释放本机执行：节点仍留在执行者手里，解除受阻时服务端在同一轮
+    /// 重新派发任务。
+    pub(crate) async fn daemon_complete_task(&self, task_id: &str) -> DaemonWriteOutcome {
+        let path = format!("/api/daemon/tasks/{task_id}/complete");
+        self.daemon_post_json(&path, &serde_json::json!({})).await
+    }
+
+    /// `POST /api/daemon/runtimes/{runtime_id}/recover-orphans` —— daemon 启动后对每个 runtime
+    /// 调一次（空 body，短超时）。服务端把该 runtime 上已派发、执行中、等待本地目录的任务
+    /// 置为失败并自动重试；不动排队中的任务，幂等。
+    pub(crate) async fn recover_orphan_tasks(
+        &self,
+        runtime_id: &str,
+    ) -> Result<RecoverOrphansReply, MulticaError> {
+        let path = format!("/api/daemon/runtimes/{runtime_id}/recover-orphans");
+        let mut req = self.http.request(Method::POST, self.url(&path));
+        if let Some(t) = self.token.as_deref().filter(|t| !t.is_empty()) {
+            req = req.bearer_auth(t);
+        }
+        let resp = req
+            .timeout(Duration::from_secs(LIVENESS_TIMEOUT_SECS))
+            .header(reqwest::header::CONTENT_LENGTH, "0")
+            .send()
+            .await
+            .map_err(|e| MulticaError::NetworkFailed(format!("POST {path} failed: {e}")))?;
+        map_status(&path, resp.status())?;
+        resp.json::<RecoverOrphansReply>()
+            .await
+            .map_err(|e| MulticaError::NetworkFailed(format!("decode {path} failed: {e}")))
+    }
+
     /// `POST /api/daemon/runtimes/{runtime_id}/tasks/{task_id}/release` —— 释放（幂等，单次请求）。
     pub(crate) async fn daemon_release_task(
         &self,
@@ -1741,7 +1785,8 @@ impl MulticaClient {
                 },
                 Err(_) => UploadFileOutcome::Unknown,
             },
-            400 | 401 | 403 | 404 | 422 | 503 => UploadFileOutcome::Rejected,
+            // 413 comes from a size limit in front of the server: the whole request was refused.
+            400 | 401 | 403 | 404 | 413 | 422 | 503 => UploadFileOutcome::Rejected,
             _ => UploadFileOutcome::Unknown,
         }
     }
@@ -4407,6 +4452,89 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn daemon_complete_task_posts_once_with_the_daemon_token() {
+        for (status, expected) in [
+            (200u16, DaemonWriteOutcome::Accepted),
+            (409, DaemonWriteOutcome::Rejected),
+            (500, DaemonWriteOutcome::Unknown),
+        ] {
+            let (base, handle) = mock_http_responses(vec![(status, "not json")]);
+            let outcome = test_client(base).daemon_complete_task("task-1").await;
+            assert_eq!(outcome, expected, "status {status}");
+            let requests = handle.join().unwrap();
+            assert_eq!(requests.len(), 1, "single attempt, no replay");
+            let request = &requests[0];
+            assert!(
+                request.starts_with("POST /api/daemon/tasks/task-1/complete HTTP/1.1\r\n"),
+                "{request}"
+            );
+            assert_eq!(request_body(request), "{}", "{request}");
+            let lower = request.to_lowercase();
+            assert!(
+                lower.contains("authorization: bearer pat-test"),
+                "{request}"
+            );
+            assert!(!lower.contains("x-workspace-id"), "{request}");
+        }
+    }
+
+    #[tokio::test]
+    async fn recover_orphan_tasks_posts_an_empty_body_and_parses_the_counts() {
+        let (base, handle) = mock_http_responses(vec![(200, r#"{"orphaned":3,"retried":2}"#)]);
+        let reply = test_client(base)
+            .recover_orphan_tasks("rt-1")
+            .await
+            .unwrap();
+        assert_eq!((reply.orphaned, reply.retried), (3, 2));
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert!(
+            request.starts_with("POST /api/daemon/runtimes/rt-1/recover-orphans HTTP/1.1\r\n"),
+            "{request}"
+        );
+        assert!(request_body(request).is_empty(), "{request}");
+        let lower = request.to_lowercase();
+        assert!(
+            lower.contains("authorization: bearer pat-test"),
+            "{request}"
+        );
+        assert!(!lower.contains("x-workspace-id"), "{request}");
+
+        let (base, handle) = mock_http_responses(vec![(200, r#"{"orphaned":0}"#)]);
+        assert_eq!(
+            test_client(base)
+                .recover_orphan_tasks("rt-1")
+                .await
+                .unwrap()
+                .retried,
+            0
+        );
+        assert_eq!(handle.join().unwrap().len(), 1);
+        for status in [401u16, 404, 500] {
+            let (base, handle) = mock_http_responses(vec![(status, "private detail")]);
+            let error = test_client(base)
+                .recover_orphan_tasks("rt-1")
+                .await
+                .expect_err("a refused recovery is an error");
+            assert!(
+                matches!(
+                    (status, &error),
+                    (401, MulticaError::TokenInvalid(_))
+                        | (404, MulticaError::TaskNotFound)
+                        | (500, MulticaError::NetworkFailed(_))
+                ),
+                "status {status}: {error:?}"
+            );
+            assert!(
+                !format!("{error:?}").contains("private detail"),
+                "{error:?}"
+            );
+            assert_eq!(handle.join().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn daemon_task_status_parses_status_string() {
         let (base, handle) = mock_http_responses(vec![(200, r#"{"status":"running"}"#)]);
         let status = test_client(base)
@@ -5420,6 +5548,12 @@ pub(crate) mod tests {
         check!(
             422,
             r#"{"error":"sensitive detail"}"#,
+            UploadFileOutcome::Rejected
+        );
+        // A size limit in front of the server refuses the whole request: nothing was stored.
+        check!(
+            413,
+            "<html>413 Request Entity Too Large</html>",
             UploadFileOutcome::Rejected
         );
         check!(

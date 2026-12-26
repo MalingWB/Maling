@@ -101,6 +101,9 @@ pub struct MulticaRuntimeState {
     /// PAT 续期调度（M5-dg）：下次允许发起 renew 的时刻；None = 立即（进程启动首 tick 探测
     /// 一次，兼作启动期 401 检测）。成功（含 no-op）+3d；非 401 失败短周期重试。
     pub pat_renew_not_before: Option<std::time::Instant>,
+    /// Runtimes this process has already asked the server to recover orphan tasks for. The
+    /// first registration of a runtime in this process makes that call (2026-12-26 reference).
+    pub(super) recovered_runtimes: std::collections::HashSet<String>,
 }
 
 /// 单个在飞 remote task 的本地映射。
