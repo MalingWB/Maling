@@ -8,6 +8,7 @@ use crate::multica_delivery::{BlockCategory, FieldValue, SchemaError};
 use source::DirectFixture;
 
 mod cleanup;
+mod inputs;
 mod missing;
 mod submission;
 
@@ -97,12 +98,12 @@ fn workflow_workspace_is_private_to_the_binding_and_opens_no_draft() {
     let rebound = store.workflow_files(&task).unwrap();
     assert_ne!(directory, rebound.output.files_path());
     assert!(!rebound.output.files_path().join("private.txt").exists());
-    let en = shared.system_section(DesktopLanguage::En).unwrap();
-    let zh = shared.system_section(DesktopLanguage::ZhCn).unwrap();
+    let en = shared.system_section(DesktopLanguage::En, None).unwrap();
+    let zh = shared.system_section(DesktopLanguage::ZhCn, None).unwrap();
     assert_eq!(
         en.content,
         shared
-            .system_section(DesktopLanguage::JaJp)
+            .system_section(DesktopLanguage::JaJp, None)
             .unwrap()
             .content
     );
@@ -150,7 +151,7 @@ fn direct_turn_cannot_use_workflow_files_even_for_the_same_claim() {
         .unwrap();
     assert!(
         !turn
-            .system_section(DesktopLanguage::En)
+            .system_section(DesktopLanguage::En, None)
             .unwrap()
             .content
             .contains(directory.to_str().unwrap())
@@ -184,7 +185,7 @@ fn development_pass_keeps_the_claim_bytes_and_actual_source() {
     let turn = store
         .begin(&task, Some(schema), f.source.clone(), 0)
         .unwrap();
-    let section = turn.system_section(DesktopLanguage::ZhCn).unwrap();
+    let section = turn.system_section(DesktopLanguage::ZhCn, None).unwrap();
     assert!(section.content.contains("result.json"));
     assert!(section.content.contains(turn.path().to_str().unwrap()));
     assert!(record(&store, &task).draft.is_none());
@@ -388,7 +389,7 @@ fn replacement_after_freeze_rejects_publication_and_discards_only_the_old_snapsh
     let frozen_id = frozen.files.as_ref().unwrap().id().unwrap();
     let old_snapshot = store
         .root
-        .join(files::managed_name(frozen_id, false).unwrap());
+        .join(files::managed_name(frozen_id, files::Managed::Snapshot).unwrap());
 
     let peer = DeliveryStore::open(&paths).unwrap();
     let retry = DirectFixture::new(&task.owner, "prompt-1", 1);
@@ -496,9 +497,13 @@ fn replacement_charges_only_the_delta_and_retires_the_snapshot_after_commit() {
     let first = report_turn(&store, &task, &f, 0, b"old");
     let revision = store.promote(first, &f.finish()).unwrap();
     let previous = record(&store, &task);
-    let old_dir = store
-        .root
-        .join(files::managed_name(previous.snapshot_id.as_deref().unwrap(), false).unwrap());
+    let old_dir = store.root.join(
+        files::managed_name(
+            previous.snapshot_id.as_deref().unwrap(),
+            files::Managed::Snapshot,
+        )
+        .unwrap(),
+    );
     store
         .connection()
         .unwrap()

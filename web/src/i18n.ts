@@ -56,6 +56,13 @@ export function displayAppError(t: TFunction, error: unknown) {
         })
         .join("\n");
     }
+    // The message of this code is a table under the code: the reason names its row.
+    if (error.code === "multica.inputs-unavailable") {
+      const reason = error.params.reason;
+      return t(`errors.multica.inputs-unavailable.${typeof reason === "string" ? reason : ""}`, {
+        defaultValue: t("errors.app.unexpected", { message: "" }),
+      });
+    }
     return t(`errors.${error.code}`, {
       ...error.params,
       message: error.params.message ?? "",

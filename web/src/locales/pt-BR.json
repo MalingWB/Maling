@@ -1218,6 +1218,12 @@
       "claim-conflict": "Esta ação entra em conflito com o estado atual no Multica. Atualize e tente novamente.",
       "connect-cancelled": "Conexão cancelada.",
       "invalid-address": "Endereço de conexão inválido: deve ser uma URL http(s) válida.",
+      "inputs-unavailable": {
+        "not_loaded": "Os arquivos de entrada da tarefa não foram carregados. Atualize e tente novamente.",
+        "unavailable": "Não foi possível baixar os arquivos de entrada da tarefa. Verifique a rede ou os anexos no Multica e tente novamente.",
+        "too_large": "Um arquivo de entrada da tarefa é maior do que este dispositivo permite, portanto a tarefa não pode ser executada. Resolva no Multica.",
+        "unsafe_name": "Um arquivo de entrada da tarefa tem um nome inválido e não foi baixado. Verifique os anexos no Multica."
+      },
       "network-failed": "Falha na solicitação de rede Multica: {{message}}",
       "node-delivery-unavailable": "Não é possível continuar esta sessão neste dispositivo. Veja o item de trabalho correspondente no Multica.",
       "register-failed": "Falha no registro do daemon: {{message}}",
@@ -1247,6 +1253,9 @@
       "create_defect_unknown": "O resultado da criação do defeito a criar é desconhecido.",
       "send_rejected": "O envio da conclusão foi rejeitado.",
       "send_unknown": "O resultado do envio da conclusão é desconhecido.",
+      "released": "Esta execução foi encerrada. Confirme o nó no Multica.",
+      "remote_ended": "A tarefa foi encerrada no Multica. Não há mais nada a enviar.",
+      "not_resubmittable": "Esta entrega não pode mais ser enviada. Veja o resultado no Multica.",
       "not_found": "Não foi possível encontrar o registro de entrega. Atualize e tente novamente.",
       "capacity": "Os recursos locais de entrega atingiram o limite. Tente novamente mais tarde.",
       "untrusted_root": "Não foi possível verificar o diretório local de entrega. Verifique e tente novamente.",

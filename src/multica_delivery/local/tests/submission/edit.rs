@@ -125,8 +125,10 @@ fn a_draft_that_is_sending_or_accepted_cannot_be_replaced_by_a_new_turn() {
     }
 }
 
+/// A draft whose defects were created remotely is no longer the user's to change:
+/// the row is closed until a new publication replaces it, whatever the edit says.
 #[test]
-fn a_draft_whose_defects_were_created_must_stay_a_fail() {
+fn a_draft_whose_defects_were_created_can_no_longer_be_edited() {
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
     let f = DirectFixture::new(&task.owner, "prompt-1", 0);
@@ -144,29 +146,41 @@ fn a_draft_whose_defects_were_created_must_stay_a_fail() {
         .save(&task, revision, pass("fine"), || Some(auth.clone()))
         .unwrap();
     assert_eq!(next, revision + 1);
+    let mut before = record(&store, &task);
     let created = br#"[{"kind":"defect","ordinal":0,"title":"broken link","defect_id":"11111111-1111-4111-8111-111111111111"}]"#;
     store
         .connection()
         .unwrap()
         .execute("UPDATE deliveries SET created=?1", [created])
         .unwrap();
+    let after = record(&store, &task);
+    assert!(!after.created.0.is_empty());
     let blocked = DraftInput {
         conclusion: DraftConclusion::Blocked(BlockCategory::Upstream),
         reason: Some("waiting".into()),
         ..DraftInput::default()
     };
+    for input in [pass("fine after all"), blocked] {
+        assert!(matches!(
+            store.save(&task, next, input, || Some(auth.clone())),
+            Err(StoreError::NotResubmittable)
+        ));
+    }
     assert!(matches!(
-        store.save(&task, next, pass("fine after all"), || Some(auth.clone())),
-        Err(StoreError::InvalidRevision)
+        store.submit(
+            &task,
+            next,
+            || Some(auth.clone()),
+            |_| unreachable!(),
+            |_| unreachable!(),
+            |_| unreachable!("the defect is not created again"),
+            |_| unreachable!(),
+        ),
+        Err(StoreError::NotResubmittable)
     ));
-    assert!(matches!(
-        store.save(&task, next, blocked, || Some(auth.clone())),
-        Err(StoreError::InvalidRevision)
-    ));
-    assert!(matches!(
-        &record(&store, &task).draft,
-        Some(Delivery::Pass { note, .. }) if note.as_deref() == Some("fine")
-    ));
+    // Nothing else moved: same draft, same confirmation, only the fact was added.
+    before.created = after.created.clone();
+    assert_eq!(record(&store, &task), before);
 }
 
 #[test]

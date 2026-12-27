@@ -37,14 +37,18 @@ export function remoteTaskDraftTitle(
     .join(' · ');
 }
 
-/** What the user still has to do about a delivery, in the order the entries are offered. */
-export type DeliveryNoticeAction = 'edit' | 'review';
+/** What the user still has to do about a delivery, in the order the entries are offered.
+ *  `review` and `view` both open the review; only `review` is on its way to a submission. */
+export type DeliveryNoticeAction = 'edit' | 'review' | 'view';
 
 /** A delivery still needs the user when a draft waits to be submitted, or a submission
  * did not get accepted. Accepted and in-progress submissions need nobody. */
 export function deliveryNoticeActions(delivery: RemoteDeliveryOutcomeVm): DeliveryNoticeAction[] {
   const { state } = delivery.submission;
   if (state === 'sending' || state === 'accepted') return [];
+  // The desktop says whether a submission can still be started. A result it would not take again is
+  // only shown, and a missing one has nothing to show.
+  if (!delivery.resubmittable) return delivery.missingResult ? [] : ['view'];
   if (state === 'failed') return ['edit', 'review'];
   if (state === 'unknown') return ['review'];
   // An unsubmitted delivery: a missing draft has nothing to review, the editor writes it.
@@ -55,7 +59,8 @@ export function deliveryNoticeActions(delivery: RemoteDeliveryOutcomeVm): Delive
 /** The message shown for a delivery that needs the user. */
 export function deliveryNoticeTextKey(delivery: RemoteDeliveryOutcomeVm): string {
   const { state } = delivery.submission;
-  if (state === 'failed') return 'remote.queue.resultFailed';
+  // A result the desktop would not take again is not one to retry: it is checked where it stopped.
+  if (state === 'failed') return delivery.resubmittable ? 'remote.queue.resultFailed' : 'remote.queue.resultUnknown';
   if (state === 'unknown') return 'remote.queue.resultUnknown';
   return delivery.missingResult ? 'remote.queue.resultMissing' : 'remote.queue.resultDraft';
 }

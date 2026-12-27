@@ -6,7 +6,8 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
 use super::super::{
-    CreatedFact, CreatedFacts, DeliveryRecord, DeliveryStore, DeliveryTask, StoreError, store,
+    CreatedFact, CreatedFacts, DeliveryRecord, DeliveryStore, DeliveryTask, StoreError, settlement,
+    store,
 };
 use super::{
     CreateDefectReply, CreateDefectRequest, EvidenceRef, ResourceRef, Stop, Submission,
@@ -33,6 +34,11 @@ impl DeliveryStore {
         send: impl FnOnce(SubmissionRequest<'_>) -> SubmissionReply,
     ) -> Result<Submission, StoreError> {
         let record = self.current(task, expected_revision)?;
+        // Accepted rows intentionally have metadata but no local snapshot. The
+        // transaction below still checks the slot again after file I/O.
+        if record.submission.state.is_locked() {
+            return Err(StoreError::Conflict);
+        }
         let mut delivery = record.draft.clone().ok_or(StoreError::NotFound)?;
         let (local, required) = references::checked_draft(&record)?;
         let files = match &record.snapshot_id {
@@ -53,15 +59,17 @@ impl DeliveryStore {
             step: SubmissionStep::Verify,
         };
         // Claim the task's single submission slot before any transport, and only for the
-        // revision whose attachments were just verified.
+        // revision whose attachments were just verified. A row that already wrote
+        // remotely, lost an answer or was closed is refused under the same writer.
         {
             let mut db = self.connection()?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             SubmissionAuthority::authorize(&record, live())?;
+            settlement::check_slot(&tx, &drive.key)?;
             if tx.execute(
                 "UPDATE submissions SET state='sending',step='verify',detail=NULL,
                         manually_checked_at=NULL,note=NULL,updated_at=?2
-                 WHERE task_key=?1 AND state IN ('none','failed','unknown')
+                 WHERE task_key=?1 AND state IN ('none','failed')
                    AND (SELECT revision FROM deliveries WHERE task_key=?1)=?3",
                 params![
                     drive.key,
@@ -157,7 +165,7 @@ impl Drive<'_> {
             }
             // Only acceptance makes the remote the holder of the frozen files.
             let retired = if state == SubmissionState::Accepted {
-                self.reclaim(&tx)?
+                DeliveryStore::reclaim(&tx, &self.key)?
             } else {
                 None
             };
@@ -173,33 +181,6 @@ impl Drive<'_> {
             manually_checked_at: None,
             note: None,
         })
-    }
-
-    /// The accepted conclusion bound the frozen files to the node. The row keeps their
-    /// metadata for display and gives up its snapshot and its share of the quota.
-    /// Nothing is read from disk: a snapshot that was never there reclaims nothing.
-    fn reclaim(&self, tx: &rusqlite::Transaction<'_>) -> Result<Option<String>, StoreError> {
-        let (snapshot, bytes): (Option<String>, u64) = tx
-            .query_row(
-                "SELECT snapshot_id, attachment_bytes FROM deliveries WHERE task_key=?1",
-                params![self.key],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?
-            .ok_or(StoreError::Corrupt)?;
-        if bytes > 0
-            && tx.execute(
-                "UPDATE quota SET used=used-?1 WHERE used>=?1",
-                params![bytes],
-            )? != 1
-        {
-            return Err(StoreError::Corrupt);
-        }
-        tx.execute(
-            "UPDATE deliveries SET snapshot_id=NULL, attachment_bytes=0 WHERE task_key=?1",
-            params![self.key],
-        )?;
-        Ok(snapshot)
     }
 
     /// End where a step stopped; a local failure is recorded and still returned.
@@ -228,45 +209,30 @@ impl Drive<'_> {
         create: &mut impl FnMut(CreateDefectRequest<'_>) -> CreateDefectReply,
         send: impl FnOnce(SubmissionRequest<'_>) -> SubmissionReply,
     ) -> Result<Submission, StoreError> {
-        // Attachments an earlier submission already uploaded are referenced again.
-        let reused = pending
-            .iter()
-            .filter_map(|file| self.created.upload(&file.attachment().field))
-            .map(|(id, _)| id);
         // Ownership of every reference is verified before the first remote write.
-        if let Err(error) = references::verify_batch(record, required, reused, verify) {
+        if let Err(error) = references::verify_batch(record, required, verify) {
             return self.halt(error.into(), Some(error.into()));
         }
         let mut uploaded = BTreeMap::new();
         for mut file in pending {
             let attachment = file.attachment().clone();
-            let field = attachment.field.clone();
-            // A fact of this field skips the upload: a save never changes a frozen file.
-            let existing = self
-                .created
-                .upload(&field)
-                .map(|(id, url)| (id, url.map(str::to_owned)));
-            let (id, url) = match existing {
-                Some(existing) => existing,
-                None => {
-                    self.enter(SubmissionStep::Upload {
-                        field: field.clone(),
-                    })?;
-                    match file.send(self.task, self.revision, self.operation_id, &mut *upload) {
-                        Ok((id, url)) => {
-                            self.created(CreatedFact::Upload {
-                                field: field.clone(),
-                                attachment_id: id.to_string(),
-                                url: url.clone(),
-                            })?;
-                            (id, url)
-                        }
-                        Err(halt) => return self.halt(halt.0, halt.1),
-                    }
-                }
-            };
+            self.enter(SubmissionStep::Upload {
+                field: attachment.field.clone(),
+            })?;
+            // Each frozen file is uploaded once per task. A stop after it ends the
+            // submission for good; nothing is uploaded again.
+            let (id, url) =
+                match file.send(self.task, self.revision, self.operation_id, &mut *upload) {
+                    Ok(sent) => sent,
+                    Err(halt) => return self.halt(halt.0, halt.1),
+                };
+            self.created(CreatedFact::Upload {
+                field: attachment.field.clone(),
+                attachment_id: id.to_string(),
+                url: url.clone(),
+            })?;
             uploaded.insert(
-                field,
+                attachment.field,
                 Uploaded {
                     attachment_id: id.to_string(),
                     url,
@@ -274,8 +240,7 @@ impl Drive<'_> {
             );
         }
         // Every frozen file of the report is evidence of each created defect, in the
-        // order the manifest lists them and with the link of whichever submission
-        // uploaded it.
+        // order the manifest lists them and with the link the server gave it.
         let evidence: Vec<EvidenceRef<'_>> = record
             .attachments
             .iter()
@@ -290,48 +255,81 @@ impl Drive<'_> {
             .collect::<Result<_, StoreError>>()?;
         let mut created = Vec::new();
         for (ordinal, proposal) in defects::proposals(record).iter().enumerate() {
-            // A fact of this position with an unchanged title skips the creation.
-            let id = match self.created.defect(ordinal, &proposal.title) {
-                Some(id) => id,
-                None => {
-                    self.enter(SubmissionStep::CreateDefect { ordinal })?;
-                    match defects::create(
-                        record,
-                        self.revision,
-                        self.operation_id,
-                        ordinal,
-                        proposal,
-                        &evidence,
-                        &mut *create,
-                    ) {
-                        Ok(id) => {
-                            self.created(CreatedFact::Defect {
-                                ordinal,
-                                title: proposal.title.clone(),
-                                defect_id: id.to_string(),
-                            })?;
-                            id
-                        }
-                        Err(halt) => return self.halt(halt.0, halt.1),
-                    }
-                }
+            self.enter(SubmissionStep::CreateDefect { ordinal })?;
+            // A defect too is created once per task; a stop after it is never retried.
+            let id = match defects::create(
+                record,
+                self.revision,
+                self.operation_id,
+                ordinal,
+                proposal,
+                &evidence,
+                &mut *create,
+            ) {
+                Ok(id) => id,
+                Err(halt) => return self.halt(halt.0, halt.1),
             };
+            self.created(CreatedFact::Defect {
+                ordinal,
+                title: proposal.title.clone(),
+                defect_id: id.to_string(),
+            })?;
             created.push(id);
         }
-        resolve_attachments(delivery, &uploaded)?;
+        resolve_attachments(delivery, &evidence)?;
         defects::resolve(delivery, &created)?;
         self.enter(SubmissionStep::Conclusion)?;
+        // The manifest order is the attachment order: field files by field name, then
+        // the standalone files. Whether to send the list is the gateway's decision.
+        let attachment_ids = evidence
+            .iter()
+            .map(|file| file.attachment_id.to_owned())
+            .collect();
         let stop = match send(SubmissionRequest {
             task: self.task,
             revision: self.revision,
             operation_id: self.operation_id,
             delivery,
+            attachment_ids,
         }) {
             SubmissionReply::Accepted => return self.settle(SubmissionState::Accepted, None),
             SubmissionReply::Rejected => Stop::SendRejected,
             SubmissionReply::Unknown => Stop::SendUnknown,
         };
         self.halt(stop, None)
+    }
+}
+
+impl DeliveryStore {
+    /// The accepted conclusion bound the frozen files to the node. The row keeps their
+    /// metadata for display and gives up its snapshot and its share of the quota.
+    /// Nothing is read from disk: a snapshot that was never there reclaims nothing.
+    /// Runs inside the caller's transaction; the directory goes once the writer is released.
+    pub(in crate::multica_delivery::local) fn reclaim(
+        tx: &rusqlite::Transaction<'_>,
+        key: &[u8],
+    ) -> Result<Option<String>, StoreError> {
+        let (snapshot, bytes): (Option<String>, u64) = tx
+            .query_row(
+                "SELECT snapshot_id, attachment_bytes FROM deliveries WHERE task_key=?1",
+                params![key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or(StoreError::Corrupt)?;
+        if bytes > 0
+            && tx.execute(
+                "UPDATE quota SET used=used-?1 WHERE used>=?1",
+                params![bytes],
+            )? != 1
+        {
+            return Err(StoreError::Corrupt);
+        }
+        tx.execute(
+            "UPDATE deliveries SET snapshot_id=NULL, attachment_bytes=0 WHERE task_key=?1",
+            params![key],
+        )?;
+        Ok(snapshot)
     }
 }
 
@@ -342,23 +340,18 @@ struct Uploaded {
 }
 
 /// The conclusion names each frozen attachment by the ID of its upload.
-fn resolve_attachments(
-    draft: &mut Delivery,
-    uploaded: &BTreeMap<String, Uploaded>,
-) -> Result<(), StoreError> {
-    // A block carries no completion fields, so it names no attachment.
+fn resolve_attachments(draft: &mut Delivery, files: &[EvidenceRef<'_>]) -> Result<(), StoreError> {
     let (Delivery::Pass { fields, .. } | Delivery::Fail { fields, .. }) = draft else {
         return Ok(());
     };
-    for (field, value) in fields {
-        if matches!(value, FieldValue::File(_)) {
-            *value = FieldValue::Text(
-                uploaded
-                    .get(field)
-                    .ok_or(StoreError::Corrupt)?
-                    .attachment_id
-                    .clone(),
-            );
+    // Several output fields may reference the same file of this one frozen manifest.
+    for value in fields.values_mut() {
+        if let FieldValue::File(name) = value {
+            let file = files
+                .iter()
+                .find(|entry| entry.name == name.as_str())
+                .ok_or(StoreError::Corrupt)?;
+            *value = FieldValue::Text(file.attachment_id.to_owned());
         }
     }
     Ok(())

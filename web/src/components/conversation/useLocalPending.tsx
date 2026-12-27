@@ -42,7 +42,7 @@ function newer(a: LocalPendingItemVm, b: LocalPendingItemVm) {
 function sameItem(a: LocalPendingItemVm, b: LocalPendingItemVm) {
   if (a.remoteTaskId !== b.remoteTaskId || a.updatedAt !== b.updatedAt || a.kind !== b.kind) return false;
   if (a.kind === 'corrupt' || b.kind === 'corrupt') return true;
-  return a.state === b.state && a.revision === b.revision && a.missingResult === b.missingResult
+  return a.state === b.state && a.revision === b.revision && a.resubmittable === b.resubmittable && a.missingResult === b.missingResult
     && a.step === b.step && a.field === b.field && a.ordinal === b.ordinal
     && Object.keys(a.detail ?? {}).length === Object.keys(b.detail ?? {}).length
     && Object.entries(a.detail ?? {}).every(([key, value]) => b.detail?.[key] === value);
@@ -173,7 +173,7 @@ export function useLocalPending(scope: PendingScope | null, onAccessLost: Access
     const category = CATEGORIES.find(name => STATES[name] === result?.submission.state);
     const replacement: PendingEntry | undefined = result && category ? {
       category, item: { kind: 'submission', remoteTaskId: entry.item.remoteTaskId, updatedAt: entry.item.updatedAt,
-        revision: result.revision, ...result.submission, state: STATES[category], missingResult: result.missingResult },
+        revision: result.revision, resubmittable: result.resubmittable, ...result.submission, state: STATES[category], missingResult: result.missingResult },
     } : undefined;
     for (const name of CATEGORIES) pages[name].apply(entry, replacement);
   }

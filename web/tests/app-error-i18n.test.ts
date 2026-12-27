@@ -54,6 +54,32 @@ describe('app error i18n', () => {
     );
   });
 
+  it('explains the stops that ended a delivery, and a submission the desktop no longer takes', () => {
+    for (const [code, zh, en] of [
+      ['delivery.released', '已结束本次执行，请到 Multica 确认该节点。', 'This execution has ended. Confirm the node in Multica.'],
+      ['delivery.remote_ended', '任务已在 Multica 结束，无需再提交。', 'The task has ended in Multica. There is nothing left to submit.'],
+      ['delivery.not_resubmittable', '这份交付不能再提交，请在 Multica 查看结果。', 'This delivery can no longer be submitted. Check its result in Multica.'],
+    ] as const) {
+      const error = { code, params: {} };
+      expect(displayAppError(i18n.getFixedT('zh-CN'), error)).toBe(zh);
+      expect(displayAppError(i18n.getFixedT('en'), error)).toBe(en);
+    }
+  });
+
+  it('names the reason a task input cannot be used', () => {
+    const unexpected = displayAppError(i18n.getFixedT('zh-CN'), { code: 'app.unexpected', params: {} });
+    const shown = (reason: unknown) => displayAppError(i18n.getFixedT('zh-CN'), { code: 'multica.inputs-unavailable', params: { reason } });
+    expect(shown('not_loaded')).toBe('任务输入文件未加载，请刷新后重试。');
+    expect(shown('unavailable')).toBe('任务输入文件无法下载，请检查网络或在 Multica 查看附件后重试。');
+    expect(shown('too_large')).toBe('任务输入文件超过本机大小上限，无法执行，请在 Multica 处理。');
+    expect(shown('unsafe_name')).toBe('任务输入文件名无效，已拒绝下载，请在 Multica 检查附件。');
+    expect(displayAppError(i18n.getFixedT('en'), { code: 'multica.inputs-unavailable', params: { reason: 'too_large' } }))
+      .toBe('A task input file is larger than this device allows, so the task cannot run. Handle it in Multica.');
+    // A reason the catalog does not list reads as any unknown code does, never as a raw key.
+    expect(shown('something_new')).toBe(unexpected);
+    expect(shown(undefined)).toBe(unexpected);
+  });
+
   it('localizes runtime workspace admission failures', () => {
     const workspacePath = 'D:\\Projects\\missing';
     for (const [code, zh, en] of [

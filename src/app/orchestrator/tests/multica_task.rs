@@ -7,18 +7,22 @@ use super::direct_delivery::direct_command;
 use super::workflow_auto_delivery::single_worker_command;
 use super::*;
 use crate::app::CreateConversationTaskCommand;
-use crate::app::multica_task::{Claim, Gateway, LaunchMode, Outcome, Target, failure_reason, run};
+use crate::app::multica_task::{
+    Claim, Gateway, InputFile, LaunchMode, Outcome, Target, close_unfinished, failure_reason, run,
+};
 use crate::config::RemoteTranscriptOrigin;
 use crate::multica_delivery::{
     BlockCategory, Delivery, NodeRules,
     local::{
         CreateDefectReply, CreateDefectRequest, DeliveryRecord, DeliveryStore, DeliveryTask,
-        PendingScope, ResourceBinding, Stop, StoreError, Submission, SubmissionReply,
-        SubmissionRequest, SubmissionState, SubmissionStep, UploadReply, UploadRequest,
-        VerificationError, VerificationEvidence, VerificationRequest,
+        InputsError, NodeState, PendingScope, ResourceBinding, Settlement, Stop, StoreError,
+        Submission, SubmissionAuthority, SubmissionReply, SubmissionRequest, SubmissionState,
+        SubmissionStep, UploadReply, UploadRequest, VerificationError, VerificationEvidence,
+        VerificationRequest,
     },
 };
 use crate::storage::GoldBandPaths;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -61,6 +65,20 @@ struct Remote {
     registered: OnceLock<(String, String, DeliveryTask)>,
     intent: OnceLock<Submission>,
     verify_unavailable: bool,
+    /// What the conclusion's send answers.
+    reply: SubmissionReply,
+    /// What the task's status reads as, when the settlement asks.
+    task_live: Option<bool>,
+    /// The claimed node as the Issue shows it, re-read unchanged on every ask.
+    node: Option<Option<NodeState>>,
+    /// Whether the task's release with a summary is confirmed.
+    release_ok: bool,
+    /// Every summary a release carried.
+    releases_with_output: Mutex<Vec<String>>,
+    /// The input directory of every preparation, in order.
+    prepared: Mutex<Vec<PathBuf>>,
+    /// What preparing the inputs answers, when it fails.
+    inputs_error: Option<InputsError>,
     /// Every failure report with its reason, in order.
     failures: Mutex<Vec<(String, String)>>,
 }
@@ -91,6 +109,10 @@ impl Remote {
                 content: command.content.clone(),
                 output_schema: None,
                 node_rules: NodeRules::default(),
+                inputs: Vec::new(),
+                inputs_required: false,
+                auto_execute: None,
+                project_id: None,
             },
             calls: Mutex::new(Vec::new()),
             releases: Mutex::new(0),
@@ -100,6 +122,13 @@ impl Remote {
             registered: OnceLock::new(),
             intent: OnceLock::new(),
             verify_unavailable: false,
+            reply: SubmissionReply::Accepted,
+            task_live: None,
+            node: None,
+            release_ok: false,
+            releases_with_output: Mutex::new(Vec::new()),
+            prepared: Mutex::new(Vec::new()),
+            inputs_error: None,
             failures: Mutex::new(Vec::new()),
         }
     }
@@ -148,7 +177,16 @@ impl Remote {
             preview.unwrap_or(&command.content),
             self.clone(),
             |worker, initial, _, _, _| {
-                assert_eq!(self.trail(), "ready claim register start live");
+                // An execution with inputs prepares them between claim and registration.
+                let prepare = if self.claim.inputs_required {
+                    "prepare "
+                } else {
+                    ""
+                };
+                assert_eq!(
+                    self.trail(),
+                    format!("ready claim {prepare}register start live")
+                );
                 let (task_id, run_id, task) = self.registered.get().unwrap();
                 assert_eq!(&initial.task_id, task_id);
                 assert_eq!(&initial.id, run_id);
@@ -254,7 +292,54 @@ impl Gateway for Remote {
         assert_eq!(sending.step, Some(SubmissionStep::Conclusion));
         self.intent.set(sending).expect("duplicate submission");
         self.calls.lock().unwrap().push("send");
-        SubmissionReply::Accepted
+        self.reply
+    }
+
+    fn task_live(&self, target: &Target) -> Option<bool> {
+        self.check_target(target);
+        self.calls.lock().unwrap().push("task_live");
+        self.task_live
+    }
+
+    fn node_state(&self, target: &Target, task: &DeliveryTask) -> Option<Option<NodeState>> {
+        self.check_target(target);
+        assert_eq!(task, self.task());
+        self.calls.lock().unwrap().push("node");
+        self.node.clone()
+    }
+
+    fn pause(&self) {
+        self.calls.lock().unwrap().push("pause");
+    }
+
+    fn release_with_output(&self, target: &Target, output: &str) -> bool {
+        self.check_target(target);
+        self.releases_with_output
+            .lock()
+            .unwrap()
+            .push(output.to_owned());
+        self.calls.lock().unwrap().push("complete");
+        self.release_ok
+    }
+
+    fn prepare_inputs(
+        &self,
+        target: &Target,
+        dir: &crate::multica_delivery::local::InputDir,
+        inputs: &[InputFile],
+    ) -> Result<(), InputsError> {
+        self.check_target(target);
+        self.calls.lock().unwrap().push("prepare");
+        assert_eq!(inputs, self.claim.inputs.as_slice());
+        self.prepared.lock().unwrap().push(dir.path().to_path_buf());
+        if let Some(error) = self.inputs_error {
+            return Err(error);
+        }
+        // Stand in for the download: every input lands under its name, sized as named.
+        for input in inputs {
+            dir.write(&input.name, input.bytes, &mut input.id.as_bytes())?;
+        }
+        Ok(())
     }
 
     fn fail(&self, target: &Target, task: &DeliveryTask, error: &str, reason: &str) -> bool {
@@ -864,4 +949,276 @@ fn automatic_submission_failure_keeps_execution_success_and_records_the_stop() {
     // The entry reloads the canonical record instead of failing the Run.
     assert_eq!(remote.reopen().unwrap().submission, record.submission);
     assert_eq!(remote.trail(), "ready claim register start live verify");
+}
+
+/// An automatic execution whose conclusion the server definitively refused, with
+/// nothing written, owes one failure report. The row is then closed as ended and
+/// nothing is ever sent for it again.
+#[test]
+fn automatic_rejected_conclusion_is_reported_once_and_closed() {
+    let (_temp, remote, outcome) = execute_automatic("direct-delivery", |remote| {
+        remote.reply = SubmissionReply::Rejected;
+    });
+    assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
+    assert_eq!(remote.release_count(), 0);
+    assert_eq!(remote.trail(), "ready claim register start live send fail");
+    let record = outcome.record.unwrap();
+    assert_eq!(&record.task, remote.task());
+    assert_eq!(record.submission.state, SubmissionState::Failed);
+    assert_eq!(record.submission.step, Some(SubmissionStep::Conclusion));
+    assert_eq!(record.submission.detail, Some(Stop::RemoteEnded));
+    assert_eq!(remote.reopen().unwrap().submission, record.submission);
+    assert_eq!(
+        *remote.failures.lock().unwrap(),
+        [(
+            "conclusion rejected".to_owned(),
+            "agent_error.unknown".to_owned()
+        )]
+    );
+    assert!(remote.releases_with_output.lock().unwrap().is_empty());
+}
+
+/// A manual launch never reports: a refused conclusion stays with the user. The
+/// same row, closed as automatic, is reported exactly once and then left alone.
+#[test]
+fn manual_launch_leaves_a_refused_conclusion_to_the_user() {
+    let (_temp, app, command, remote) =
+        configured_remote("direct-delivery", direct_command(), |_| {});
+    let outcome = remote
+        .execute(&app, command, LaunchMode::Manual, None)
+        .unwrap();
+    assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
+    assert!(remote.failures.lock().unwrap().is_empty());
+    // The user's own submission of that draft is refused by the server.
+    let store = DeliveryStore::open(&app.paths).unwrap();
+    let row = remote.reopen().unwrap();
+    let authority = SubmissionAuthority {
+        task: row.task.clone(),
+        source: row.source.clone(),
+        output_schema: row.output_schema.clone(),
+        start_confirmed: true,
+    };
+    let refused = store
+        .submit(
+            &row.task,
+            row.revision,
+            || Some(authority.clone()),
+            |_| unreachable!(),
+            |_| unreachable!(),
+            |_| unreachable!(),
+            |_| SubmissionReply::Rejected,
+        )
+        .unwrap();
+    assert_eq!(refused.detail, Some(Stop::SendRejected));
+    let target = remote.claim.target.clone();
+    let gateway: Arc<dyn Gateway> = remote.clone();
+    // Manual: nothing is reported and the row stays as it stopped.
+    assert!(
+        close_unfinished(&store, &gateway, &target, &row.task, row.revision, false)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(remote.reopen().unwrap().submission, refused);
+    assert!(remote.failures.lock().unwrap().is_empty());
+    // Automatic: one report, then the row is closed where it stopped.
+    let (closed, settlement) =
+        close_unfinished(&store, &gateway, &target, &row.task, row.revision, true)
+            .unwrap()
+            .unwrap();
+    assert_eq!(settlement, Settlement::RemoteEnded);
+    assert_eq!(closed.state, SubmissionState::Failed);
+    assert_eq!(closed.step, Some(SubmissionStep::Conclusion));
+    assert_eq!(closed.detail, Some(Stop::RemoteEnded));
+    assert_eq!(remote.trail(), "ready claim register start live fail");
+    assert_eq!(
+        *remote.failures.lock().unwrap(),
+        [(
+            "conclusion rejected".to_owned(),
+            "agent_error.unknown".to_owned()
+        )]
+    );
+    // Closed: a second call reports nothing more.
+    assert!(
+        close_unfinished(&store, &gateway, &target, &row.task, row.revision, true)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(remote.failures.lock().unwrap().len(), 1);
+    assert_eq!(remote.reopen().unwrap().submission, closed);
+}
+
+/// An automatic execution whose conclusion's answer was lost is settled against the
+/// remote. A node that already holds the conclusion closes the row as accepted,
+/// after one read; nothing is reported or released.
+#[test]
+fn automatic_lost_answer_is_accepted_when_the_node_holds_the_conclusion() {
+    let (_temp, remote, outcome) = execute_automatic("direct-delivery", |remote| {
+        remote.reply = SubmissionReply::Unknown;
+        remote.task_live = Some(true);
+        remote.node = Some(Some(NodeState {
+            task_id: Some(remote.claim.target.remote_task_id.clone()),
+            state: "done".into(),
+            round: Some(1),
+            conclusion: Some("passed".into()),
+            ..NodeState::default()
+        }));
+    });
+    assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
+    let record = outcome.record.unwrap();
+    assert_eq!(record.submission.state, SubmissionState::Accepted);
+    assert_eq!(record.submission.step, None);
+    assert_eq!(record.submission.detail, None);
+    assert_eq!(
+        remote.trail(),
+        "ready claim register start live send task_live node"
+    );
+    assert_eq!(remote.reopen().unwrap().submission, record.submission);
+    assert!(remote.failures.lock().unwrap().is_empty());
+    assert!(remote.releases_with_output.lock().unwrap().is_empty());
+}
+
+#[test]
+fn automatic_lost_answer_neither_accepts_nor_releases_another_tasks_result() {
+    let (_temp, remote, outcome) = execute_automatic("direct-delivery", |remote| {
+        remote.reply = SubmissionReply::Unknown;
+        remote.task_live = Some(true);
+        remote.node = Some(Some(NodeState {
+            task_id: Some("replacement-task".into()),
+            state: "done".into(),
+            round: Some(1),
+            conclusion: Some("passed".into()),
+            ..NodeState::default()
+        }));
+        remote.release_ok = true;
+    });
+    let submission = outcome.record.unwrap().submission;
+    assert_eq!(submission.state, SubmissionState::Unknown);
+    assert_eq!(submission.detail, Some(Stop::SendUnknown));
+    assert_eq!(remote.reopen().unwrap().submission, submission);
+    assert_eq!(
+        remote.trail(),
+        "ready claim register start live send task_live node"
+    );
+    assert!(remote.failures.lock().unwrap().is_empty());
+    assert!(remote.releases_with_output.lock().unwrap().is_empty());
+}
+
+/// The same execution with a node that does not hold the conclusion once the window
+/// closed: the task is handed back with the summary of what was sent, the row is
+/// closed as released, and no failure is reported for a success.
+#[test]
+fn automatic_lost_answer_releases_the_task_with_a_summary_when_nothing_landed() {
+    let (_temp, remote, outcome) = execute_automatic("direct-delivery", |remote| {
+        remote.reply = SubmissionReply::Unknown;
+        remote.task_live = Some(true);
+        remote.node = Some(Some(NodeState {
+            state: "running".into(),
+            task_id: Some(remote.claim.target.remote_task_id.clone()),
+            round: Some(1),
+            ..NodeState::default()
+        }));
+        remote.release_ok = true;
+    });
+    assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
+    let record = outcome.record.unwrap();
+    assert_eq!(record.submission.state, SubmissionState::Unknown);
+    assert_eq!(record.submission.detail, Some(Stop::Released));
+    // Three reads separated by gateway pauses, then one last status check before release.
+    assert_eq!(
+        remote.trail(),
+        "ready claim register start live send task_live node pause node pause node task_live complete"
+    );
+    let releases = remote.releases_with_output.lock().unwrap();
+    assert_eq!(releases.len(), 1);
+    for expected in [
+        "结论：通过\n",
+        "停在：提交结论\n",
+        "停因：delivery.send_unknown\n",
+    ] {
+        assert!(releases[0].contains(expected), "{}", releases[0]);
+    }
+    assert!(releases[0].ends_with("请在 Multica 核实后处理。\n"));
+    drop(releases);
+    assert!(remote.failures.lock().unwrap().is_empty());
+    assert_eq!(remote.reopen().unwrap().submission, record.submission);
+}
+
+/// A task that names its inputs gets them between the claim and the registration;
+/// the prompt names their directory as read-only input, and the directory goes
+/// with the execution. A task that names none never asks (every other test here).
+#[test]
+fn inputs_are_prepared_before_registration_and_named_in_the_prompt() {
+    let input = |id: &str, name: &str, bytes: Option<u64>| InputFile {
+        id: id.into(),
+        name: name.into(),
+        bytes,
+    };
+    let (_temp, app, command, remote) =
+        configured_remote("direct-delivery", direct_command(), |remote| {
+            remote.claim.inputs_required = true;
+            remote.claim.inputs = vec![
+                // Sized as named: the stand-in download writes the ID as the body.
+                input("attachment-1", "spec.md", Some(12)),
+                input("attachment-2", "report.pdf", None),
+            ];
+        });
+    let outcome = remote
+        .execute(&app, command, LaunchMode::Manual, None)
+        .unwrap();
+    assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
+    assert_eq!(remote.trail(), "ready claim prepare register start live");
+    let prepared = remote.prepared.lock().unwrap();
+    assert_eq!(prepared.len(), 1);
+    let dir = &prepared[0];
+    assert!(
+        dir.file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("inputs-")
+    );
+    let blocks: serde_json::Value =
+        read_json(&app.paths.repo_root.join("wire-prompt.json")).unwrap();
+    let text = blocks[0]["text"].as_str().unwrap();
+    assert_eq!(text.matches(dir.to_str().unwrap()).count(), 1, "{text}");
+    for marker in [
+        "Input files of this task (read-only)",
+        "upstream deliveries",
+        "do not modify them or write into this directory",
+    ] {
+        assert!(text.contains(marker), "missing {marker}");
+    }
+    // The execution is over, and so is its input directory.
+    assert!(!dir.exists());
+}
+
+/// Inputs that cannot be had stop the execution before anything starts; the
+/// claimed task goes back to the queue and nothing is registered.
+#[test]
+fn inputs_that_cannot_be_prepared_release_the_claimed_task() {
+    for (error, reason) in [
+        (InputsError::NotLoaded, "not_loaded"),
+        (InputsError::Unavailable, "unavailable"),
+    ] {
+        let (_temp, app, command, remote) =
+            configured_remote("direct-delivery", direct_command(), |remote| {
+                remote.claim.inputs_required = true;
+                remote.claim.inputs = vec![InputFile {
+                    id: "attachment-1".into(),
+                    name: "spec.md".into(),
+                    bytes: None,
+                }];
+                remote.inputs_error = Some(error);
+            });
+        let result = remote.execute(&app, command, LaunchMode::Manual, None);
+        let failure = result.err().expect("no execution without its inputs");
+        assert_eq!(
+            failure.downcast_ref::<InputsError>(),
+            Some(&error),
+            "{reason}"
+        );
+        assert_eq!(remote.trail(), "ready claim prepare");
+        assert_eq!(remote.release_count(), 1);
+        assert!(remote.registered.get().is_none());
+    }
 }

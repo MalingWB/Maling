@@ -67,6 +67,10 @@ impl Gateway for AcceptedRemote {
             content: self.content.clone(),
             output_schema: None,
             node_rules: self.rules,
+            inputs: Vec::new(),
+            inputs_required: false,
+            auto_execute: None,
+            project_id: None,
         })
     }
 

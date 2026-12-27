@@ -267,6 +267,8 @@ export type LocalPendingItemVm =
       updatedAt: number;
       revision: number;
       state: 'unknown' | 'failed' | 'none';
+      /// 与草稿投影同口径：当前可以发起提交，为 false 时这一行只能查看。
+      resubmittable: boolean;
       missingResult?: boolean;
       step?: LocalPendingStep;
       field?: string;
@@ -294,9 +296,12 @@ export type LocalPendingDefectSeverity = 'blocker' | 'critical' | 'major' | 'min
 export type LocalPendingFoundStage = 'dev' | 'test' | 'regression' | 'production';
 
 export interface LocalPendingAttachmentVm {
+  /** The key of the field that references the file; the file's own name when no field does. */
   field: string;
   name: string;
   bytes: number;
+  /** The manifest lists the file on its own: no field references it and it is shown by name only. */
+  independent: boolean;
   /** The file was uploaded and has a stable download link. An accepted submission recycles the local copy, so this is all that remains. */
   markdownUrl?: string | null;
 }
@@ -406,6 +411,8 @@ export interface RemoteDeliveryOutcomeVm {
   conclusion: LocalPendingConclusion | null;
   missingResult: boolean;
   confirmed: boolean;
+  /// 与草稿投影同口径：当前可以发起提交，为 false 时只能查看。
+  resubmittable: boolean;
   submission: RemoteSubmissionOutcomeVm;
 }
 
@@ -444,6 +451,8 @@ export interface LocalDeliveryDraftVm {
   created: DeliveryCreatedFact[];
   /// 当前可以保存、确认和提交。
   writable: boolean;
+  /// 当前可以发起提交。已受理、发送中、结果不明、已有远端写入或执行已结束时为 false，这份稿只能查看。
+  resubmittable: boolean;
 }
 
 /// 核对、确认、撤销、提交共用的请求。

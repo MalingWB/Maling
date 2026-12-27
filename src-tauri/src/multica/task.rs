@@ -7,15 +7,15 @@ use anyhow::{Result, ensure};
 use gold_band::{
     app::{
         CreateConversationTaskCommand,
-        multica_task::{self, Claim, Gateway, LaunchMode, Outcome, Target},
+        multica_task::{self, Claim, Gateway, InputFile, LaunchMode, Outcome, Target},
         observability::TranscriptDelivery,
     },
     config::RemoteTranscriptOrigin,
     domain::RunStatus,
     multica_delivery::local::{
-        CreateDefectReply, CreateDefectRequest, DeliveryTask, StoreError, SubmissionReply,
-        SubmissionRequest, UploadReply, UploadRequest, VerificationError, VerificationEvidence,
-        VerificationRequest,
+        CreateDefectReply, CreateDefectRequest, DeliveryTask, InputDir, InputsError, NodeState,
+        StoreError, SubmissionReply, SubmissionRequest, UploadReply, UploadRequest,
+        VerificationError, VerificationEvidence, VerificationRequest,
     },
     runtime::RunState,
 };
@@ -331,6 +331,13 @@ impl<R: Runtime> DesktopGateway<R> {
                 !state.active_runs.contains_key(&target.remote_task_id)
             })
     }
+
+    /// The target is this worker's and its registration is still the current one. Used where
+    /// no active run exists yet or it no longer matters.
+    fn pinned(&self, target: &Target) -> bool {
+        *target == self.binding.target
+            && self.binding.with_current(&self.app, &self.shared, |_| true)
+    }
 }
 
 impl<R: Runtime> Gateway for DesktopGateway<R> {
@@ -350,9 +357,44 @@ impl<R: Runtime> Gateway for DesktopGateway<R> {
         // Release only happens between claim and the confirmed start, before
         // an ActiveRemoteRun exists. Pin it to this binding/registration rather
         // than active_runs so a partially inserted run cannot block rollback.
-        *target == self.binding.target
-            && self.binding.with_current(&self.app, &self.shared, |_| true)
-            && self.gateway.release(target)
+        self.pinned(target) && self.gateway.release(target)
+    }
+
+    /// The settlement's release (T4) is pinned the same way: this binding's registration must
+    /// still be the current one, whether or not the run is still active.
+    fn release_with_output(&self, target: &Target, output: &str) -> bool {
+        self.pinned(target) && self.gateway.release_with_output(target, output)
+    }
+
+    fn prepare_inputs(
+        &self,
+        target: &Target,
+        dir: &InputDir,
+        inputs: &[InputFile],
+    ) -> Result<(), InputsError> {
+        // Inputs are fetched between the claim and the confirmed start, on the claim's authority.
+        if !self.pinned(target) {
+            return Err(InputsError::Unavailable);
+        }
+        self.gateway.prepare_inputs(target, dir, inputs)
+    }
+
+    /// The settlement reads (T4) are pinned like a release: this binding's registration must
+    /// still be the current one, but the run need not be active any more.
+    fn task_live(&self, target: &Target) -> Option<bool> {
+        self.pinned(target)
+            .then(|| self.gateway.task_live(target))
+            .flatten()
+    }
+
+    fn node_state(&self, target: &Target, task: &DeliveryTask) -> Option<Option<NodeState>> {
+        self.pinned(target)
+            .then(|| self.gateway.node_state(target, task))
+            .flatten()
+    }
+
+    fn pause(&self) {
+        self.gateway.pause();
     }
 
     fn register(&self, target: &Target, task: &DeliveryTask, run: &RunState) -> bool {

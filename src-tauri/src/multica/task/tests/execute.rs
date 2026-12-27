@@ -76,6 +76,23 @@ fn expect_error<T>(result: CommandResult<T>, code: &str) {
     assert_eq!(error.code, code);
 }
 
+/// E2: an input file the execution could not get is one code with the failing step as its reason.
+#[test]
+fn an_input_file_failure_keeps_its_reason_as_a_parameter() {
+    use crate::multica::task::execute::start_error;
+    use gold_band::multica_delivery::local::InputsError;
+    for (error, reason) in [
+        (InputsError::NotLoaded, "not_loaded"),
+        (InputsError::Unavailable, "unavailable"),
+        (InputsError::TooLarge, "too_large"),
+        (InputsError::UnsafeName, "unsafe_name"),
+    ] {
+        let vm = start_error(anyhow::Error::from(error));
+        assert_eq!(vm.code, "multica.inputs-unavailable", "{reason}");
+        assert_eq!(vm.params, json!({ "reason": reason }), "{reason}");
+    }
+}
+
 struct MockGateway {
     target: Target,
     project_id: String,
@@ -121,6 +138,10 @@ impl Gateway for MockGateway {
             content: self.content.clone(),
             output_schema: None,
             node_rules: *self.rules.lock().unwrap(),
+            inputs: Vec::new(),
+            inputs_required: false,
+            auto_execute: None,
+            project_id: None,
         })
     }
 

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import i18n, { displayAppError } from '@/i18n';
 import type { DraftFieldVm, LocalDeliveryDraftVm } from '@/types';
 import {
-  buildDraftInput, canEdit, canSubmit, createFormState, evaluateDraft, mayDuplicate, newDefect, stopError, willCreateDefect,
+  buildDraftInput, canEdit, canSubmit, createFormState, evaluateDraft, mayDuplicate, newDefect, released, stopError, willCreateDefect,
   type DraftFormState,
 } from '@/components/conversation/deliveryRevisionModel';
 
@@ -14,7 +14,7 @@ const field = (key: string, kind: DraftFieldVm['kind'], extra: Partial<DraftFiel
 function draft(overrides: Partial<LocalDeliveryDraftVm> = {}): LocalDeliveryDraftVm {
   return {
     remoteTaskId: 'task', revision: 3, missingResult: false, conclusion: 'fail', fields: [], attachments: [], defects: [],
-    bugIds: [], bugIdCount: 0, confirmed: false, submission: { state: 'none' }, created: [], writable: true, ...overrides,
+    bugIds: [], bugIdCount: 0, confirmed: false, submission: { state: 'none' }, created: [], writable: true, resubmittable: true, ...overrides,
   };
 }
 const edit = (form: DraftFormState, patch: Partial<DraftFormState>): DraftFormState => ({ ...form, ...patch });
@@ -113,7 +113,7 @@ describe('delivery draft model', () => {
   it('duplicate warning, create hints and write gates derive from the returned draft', () => {
     const proposals = [defect, { ...defect, ordinal: 1, title: 'Timeout bug' }];
     const unknown = draft({
-      defects: proposals, writable: false,
+      defects: proposals, resubmittable: false,
       created: [{ kind: 'defect', ordinal: 0, title: 'Retry bug' }, { kind: 'upload', field: 'log' }],
       submission: {
         state: 'unknown', step: 'upload', field: 'report', detail: { code: 'delivery.upload_unknown', field: 'report' },
@@ -125,12 +125,25 @@ describe('delivery draft model', () => {
     // Only the proposal nothing matches is announced; a first submission carries no hint at all.
     expect(proposals.map(proposal => willCreateDefect(unknown, proposal))).toEqual([false, true]);
     expect(willCreateDefect(draft({ defects: proposals }), proposals[1])).toBe(false);
-    // Edits need a writable draft outside sending and accepted; a submit additionally needs a
-    // conclusion, and confirmed proposals when there are any.
-    expect([canEdit(unknown), canEdit(draft({ submission: { state: 'failed', step: 'verify' } })),
-      canEdit(draft({ submission: { state: 'sending' } })), canEdit(draft({ submission: { state: 'accepted' } }))]).toEqual([false, true, false, false]);
-    expect([canSubmit(unknown), canSubmit(draft({ defects: proposals })), canSubmit(draft({ defects: proposals, confirmed: true })),
-      canSubmit(draft({ missingResult: true }))]).toEqual([false, false, true, false]);
+    // Edits and submits need a writable draft the desktop still takes a submission for. That is the
+    // desktop's word: the state alone is not read for it, since remote writes end a resubmission too.
+    expect([canEdit(unknown), canEdit(draft({ resubmittable: false })), canEdit(draft({ writable: false })),
+      canEdit(draft({ submission: { state: 'failed', step: 'verify' } })), canEdit(draft({ submission: { state: 'sending' } }))]).toEqual([false, false, false, true, true]);
+    // A submit additionally needs a conclusion, and confirmed proposals when there are any.
+    expect([canSubmit(unknown), canSubmit(draft({ resubmittable: false })), canSubmit(draft({ defects: proposals })),
+      canSubmit(draft({ defects: proposals, confirmed: true })), canSubmit(draft({ missingResult: true }))]).toEqual([false, false, false, true, false]);
+  });
+
+  it('a released delivery explains itself instead of asking for a duplicate check', () => {
+    const stoppedAt = (code: string) => ({ state: 'unknown' as const, step: 'upload' as const, field: 'report', detail: { code } });
+    for (const code of ['delivery.released', 'delivery.remote_ended']) {
+      expect(released(stoppedAt(code)), code).toBe(true);
+      expect(mayDuplicate(stoppedAt(code)), code).toBe(false);
+    }
+    expect(released(stoppedAt('delivery.upload_unknown'))).toBe(false);
+    expect(released({ state: 'unknown' })).toBe(false);
+    // An upload whose outcome is merely unknown still asks for the check.
+    expect(mayDuplicate(stoppedAt('delivery.upload_unknown'))).toBe(true);
   });
 
   it('stopError maps file stop codes to the shared message and keeps other codes and params', () => {
@@ -143,7 +156,7 @@ describe('delivery draft model', () => {
     const unexpected = i18n.t('errors.app.unexpected', { message: '' });
     for (const code of ['delivery.interrupted', 'delivery.verification.unavailable', 'delivery.verification.unverified',
       'delivery.upload_rejected', 'delivery.upload_unknown', 'delivery.create_defect_rejected', 'delivery.create_defect_unknown',
-      'delivery.send_rejected', 'delivery.send_unknown', 'delivery_file']) {
+      'delivery.send_rejected', 'delivery.send_unknown', 'delivery.released', 'delivery.remote_ended', 'delivery_file']) {
       const shown = displayAppError(i18n.t, stopError({ code, field: 'report', ordinal: 2 }));
       expect(shown, code).not.toBe(unexpected);
       expect(shown, code).toBe(i18n.t(`errors.${code.startsWith('delivery_file') ? 'delivery.file' : code}`, { field: 'report', ordinal: 2 }));

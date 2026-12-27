@@ -47,6 +47,11 @@ describe('demo management read contracts', () => {
     await expect(api.startRemoteQueuedTask({
       locator, sourceContent: preview.content, input: { projectId: 'default', runMode: 'direct', content: preview.content },
     })).rejects.toEqual({ code: 'multica.node-delivery-unavailable', params: {} });
+    // One task stands in for an input this device cannot take; nothing is executed either way.
+    await expect(api.startRemoteQueuedTask({
+      locator: { ...locator, remoteTaskId: refund.tasks[1].remoteTaskId }, sourceContent: preview.content,
+      input: { projectId: 'default', runMode: 'direct', content: preview.content },
+    })).rejects.toEqual({ code: 'multica.inputs-unavailable', params: { reason: 'too_large' } });
     const moreTasks = await api.getRemoteTaskBoard({ ...query, registrationId, cursor: refund.nextCursor, issueId: refund.issueId });
     expect(moreTasks.groups.map(g => [g.issueId, g.tasks.map(t => t.status)])).toEqual([[refund.issueId, ['failed']]]);
     const moreGroups = await api.getRemoteTaskBoard({ ...query, registrationId, cursor: nextCursor });
@@ -89,7 +94,7 @@ describe('demo management read contracts', () => {
     expect(verify.nextCursor).toEqual(expect.any(String));
     expect(verify.items).toEqual([
       expect.objectContaining({
-        kind: 'submission', remoteTaskId: 'demo-statement', revision: 2, state: 'unknown', step: 'upload', field: 'report',
+        kind: 'submission', remoteTaskId: 'demo-statement', revision: 2, state: 'unknown', step: 'upload', field: 'report', resubmittable: false,
       }),
     ]);
     expect(verify.items[0]).not.toHaveProperty('operationId');
@@ -98,15 +103,16 @@ describe('demo management read contracts', () => {
     });
     expect(more.items).toEqual([
       expect.objectContaining({
-        kind: 'submission', remoteTaskId: 'demo-reconciliation', revision: 2, state: 'unknown', step: 'upload', field: 'report',
-        detail: { code: 'delivery.upload_unknown', field: 'report' },
+        kind: 'submission', remoteTaskId: 'demo-reconciliation', revision: 2, state: 'unknown', step: 'upload', field: 'report', resubmittable: false,
+        // A released execution: the sheet explains it instead of warning about a duplicate.
+        detail: { code: 'delivery.released' },
       }),
     ]);
     expect(more.nextCursor).toBeNull();
     const revise = await api.listLocalPendingSubmissions({ ...query, category: 'revise' });
     expect(revise.items).toEqual([
       expect.objectContaining({
-        kind: 'submission', remoteTaskId: 'demo-classify', revision: 2, state: 'failed', step: 'upload', field: 'report',
+        kind: 'submission', remoteTaskId: 'demo-classify', revision: 2, state: 'failed', step: 'upload', field: 'report', resubmittable: true,
         detail: { code: 'delivery.upload_rejected', field: 'report' },
       }),
     ]);
@@ -148,7 +154,7 @@ describe('demo management read contracts', () => {
     const request: LocalDeliveryReviewRequest = { locator, revision: 2 };
     const statement: LocalDeliveryDraftVm = await api.reviewLocalDelivery(request);
     expect(statement).toMatchObject({
-      remoteTaskId: 'demo-statement', revision: 2, conclusion: 'fail', missingResult: false, confirmed: false, writable: false,
+      remoteTaskId: 'demo-statement', revision: 2, conclusion: 'fail', missingResult: false, confirmed: false, writable: false, resubmittable: false,
       submission: { state: 'unknown', step: 'upload', field: 'report', detail: { code: 'delivery.upload_unknown', field: 'report' } },
       reason: expect.any(String), note: expect.any(String), bugIds: [], bugIdCount: 0,
     });
@@ -156,17 +162,18 @@ describe('demo management read contracts', () => {
     expect(statement.fields).toContainEqual(expect.objectContaining({
       key: 'report', kind: 'file', current: 'statement-summary.html', frozen: true,
     }));
-    expect(statement.attachments).toEqual([expect.objectContaining({ field: 'report', name: expect.any(String), bytes: expect.any(Number) })]);
+    expect(statement.attachments).toEqual([expect.objectContaining({ field: 'report', name: expect.any(String), bytes: expect.any(Number), independent: false })]);
     expect(statement.defects.length).toBeGreaterThan(0);
     // The row stopped after one of its proposals was created, so the sheet can warn about a duplicate.
     expect(statement.created).toEqual([expect.objectContaining({ kind: 'defect', ordinal: 0 })]);
     const reconciliation = await api.reviewLocalDelivery({ ...request, locator: { ...locator, remoteTaskId: 'demo-reconciliation' } });
-    expect(reconciliation).toMatchObject({ remoteTaskId: 'demo-reconciliation', conclusion: 'pass', writable: false });
+    expect(reconciliation).toMatchObject({ remoteTaskId: 'demo-reconciliation', conclusion: 'pass', writable: false, resubmittable: false,
+      submission: { state: 'unknown', detail: { code: 'delivery.released' } } });
     expect(reconciliation.reason).toBeUndefined();
     expect(reconciliation.defects).toEqual([]);
     expect(reconciliation.created).toEqual([]);
     const classify = await api.reviewLocalDelivery({ ...request, locator: { ...locator, remoteTaskId: 'demo-classify' } });
-    expect(classify).toMatchObject({ remoteTaskId: 'demo-classify', conclusion: 'fail', writable: true, submission: { state: 'failed' } });
+    expect(classify).toMatchObject({ remoteTaskId: 'demo-classify', conclusion: 'fail', writable: true, resubmittable: true, submission: { state: 'failed' } });
 
     const conflict = { code: 'delivery.conflict', params: {} };
     await expect(api.reviewLocalDelivery({ ...request, locator: { ...locator, remoteTaskId: 'unknown-task' } })).rejects.toEqual(conflict);
@@ -178,11 +185,14 @@ describe('demo management read contracts', () => {
         .rejects.toMatchObject({ code: 'demo.resource-not-found' });
     }
     // The demo never writes: every write command refuses once its locator is validated.
+    // A result the desktop would not take again is refused with the code the desktop uses.
+    const notResubmittable = { code: 'delivery.not_resubmittable', params: {} };
     const saveRequest: SaveLocalDeliveryRequest = { ...request, draft: { conclusion: 'pass' } };
     await expect(api.saveLocalDelivery(saveRequest)).rejects.toEqual(unavailable);
     await expect(api.confirmLocalDeliveryDefects(request)).rejects.toEqual(unavailable);
     await expect(api.revokeLocalDeliveryDefects(request)).rejects.toEqual(unavailable);
-    await expect(api.submitLocalDelivery(request)).rejects.toEqual(unavailable);
+    await expect(api.submitLocalDelivery(request)).rejects.toEqual(notResubmittable);
+    await expect(api.submitLocalDelivery({ ...request, locator: { ...locator, remoteTaskId: 'demo-classify' } })).rejects.toEqual(unavailable);
     for (const override of [
       { workspaceId: 'other' }, { bindingGeneration: 1 }, { runtimeId: 'retired-runtime' }, { registrationId: 'retired-registration' },
     ]) {
@@ -201,24 +211,28 @@ describe('demo management read contracts', () => {
       workspaceId: 'demo-team', bindingGeneration: 0, runtimeId: 'demo-runtime', registrationId: 'demo-registration', remoteTaskId: 'demo-delivery',
     };
     const request = { locator, revision: 2 };
+    // The draft is written and waits for the user; nothing is on Multica yet.
     expect(await api.getLocalDeliveryState(run)).toEqual({ locator, delivery: {
-      revision: 2, conclusion: 'pass', missingResult: false, confirmed: false,
-      submission: { state: 'unknown', step: 'upload', field: 'evidence', detail: { code: 'delivery.upload_unknown', field: 'evidence' } },
+      revision: 2, conclusion: 'pass', missingResult: false, confirmed: false, resubmittable: true, submission: { state: 'none' },
     } });
-    // The uploads stopped at the chart: the report before it is on Multica already, the rest exist locally only.
     const link = (name: string) => `https://m.example/demo-team/tasks/demo-delivery/files/${name}`;
-    expect((await api.reviewLocalDelivery(request)).attachments.map((file) => [file.field, file.markdownUrl])).toEqual([
-      ['report', link('settlement-summary.md')], ['evidence', null], ['samples', null],
+    const waiting = await api.reviewLocalDelivery(request);
+    expect(waiting).toMatchObject({ writable: true, resubmittable: true });
+    expect(waiting.attachments.map((file) => [file.field, file.independent, file.markdownUrl])).toEqual([
+      ['report', false, null], ['evidence', false, null], ['ticket-samples.zip', true, null],
     ]);
+    // The samples are listed on their own: no field carries them.
+    expect(waiting.fields.map((field) => field.key)).toEqual(['summary', 'matched_store_count', 'report', 'evidence']);
     const report = await api.readLocalDeliveryFile({ ...request, field: 'report' });
     expect(report).toMatchObject({ title: 'settlement-summary.md', kind: 'remote-delivery-file', metadata: { encoding: 'text', mimeType: 'text/markdown' } });
     expect(report.content).toMatch(/^# (门店结算汇总|Store settlement summary)/);
     expect(await api.readLocalDeliveryFile({ ...request, field: 'evidence' })).toMatchObject({
       title: 'refund-chart.png', kind: 'remote-delivery-file', metadata: { encoding: 'binary', mimeType: 'image/png' },
     });
-    expect(await api.readLocalDeliveryFile({ ...request, field: 'samples' })).toMatchObject({
+    expect(await api.readLocalDeliveryFile({ ...request, field: 'ticket-samples.zip' })).toMatchObject({
       title: 'ticket-samples.zip', kind: 'remote-delivery-file', content: '', metadata: { encoding: 'binary', mimeType: 'application/zip' },
     });
+    await expect(api.readLocalDeliveryFile({ ...request, field: 'samples' })).rejects.toMatchObject({ code: 'demo.resource-not-found' });
     await expect(api.readLocalDeliveryFile({ ...request, field: 'unknown' })).rejects.toMatchObject({ code: 'demo.resource-not-found' });
     await expect(api.readLocalDeliveryFile({ ...request, locator: { ...locator, workspaceId: 'other' }, field: 'report' }))
       .rejects.toMatchObject({ code: 'demo.resource-not-found' });
@@ -228,13 +242,15 @@ describe('demo management read contracts', () => {
     // Submitting recycles the local copies: the sheet rereads the replaced draft and finds it accepted.
     await expect(api.submitLocalDelivery(request)).rejects.toEqual({ code: 'delivery.conflict', params: {} });
     const accepted = await api.reviewLocalDelivery(request);
-    expect(accepted.submission.state).toBe('accepted');
+    expect(accepted).toMatchObject({ writable: false, resubmittable: false, submission: { state: 'accepted' } });
     expect(accepted.attachments.map((file) => file.markdownUrl)).toEqual([link('settlement-summary.md'), link('refund-chart.png'), link('ticket-samples.zip')]);
+    // An accepted result is not taken again.
+    await expect(api.submitLocalDelivery(request)).rejects.toEqual({ code: 'delivery.not_resubmittable', params: {} });
     await expect(api.readLocalDeliveryFile({ ...request, field: 'report' })).rejects.toMatchObject({ code: 'delivery.not_found' });
     await expect(api.exportLocalDeliveryFile({ ...request, field: 'report', destination: 'D:/out/report.md' })).rejects.toMatchObject({ code: 'delivery.not_found' });
-    expect((await api.getLocalDeliveryState(run))!.delivery.submission.state).toBe('accepted');
+    expect((await api.getLocalDeliveryState(run))!.delivery).toMatchObject({ resubmittable: false, submission: { state: 'accepted' } });
     // A fresh demo starts over.
-    expect((await createDemoApi().reviewLocalDelivery(request)).submission.state).toBe('unknown');
+    expect((await createDemoApi().reviewLocalDelivery(request)).submission.state).toBe('none');
   });
   it('keeps browser local pending and delivery reads explicitly unavailable', async () => {
     const unavailable = { code: 'multica.node-delivery-unavailable', params: {} };

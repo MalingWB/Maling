@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     Delivery, MAX_DELIVERY_BYTES, MAX_LOCAL_ATTACHMENTS, NodeRules, OutputSchema,
-    parse_delivery_v1, valid_key,
+    parse_manifest_v1, valid_key,
 };
 use crate::acp::{events::AcpLifecycleHeader, interaction::AcpPromptInteractionIdentity};
 use crate::config::RemoteRetryOwner;
@@ -20,8 +20,12 @@ use crate::storage::GoldBandPaths;
 mod cleanup;
 mod files;
 pub use files::FileError;
+mod inputs;
+pub use inputs::{InputDir, InputsError};
 mod prompt;
 pub use prompt::DeliveryPromptError;
+mod settlement;
+pub use settlement::{NodeState, RemoteState, Settlement};
 mod source;
 pub use source::*;
 mod store;
@@ -54,6 +58,8 @@ pub enum StoreError {
     Verification(#[from] VerificationError),
     #[error("delivery.conflict")]
     Conflict,
+    #[error("delivery.not_resubmittable")]
+    NotResubmittable,
     #[error("delivery.not_found")]
     NotFound,
     #[error("delivery.capacity")]
@@ -224,6 +230,9 @@ pub struct DeliveryRecord {
     pub source: DeliverySource,
     /// None until published, or after a successful execution produced no result file.
     pub draft: Option<Delivery>,
+    /// The standalone files of the published manifest, as it lists them. They are
+    /// frozen attachments like the ones a `file` field names.
+    pub files: Vec<String>,
     missing_result: bool,
     /// Metadata of the frozen attachments the published draft references. It outlives
     /// their local copy, which an accepted submission gives up.
@@ -317,17 +326,22 @@ impl RawRecord {
                 bytes: entry.bytes,
             })
             .collect();
+        let published = self
+            .result
+            .as_deref()
+            .map(parse_manifest_v1)
+            .transpose()
+            .map_err(|_| StoreError::Corrupt)?;
+        let (draft, files) = published.map_or((None, Vec::new()), |manifest| {
+            (Some(manifest.delivery), manifest.files)
+        });
         Ok(DeliveryRecord {
             task,
             output_schema: self.output_schema,
             revision: self.revision,
             source,
-            draft: self
-                .result
-                .as_deref()
-                .map(parse_delivery_v1)
-                .transpose()
-                .map_err(|_| StoreError::Corrupt)?,
+            draft,
+            files,
             missing_result: self.missing_result,
             attachments,
             confirmed_revision: self.confirmed_revision,
@@ -443,7 +457,7 @@ impl DeliveryStore {
     /// Best effort once unreferenced; startup maintenance removes what a failure leaves.
     fn discard_snapshot(&self, id: Option<&str>) {
         if let Some(id) = id
-            && let Err(error) = files::remove_registered(&self.root, id, false)
+            && let Err(error) = files::remove_registered(&self.root, id, files::Managed::Snapshot)
         {
             tracing::warn!(code = "delivery.snapshot_cleanup_failed", reason = %error);
         }

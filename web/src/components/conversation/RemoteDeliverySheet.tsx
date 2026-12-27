@@ -262,11 +262,13 @@ export function RemoteDeliverySheet(props: RemoteDeliverySheetProps) {
         </div>}
         {reviewing && <div className={DELIVERY_FOOTER_CLASS}>
           {state.error !== null && <DeliveryErrorLine error={state.error} />}
-          {!draft.writable && <p data-testid="remote-delivery-read-only"
+          {!canEdit(draft) && <p data-testid="remote-delivery-read-only"
             className="min-w-0 text-xs text-muted-foreground [overflow-wrap:anywhere]">{t('remote.delivery.readOnly')}</p>}
           {confirmRequired && <p id="remote-delivery-confirm-required"
             className="min-w-0 text-xs text-muted-foreground [overflow-wrap:anywhere]">{t('remote.delivery.confirmRequired')}</p>}
-          <div className="flex flex-wrap items-center justify-end gap-2">
+          {/* The desktop says whether a submission can still be started. A result that cannot be
+              resubmitted is only reviewed here; its files stay readable. */}
+          {draft.resubmittable && <div className="flex flex-wrap items-center justify-end gap-2">
             <Button type="button" variant="outline" data-testid="remote-delivery-edit" disabled={busy || !canEdit(draft)} onClick={edit}>
               <Pencil />{t('remote.delivery.edit')}
             </Button>
@@ -281,10 +283,9 @@ export function RemoteDeliverySheet(props: RemoteDeliverySheetProps) {
               aria-describedby={confirmRequired ? 'remote-delivery-confirm-required' : undefined} onClick={() => void submit()}>
               {action === 'submit' && <Loader2 className="animate-spin" />}
               {action === 'submit' ? t('remote.delivery.submitting')
-                : draft.submission.state === 'failed' || draft.submission.state === 'unknown'
-                  ? t('remote.delivery.resubmit') : t('remote.delivery.submit')}
+                : draft.submission.state === 'failed' ? t('remote.delivery.resubmit') : t('remote.delivery.submit')}
             </Button>
-          </div>
+          </div>}
         </div>}
       </SheetContent>
     </Sheet>
@@ -293,7 +294,8 @@ export function RemoteDeliverySheet(props: RemoteDeliverySheetProps) {
 
 /** Why a submission is not accepted; the pending rows and the sheet show the same reading.
  *  Ordinals are zero-based on the desktop and shown the way the defect list shows them. Only the
- *  sheet (`warnDuplicate`) spells out a possible duplicate: a row under "to verify" already asks for it. */
+ *  sheet (`warnDuplicate`) spells out a possible duplicate: a row under "to verify" already asks
+ *  for it. A released delivery shows its own explanation instead of that warning. */
 export function SubmissionStatus({ submission, warnDuplicate = false, className }: {
   submission: SubmissionState; warnDuplicate?: boolean; className?: string;
 }) {

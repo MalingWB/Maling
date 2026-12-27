@@ -4,7 +4,7 @@ import type {
   LocalDeliveryFileRequest, LocalDeliveryReviewRequest, LocalManualCheckVm, LocalPendingAttachmentVm, LocalPendingCategory,
   LocalPendingItemVm, LocalRunDeliveryVm, RecordLocalManualCheckRequest, RemoteBoardTaskVm, RemoteOutputFieldVm, RemoteQueueLocator, RemoteQueuePreviewVm,
   RemoteSkillListItemVm, RemoteSkillPullItemResultVm, RemoteTaskBoardQuery, RemoteTaskGroupVm, RemoteTaskOptionsQuery,
-  RemoteTaskVm, SaveLocalDeliveryRequest, ScheduledOccurrenceVm, ScheduledTaskVm,
+  RemoteTaskVm, SaveLocalDeliveryRequest, ScheduledOccurrenceVm, ScheduledTaskVm, StartRemoteTaskRequest,
 } from '@/types';
 import { DEMO_DELIVERY_TASK_ID, DEMO_PROJECT_ID, DEMO_RUN_ID, demoTitle } from './fixtures';
 import { missing } from './history-query';
@@ -66,12 +66,13 @@ function pendingItems(category: LocalPendingCategory): LocalPendingItemVm[] {
   if (category === 'verify') {
     return [
       // 停在上传且已建过一条缺陷：抽屉里同时出现“可能产生重复”和“将新建缺陷”。
-      { kind: 'submission', remoteTaskId: statementId, updatedAt: 1757379600, revision: 2, state: 'unknown', step: 'upload', field: 'report', detail: { code: 'delivery.upload_unknown', field: 'report' } },
-      { kind: 'submission', remoteTaskId: 'demo-reconciliation', updatedAt: 1757379500, revision: 2, state: 'unknown', step: 'upload', field: 'report', detail: { code: 'delivery.upload_unknown', field: 'report' } },
+      { kind: 'submission', remoteTaskId: statementId, updatedAt: 1757379600, revision: 2, state: 'unknown', step: 'upload', field: 'report', resubmittable: false, detail: { code: 'delivery.upload_unknown', field: 'report' } },
+      // 结果不明后已释放本次执行：抽屉显示新停因的说明，不再提示可能重复。
+      { kind: 'submission', remoteTaskId: 'demo-reconciliation', updatedAt: 1757379500, revision: 2, state: 'unknown', step: 'upload', field: 'report', resubmittable: false, detail: { code: 'delivery.released' } },
     ];
   }
   return [
-    { kind: 'submission', remoteTaskId: 'demo-classify', updatedAt: 1757379400, revision: 2, state: 'failed', step: 'upload', field: 'report', detail: { code: 'delivery.upload_rejected', field: 'report' } },
+    { kind: 'submission', remoteTaskId: 'demo-classify', updatedAt: 1757379400, revision: 2, state: 'failed', step: 'upload', field: 'report', resubmittable: true, detail: { code: 'delivery.upload_rejected', field: 'report' } },
   ];
 }
 
@@ -88,7 +89,8 @@ function findPending(remoteTaskId: string): PendingSubmission | undefined {
 
 // 演示只读当前稿：与待处理摘要保持一致的状态和静态展示内容，不读写任何文件。
 function pendingDraft(item: PendingSubmission, en: boolean): LocalDeliveryDraftVm {
-  // 只有待修订行可写，用来在浏览器里检查表单布局；演示的所有写命令仍然拒绝。
+  // 只有待修订行可写、可重提，用来在浏览器里检查表单布局；演示的所有写命令仍然拒绝。
+  const resubmittable = item.resubmittable;
   const base = {
     remoteTaskId: item.remoteTaskId,
     revision: item.revision,
@@ -97,7 +99,8 @@ function pendingDraft(item: PendingSubmission, en: boolean): LocalDeliveryDraftV
     bugIds: [],
     bugIdCount: 0,
     confirmed: false,
-    writable: item.remoteTaskId === 'demo-classify',
+    writable: resubmittable,
+    resubmittable,
   };
   const file = (key: string, current: string): DraftFieldVm =>
     ({ key, kind: 'file', required: true, options: [], current, frozen: true });
@@ -115,7 +118,7 @@ function pendingDraft(item: PendingSubmission, en: boolean): LocalDeliveryDraftV
       ],
       reason: en ? 'Three stores reported settlement differences after local midnight.' : '三家门店在当地零点后结算存在差额。',
       note: en ? 'Refunds posted after midnight were not included.' : '零点后入账的退款未计入汇总。',
-      attachments: [{ field: 'report', name: 'statement-summary.html', bytes: 4096 }],
+      attachments: [{ field: 'report', name: 'statement-summary.html', bytes: 4096, independent: false }],
       defects: [
         { ordinal: 0, title: created, severity: 'major', foundStage: 'test',
           description: en ? '1. Post a refund after local midnight.\n2. The store total does not include it.' : '1. 在当地零点后入账一笔退款。\n2. 门店汇总未计入这笔退款。' },
@@ -134,7 +137,7 @@ function pendingDraft(item: PendingSubmission, en: boolean): LocalDeliveryDraftV
         file('report', 'reconciliation.csv'),
       ],
       note: en ? 'All stores now close books at local midnight.' : '各门店已按当地零点划分账期。',
-      attachments: [{ field: 'report', name: 'reconciliation.csv', bytes: 2048 }],
+      attachments: [{ field: 'report', name: 'reconciliation.csv', bytes: 2048, independent: false }],
       defects: [],
       created: [],
     };
@@ -148,7 +151,7 @@ function pendingDraft(item: PendingSubmission, en: boolean): LocalDeliveryDraftV
       file('report', 'classification.md'),
     ],
     reason: en ? 'Ticket samples are missing the resolution field.' : '工单样本缺少处理结果字段。',
-    attachments: [{ field: 'report', name: 'classification.md', bytes: 1024 }],
+    attachments: [{ field: 'report', name: 'classification.md', bytes: 1024, independent: false }],
     defects: [
       { ordinal: 0, title: en ? 'Classification report omits resolved tickets' : '分类报告遗漏已解决工单', severity: 'critical', foundStage: 'dev',
         description: en ? 'Filter the sample by status "resolved" and compare the counts with the report.' : '按状态“已解决”筛选样本，与报告中的数量对比。' },
@@ -319,21 +322,19 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
   let cancelledPull: number | undefined;
   // ── The delivery of the task this machine executed, reviewed from its conversation ──
   const DELIVERY_REVISION = 2;
-  /** The uploads go in order; the submission stopped at the chart, whose outcome is unknown. */
-  const deliveryStop = { state: 'unknown' as const, step: 'upload' as const, field: 'evidence' };
   /** Set once the user submits: the local copies are recycled and only the remote links remain. */
   let deliverySubmitted = false;
   const remoteFile = (name: string) => `https://m.example/demo-team/tasks/${DEMO_DELIVERY_TASK_ID}/files/${name}`;
+  /** The samples are listed on their own in the manifest: no field references them, so they are known by name. */
+  const samples = 'ticket-samples.zip';
   function deliveryAttachments(): LocalPendingAttachmentVm[] {
     const files: LocalPendingAttachmentVm[] = [
-      { field: 'report', name: 'settlement-summary.md', bytes: 1840 },
-      { field: 'evidence', name: 'refund-chart.png', bytes: 9640 },
-      { field: 'samples', name: 'ticket-samples.zip', bytes: 48_128 },
+      { field: 'report', name: 'settlement-summary.md', bytes: 1840, independent: false },
+      { field: 'evidence', name: 'refund-chart.png', bytes: 9640, independent: false },
+      { field: samples, name: samples, bytes: 48_128, independent: true },
     ];
-    // The files listed before the one the upload stopped at are on Multica already.
-    const stoppedAt = files.findIndex(file => file.field === deliveryStop.field);
-    return files.map((file, index) => ({ ...file,
-      markdownUrl: deliverySubmitted || index < stoppedAt ? remoteFile(file.name) : null }));
+    // Nothing is on Multica before the submission is accepted.
+    return files.map(file => ({ ...file, markdownUrl: deliverySubmitted ? remoteFile(file.name) : null }));
   }
   function deliveryDraft(en: boolean): LocalDeliveryDraftVm {
     const files = deliveryAttachments();
@@ -345,12 +346,13 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
         { key: 'summary', name: en ? 'Summary' : '核对说明', kind: 'text', required: true, options: [], frozen: false,
           current: en ? 'Totals reconciled by store and order ID' : '已按门店和订单编号核对结算汇总' },
         { key: 'matched_store_count', name: en ? 'Matched stores' : '对账一致门店数', kind: 'number', required: true, options: [], frozen: false, current: 12 },
-        ...files.map(file),
+        ...files.filter(attachment => !attachment.independent).map(file),
       ],
       note: en ? 'Three stores still differ after local midnight; the chart shows by how much.' : '三家门店在当地零点后仍有差额，见图表。',
       attachments: files, defects: [], bugIds: [], bugIdCount: 0, confirmed: false,
-      submission: deliverySubmitted ? { state: 'accepted' } : { ...deliveryStop, detail: { code: 'delivery.upload_unknown', field: deliveryStop.field } },
-      created: [], writable: true,
+      // The draft waits for the user to submit it; an accepted one is a record that can only be viewed.
+      submission: deliverySubmitted ? { state: 'accepted' } : { state: 'none' },
+      created: [], writable: !deliverySubmitted, resubmittable: !deliverySubmitted,
     };
   }
   /** A single-series bar chart of the differences per store, drawn as the PNG the agent would have attached. */
@@ -397,7 +399,7 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
       return { title: 'refund-chart.png', kind: 'remote-delivery-file', content: content,
         metadata: { encoding: 'binary', mimeType: 'image/png', size: Math.floor(content.length * 3 / 4) } };
     }
-    if (field === 'samples') return { title: 'ticket-samples.zip', kind: 'remote-delivery-file', content: '',
+    if (field === samples) return { title: samples, kind: 'remote-delivery-file', content: '',
       metadata: { encoding: 'binary', mimeType: 'application/zip', size: 48_128 } };
     return null;
   }
@@ -544,14 +546,18 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
       // The demo has no execution gateway, so every task only previews.
       return { ...boardScope, remoteTaskId: task.item.remoteTaskId, ...task.preview(), execution: 'gateway' };
     },
-    startRemoteQueuedTask() {
+    startRemoteQueuedTask(request: StartRemoteTaskRequest) {
+      // One task shows how an input this device cannot take is reported; the demo executes nothing.
+      if (request.locator.remoteTaskId === 'demo-refund-form') {
+        return Promise.reject({ code: 'multica.inputs-unavailable', params: { reason: 'too_large' } });
+      }
       return Promise.reject({ code: 'multica.node-delivery-unavailable', params: {} });
     },
     // The conversation of the executed task resolves its delivery by the local run, as the desktop does.
     async getLocalDeliveryState(run: ConversationRunLocatorVm): Promise<LocalRunDeliveryVm | null> {
       if (run.projectId !== DEMO_PROJECT_ID || run.taskId !== DEMO_DELIVERY_TASK_ID || run.runId !== DEMO_RUN_ID) return null;
-      const { revision, conclusion, missingResult, confirmed, submission } = deliveryDraft(language() === 'en');
-      return { locator: { ...boardScope, remoteTaskId: DEMO_DELIVERY_TASK_ID }, delivery: { revision, conclusion, missingResult, confirmed, submission } };
+      const { revision, conclusion, missingResult, confirmed, resubmittable, submission } = deliveryDraft(language() === 'en');
+      return { locator: { ...boardScope, remoteTaskId: DEMO_DELIVERY_TASK_ID }, delivery: { revision, conclusion, missingResult, confirmed, resubmittable, submission } };
     },
     async listLocalPendingSubmissions(query) {
       if (query.workspaceId !== workspace.id || query.bindingGeneration !== bindingGeneration) missing();
@@ -609,12 +615,17 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
     },
     async submitLocalDelivery(request: LocalDeliveryReviewRequest): Promise<LocalDeliveryDraftVm> {
       checkScope(request.locator);
+      const notResubmittable = { code: 'delivery.not_resubmittable', params: {} };
       // Submitting the conversation's delivery recycles the local copies; the sheet rereads the replaced
       // draft and finds it accepted, with only the remote links left.
       if (request.locator.remoteTaskId === DEMO_DELIVERY_TASK_ID) {
+        if (deliverySubmitted) throw notResubmittable;
         deliverySubmitted = true;
         throw { code: 'delivery.conflict', params: {} };
       }
+      // A listed result the desktop would not take again is refused the way the desktop refuses it.
+      const item = findPending(request.locator.remoteTaskId);
+      if (item && !item.resubmittable) throw notResubmittable;
       throw { code: 'delivery.authority_unavailable', params: {} };
     },
     async recordLocalManualCheck(request: RecordLocalManualCheckRequest): Promise<LocalManualCheckVm> {

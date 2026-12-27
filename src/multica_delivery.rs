@@ -21,6 +21,11 @@ mod tests;
 pub const MAX_DELIVERY_BYTES: usize = 256 * 1024;
 pub const MAX_LOCAL_ATTACHMENTS: usize = 10;
 pub const MAX_NEW_DEFECTS: usize = 20;
+/// The inputs of one task: at most this many files, each and all together within
+/// these byte limits. They are streamed, never held in memory.
+pub const MAX_INPUT_FILES: usize = 50;
+pub const MAX_INPUT_FILE_BYTES: u64 = 100 * 1024 * 1024;
+pub const MAX_INPUT_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 /// The server accepts at most this many characters in a conclusion's fields and note
 /// together. A proposed defect's description keeps the same bound per item.
 pub const MAX_OUTPUT_CHARS: usize = 16_000;
@@ -107,16 +112,29 @@ pub struct NodeRules {
     pub can_fail: bool,
     /// The node requires a written result: "pass" and "fail" then need a note.
     pub require_output: bool,
+    /// The node binds a standalone file list to its conclusion (`files` in the manifest).
+    pub attachment_list: bool,
 }
 
 impl Default for NodeRules {
-    /// Nothing is withheld when the server did not say.
+    /// Nothing is withheld when the server did not say, and no file list is offered.
     fn default() -> Self {
         Self {
             can_fail: true,
             require_output: false,
+            attachment_list: false,
         }
     }
+}
+
+/// A `result.json` v1: the conclusion and the local files it delivers beside any
+/// `file` field. The list is part of the candidate, never of a saved document's
+/// authorization to send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Manifest {
+    pub delivery: Delivery,
+    /// The standalone files in the order the manifest lists them, as written.
+    pub files: Vec<String>,
 }
 
 /// Structural errors carry no candidate values or parser diagnostics.
@@ -137,6 +155,8 @@ pub enum DeliveryError {
     InvalidField { field: String },
     UnsafeFileName { field: String },
     TooManyLocalAttachments,
+    InvalidFiles,
+    InvalidFile { index: usize },
     InvalidDefects,
     TooManyDefects,
     InvalidDefect { index: usize },
@@ -147,6 +167,17 @@ pub enum DeliveryError {
 
 /// Parse one bounded UTF-8 object. Optional members may be absent, never `null`.
 pub fn parse_delivery_v1(bytes: &[u8]) -> Result<Delivery, DeliveryError> {
+    parse_v1(bytes, false).map(|(delivery, _)| delivery)
+}
+
+/// `parse_delivery_v1` for a manifest: `pass` and `fail` may also carry a top-level
+/// `files` array of `{"file":"<name>"}`, counted with the files the fields reference.
+pub fn parse_manifest_v1(bytes: &[u8]) -> Result<Manifest, DeliveryError> {
+    let (delivery, files) = parse_v1(bytes, true)?;
+    Ok(Manifest { delivery, files })
+}
+
+fn parse_v1(bytes: &[u8], manifest: bool) -> Result<(Delivery, Vec<String>), DeliveryError> {
     if bytes.len() > MAX_DELIVERY_BYTES {
         return Err(DeliveryError::TooLarge);
     }
@@ -166,7 +197,9 @@ pub fn parse_delivery_v1(bytes: &[u8]) -> Result<Delivery, DeliveryError> {
     let Value::Object(mut root) = value else {
         return Err(DeliveryError::ExpectedObject);
     };
-    let delivery = match root.remove("conclusion").as_ref().and_then(Value::as_str) {
+    let conclusion = root.remove("conclusion");
+    let conclusion = conclusion.as_ref().and_then(Value::as_str);
+    let delivery = match conclusion {
         Some("pass") => Delivery::Pass {
             fields: parse_fields(root.remove("fields"))?,
             note: parse_note(root.remove("note"))?,
@@ -195,13 +228,64 @@ pub fn parse_delivery_v1(bytes: &[u8]) -> Result<Delivery, DeliveryError> {
         }
         _ => return Err(DeliveryError::InvalidConclusion),
     };
-    // Includes members belonging only to a different conclusion/category, even if empty.
+    // Only a manifest's pass or fail carries the standalone file list.
+    let files = match root.remove("files") {
+        None => Vec::new(),
+        Some(value) if manifest && matches!(conclusion, Some("pass" | "fail")) => {
+            let referenced = delivery
+                .fields()
+                .into_iter()
+                .flatten()
+                .filter(|(_, value)| matches!(value, FieldValue::File(_)))
+                .count();
+            parse_files(value, referenced)?
+        }
+        // Includes members belonging only to a different conclusion/category, even if empty.
+        Some(_) => {
+            return Err(DeliveryError::UnexpectedField {
+                pointer: json_pointer(["files"]),
+            });
+        }
+    };
     if let Some(key) = root.keys().next() {
         return Err(DeliveryError::UnexpectedField {
             pointer: json_pointer([key.as_str()]),
         });
     }
-    Ok(delivery)
+    Ok((delivery, files))
+}
+
+/// The standalone files share the count of the field files: one list of attachments.
+fn parse_files(value: Value, referenced: usize) -> Result<Vec<String>, DeliveryError> {
+    let Value::Array(items) = value else {
+        return Err(DeliveryError::InvalidFiles);
+    };
+    if referenced + items.len() > MAX_LOCAL_ATTACHMENTS {
+        return Err(DeliveryError::TooManyLocalAttachments);
+    }
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let invalid = || DeliveryError::InvalidFile { index };
+            let Value::Object(mut entry) = item else {
+                return Err(invalid());
+            };
+            if let Some(key) = entry.keys().find(|key| key.as_str() != "file") {
+                return Err(DeliveryError::UnexpectedField {
+                    pointer: json_pointer(["files", &index.to_string(), key]),
+                });
+            }
+            let Some(Value::String(name)) = entry.remove("file") else {
+                return Err(invalid());
+            };
+            // A standalone file is named like a field's: one portable component.
+            if !safe_file_name(&name) {
+                return Err(invalid());
+            }
+            Ok(name)
+        })
+        .collect()
 }
 
 fn parse_note(value: Option<Value>) -> Result<Option<String>, DeliveryError> {

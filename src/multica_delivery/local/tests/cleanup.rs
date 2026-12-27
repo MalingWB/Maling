@@ -1,11 +1,21 @@
 use super::*;
 
 fn snapshot_dir(store: &DeliveryStore, id: &str) -> std::path::PathBuf {
-    store.root.join(files::managed_name(id, false).unwrap())
+    store
+        .root
+        .join(files::managed_name(id, files::Managed::Snapshot).unwrap())
 }
 
 fn turn_dir(store: &DeliveryStore, id: &str) -> std::path::PathBuf {
-    store.root.join(files::managed_name(id, true).unwrap())
+    store
+        .root
+        .join(files::managed_name(id, files::Managed::Turn).unwrap())
+}
+
+fn inputs_dir(store: &DeliveryStore, id: &str) -> std::path::PathBuf {
+    store
+        .root
+        .join(files::managed_name(id, files::Managed::Inputs).unwrap())
 }
 
 fn publish_with_file(
@@ -54,6 +64,10 @@ fn startup_recovers_sending_removes_orphans_and_keeps_referenced() {
     fs::write(snapshot_dir(&store, &orphan).join("blob"), b"x").unwrap();
     fs::create_dir(turn_dir(&store, &turn_id)).unwrap();
     fs::write(turn_dir(&store, &turn_id).join("result.json"), b"{}").unwrap();
+    // An input directory a crash left behind goes the way of a turn directory.
+    let inputs = uuid::Uuid::new_v4().to_string();
+    fs::create_dir(inputs_dir(&store, &inputs)).unwrap();
+    fs::write(inputs_dir(&store, &inputs).join("spec.md"), b"input").unwrap();
     fs::write(store.root.join(".delivery-0.lock"), b"").unwrap();
     fs::write(store.root.join("notes.txt"), b"keep").unwrap();
     let root = store.root.clone();
@@ -69,6 +83,7 @@ fn startup_recovers_sending_removes_orphans_and_keeps_referenced() {
     assert_eq!(other_saved.submission.detail, Some(Stop::Interrupted));
     assert!(!snapshot_dir(&reopened, &orphan).exists());
     assert!(!turn_dir(&reopened, &turn_id).exists());
+    assert!(!inputs_dir(&reopened, &inputs).exists());
     assert!(!reopened.root.join(".delivery-0.lock").exists());
     assert!(reopened.root.join("notes.txt").exists());
     assert!(snapshot_dir(&reopened, &kept).exists());
@@ -143,7 +158,7 @@ fn legacy_database_is_replaced_and_old_rows_and_snapshots_are_dropped() {
 }
 
 fn snapshot_dir_path(root: &std::path::Path, id: &str) -> std::path::PathBuf {
-    root.join(files::managed_name(id, false).unwrap())
+    root.join(files::managed_name(id, files::Managed::Snapshot).unwrap())
 }
 
 #[test]

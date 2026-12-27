@@ -19,7 +19,8 @@ use crate::{
         Delivery, NodeRules,
         local::{
             CreateDefectReply, CreateDefectRequest, DeliveryRecord, DeliveryStore, DeliveryTask,
-            PendingScope, StoreError, SubmissionAuthority, SubmissionReply, SubmissionRequest,
+            InputDir, InputsError, NodeState, PendingScope, RemoteState, Settlement, Stop,
+            StoreError, Submission, SubmissionAuthority, SubmissionReply, SubmissionRequest,
             SubmissionState, UploadReply, UploadRequest, VerificationError, VerificationEvidence,
             VerificationRequest, checked_schema,
         },
@@ -42,6 +43,15 @@ pub struct Target {
     pub remote_task_id: String,
 }
 
+/// One input file the task names, by the attachment the server holds for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputFile {
+    pub id: String,
+    pub name: String,
+    /// The size the server named for it, when it did.
+    pub bytes: Option<u64>,
+}
+
 #[derive(Clone)]
 pub struct Claim {
     pub target: Target,
@@ -53,6 +63,14 @@ pub struct Claim {
     pub content: String,
     pub output_schema: Option<Vec<u8>>,
     pub node_rules: NodeRules,
+    /// The upstream deliveries and Issue attachments this task is to work from.
+    pub inputs: Vec<InputFile>,
+    /// The server echoed the input capability, so a missing list means "not loaded":
+    /// the Agent must not start until the inputs are in place.
+    pub inputs_required: bool,
+    /// The server's `auto_execute` flag, when it stated one.
+    pub auto_execute: Option<bool>,
+    pub project_id: Option<String>,
 }
 
 pub struct Outcome {
@@ -122,6 +140,32 @@ pub trait Gateway: Send + Sync + 'static {
         _request: CreateDefectRequest<'_>,
     ) -> CreateDefectReply {
         CreateDefectReply::Unknown
+    }
+    /// True only for `running`, false for an ended or missing task, None otherwise.
+    fn task_live(&self, _target: &Target) -> Option<bool> {
+        None
+    }
+    /// The claimed node as the Issue shows it, its latest round only. None when
+    /// the Issue cannot be read; `Some(None)` when it has no such node.
+    fn node_state(&self, _target: &Target, _task: &DeliveryTask) -> Option<Option<NodeState>> {
+        None
+    }
+    /// Releases an unfinished task with the summary of what stopped it (the task's
+    /// `/complete`, `output` only). The node is not concluded. True only for a clear 2xx.
+    fn release_with_output(&self, _target: &Target, _output: &str) -> bool {
+        false
+    }
+    /// Called while the worker waits between two reads of the same task.
+    fn pause(&self) {}
+    /// Downloads the task's inputs into a fresh directory, before anything starts.
+    /// Every file must arrive; a short or failed download is an error, not fewer inputs.
+    fn prepare_inputs(
+        &self,
+        _target: &Target,
+        _dir: &InputDir,
+        _inputs: &[InputFile],
+    ) -> Result<(), InputsError> {
+        Err(InputsError::Unavailable)
     }
     /// Reports a confirmed-start execution that ended in a technical failure. The
     /// server takes the node back; it is never a business "fail" conclusion. Sent
@@ -196,6 +240,75 @@ impl Drop for ReleaseGuard {
     }
 }
 
+/// The gateway as a settlement reads it. Each call is one remote request.
+struct RemoteProbe<'a> {
+    gateway: &'a Arc<dyn Gateway>,
+    target: &'a Target,
+    task: &'a DeliveryTask,
+}
+
+impl RemoteState for RemoteProbe<'_> {
+    fn task_live(&mut self) -> Option<bool> {
+        self.gateway.task_live(self.target)
+    }
+
+    fn node(&mut self) -> Option<Option<NodeState>> {
+        self.gateway.node_state(self.target, self.task)
+    }
+
+    fn wait(&mut self) {
+        self.gateway.pause();
+    }
+
+    fn release(&mut self, output: &str) -> bool {
+        self.gateway.release_with_output(self.target, output)
+    }
+}
+
+/// Closes a submission that did not end in acceptance. One that may have written
+/// remotely is settled against the remote and never sent again. One the server
+/// definitively refused, with nothing written, may still be revised by hand; an
+/// automatic launch owes the server a failure report instead, sent once, after
+/// which the row is closed as ended. `None` when there was nothing to close.
+pub fn close_unfinished(
+    store: &DeliveryStore,
+    gateway: &Arc<dyn Gateway>,
+    target: &Target,
+    task: &DeliveryTask,
+    revision: u64,
+    automatic: bool,
+) -> Result<Option<(Submission, Settlement)>, StoreError> {
+    let mut probe = RemoteProbe {
+        gateway,
+        target,
+        task,
+    };
+    if let Some(closed) = store.settle_incomplete(task, revision, &mut probe)? {
+        return Ok(Some(closed));
+    }
+    let Some(row) = store.load(&task.owner, &task.remote_task_id)? else {
+        return Ok(None);
+    };
+    // Only a definite refusal at the conclusion itself, with no remote write, is a
+    // technical failure of an automatic execution. Anything else stays with the user.
+    let refused = row.revision == revision
+        && row.submission.state == SubmissionState::Failed
+        && row.submission.detail == Some(Stop::SendRejected)
+        && row.created.0.is_empty();
+    if !(automatic && refused) {
+        return Ok(None);
+    }
+    // The report goes out only while this execution still holds the claim. An
+    // unconfirmed report is not replayed.
+    if !gateway.live(target, task, row.output_schema.as_deref())
+        || !gateway.fail(target, task, "conclusion rejected", FAIL_UNKNOWN)
+    {
+        return Ok(None);
+    }
+    let closed = store.mark_remote_ended(task, revision)?;
+    Ok(Some((closed, Settlement::RemoteEnded)))
+}
+
 /// `source_content` is the original preview; `command` carries the user's final
 /// prompt and local choices. Only a confirmed, committed and bound execution may
 /// publish a locator. The worker owns execution and settlement after that point.
@@ -256,6 +369,15 @@ pub fn run<Guard>(
         flow_round: claim.flow_round,
     };
     task.validate()?;
+    // A task that names its inputs gets them before anything starts. The gateway
+    // downloads them; a missing or incomplete set stops here, before registration.
+    let inputs = if claim.inputs_required {
+        let dir = store.begin_inputs(&task)?;
+        gateway.prepare_inputs(&target, &dir, &claim.inputs)?;
+        Some(dir)
+    } else {
+        None
+    };
     ensure!(gateway.ready(&target), StoreError::InvalidClaim);
     ensure!(
         gateway.register(&target, &task, initial),
@@ -292,6 +414,13 @@ pub fn run<Guard>(
             0,
             live,
         )
+        .and_then(|worker| {
+            // The prompts name the input directory while the Agent runs.
+            match inputs.as_ref() {
+                Some(dir) => worker.with_delivery_inputs(dir.path().to_path_buf()),
+                None => Ok(worker),
+            }
+        })
         .and_then(|worker| {
             if command.run_mode == ConversationRunMode::Direct {
                 with_direct_completion(worker, initial)
@@ -398,6 +527,15 @@ pub fn run<Guard>(
                     );
                 }
             }
+        }
+        // What did not end in acceptance is closed here: settled against the remote
+        // when something may have reached it, reported once when the server refused it.
+        if launch_mode == LaunchMode::Automatic
+            && let Some(closed) =
+                close_unfinished(&store, &gateway, &target, &task, revision, true)?
+            && let Some(row) = &mut record
+        {
+            row.submission = closed.0;
         }
     } else if launch_mode == LaunchMode::Automatic
         && succeeded

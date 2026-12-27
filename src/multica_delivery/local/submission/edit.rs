@@ -2,7 +2,7 @@
 
 use rusqlite::{TransactionBehavior, params};
 
-use super::super::{DeliveryStore, DeliveryTask, StoreError, checked_schema, store};
+use super::super::{DeliveryStore, DeliveryTask, StoreError, checked_schema, settlement, store};
 use super::{DraftInput, SubmissionAuthority, changes};
 
 impl DeliveryStore {
@@ -20,13 +20,29 @@ impl DeliveryStore {
         if record.submission.state.is_locked() {
             return Err(StoreError::Conflict);
         }
+        if !settlement::resubmittable(
+            record.submission.state,
+            record.submission.detail.as_ref(),
+            &record.created,
+        ) {
+            return Err(StoreError::NotResubmittable);
+        }
         let schema = checked_schema(record.output_schema.as_deref())?;
-        let result = changes::encode(task, changes::merge(&record, input, &schema)?, &schema)?;
+        let rules = input.node_rules;
+        let result = changes::encode(
+            task,
+            changes::merge(&record, input, &schema)?,
+            &schema,
+            &rules,
+            &record.files,
+        )?;
         let key = store::key(&task.owner, &task.remote_task_id)?;
         let revision = store::next_revision(expected_revision)?;
         let mut db = self.connection()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         SubmissionAuthority::authorize(&record, live())?;
+        // A row that wrote remotely, lost an answer or was closed is never edited into a new draft.
+        settlement::check_slot(&tx, &key)?;
         // Both writes are one decision: a draft that started sending meanwhile is left alone.
         if tx.execute(
             "UPDATE deliveries SET revision=?3,result=?4,missing_result=0,confirmed_revision=NULL

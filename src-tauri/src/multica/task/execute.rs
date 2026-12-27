@@ -8,7 +8,7 @@ use gold_band::{
         CreateConversationTaskCommand,
         multica_task::{Gateway, LaunchMode, Target},
     },
-    multica_delivery::local::{PendingScope, StoreError},
+    multica_delivery::local::{InputsError, PendingScope, StoreError},
     provider::ConversationPromptInput,
 };
 use serde::Deserialize;
@@ -43,9 +43,16 @@ fn invalid_request() -> CommandErrorVm {
     CommandErrorVm::new("delivery.invalid_request", serde_json::json!({}))
 }
 
-fn start_error(error: anyhow::Error) -> CommandErrorVm {
+pub(super) fn start_error(error: anyhow::Error) -> CommandErrorVm {
     if let Some(error) = error.downcast_ref::<StoreError>() {
         return CommandErrorVm::new(error.to_string(), serde_json::json!({}));
+    }
+    // An input file that could not be fetched keeps its reason as a parameter (E2).
+    if let Some(error) = error.downcast_ref::<InputsError>() {
+        return CommandErrorVm::new(
+            error.to_string(),
+            serde_json::json!({ "reason": error.reason() }),
+        );
     }
     if let Some(error) = error.downcast_ref::<MulticaError>() {
         return CommandErrorVm::new(error.code(), serde_json::json!({}));

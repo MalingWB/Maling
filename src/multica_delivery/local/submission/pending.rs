@@ -13,6 +13,22 @@ use crate::config::RemoteTranscriptOrigin;
 const PAGE_SIZE: usize = 50;
 const MAX_CURSOR_TASK_KEY_BYTES: usize = 8192;
 
+// The store writes [] as a BLOB. Guard JSON functions so a damaged history yields
+// NULL for this row instead of aborting the page or granting a retry.
+const HAS_CREATED_SQL: &str = "CASE
+    WHEN d.created=X'5B5D' THEN 0
+    WHEN json_valid(CAST(d.created AS TEXT)) THEN
+        CASE WHEN json_type(CAST(d.created AS TEXT))='array'
+             THEN json_array_length(CAST(d.created AS TEXT)) > 0 END
+    END AS has_created";
+
+fn read_pending_submission(row: &Row<'_>) -> Result<(Submission, bool), StoreError> {
+    let submission = Submission::read(row)?;
+    let has_created = row.get("has_created").map_err(|_| StoreError::Corrupt)?;
+    let resubmittable = submission.resubmittable(has_created);
+    Ok((submission, resubmittable))
+}
+
 /// Current backend authorization for listing, not permission to submit a task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -100,6 +116,8 @@ pub struct PendingSummary {
     pub remote_task_id: String,
     /// Corruption is local to this task; its position remains usable for paging.
     pub submission: Result<Submission, StoreError>,
+    /// Record eligibility only; not authorization to write.
+    pub resubmittable: bool,
     pub updated_at: i64,
     /// The revision of the draft this row belongs to; a manual check expects it.
     pub revision: u64,
@@ -115,6 +133,8 @@ pub struct PendingRunState {
     pub conclusion: Option<&'static str>,
     pub confirmed: bool,
     pub submission: Submission,
+    /// Record eligibility only; not authorization to write.
+    pub resubmittable: bool,
 }
 
 #[derive(Debug)]
@@ -189,14 +209,17 @@ impl DeliveryStore {
         let raw = self
             .connection()?
             .query_row(
-                "SELECT d.task, d.source, d.revision, d.missing_result,
-                    d.confirmed_revision IS d.revision,
-                    json_extract(CAST(d.result AS TEXT), '$.conclusion'),
-                    s.state, s.step, s.detail, s.updated_at, s.manually_checked_at, s.note
-             FROM deliveries d JOIN submissions s ON s.task_key=d.task_key
-             WHERE d.task_key=?1 AND s.remote_task_id=?2 AND s.manually_checked_at IS NULL
-               AND s.state IN ('none','failed','unknown')
-               AND (d.result IS NOT NULL OR d.missing_result=1)",
+                &format!(
+                    "SELECT d.task, d.source, d.revision, d.missing_result,
+                            d.confirmed_revision IS d.revision,
+                            json_extract(CAST(d.result AS TEXT), '$.conclusion'),
+                            s.state, s.step, s.detail, s.updated_at, s.manually_checked_at, s.note,
+                            {HAS_CREATED_SQL}
+                     FROM deliveries d JOIN submissions s ON s.task_key=d.task_key
+                     WHERE d.task_key=?1 AND s.remote_task_id=?2 AND s.manually_checked_at IS NULL
+                       AND s.state IN ('none','failed','unknown')
+                       AND (d.result IS NOT NULL OR d.missing_result=1)"
+                ),
                 params![key, remote_task_id],
                 |row| {
                     Ok((
@@ -206,7 +229,7 @@ impl DeliveryStore {
                         row.get::<_, bool>(3)?,
                         row.get::<_, bool>(4)?,
                         row.get::<_, Option<String>>(5)?,
-                        Submission::read(row),
+                        read_pending_submission(row),
                     ))
                 },
             )
@@ -237,13 +260,15 @@ impl DeliveryStore {
             (false, Some("blocked")) => Some("blocked"),
             _ => return Err(StoreError::Corrupt),
         };
+        let (submission, resubmittable) = submission?;
         Ok(Some(PendingRunState {
             task,
             source,
             revision,
             confirmed,
             conclusion,
-            submission: submission?,
+            submission,
+            resubmittable,
         }))
     }
 
@@ -297,7 +322,7 @@ fn read_summary(
     let (remote_task_id, submission) = if let Ok(id) = row.get_ref("remote_task_id")?.as_str()
         && matches_key(id)?
     {
-        (id.to_owned(), Submission::read(row))
+        (id.to_owned(), read_pending_submission(row))
     } else {
         // Re-encode a damaged projection with the authorized scope before exposing even the ID.
         let Ok([_, _, _, _, id]) = store::decode::<[String; 5]>(task_key) else {
@@ -308,9 +333,11 @@ fn read_summary(
         }
         (id, Err(StoreError::Corrupt))
     };
+    let resubmittable = submission.as_ref().is_ok_and(|(_, allowed)| *allowed);
     Ok(Some(PendingSummary {
         remote_task_id,
-        submission,
+        submission: submission.map(|(submission, _)| submission),
+        resubmittable,
         updated_at,
         revision,
         missing_result,
@@ -330,7 +357,7 @@ pub(in crate::multica_delivery::local) fn page_sql(
     // A fixed LIMIT avoids SQLite STAT4 reprepare on step.
     format!(
         "SELECT s.task_key, s.remote_task_id, s.state, s.step, s.detail, s.updated_at,
-                s.manually_checked_at, s.note, d.revision, d.missing_result,
+                s.manually_checked_at, s.note, d.revision, d.missing_result, {HAS_CREATED_SQL},
                 (s.state='none' AND d.result IS NULL AND d.missing_result=0) AS unpublished
          FROM submissions s LEFT JOIN deliveries d ON d.task_key=s.task_key
          WHERE s.scope = ?1 AND s.state = '{}' AND s.manually_checked_at IS NULL {seek}

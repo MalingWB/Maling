@@ -33,6 +33,9 @@ export const PendingEntryView = memo(function PendingEntryView({ entry, actions,
     : item.step === 'create_defect' && item.ordinal !== undefined ? ` #${item.ordinal + 1}` : '';
   const reason = stopError(item.detail);
   const missing = category === 'draft' && item.missingResult;
+  // The desktop says whether a submission can still be started. A result it would not take again is
+  // only viewed: no edit entry, and its review is not announced as a way to submit.
+  const { resubmittable } = item;
   return <>
     <Badge variant={category === 'revise' ? 'destructive' : 'secondary'} className="text-xs font-normal">
       {t(`remote.pending.tab.${category}`)}
@@ -42,13 +45,13 @@ export const PendingEntryView = memo(function PendingEntryView({ entry, actions,
     {item.step && <span className="min-w-0 text-xs text-muted-foreground">{t(`remote.pending.step.${item.step}`)}{qualifier}</span>}
     {reason && <span className="min-w-0 text-xs text-muted-foreground">{displayAppError(t, reason)}</span>}
     <div className="ml-auto flex min-w-0 flex-wrap items-center gap-2">
-      {category !== 'verify' && <Button type="button" variant="outline" size="sm" disabled={noteOpen}
+      {resubmittable && category !== 'verify' && <Button type="button" variant="outline" size="sm" disabled={noteOpen}
         data-testid={`local-pending-edit-${id}`} onClick={() => actions.openSheet(entry, 'edit')}>
         <Pencil />{t('remote.delivery.edit')}
       </Button>}
       {!missing && <Button type="button" variant="outline" size="sm" disabled={noteOpen}
         data-testid={`local-pending-view-${id}`} onClick={() => actions.openSheet(entry, 'review')}>
-        <Eye />{category === 'draft' ? t('remote.result.reviewAction') : t('remote.pending.view')}
+        <Eye />{resubmittable && category === 'draft' ? t('remote.result.reviewAction') : t('remote.pending.view')}
       </Button>}
       {category !== 'draft' && <Button type="button" variant="ghost" size="sm" disabled={noteOpen}
         data-testid={`local-pending-manual-check-${id}`} aria-expanded={noteOpen} onClick={() => actions.toggleManualCheck(entry)}>

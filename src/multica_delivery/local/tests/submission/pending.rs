@@ -111,6 +111,93 @@ fn pending_lists_failed_and_unknown_in_separate_categories_within_scope() {
 }
 
 #[test]
+fn failed_after_defect_creation_is_read_only_in_both_summaries_and_detail() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let f = DirectFixture::new(&task.owner, "prompt-1", 0);
+    let draft = br#"{"conclusion":"fail","reason":"mismatch","defects":[{"title":"broken link","severity":"major","found_stage":"test"}]}"#;
+    let revision = publish(&store, &task, &f, None, 0, draft);
+    let live = || Some(authority(&task, &f, None));
+    store.confirm_defects(&task, revision, live).unwrap();
+    let failed = store
+        .submit(
+            &task,
+            revision,
+            live,
+            |_| unreachable!(),
+            |_| unreachable!(),
+            |request| confirmed_defect(&request, Uuid::new_v4()),
+            |_| SubmissionReply::Rejected,
+        )
+        .unwrap();
+    assert_eq!(failed.detail, Some(Stop::SendRejected));
+    let current = || Some(scope(&task));
+    let page = store
+        .pending_submissions(current, PendingCategory::Revise, None)
+        .unwrap();
+    let run = store
+        .pending_run_state(current, &task.remote_task_id)
+        .unwrap()
+        .unwrap();
+    let detail = store
+        .load_scoped(current, &task.remote_task_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(page.items[0].submission.as_ref().unwrap(), &failed);
+    assert_eq!(run.submission, failed);
+    assert_eq!(detail.created.0.len(), 1);
+    assert!(!page.items[0].resubmittable);
+    assert!(!run.resubmittable);
+    assert!(matches!(
+        store.submit(
+            &task,
+            revision,
+            live,
+            |_| unreachable!(),
+            |_| unreachable!(),
+            |_| unreachable!(),
+            |_| unreachable!(),
+        ),
+        Err(StoreError::NotResubmittable)
+    ));
+}
+
+#[test]
+fn invalid_created_is_isolated_from_clean_refusals() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    settle(&store, &task, SubmissionReply::Rejected);
+    settle(&store, &remote(&task, "bad"), SubmissionReply::Rejected);
+    let current = || Some(scope(&task));
+    for invalid in [b"{".as_slice(), b"{}"] {
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE deliveries SET created=?1 WHERE task_key=?2",
+                rusqlite::params![invalid, scope(&task).key("bad").unwrap()],
+            )
+            .unwrap();
+        let page = store
+            .pending_submissions(current, PendingCategory::Revise, None)
+            .unwrap();
+        assert_eq!(page.items.len(), 2);
+        for item in page.items {
+            if item.remote_task_id == "bad" {
+                assert!(matches!(item.submission, Err(StoreError::Corrupt)));
+                assert!(!item.resubmittable);
+            } else {
+                assert!(item.resubmittable);
+            }
+        }
+        assert!(matches!(
+            store.pending_run_state(current, "bad"),
+            Err(StoreError::Corrupt)
+        ));
+    }
+}
+
+#[test]
 fn draft_page_distinguishes_unpublished_turns_and_confirmed_absence() {
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
@@ -321,6 +408,10 @@ fn manual_check_hides_only_from_pending_and_keeps_stop() {
         )
         .unwrap();
     assert_eq!(accepted.state, SubmissionState::Accepted);
+    // The submission starts from a clean row: the acknowledgement does not survive it.
+    assert!(accepted.manually_checked_at.is_none());
+    assert!(accepted.note.is_none());
+    assert_eq!(record(&reopened, &task).submission, accepted);
     assert!(matches!(
         reopened.record_manual_check(&task, revision, "again"),
         Err(StoreError::Conflict)

@@ -1218,6 +1218,12 @@
       "claim-conflict": "Esta acción entra en conflicto con el estado actual en Multica. Actualiza la vista y vuelve a intentarlo.",
       "connect-cancelled": "Conexión cancelada.",
       "invalid-address": "Dirección de conexión no válida: debe ser una URL http(s) válida.",
+      "inputs-unavailable": {
+        "not_loaded": "Los archivos de entrada de la tarea no se cargaron. Actualiza y vuelve a intentarlo.",
+        "unavailable": "No se pudieron descargar los archivos de entrada de la tarea. Comprueba la red o los adjuntos en Multica y vuelve a intentarlo.",
+        "too_large": "Un archivo de entrada de la tarea supera el límite de tamaño de este dispositivo, por lo que la tarea no puede ejecutarse. Resuélvelo en Multica.",
+        "unsafe_name": "Un archivo de entrada de la tarea tiene un nombre no válido y no se descargó. Revisa los adjuntos en Multica."
+      },
       "network-failed": "La solicitud de red de Multica falló: {{message}}",
       "node-delivery-unavailable": "Esta sesión no puede continuar en este dispositivo. Consulta el elemento de trabajo correspondiente en Multica.",
       "register-failed": "No se pudo registrar el Daemon: {{message}}",
@@ -1247,6 +1253,9 @@
       "create_defect_unknown": "El resultado de la creación del defecto a crear es desconocido.",
       "send_rejected": "El envío de la conclusión fue rechazado.",
       "send_unknown": "El resultado del envío de la conclusión es desconocido.",
+      "released": "Esta ejecución ha terminado. Confirma el nodo en Multica.",
+      "remote_ended": "La tarea ha terminado en Multica. No hay nada más que enviar.",
+      "not_resubmittable": "Esta entrega ya no se puede enviar. Consulta el resultado en Multica.",
       "not_found": "No se encontró el registro de entrega. Actualiza y vuelve a intentarlo.",
       "capacity": "Los recursos locales de entrega alcanzaron el límite. Inténtalo más tarde.",
       "untrusted_root": "No se pudo verificar el directorio local de entrega. Revísalo e inténtalo de nuevo.",

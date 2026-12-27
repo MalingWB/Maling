@@ -30,6 +30,9 @@ pub(super) const BLOCKED: &[u8] = br#"{"conclusion":"blocked","category":"issue"
 /// Stored stops.
 pub(super) const REJECTED: &[u8] = br#"{"code":"delivery.send_rejected"}"#;
 pub(super) const LOST: &[u8] = br#"{"code":"delivery.send_unknown"}"#;
+/// A settlement closed the row: the task was released, or the remote ended it.
+pub(super) const RELEASED: &[u8] = br#"{"code":"delivery.released"}"#;
+pub(super) const REMOTE_ENDED: &[u8] = br#"{"code":"delivery.remote_ended"}"#;
 pub(super) const CREATE_UNKNOWN: &[u8] =
     br#"{"code":"delivery.create_defect_unknown","ordinal":1}"#;
 
@@ -351,7 +354,8 @@ async fn local_pending_lists_only_authorized_scope_and_category() {
                 "revision": 1,
                 "state": "failed",
                 "step": "conclusion",
-                "detail": {"code": "delivery.send_rejected"}
+                "detail": {"code": "delivery.send_rejected"},
+                "resubmittable": false
             }],
             "nextCursor": null
         })
@@ -379,7 +383,8 @@ async fn local_pending_lists_only_authorized_scope_and_category() {
                 "state": "unknown",
                 "step": "upload",
                 "field": "report",
-                "detail": {"code": "delivery.upload_unknown", "field": "report"}
+                "detail": {"code": "delivery.upload_unknown", "field": "report"},
+                "resubmittable": false
             }
         ])
     );
@@ -506,7 +511,7 @@ async fn local_pending_pages_with_corrupt_isolation_and_bound_cursor() {
         json!([
             {"kind": "submission", "remoteTaskId": "verify-task-00", "updatedAt": 1000,
              "revision": 1, "state": "unknown", "step": "conclusion",
-             "detail": {"code": "delivery.send_unknown"}},
+             "detail": {"code": "delivery.send_unknown"}, "resubmittable": false},
             {"kind": "corrupt", "remoteTaskId": "corrupt-task", "updatedAt": 1}
         ])
     );

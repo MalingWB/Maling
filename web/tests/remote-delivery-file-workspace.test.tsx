@@ -25,12 +25,12 @@ const reads = vi.mocked(api);
 const run = { projectId: 'p', taskId: 't', taskUuid: 'uuid', runId: 'run-1' };
 const scope = createConversationWorkspaceScope(run);
 const locator = { workspaceId: 'ws', bindingGeneration: 1, runtimeId: 'rt', registrationId: 'reg', remoteTaskId: 'remote-1' };
-const report = { field: 'report', name: 'report.md', bytes: 10, markdownUrl: 'https://m.example/files/report' };
-const evidence = { field: 'evidence', name: 'evidence.png', bytes: 2048 };
+const report = { field: 'report', name: 'report.md', bytes: 10, independent: false, markdownUrl: 'https://m.example/files/report' };
+const evidence = { field: 'evidence', name: 'evidence.png', bytes: 2048, independent: false };
 const fileKey = (field: string) => remoteDeliveryFileWorkspaceResourceKey({ locator, revision: 1, field });
 const draft = (overrides: Partial<LocalDeliveryDraftVm> = {}): LocalDeliveryDraftVm => ({
   remoteTaskId: 'remote-1', revision: 3, missingResult: false, conclusion: 'pass', fields: [], attachments: [report, evidence], defects: [],
-  bugIds: [], bugIdCount: 0, confirmed: false, submission: { state: 'none' }, created: [], writable: true, ...overrides,
+  bugIds: [], bugIdCount: 0, confirmed: false, submission: { state: 'none' }, created: [], writable: true, resubmittable: true, ...overrides,
 });
 const reportText = { title: 'report.md', kind: 'remote-delivery-file', content: '# Delivery report', metadata: { encoding: 'text', mimeType: 'text/markdown', size: 17 } };
 
@@ -150,7 +150,7 @@ describe('delivery files at a conversation entry', () => {
   });
 
   it('offers neither preview nor save once the submission was accepted and only the remote link remains', async () => {
-    reads.reviewLocalDelivery.mockResolvedValueOnce(draft({ submission: { state: 'accepted' } }));
+    reads.reviewLocalDelivery.mockResolvedValueOnce(draft({ resubmittable: false, submission: { state: 'accepted' } }));
     await render();
     expect(absent('remote-delivery-sheet')).toBe(false);
     expect(absent('remote-delivery-file-report-preview')).toBe(true);

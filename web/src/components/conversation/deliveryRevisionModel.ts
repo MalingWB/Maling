@@ -106,9 +106,16 @@ export function lockedBlocked(draft: LocalDeliveryDraftVm) {
 /** What a pending row and a draft both know about a submission. */
 export type SubmissionState = Pick<RemoteSubmissionOutcomeVm, 'state' | 'step' | 'field' | 'ordinal' | 'detail'>;
 
-/** A retry after these stops may upload or create the same thing twice. */
+/** The stops that ended this delivery for good: the desktop released its execution, or Multica ended
+ *  the task. Each says what happened in its own message. */
+export function released(submission: SubmissionState) {
+  return submission.detail?.code === 'delivery.released' || submission.detail?.code === 'delivery.remote_ended';
+}
+
+/** The sheet asks the user to rule out a duplicate after these stops. A released delivery explains
+ *  itself instead: nothing is left that could be sent again. */
 export function mayDuplicate(submission: SubmissionState) {
-  return submission.state === 'unknown'
+  return !released(submission) && submission.state === 'unknown'
     && (submission.step === 'upload' || submission.step === 'create_defect');
 }
 
@@ -117,8 +124,10 @@ export function willCreateDefect(draft: LocalDeliveryDraftVm, defect: { ordinal:
     fact.kind === 'defect' && fact.ordinal === defect.ordinal && fact.title === defect.title);
 }
 
+/** Only a draft the desktop still takes a submission for can be changed; the desktop says which
+ *  ones those are, and the submission state alone does not tell (remote writes end a resubmission too). */
 export function canEdit(draft: LocalDeliveryDraftVm) {
-  return draft.writable && draft.submission.state !== 'sending' && draft.submission.state !== 'accepted';
+  return draft.writable && draft.resubmittable;
 }
 
 function nodeAllows(draft: LocalDeliveryDraftVm, conclusion: DraftFormState['conclusion'], note?: string) {
@@ -141,8 +150,8 @@ export function stopError(detail: DeliveryStopDetail | undefined): AppErrorVm | 
 
 /** The execution-result projection of a draft; the write commands return the same draft. */
 export function deliveryOutcome(draft: LocalDeliveryDraftVm): RemoteDeliveryOutcomeVm {
-  const { revision, conclusion, missingResult, confirmed, submission } = draft;
-  return { revision, conclusion, missingResult, confirmed, submission };
+  const { revision, conclusion, missingResult, confirmed, resubmittable, submission } = draft;
+  return { revision, conclusion, missingResult, confirmed, resubmittable, submission };
 }
 
 export function newDefect(): DefectDraft {

@@ -193,15 +193,9 @@ impl<R: Runtime> Pinned<R> {
     /// A new turn keeps the previous result readable, not writable. Use the existing
     /// remote execution registration rather than treating the presence of a draft as idle.
     fn ensure_idle(&self) -> CommandResult<()> {
-        let state = self.shared.try_lock().map_err(|_| pending::conflict())?;
-        if state
-            .active_runs
-            .get(&self.remote_task_id)
-            .is_some_and(|run| run.workspace_id == self.scope.workspace_id)
-        {
-            return Err(pending::conflict());
-        }
-        Ok(())
+        pending::task_idle(&self.shared, &self.scope.workspace_id, &self.remote_task_id)
+            .then_some(())
+            .ok_or_else(pending::conflict)
     }
 
     /// The backend view the store compares the record against; None once the claim is lost.
@@ -596,9 +590,11 @@ pub(crate) async fn get_local_delivery_state<R: Runtime>(
         {
             return Ok(None);
         }
+        let resubmittable =
+            state.resubmittable && gateway.ready(&target) && pinned.ensure_idle().is_ok();
         Ok(Some(LocalRunDeliveryVm {
             locator,
-            delivery: pending::delivery_vm(&state),
+            delivery: pending::delivery_vm(&state, resubmittable),
         }))
     })
     .await
@@ -738,6 +734,18 @@ pub(crate) async fn submit_local_delivery<R: Runtime>(
                 |request| gateway.send(&target, request),
             )
             .map_err(pending::delivery_action_error)?;
+        // T4: what the submission left unfinished is settled with the server before the row is
+        // read again, so the projection shows the real outcome: accepted late, released, the
+        // remote task already ended, or still unconfirmed.
+        gold_band::app::multica_task::close_unfinished(
+            &store,
+            &gateway,
+            &target,
+            &record.task,
+            request.revision,
+            false,
+        )
+        .map_err(pending::delivery_action_error)?;
         let saved = pinned.load(&store)?;
         Ok(pending::draft_vm(
             &saved,

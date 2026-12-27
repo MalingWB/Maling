@@ -60,6 +60,8 @@ pub(crate) enum LocalPendingItemVm {
         revision: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
         missing_result: Option<bool>,
+        /// The row can start a submission now: a live claim, and a record that may be submitted again.
+        resubmittable: bool,
         #[serde(flatten)]
         submission: SubmissionVm,
     },
@@ -107,6 +109,19 @@ fn submission_vm(submission: &Submission) -> SubmissionVm {
     }
 }
 
+pub(super) fn task_idle(
+    shared: &crate::multica::state::SharedMulticaState,
+    workspace_id: &str,
+    remote_task_id: &str,
+) -> bool {
+    shared.try_lock().is_ok_and(|state| {
+        state
+            .active_runs
+            .get(remote_task_id)
+            .is_none_or(|run| run.workspace_id != workspace_id)
+    })
+}
+
 /// Delivery of one execution result.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -116,8 +131,13 @@ pub(crate) struct DeliveryVm {
     pub missing_result: bool,
     pub confirmed: bool,
     pub submission: SubmissionVm,
+    /// The row can start a submission now: writable, nothing sent or the last send refused with
+    /// no remote write, and not one that must not be submitted again.
+    pub resubmittable: bool,
 }
 
+/// The delivery of a finished execution, as its record allows it; the live claim is checked
+/// when the session or the task row is read.
 pub(super) fn outcome_vm(record: &DeliveryRecord) -> DeliveryVm {
     DeliveryVm {
         revision: record.revision,
@@ -125,11 +145,16 @@ pub(super) fn outcome_vm(record: &DeliveryRecord) -> DeliveryVm {
         missing_result: record.has_missing_result(),
         confirmed: record.confirmed_revision == Some(record.revision),
         submission: submission_vm(&record.submission),
+        resubmittable: record
+            .submission
+            .resubmittable(!record.created.0.is_empty()),
     }
 }
 
+/// The delivery of one pending conversation, with whether it can start a submission now.
 pub(super) fn delivery_vm(
     state: &gold_band::multica_delivery::local::PendingRunState,
+    resubmittable: bool,
 ) -> DeliveryVm {
     DeliveryVm {
         revision: state.revision,
@@ -137,6 +162,7 @@ pub(super) fn delivery_vm(
         missing_result: state.conclusion.is_none(),
         confirmed: state.confirmed,
         submission: submission_vm(&state.submission),
+        resubmittable,
     }
 }
 
@@ -178,6 +204,8 @@ struct DraftAttachmentVm {
     bytes: u64,
     /// The persistent link of this field's uploaded copy (F4); null until it has one.
     markdown_url: Option<String>,
+    /// The manifest lists the file on its own, not through a field; `field` is then the file name.
+    independent: bool,
 }
 
 #[derive(Serialize)]
@@ -228,13 +256,19 @@ pub(crate) struct LocalDeliveryDraftVm {
     require_output: bool,
     /// Saving, confirming and submitting can run now.
     writable: bool,
+    /// The row can start a submission now: writable, nothing sent yet or the last send refused
+    /// with no remote write, and not one that must not be submitted again.
+    resubmittable: bool,
 }
 
 pub(crate) fn draft_vm(
     record: &DeliveryRecord,
     rules: Option<NodeRules>,
 ) -> CommandResult<LocalDeliveryDraftVm> {
-    let writable = rules.is_some();
+    let writable = rules.is_some()
+        && record
+            .submission
+            .resubmittable(!record.created.0.is_empty());
     let rules = rules.unwrap_or_default();
     let corrupt = || coded("delivery.corrupt");
     let value = |key: &str| {
@@ -350,6 +384,10 @@ pub(crate) fn draft_vm(
                     } if field == &attachment.field => Some(url.clone()),
                     _ => None,
                 }),
+                independent: !matches!(
+                    value(&attachment.field),
+                    Some(FieldValue::File(name)) if name == &attachment.name
+                ),
             })
             .collect(),
         defects,
@@ -374,6 +412,7 @@ pub(crate) fn draft_vm(
         can_fail: rules.can_fail,
         require_output: rules.require_output,
         writable,
+        resubmittable: writable,
     })
 }
 
@@ -461,7 +500,7 @@ pub(crate) async fn list_local_pending_submissions<R: Runtime>(
     let runtime_id = scope.runtime_id.clone();
     let registration_id = registration.registration_id.clone();
     let pinned = registration.clone();
-    let page = tauri::async_runtime::spawn_blocking(move || {
+    let (items, next_cursor) = tauri::async_runtime::spawn_blocking(move || {
         let desktop = app
             .try_state::<DesktopState>()
             .ok_or_else(|| ipc_error(MulticaError::NodeDeliveryUnavailable))?;
@@ -487,49 +526,55 @@ pub(crate) async fn list_local_pending_submissions<R: Runtime>(
             .ok()
             .flatten()
         };
-        let mut page = store
+        let page = store
             .pending_submissions(&current_scope, category, cursor.as_ref())
             .map_err(|error| store_error(error, UNCLAIMED))?;
-        if category == PendingCategory::Draft {
-            // Only a live claim can submit a draft. Keep the raw page boundary, even
-            // when every claim on this page has been retired. No per-row DB reads.
-            let gateway = app.try_state::<Arc<dyn Gateway>>();
-            page.items.retain(|row| {
-                gateway.as_ref().is_some_and(|gateway| {
-                    gateway.holds_claim(&Target {
-                        scope: scope.clone(),
-                        generation,
-                        remote_task_id: row.remote_task_id.clone(),
-                    })
-                })
-            });
-            if current_scope().is_none() {
-                return Err(coded(UNCLAIMED));
+        let gateway = app.try_state::<Arc<dyn Gateway>>();
+        let draft = category == PendingCategory::Draft;
+        // Gateway readiness checks the registration and constructs a client, not a task.
+        let mut registration_ready = None;
+        let mut items = Vec::with_capacity(page.items.len());
+        for item in page.items {
+            let target = Target {
+                scope: scope.clone(),
+                generation,
+                remote_task_id: item.remote_task_id,
+            };
+            // Only drafts need a claim to remain visible. Keep the raw cursor even
+            // when the whole page is hidden. All per-task checks are in memory.
+            let held = (draft || item.resubmittable)
+                && gateway.as_ref().is_some_and(|g| g.holds_claim(&target));
+            if draft && !held {
+                continue;
             }
+            items.push(match item.submission {
+                Ok(submission) => LocalPendingItemVm::Submission {
+                    resubmittable: item.resubmittable
+                        && held
+                        && *registration_ready.get_or_insert_with(|| {
+                            gateway.as_ref().is_some_and(|g| g.ready(&target))
+                        })
+                        && task_idle(&shared, &scope.workspace_id, &target.remote_task_id),
+                    remote_task_id: target.remote_task_id,
+                    updated_at: item.updated_at,
+                    revision: item.revision,
+                    missing_result: draft.then_some(item.missing_result),
+                    submission: submission_vm(&submission),
+                },
+                Err(_) => LocalPendingItemVm::Corrupt {
+                    remote_task_id: target.remote_task_id,
+                    updated_at: item.updated_at,
+                },
+            });
         }
-        Ok(page)
+        if current_scope().is_none() {
+            return Err(coded(UNCLAIMED));
+        }
+        Ok((items, page.next_cursor))
     })
     .await
     .map_err(|_| ipc_error(MulticaError::NodeDeliveryUnavailable))??;
-    let items = page
-        .items
-        .into_iter()
-        .map(|item| match item.submission {
-            Ok(submission) => LocalPendingItemVm::Submission {
-                remote_task_id: item.remote_task_id,
-                updated_at: item.updated_at,
-                revision: item.revision,
-                missing_result: (category == PendingCategory::Draft).then_some(item.missing_result),
-                submission: submission_vm(&submission),
-            },
-            Err(_) => LocalPendingItemVm::Corrupt {
-                remote_task_id: item.remote_task_id,
-                updated_at: item.updated_at,
-            },
-        })
-        .collect();
-    let next_cursor = page
-        .next_cursor
+    let next_cursor = next_cursor
         .map(|cursor| {
             PendingCursor::encode(&cursor)
                 .map(|bytes| STANDARD.encode(bytes))

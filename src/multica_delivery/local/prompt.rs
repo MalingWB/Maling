@@ -22,6 +22,7 @@ impl WorkflowFiles {
     pub(crate) fn system_section(
         &self,
         language: DesktopLanguage,
+        inputs_dir: Option<&Path>,
     ) -> Result<PromptHiddenSection, StoreError> {
         self.check()?;
         let directory = self.output.files_path();
@@ -29,6 +30,9 @@ impl WorkflowFiles {
             RUNTIME_REMOTE_TASK_SHARED_FILES.resolve(language),
             serde_json::json!({
                 "shared_files": directory.to_str().ok_or(StoreError::Unavailable)?,
+                "inputs_dir": inputs_dir
+                    .map(|path| path.to_str().ok_or(StoreError::Unavailable))
+                    .transpose()?,
                 "max_attachments": MAX_LOCAL_ATTACHMENTS,
                 "attachment_mib": MAX_ATTACHMENT_BYTES / (1024 * 1024),
             }),
@@ -45,6 +49,7 @@ impl DeliveryTurn {
     pub fn system_section(
         &self,
         language: DesktopLanguage,
+        inputs_dir: Option<&Path>,
     ) -> Result<PromptHiddenSection, DeliveryPromptError> {
         render_section(
             RUNTIME_REMOTE_TASK_DELIVERY.resolve(language),
@@ -56,6 +61,7 @@ impl DeliveryTurn {
                 .as_deref(),
             &self.rules,
             self.schema.accepts_output(&self.rules),
+            inputs_dir,
         )
     }
 }
@@ -67,13 +73,11 @@ fn render_section(
     shared_files: Option<&Path>,
     rules: &NodeRules,
     accepts_output: bool,
+    inputs_dir: Option<&Path>,
 ) -> Result<PromptHiddenSection, DeliveryPromptError> {
-    let shared_files = shared_files
-        .map(|path| path.to_str().ok_or(DeliveryPromptError::InvalidDirectory))
-        .transpose()?;
-    let delivery_dir = directory
-        .to_str()
-        .ok_or(DeliveryPromptError::InvalidDirectory)?;
+    let shared_files = shared_files.map(text).transpose()?;
+    let inputs_dir = inputs_dir.map(text).transpose()?;
+    let delivery_dir = text(directory)?;
     // The turn owns the validated JSON. Interpolate it once as data, never as template source.
     let schema_json =
         std::str::from_utf8(schema_json).map_err(|_| DeliveryPromptError::InvalidSchemaEncoding)?;
@@ -90,6 +94,8 @@ fn render_section(
             "can_fail": rules.can_fail,
             "require_output": rules.require_output,
             "accepts_output": accepts_output,
+            "accepts_files": rules.attachment_list,
+            "inputs_dir": inputs_dir,
             "output_chars": MAX_OUTPUT_CHARS,
         }),
     )
@@ -98,6 +104,11 @@ fn render_section(
         title: "Gold Band remote task delivery".into(),
         content,
     })
+}
+
+/// A prompt shows a path as the platform wrote it, or not at all.
+fn text(path: &Path) -> Result<&str, DeliveryPromptError> {
+    path.to_str().ok_or(DeliveryPromptError::InvalidDirectory)
 }
 
 #[cfg(test)]
@@ -120,6 +131,7 @@ mod tests {
                 None,
                 &NodeRules::default(),
                 true,
+                None,
             )
             .unwrap();
             assert_eq!(section.content.matches(dir).count(), 1);
@@ -151,8 +163,8 @@ mod tests {
 
     #[test]
     fn workflow_templates_distinguish_the_turn_manifest_from_the_shared_files() {
-        let turn = r"C:private	urn-1";
-        let shared = r"C:private	urn-2iles";
+        let turn = r"C:\private\turn-1";
+        let shared = r"C:\private\turn-2\files";
         for template in [
             RUNTIME_REMOTE_TASK_DELIVERY.zh_cn,
             RUNTIME_REMOTE_TASK_DELIVERY.en,
@@ -168,6 +180,7 @@ mod tests {
                     ..NodeRules::default()
                 },
                 true,
+                None,
             )
             .unwrap();
             assert_eq!(section.content.matches(turn).count(), 1);
@@ -184,6 +197,7 @@ mod tests {
         let single = NodeRules {
             can_fail: false,
             require_output: true,
+            attachment_list: false,
         };
         for (template, refusal, written) in [
             (
@@ -197,8 +211,16 @@ mod tests {
                 "must include a nonblank `note`",
             ),
         ] {
-            let section =
-                render_section(template, Path::new("turn"), b"[]", None, &single, true).unwrap();
+            let section = render_section(
+                template,
+                Path::new("turn"),
+                b"[]",
+                None,
+                &single,
+                true,
+                None,
+            )
+            .unwrap();
             assert!(!section.content.contains("- `fail`"), "{}", section.content);
             // A single-round prompt may mention fail only in the explicit prohibition.
             assert_eq!(section.content.matches("`fail`").count(), 1);
@@ -207,7 +229,8 @@ mod tests {
             }
             let open = NodeRules::default();
             let section =
-                render_section(template, Path::new("turn"), b"[]", None, &open, true).unwrap();
+                render_section(template, Path::new("turn"), b"[]", None, &open, true, None)
+                    .unwrap();
             assert!(section.content.contains("- `fail`"), "{}", section.content);
             assert!(!section.content.contains(refusal), "{}", section.content);
             assert!(!section.content.contains(written), "{}", section.content);
@@ -234,9 +257,16 @@ mod tests {
         ] {
             let rules = NodeRules::default();
             for shared in [None, Some(Path::new("shared"))] {
-                let section =
-                    render_section(template, Path::new("turn"), b"[]", shared, &rules, false)
-                        .unwrap();
+                let section = render_section(
+                    template,
+                    Path::new("turn"),
+                    b"[]",
+                    shared,
+                    &rules,
+                    false,
+                    None,
+                )
+                .unwrap();
                 assert!(section.content.contains(bare), "{}", section.content);
                 for withheld in [field_rules, definitions, "[]"] {
                     assert!(
@@ -254,7 +284,8 @@ mod tests {
             // With output to take, the same template states the field rules and does
             // not mention withholding anything.
             let section =
-                render_section(template, Path::new("turn"), b"[]", None, &rules, true).unwrap();
+                render_section(template, Path::new("turn"), b"[]", None, &rules, true, None)
+                    .unwrap();
             assert!(!section.content.contains(bare), "{}", section.content);
             for stated in [field_rules, definitions] {
                 assert!(section.content.contains(stated), "missing {stated}");
@@ -307,6 +338,7 @@ mod tests {
                 None,
                 &NodeRules::default(),
                 true,
+                None,
             )
             .unwrap_err(),
             DeliveryPromptError::Render
@@ -326,9 +358,182 @@ mod tests {
                 None,
                 &NodeRules::default(),
                 true,
+                None,
             )
             .unwrap_err(),
             DeliveryPromptError::InvalidSchemaEncoding
         );
+    }
+
+    /// A node that takes a standalone file list is told how to write it, under the
+    /// limits of its field files; any other node never hears of `files`. A node with
+    /// neither fields nor a written result still delivers files: the list is offered
+    /// alone and says where the local files go.
+    #[test]
+    fn delivery_template_offers_the_file_list_only_to_a_node_that_takes_one() {
+        let takes_files = NodeRules {
+            attachment_list: true,
+            ..NodeRules::default()
+        };
+        for (template, offered, entry, plain, bare) in [
+            (
+                RUNTIME_REMOTE_TASK_DELIVERY.zh_cn,
+                "可另写顶层 `files`，列出不经 `fields` 引用的本地文件",
+                r#"每项 `{"file":"文件名"}`；`fields` 已引用的文件不必重复。"#,
+                "本地附件放在交付目录的 `files/` 下。",
+                "可附 `files`，不写 `note` 和 `fields`。",
+            ),
+            (
+                RUNTIME_REMOTE_TASK_DELIVERY.en,
+                "may also carry a top-level `files` array listing the local files no `fields` entry references",
+                r#"each `{"file":"filename"}`; a file `fields` already references need not be listed again."#,
+                "Place local attachments under `files/` in the delivery directory.",
+                "you may include `files`, but omit `note` and `fields`.",
+            ),
+        ] {
+            let selected = "仅 `fields` 明确引用和 `files` 列出的文件进入交付稿。";
+            let selected_en =
+                "Only files explicitly referenced by `fields` or listed in `files` are included.";
+            for shared in [None, Some(Path::new("shared"))] {
+                let section = render_section(
+                    template,
+                    Path::new("turn"),
+                    b"[]",
+                    shared,
+                    &takes_files,
+                    true,
+                    None,
+                )
+                .unwrap();
+                for marker in [
+                    offered,
+                    entry,
+                    if template == RUNTIME_REMOTE_TASK_DELIVERY.zh_cn {
+                        selected
+                    } else {
+                        selected_en
+                    },
+                    " 10 ",
+                    "100 MiB",
+                ] {
+                    assert!(
+                        section.content.contains(marker),
+                        "missing {marker}: {}",
+                        section.content
+                    );
+                }
+                assert_eq!(section.content.contains(plain), shared.is_none());
+                // Without the list every rule of the file fields is stated as before.
+                let plain_rules = render_section(
+                    template,
+                    Path::new("turn"),
+                    b"[]",
+                    shared,
+                    &NodeRules::default(),
+                    true,
+                    None,
+                )
+                .unwrap();
+                assert!(
+                    !plain_rules.content.contains("`files`"),
+                    "{}",
+                    plain_rules.content
+                );
+                assert_eq!(plain_rules.content.contains(plain), shared.is_none());
+                for kept in [" 10 ", "100 MiB"] {
+                    assert!(plain_rules.content.contains(kept), "missing {kept}");
+                }
+            }
+            let alone = render_section(
+                template,
+                Path::new("turn"),
+                b"[]",
+                None,
+                &takes_files,
+                false,
+                None,
+            )
+            .unwrap();
+            for marker in [offered, entry, bare, plain, " 10 "] {
+                assert!(
+                    alone.content.contains(marker),
+                    "missing {marker}: {}",
+                    alone.content
+                );
+            }
+            assert!(!alone.content.contains("{{"), "{}", alone.content);
+        }
+    }
+
+    /// Both templates name the task's input directory when the execution has one,
+    /// as read-only input from the upstream deliveries and the Issue; without one
+    /// the directory is not mentioned at all.
+    #[test]
+    fn templates_name_the_input_directory_only_when_there_is_one() {
+        let dir = r"C:\inputs & 1";
+        for (template, mentioned, origin, untouched) in [
+            (
+                RUNTIME_REMOTE_TASK_DELIVERY.zh_cn,
+                "本任务的输入文件目录（只读）",
+                "上游交付与需求附件",
+                "不要修改，也不要在其中写文件",
+            ),
+            (
+                RUNTIME_REMOTE_TASK_DELIVERY.en,
+                "Input files of this task (read-only)",
+                "upstream deliveries",
+                "do not modify them or write into this directory",
+            ),
+        ] {
+            let render = |inputs_dir: Option<&Path>| {
+                render_section(
+                    template,
+                    Path::new("turn"),
+                    b"[]",
+                    None,
+                    &NodeRules::default(),
+                    true,
+                    inputs_dir,
+                )
+                .unwrap()
+                .content
+            };
+            let with = render(Some(Path::new(dir)));
+            assert_eq!(with.matches(dir).count(), 1, "{with}");
+            for marker in [mentioned, origin, untouched] {
+                assert!(with.contains(marker), "missing {marker}: {with}");
+            }
+            let without = render(None);
+            for absent in [mentioned, origin, "inputs"] {
+                assert!(!without.contains(absent), "unexpected {absent}: {without}");
+            }
+        }
+        for (template, mentioned) in [
+            (
+                RUNTIME_REMOTE_TASK_SHARED_FILES.zh_cn,
+                "本任务的输入文件目录（只读）",
+            ),
+            (
+                RUNTIME_REMOTE_TASK_SHARED_FILES.en,
+                "Input files of this task (read-only)",
+            ),
+        ] {
+            let render = |inputs_dir: Option<&str>| {
+                prompts::render(
+                    template,
+                    serde_json::json!({
+                        "shared_files": "shared", "inputs_dir": inputs_dir,
+                        "max_attachments": 10, "attachment_mib": 100,
+                    }),
+                )
+                .unwrap()
+            };
+            let with = render(Some(dir));
+            assert_eq!(with.matches(dir).count(), 1, "{with}");
+            assert!(with.contains(mentioned), "{with}");
+            assert!(with.contains("shared"));
+            let without = render(None);
+            assert!(!without.contains(mentioned), "{without}");
+        }
     }
 }

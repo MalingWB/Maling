@@ -19,16 +19,16 @@ use std::{
 };
 
 use gold_band::{
-    app::multica_task::{Claim, Gateway, Target},
+    app::multica_task::{Claim, Gateway, InputFile, Target},
     config::RuntimeConfig,
     multica_delivery::{
-        BlockCategory, DefectSeverity, Delivery, DeliveryFields, FieldValue, FoundStage, NewDefect,
-        NodeRules,
+        BlockCategory, DefectSeverity, Delivery, DeliveryFields, FieldValue, FoundStage,
+        MAX_INPUT_FILE_BYTES, MAX_INPUT_FILES, MAX_INPUT_TOTAL_BYTES, NewDefect, NodeRules,
         local::{
             CreateDefectReply, CreateDefectRequest, DefectConfirmation, DeliveryTask, EvidenceRef,
-            ResourceBinding, ResourceRef, SubmissionReply, SubmissionRequest, UploadConfirmation,
-            UploadReply, UploadRequest, VerificationError, VerificationEvidence,
-            VerificationRequest,
+            InputDir, InputsError, NodeState, ResourceBinding, ResourceRef, SubmissionReply,
+            SubmissionRequest, UploadConfirmation, UploadReply, UploadRequest, VerificationError,
+            VerificationEvidence, VerificationRequest,
         },
     },
     runtime::RunState,
@@ -41,11 +41,13 @@ use crate::{
         bridge,
         client::{
             BlockIssueBody, CreateBugBody, CreateBugOutcome, DaemonIssueAttachment,
-            DaemonIssueChild, DaemonTask, DaemonWriteOutcome, FlowCompleteBody, FlowRoundFailBody,
-            MulticaClient, RUNTIME_TASK_DELIVERY_V1, UploadFileOutcome,
+            DaemonIssueChild, DaemonIssueDetail, DaemonIssueNode, DaemonTask, DaemonWriteOutcome,
+            FlowCompleteBody, FlowRoundFailBody, MulticaClient, RUNTIME_CONCLUSION_ATTACHMENTS_V1,
+            RUNTIME_FLOW_INPUTS_V1, RUNTIME_TASK_DELIVERY_V1, UploadFileOutcome,
         },
         config::{get_pat, multica_base_url, multica_settings},
         state::RuntimeRegistration,
+        transcript::safe_component,
     },
     state::DesktopState,
 };
@@ -58,8 +60,10 @@ pub(super) const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(30);
 /// In-memory upper bound for claimed-but-not-yet-finalized tasks.
 pub(super) const CLAIM_CAPACITY: usize = 256;
 /// 结论提交 409 锁竞争超时零写入，可在同一发送调用内有限退避重试。
-pub(super) const LOCK_TIMEOUT_MAX_RETRIES: u32 = 2;
+pub(super) const LOCK_TIMEOUT_MAX_RETRIES: u32 = 4;
 pub(super) const LOCK_TIMEOUT_RETRY_BASE_MS: u64 = 100;
+/// T4：结论结果不明时先读需求核实；两次读取之间留出的短窗口，给在途结论落库的时间。
+pub(super) const SETTLEMENT_PAUSE: Duration = Duration::from_secs(1);
 /// 附件上传流式桥接：生产者线程按块读取本地快照，队列有界避免整体载入内存。
 const UPLOAD_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const UPLOAD_STREAM_QUEUE_CHUNKS: usize = 2;
@@ -282,10 +286,32 @@ pub(super) enum ClaimRejection {
     MissingIssue,
     MissingToken,
     MissingFlow,
+    /// The server negotiated `runtime-flow-inputs-v1` and still answered without `flow.inputs`.
+    MissingInputs,
     MissingFlowRun,
     MissingFlowNode,
     InvalidRound,
     InvalidSchema,
+}
+
+/// What the registration instance that makes a claim negotiated with the server (E0). Both
+/// flags come from one instance, so a claim never mixes two registrations' capabilities.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Negotiated {
+    /// `runtime-flow-inputs-v1`: a claim without `flow.inputs` is refused.
+    pub(super) inputs_required: bool,
+    /// `runtime-conclusion-attachments-v1`: a conclusion carries `attachment_ids`.
+    pub(super) attachment_list: bool,
+}
+
+impl Negotiated {
+    /// A capability the server did not echo back is not supported.
+    pub(super) fn of(registration: &RuntimeRegistration) -> Self {
+        Self {
+            inputs_required: registration.has_capability(RUNTIME_FLOW_INPUTS_V1),
+            attachment_list: registration.has_capability(RUNTIME_CONCLUSION_ATTACHMENTS_V1),
+        }
+    }
 }
 
 fn non_empty(value: Option<String>) -> Option<String> {
@@ -300,6 +326,7 @@ pub(super) fn map_claim(
     task: DaemonTask,
     now: Instant,
     ttl: Duration,
+    negotiated: Negotiated,
 ) -> Result<(Claim, StoredClaim), ClaimRejection> {
     let DaemonTask {
         id,
@@ -311,6 +338,8 @@ pub(super) fn map_claim(
         auth_token,
         flow,
         flow_round,
+        project_id,
+        auto_execute,
         ..
     } = task;
     if id.as_deref() != Some(target.remote_task_id.as_str())
@@ -323,10 +352,18 @@ pub(super) fn map_claim(
     let issue_id = non_empty(issue_id).ok_or(ClaimRejection::MissingIssue)?;
     let token = non_empty(auth_token).ok_or(ClaimRejection::MissingToken)?;
     let flow = flow.ok_or(ClaimRejection::MissingFlow)?;
+    // E2: only an explicit list says what the upstream produced. A server that negotiated the
+    // capability and omits it has not loaded the inputs, so nothing may drive the Agent.
+    let inputs = match flow.inputs {
+        Some(inputs) => inputs,
+        None if negotiated.inputs_required => return Err(ClaimRejection::MissingInputs),
+        None => Vec::new(),
+    };
     // Omission means one round. Only explicit zero means unlimited.
     let node_rules = NodeRules {
         can_fail: flow.rounds_max.unwrap_or(1) != 1,
         require_output: flow.require_output.unwrap_or(false),
+        attachment_list: negotiated.attachment_list,
     };
     let flow_run_id =
         non_empty(flow.run.and_then(|run| run.id)).ok_or(ClaimRejection::MissingFlowRun)?;
@@ -345,6 +382,17 @@ pub(super) fn map_claim(
         }
         _ => Some(b"[]".to_vec()),
     };
+    // Every upstream node's files in the server's order; the node they came from stays on the
+    // server's flow record.
+    let inputs = inputs
+        .iter()
+        .flat_map(|input| input.attachments.iter())
+        .map(|attachment| InputFile {
+            id: attachment.id.clone(),
+            name: attachment.filename.clone(),
+            bytes: attachment.size_bytes,
+        })
+        .collect();
     let claim = Claim {
         target: target.clone(),
         agent_id: agent_id.clone(),
@@ -355,6 +403,10 @@ pub(super) fn map_claim(
         content: issue_description.unwrap_or_default(),
         output_schema: schema.clone(),
         node_rules,
+        inputs,
+        inputs_required: negotiated.inputs_required,
+        auto_execute,
+        project_id,
     };
     let stored = StoredClaim {
         token,
@@ -478,6 +530,15 @@ impl SubmissionBody {
             Self::Blocked(body) => &body.node_id,
         }
     }
+
+    /// E1: the attachments a pass or a fail binds to this node and round. A block carries none.
+    pub(super) fn set_attachment_ids(&mut self, attachment_ids: Vec<String>) {
+        match self {
+            Self::Complete(body) => body.attachment_ids = attachment_ids,
+            Self::RoundFail(body) => body.attachment_ids = attachment_ids,
+            Self::Blocked(_) => {}
+        }
+    }
 }
 
 /// Pure delivery → conclusion body mapping. A fail with unregistered local
@@ -488,6 +549,7 @@ pub(super) fn map_submission(delivery: &Delivery) -> Option<SubmissionBody> {
             node_id: String::new(),
             fields: fields_to_json(fields),
             note: note.clone().unwrap_or_default(),
+            attachment_ids: Vec::new(),
         })),
         Delivery::Fail {
             fields,
@@ -505,6 +567,7 @@ pub(super) fn map_submission(delivery: &Delivery) -> Option<SubmissionBody> {
                 bug_ids: bug_ids.iter().map(|id| id.to_string()).collect(),
                 fields: fields_to_json(fields),
                 note: note.clone().unwrap_or_default(),
+                attachment_ids: Vec::new(),
             }))
         }
         Delivery::Blocked { category, reason } => {
@@ -550,18 +613,18 @@ pub(super) fn retain_claim_after_send(reply: SubmissionReply) -> bool {
 
 // ---- resource verification, upload and defect creation (contract reply 一.3-一.5) ----
 
-/// Pinned `mat_` task token and issue id for one started claim. Returns `None`
-/// when the claim is missing, expired, or no longer matches the task. The table
-/// lock is released before returning and the token is never logged.
+/// Pinned `mat_` task token and issue id for one retained claim that `matches`. Returns
+/// `None` when the claim is missing, expired, or does not match. The table lock is released
+/// before returning and the token is never logged.
 fn task_credentials(
     claims: &Mutex<TokenTable>,
     target: &Target,
-    task: &DeliveryTask,
+    matches: impl FnOnce(&StoredClaim) -> bool,
 ) -> Option<(String, String, String)> {
     let key = TokenKey::from_target(target);
     let mut table = claims.lock().ok()?;
     let stored = table.get_mut(&key, Instant::now())?;
-    if !started_task_matches(stored, target, task) {
+    if !matches(stored) {
         return None;
     }
     Some((
@@ -718,7 +781,7 @@ impl Conclusion {
 }
 
 /// What the issue snapshot answered to an accepted conclusion shows (F5). It is
-/// recorded for diagnosis only and never changes the reply or the stored draft.
+/// diagnostic unless E1 actually sent files, when only a matching receipt proves binding.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ConclusionCheck {
     /// The claimed node and its task are in the state the server documents for acceptance.
@@ -751,54 +814,117 @@ impl ConclusionCheck {
 /// the result is a point-in-time observation, not a proof of history.
 pub(super) fn check_conclusion(
     snapshot: Option<&[u8]>,
-    flow_node_id: &str,
-    round: u32,
+    task: &DeliveryTask,
     conclusion: Conclusion,
+    expected_ids: &[String],
 ) -> ConclusionCheck {
     let Some(snapshot) = snapshot else {
         return ConclusionCheck::Unverified("no_snapshot");
     };
-    let Ok(snapshot) = serde_json::from_slice::<serde_json::Value>(snapshot) else {
+    let Ok(detail) = serde_json::from_slice::<DaemonIssueDetail>(snapshot) else {
         return ConclusionCheck::Unverified("unreadable_snapshot");
     };
-    let Some(nodes) = snapshot
-        .pointer("/flow/nodes")
-        .and_then(serde_json::Value::as_array)
-    else {
+    let Some(flow) = &detail.flow else {
         return ConclusionCheck::Unverified("no_nodes");
     };
-    fn text<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
-        value.get(key).and_then(serde_json::Value::as_str)
-    }
-    let Some(node) = nodes.iter().find(|node| {
-        ["id", "key"]
-            .iter()
-            .any(|key| text(node, key) == Some(flow_node_id))
-    }) else {
+    let Some(node) = issue_node(&detail, &task.flow_node_id) else {
         return ConclusionCheck::Unverified("node_not_found");
     };
-    let node_round = node.get("round").and_then(serde_json::Value::as_u64);
+    let round = task.flow_round;
     let node_matches = match conclusion {
-        Conclusion::Pass => text(node, "state") == Some("done"),
+        Conclusion::Pass => node.state == "done",
         Conclusion::Fail => {
-            node_round.is_some_and(|node_round| node_round > u64::from(round))
-                || text(node, "conclusion") == Some("failed")
+            node.round.is_some_and(|actual| actual > round)
+                || node.conclusion.as_deref() == Some("failed")
         }
     };
     if !node_matches {
         return ConclusionCheck::Mismatch("node_state");
     }
-    if conclusion == Conclusion::Pass && node_round != Some(u64::from(round)) {
+    if (conclusion == Conclusion::Pass || !expected_ids.is_empty()) && node.round != Some(round) {
         return ConclusionCheck::Mismatch("round_changed");
     }
-    if node
-        .pointer("/task/status")
-        .and_then(|status| status.as_str())
-        != Some("completed")
-    {
+    if node.task.as_ref().and_then(|task| task.status.as_deref()) != Some("completed") {
         return ConclusionCheck::Mismatch("task_not_completed");
     }
+    if !expected_ids.is_empty() {
+        if flow.run.as_ref().and_then(|run| run.id.as_ref()) != Some(&task.flow_run_id)
+            || node.task.as_ref().and_then(|task| task.id.as_ref()) != Some(&task.remote_task_id)
+        {
+            return ConclusionCheck::Mismatch("execution_changed");
+        }
+        let Some(ids) = formal_attachment_ids(node) else {
+            return ConclusionCheck::Unverified("no_attachments");
+        };
+        if ids.into_iter().collect::<BTreeSet<_>>() != expected_ids.iter().collect() {
+            return ConclusionCheck::Mismatch("attachment_ids");
+        }
+    }
     ConclusionCheck::Consistent
+}
+
+/// Whether the server still holds this task for this runtime (T2). A terminal status, or a task
+/// the server no longer knows (404: deleted, invisible or replaced), ends it; any other status
+/// is inconclusive unless it explicitly confirms a running execution.
+pub(super) fn task_live_from_status(status: Option<&str>) -> Option<bool> {
+    match status {
+        None => Some(false),
+        Some("completed" | "failed" | "cancelled") => Some(false),
+        Some("running") => Some(true),
+        Some(_) => None,
+    }
+}
+
+fn issue_node<'a>(
+    detail: &'a DaemonIssueDetail,
+    flow_node_id: &str,
+) -> Option<&'a DaemonIssueNode> {
+    detail.flow.as_ref()?.nodes.iter().find(|node| {
+        [&node.id, &node.key]
+            .into_iter()
+            .any(|value| value.as_deref() == Some(flow_node_id))
+    })
+}
+
+fn formal_attachment_ids(node: &DaemonIssueNode) -> Option<Vec<&String>> {
+    node.output
+        .as_ref()?
+        .attachments
+        .as_ref()?
+        .iter()
+        .map(|file| file.id.as_ref().filter(|id| !id.trim().is_empty()))
+        .collect()
+}
+
+/// The claimed node's latest round as the issue detail lists it (F5).
+pub(super) fn node_state_from_issue(
+    detail: &DaemonIssueDetail,
+    flow_node_id: &str,
+) -> Option<NodeState> {
+    let node = issue_node(detail, flow_node_id)?;
+    Some(NodeState {
+        task_id: node.task.as_ref().and_then(|task| task.id.clone()),
+        attachment_ids: formal_attachment_ids(node).map(|ids| ids.into_iter().cloned().collect()),
+        state: node.state.clone(),
+        round: node.round,
+        conclusion: node.conclusion.clone(),
+        fields: node
+            .output
+            .as_ref()
+            .and_then(|output| output.fields.clone()),
+        note: node.output.as_ref().and_then(|output| output.note.clone()),
+    })
+}
+
+/// The name an input file is written under (E2): the server's filename, or the attachment id
+/// when that is not usable as a single path component (blank, padded, with a separator, a
+/// drive colon or a control character).
+pub(super) fn input_file_name(input: &InputFile) -> &str {
+    if input.name.trim() == input.name && safe_component(&input.name) {
+        &input.name
+    } else {
+        &input.id
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -906,9 +1032,9 @@ fn client_from_config(config: &RuntimeConfig) -> Option<MulticaClient> {
     MulticaClient::new(base_url, Some(pat)).ok()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 enum RegistrationStatus {
-    Active(String),
+    Active(Arc<RuntimeRegistration>),
     Mismatch,
     Unavailable,
 }
@@ -917,12 +1043,6 @@ enum RegistrationStatus {
 enum RegistrationError {
     Mismatch,
     Unavailable,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TaskClientFailure {
-    Unavailable,
-    Refused,
 }
 
 pub(crate) struct HttpGateway<R: Runtime> {
@@ -947,17 +1067,83 @@ impl<R: Runtime> HttpGateway<R> {
             .flatten()
     }
 
-    fn remove_claim(&self, target: &Target) {
-        if let Ok(mut table) = self.claims.lock() {
-            table.remove(&TokenKey::from_target(target));
+    // Member reads may outlive the task token, but not the account/workspace binding.
+    fn member_client(&self, target: &Target) -> Option<MulticaClient> {
+        let shared = bridge::shared_multica_state(&self.app)?;
+        let scope = &target.scope;
+        let client = self.client()?;
+        super::with_registration(
+            &self.app,
+            &shared,
+            &scope.workspace_id,
+            target.generation,
+            super::Access::Required,
+            |origin, registration, _| {
+                (origin == scope.origin && registration.runtime_id == scope.runtime_id)
+                    .then_some(client)
+            },
+        )
+        .ok()?
+    }
+
+    // A retained claim stops its prepare lease only after a confirmed start. The same
+    // lease handle must still own this slot after the status read (no lock over I/O).
+    fn complete_running(&self, target: &Target, output: Option<&str>) -> bool {
+        let key = TokenKey::from_target(target);
+        let (registration, lease) = {
+            let Ok(mut table) = self.claims.lock() else {
+                return false;
+            };
+            let Some(claim) = table.get(&key, Instant::now()) else {
+                return false;
+            };
+            if claim.registered.is_none() || !claim.lease_stop.load(Ordering::SeqCst) {
+                return false;
+            }
+            (claim.registration_id.clone(), Arc::clone(&claim.lease_stop))
+        };
+        if self.registration_check(target, &registration).is_err()
+            || self.task_live(target) != Some(true)
+        {
+            return false;
         }
+        let Some(client) = self.member_client(target) else {
+            return false;
+        };
+        let same_claim = |table: &mut TokenTable| {
+            table
+                .get(&key, Instant::now())
+                .is_some_and(|claim| Arc::ptr_eq(&lease, &claim.lease_stop))
+        };
+        if self.registration_check(target, &registration).is_err()
+            || !self
+                .claims
+                .lock()
+                .is_ok_and(|mut table| same_claim(&mut table))
+        {
+            return false;
+        }
+        let outcome = tauri::async_runtime::block_on(
+            client.daemon_complete_task(&target.remote_task_id, output),
+        );
+        if outcome != DaemonWriteOutcome::Accepted {
+            tracing::warn!(code = "multica.task_release_unconfirmed", task = %target.remote_task_id,
+                ?outcome, "multica task release was not confirmed");
+            return false;
+        }
+        if let Ok(mut table) = self.claims.lock()
+            && same_claim(&mut table)
+        {
+            table.remove(&key);
+        }
+        true
     }
 
     /// Current registration instance for the target workspace/runtime and
     /// negotiated capability. Distinguishes an observed mismatch from a
     /// transient inability to read shared state (lock contention/auth loss);
     /// only the former may discard a claim. Called without holding the claim
-    /// table lock.
+    /// table lock. The instance carries the id and the capabilities together.
     fn registration_status(&self, target: &Target) -> RegistrationStatus {
         let Some(shared) = bridge::shared_multica_state(&self.app) else {
             return RegistrationStatus::Unavailable;
@@ -973,26 +1159,35 @@ impl<R: Runtime> HttpGateway<R> {
                 if registration.runtime_id == target.scope.runtime_id
                     && registration.has_capability(RUNTIME_TASK_DELIVERY_V1) =>
             {
-                RegistrationStatus::Active(registration.registration_id.clone())
+                RegistrationStatus::Active(Arc::clone(registration))
             }
             _ => RegistrationStatus::Mismatch,
         }
     }
 
+    /// The current registration instance, when it is exactly the one a claim was bound to.
     fn registration_check(
         &self,
         target: &Target,
         registration_id: &str,
-    ) -> Result<(), RegistrationError> {
+    ) -> Result<Arc<RuntimeRegistration>, RegistrationError> {
         if registration_id.is_empty() {
             return Err(RegistrationError::Mismatch);
         }
         match self.registration_status(target) {
-            RegistrationStatus::Active(current) if current == registration_id => Ok(()),
+            RegistrationStatus::Active(current) if current.registration_id == registration_id => {
+                Ok(current)
+            }
             RegistrationStatus::Active(_) | RegistrationStatus::Mismatch => {
                 Err(RegistrationError::Mismatch)
             }
             RegistrationStatus::Unavailable => Err(RegistrationError::Unavailable),
+        }
+    }
+
+    fn remove_claim(&self, target: &Target) {
+        if let Ok(mut table) = self.claims.lock() {
+            table.remove(&TokenKey::from_target(target));
         }
     }
 
@@ -1037,21 +1232,29 @@ impl<R: Runtime> HttpGateway<R> {
         &self,
         target: &Target,
         task: &DeliveryTask,
-    ) -> Result<(MulticaClient, String), TaskClientFailure> {
-        let (token, issue_id, registration_id) =
-            task_credentials(&self.claims, target, task).ok_or(TaskClientFailure::Refused)?;
-        match self.registration_check(target, &registration_id) {
-            Ok(()) => {}
+    ) -> Option<(MulticaClient, String)> {
+        let (client, issue, _) =
+            self.task_client(target, |stored| started_task_matches(stored, target, task))?;
+        Some((client, issue))
+    }
+
+    /// The task-token client and issue id of any claim that `matches`. A replaced registration
+    /// instance discards the stale claim; transient contention keeps it and only refuses now.
+    fn task_client(
+        &self,
+        target: &Target,
+        matches: impl FnOnce(&StoredClaim) -> bool,
+    ) -> Option<(MulticaClient, String, Arc<RuntimeRegistration>)> {
+        let (token, issue_id, registration_id) = task_credentials(&self.claims, target, matches)?;
+        let registration = match self.registration_check(target, &registration_id) {
+            Ok(registration) => registration,
             Err(RegistrationError::Mismatch) => {
                 self.remove_claim(target);
-                return Err(TaskClientFailure::Refused);
+                return None;
             }
-            Err(RegistrationError::Unavailable) => {
-                return Err(TaskClientFailure::Unavailable);
-            }
-        }
-        let client = self.client().ok_or(TaskClientFailure::Refused)?;
-        Ok((client.with_token(token), issue_id))
+            Err(RegistrationError::Unavailable) => return None,
+        };
+        Some((self.client()?.with_token(token), issue_id, registration))
     }
 }
 
@@ -1133,10 +1336,11 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
         // a confirmed replacement during the request must not adopt the old
         // instance's token. A transient lock contention keeps the pre-claim
         // binding so later checks still fail closed if the instance changed.
-        let registration_id = match self.registration_status(target) {
-            RegistrationStatus::Active(id) => id,
+        let registration = match self.registration_status(target) {
+            RegistrationStatus::Active(registration) => registration,
             RegistrationStatus::Mismatch | RegistrationStatus::Unavailable => return None,
         };
+        let registration_id = registration.registration_id.clone();
         let client = self.client()?;
         let task = match tauri::async_runtime::block_on(
             client.daemon_claim_task(&target.scope.runtime_id, &target.remote_task_id),
@@ -1145,17 +1349,21 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
             Ok(None) | Err(_) => return None,
         };
         let now = Instant::now();
-        let (claim, mut stored) = match map_claim(target, task, now, CLAIM_TTL) {
-            Ok(mapped) => mapped,
-            Err(_) => {
-                let _ = tauri::async_runtime::block_on(
-                    client.daemon_release_task(&target.scope.runtime_id, &target.remote_task_id),
-                );
-                return None;
-            }
-        };
+        // An answer the instance's negotiated contract forbids (E2: no `flow.inputs`) is refused
+        // like any malformed one: the claimed task goes back to the queue, never to an Agent.
+        let (claim, mut stored) =
+            match map_claim(target, task, now, CLAIM_TTL, Negotiated::of(&registration)) {
+                Ok(mapped) => mapped,
+                Err(_) => {
+                    let _ = tauri::async_runtime::block_on(
+                        client
+                            .daemon_release_task(&target.scope.runtime_id, &target.remote_task_id),
+                    );
+                    return None;
+                }
+            };
         match self.registration_status(target) {
-            RegistrationStatus::Active(current) if current == registration_id => {}
+            RegistrationStatus::Active(current) if current.registration_id == registration_id => {}
             RegistrationStatus::Mismatch | RegistrationStatus::Active(_) => {
                 let _ = tauri::async_runtime::block_on(
                     client.daemon_release_task(&target.scope.runtime_id, &target.remote_task_id),
@@ -1206,7 +1414,7 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
             stored.registration_id.clone()
         };
         match self.registration_check(target, &registration_id) {
-            Ok(()) => true,
+            Ok(_) => true,
             Err(RegistrationError::Mismatch) => {
                 self.remove_claim(target);
                 false
@@ -1232,7 +1440,7 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
             stored.registration_id.clone()
         };
         match self.registration_check(target, &registration_id) {
-            Ok(()) => {}
+            Ok(_) => {}
             Err(RegistrationError::Mismatch) => {
                 self.remove_claim(target);
                 return false;
@@ -1294,7 +1502,7 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
             stored.registration_id.clone()
         };
         match self.registration_check(target, &registration_id) {
-            Ok(()) => {}
+            Ok(_) => {}
             Err(RegistrationError::Mismatch) => {
                 self.remove_claim(target);
                 return false;
@@ -1334,42 +1542,50 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
 
     fn send(&self, target: &Target, request: SubmissionRequest<'_>) -> SubmissionReply {
         let key = TokenKey::from_target(target);
-        let (token, issue_id, registration_id) = {
+        let (token, issue_id, registration_id, attachment_list) = {
             let Ok(mut table) = self.claims.lock() else {
-                return SubmissionReply::Unknown;
+                return SubmissionReply::Rejected;
             };
             let Some(stored) = table.get_mut(&key, Instant::now()) else {
-                return SubmissionReply::Unknown;
+                return SubmissionReply::Rejected;
             };
             if !started_task_matches(stored, target, request.task) {
                 table.remove(&key);
-                return SubmissionReply::Unknown;
+                return SubmissionReply::Rejected;
             }
+            // The claim's rules were fixed against the same registration instance checked below.
+            let attachment_list = stored.node_rules.attachment_list;
             (
                 stored.token.clone(),
                 stored.issue_id.clone(),
                 stored.registration_id.clone(),
+                attachment_list,
             )
         };
         match self.registration_check(target, &registration_id) {
-            Ok(()) => {}
+            Ok(_) => {}
             Err(RegistrationError::Mismatch) => {
                 self.remove_claim(target);
-                return SubmissionReply::Unknown;
+                return SubmissionReply::Rejected;
             }
             // Transient inability to observe the current registration must not
-            // discard a still-valid claim; nothing was sent, so report Unknown.
-            Err(RegistrationError::Unavailable) => return SubmissionReply::Unknown,
+            // discard a still-valid claim; nothing was sent.
+            Err(RegistrationError::Unavailable) => return SubmissionReply::Rejected,
         }
         // Local preflight refusals and non-Accepted replies keep the in-memory
         // claim (direction 1) so a same-process manual continuation can retry.
         let Some(mut body) = map_submission(request.delivery) else {
-            return SubmissionReply::Unknown;
+            return SubmissionReply::Rejected;
         };
         // An empty node id would rely on the caller having exactly one active node.
         body.set_node_id(&request.task.flow_node_id);
+        // E1 through E0: the list binds the files to this node and round, and only goes to a
+        // server that negotiated the key. Any other server would ignore it silently.
+        if attachment_list {
+            body.set_attachment_ids(request.attachment_ids);
+        }
         let Some(client) = self.client() else {
-            return SubmissionReply::Unknown;
+            return SubmissionReply::Rejected;
         };
         let task_client = client.with_token(token);
         let workspace_id = &request.task.owner.workspace_id;
@@ -1398,22 +1614,23 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
             retries += 1;
         };
         let outcome = written.outcome;
-        // F5: an accepted pass or fail is compared with the issue snapshot the server
-        // answered with. Only recorded: it changes neither the reply nor a stored row.
+        // F5 remains diagnostic unless E1 actually sent a list. Only a matching
+        // receipt then permits the store to discard its frozen files.
         if outcome == DaemonWriteOutcome::Accepted {
             let conclusion = match &body {
-                SubmissionBody::Complete(_) => Some(Conclusion::Pass),
-                SubmissionBody::RoundFail(_) => Some(Conclusion::Fail),
+                SubmissionBody::Complete(body) => Some((Conclusion::Pass, &body.attachment_ids)),
+                SubmissionBody::RoundFail(body) => Some((Conclusion::Fail, &body.attachment_ids)),
                 // A blocked round stays with its executor; there is nothing to compare.
                 SubmissionBody::Blocked(_) => None,
             };
-            if let Some(conclusion) = conclusion {
-                let check = check_conclusion(
-                    written.body.as_deref(),
-                    &request.task.flow_node_id,
-                    request.task.flow_round,
-                    conclusion,
-                );
+            if let Some((conclusion, ids)) = conclusion {
+                let check =
+                    check_conclusion(written.body.as_deref(), request.task, conclusion, ids);
+                if !ids.is_empty() && !check.is_consistent() {
+                    tracing::warn!(code = "multica.conclusion_unverified", task = %target.remote_task_id,
+                        reason = check.reason(), "multica attachment binding unconfirmed");
+                    return SubmissionReply::Unknown;
+                }
                 tracing::info!(
                     code = "multica.conclusion_accepted",
                     task = %target.remote_task_id,
@@ -1433,15 +1650,11 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
             return SubmissionReply::Rejected;
         }
         let reply = submission_reply(outcome);
-        if !retain_claim_after_send(reply) {
+        if reply == SubmissionReply::Accepted && matches!(body, SubmissionBody::Blocked(_)) {
+            // Only release the original running task, never a replacement or a terminal one.
+            self.complete_running(target, None);
+        } else if !retain_claim_after_send(reply) {
             self.remove_claim(target);
-        }
-        // A blocked round stays with its executor until the block clears. Ending the task
-        // releases this runtime; the server then dispatches a new task when the round resumes.
-        if outcome == DaemonWriteOutcome::Accepted && matches!(body, SubmissionBody::Blocked(_)) {
-            let released =
-                tauri::async_runtime::block_on(client.daemon_complete_task(&target.remote_task_id));
-            tracing::info!(task = %target.remote_task_id, ?released, "multica blocked task released");
         }
         reply
     }
@@ -1452,8 +1665,8 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
         request: VerificationRequest<'_>,
     ) -> Result<VerificationEvidence, VerificationError> {
         let (task_client, issue_id) = match self.started_task_client(target, request.task) {
-            Ok(value) => value,
-            Err(_) => return Err(VerificationError::Unavailable),
+            Some(value) => value,
+            None => return Err(VerificationError::Unavailable),
         };
         let Some(task_issue_id) = task_issue_id(request.task) else {
             return Err(VerificationError::Unavailable);
@@ -1532,9 +1745,8 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
 
     fn upload(&self, target: &Target, request: UploadRequest<'_>) -> UploadReply {
         let (task_client, issue_id) = match self.started_task_client(target, request.task) {
-            Ok(value) => value,
-            Err(TaskClientFailure::Unavailable) => return UploadReply::Unknown,
-            Err(TaskClientFailure::Refused) => return UploadReply::Rejected,
+            Some(value) => value,
+            None => return UploadReply::Rejected,
         };
         let response_task = request.task.clone();
         let revision = request.revision;
@@ -1608,16 +1820,13 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
             cancelled.store(true, Ordering::SeqCst);
             outcome
         });
-        // F4: what the server answered for the filed attachment. The download link is
-        // logged here only; an undeclared server answers with a short-lived signed URL.
+        // Never log links: a response can contain a signed URL or a private origin.
         if let UploadFileOutcome::Confirmed(uploaded) = &outcome {
             tracing::debug!(
                 code = "multica.upload_confirmed",
                 task = %target.remote_task_id,
                 field = %field,
                 attachment = %uploaded.id,
-                markdown_url = ?uploaded.markdown_url,
-                download_url = ?uploaded.download_url,
                 "multica attachment uploaded",
             );
         }
@@ -1643,9 +1852,8 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
         request: CreateDefectRequest<'_>,
     ) -> CreateDefectReply {
         let (task_client, issue_id) = match self.started_task_client(target, request.task) {
-            Ok(value) => value,
-            Err(TaskClientFailure::Unavailable) => return CreateDefectReply::Unknown,
-            Err(TaskClientFailure::Refused) => return CreateDefectReply::Rejected,
+            Some(value) => value,
+            None => return CreateDefectReply::Rejected,
         };
         let Some(task_issue_id) = task_issue_id(request.task) else {
             return CreateDefectReply::Rejected;
@@ -1672,6 +1880,7 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
         }
     }
 
+    /// A task claimed but never started goes back to the queue; the in-memory claim ends with it.
     fn release(&self, target: &Target) -> bool {
         self.remove_claim(target);
         let Some(client) = self.client() else {
@@ -1681,6 +1890,110 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
             client.daemon_release_task(&target.scope.runtime_id, &target.remote_task_id),
         );
         matches!(outcome, DaemonWriteOutcome::Accepted)
+    }
+
+    /// T2: whether the server still holds this task for this runtime, read with the daemon
+    /// credential. `None` when the status could not be read.
+    fn task_live(&self, target: &Target) -> Option<bool> {
+        let client = self.member_client(target)?;
+        let status =
+            tauri::async_runtime::block_on(client.daemon_task_status(&target.remote_task_id));
+        task_live_from_status(status.ok()?.as_deref())
+    }
+
+    /// T4: the claimed node's latest round, read with the daemon (member) credential: an
+    /// accepted conclusion revokes the task token, which is exactly the case this read decides.
+    /// `None` when the issue could not be read; `Some(None)` when it lists no such node.
+    fn node_state(&self, target: &Target, task: &DeliveryTask) -> Option<Option<NodeState>> {
+        if task.remote_task_id != target.remote_task_id
+            || task.owner.workspace_id != target.scope.workspace_id
+            || task.owner.runtime_id != target.scope.runtime_id
+            || task.owner.origin != target.scope.origin
+        {
+            return None;
+        }
+        let issue_id = task_issue_id(task)?;
+        let client = self.member_client(target)?;
+        let detail = tauri::async_runtime::block_on(
+            client.get_issue_detail(&target.scope.workspace_id, issue_id),
+        );
+        let detail = detail.ok()??;
+        if detail.flow.as_ref()?.run.as_ref()?.id.as_ref()? != &task.flow_run_id {
+            return None;
+        }
+        let mut node = node_state_from_issue(&detail, &task.flow_node_id);
+        if let Some(node) = &mut node
+            && self
+                .node_rules(target)
+                .is_some_and(|rules| rules.attachment_list)
+        {
+            // E1: no list means no confirmed attachment, not a field-only receipt.
+            node.attachment_ids.get_or_insert_with(Vec::new);
+        }
+        Some(node)
+    }
+
+    /// T4: a member-credential release is not a second attempt at the node conclusion.
+    fn release_with_output(&self, target: &Target, output: &str) -> bool {
+        self.complete_running(target, Some(output))
+    }
+
+    /// T4: the short window between two reads of the issue, on the calling (blocking) thread.
+    fn pause(&self) {
+        std::thread::sleep(SETTLEMENT_PAUSE);
+    }
+
+    /// E2: fetches every input file into the task's input directory with the claimed task
+    /// token, one at a time and streamed. The first file that fails stops the preparation; the
+    /// directory's own count and size limits apply unchanged.
+    fn prepare_inputs(
+        &self,
+        target: &Target,
+        dir: &InputDir,
+        inputs: &[InputFile],
+    ) -> Result<(), InputsError> {
+        let (task_client, _, registration) = self
+            .task_client(target, |_| true)
+            .ok_or(InputsError::Unavailable)?;
+        if !registration.has_capability(RUNTIME_FLOW_INPUTS_V1) {
+            return Err(InputsError::Unavailable);
+        }
+        // Count only distinct attachments. Reserve UUID names for fallbacks, so even a
+        // server filename equal to another attachment's ID cannot collide on Windows.
+        let mut files = Vec::new();
+        let mut ids = BTreeSet::new();
+        let mut names = BTreeMap::new();
+        let mut total = 0;
+        for input in inputs {
+            let id = Uuid::parse_str(&input.id).map_err(|_| InputsError::UnsafeName)?;
+            if !ids.insert(id) {
+                continue;
+            }
+            let bytes = input.bytes.unwrap_or(0);
+            if ids.len() > MAX_INPUT_FILES
+                || bytes > MAX_INPUT_FILE_BYTES
+                || total + bytes > MAX_INPUT_TOTAL_BYTES
+            {
+                return Err(InputsError::TooLarge);
+            }
+            total += bytes;
+            let key = input_file_name(input).to_lowercase();
+            *names.entry(key.clone()).or_insert(0usize) += 1;
+            files.push((input, key));
+        }
+        for (input, key) in files {
+            let name = if names[&key] > 1 || Uuid::parse_str(&key).is_ok() {
+                &input.id
+            } else {
+                input_file_name(input)
+            };
+            let mut download = tauri::async_runtime::block_on(
+                task_client.attachment_download(&target.scope.workspace_id, &input.id),
+            )
+            .map_err(|_| InputsError::Unavailable)?;
+            dir.write(name, input.bytes, &mut download)?;
+        }
+        Ok(())
     }
 }
 

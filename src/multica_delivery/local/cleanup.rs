@@ -43,12 +43,22 @@ fn run(root: &Path, db: &mut Connection) -> Result<(), StoreError> {
         let Some(name) = name.to_str() else {
             continue;
         };
-        let removed = match name.strip_prefix("turn-") {
-            // No turn directory outlives the process that created it.
-            Some(id) => files::remove_registered(root, id, true).map_err(StoreError::from),
+        let transient = name
+            .strip_prefix("turn-")
+            .map(|id| (files::Managed::Turn, id))
+            .or_else(|| {
+                name.strip_prefix("inputs-")
+                    .map(|id| (files::Managed::Inputs, id))
+            });
+        let removed = match transient {
+            // No turn or input directory outlives the process that created it.
+            Some((managed, id)) => {
+                files::remove_registered(root, id, managed).map_err(StoreError::from)
+            }
             None => match name.strip_prefix("snapshot-") {
                 Some(id) if referenced.contains(id) => Ok(()),
-                Some(id) => files::remove_registered(root, id, false).map_err(StoreError::from),
+                Some(id) => files::remove_registered(root, id, files::Managed::Snapshot)
+                    .map_err(StoreError::from),
                 // Lock files of the retired slot registry.
                 None if name.starts_with(".delivery-") && name.ends_with(".lock") => {
                     fs::remove_file(entry.path()).map_err(StoreError::from)

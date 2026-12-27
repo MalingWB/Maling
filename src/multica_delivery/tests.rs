@@ -184,6 +184,7 @@ fn node_rules_refuse_fail_missing_note_and_oversized_output() {
     let single_round = NodeRules {
         can_fail: false,
         require_output: false,
+        attachment_list: false,
     };
     assert_eq!(
         single_round.validate(&fail),
@@ -194,6 +195,7 @@ fn node_rules_refuse_fail_missing_note_and_oversized_output() {
     let written = NodeRules {
         can_fail: true,
         require_output: true,
+        attachment_list: false,
     };
     assert_eq!(written.validate(&fail), Err(SchemaError::MissingNote));
     assert_eq!(written.validate(&pass), Err(SchemaError::MissingNote));
@@ -464,6 +466,160 @@ fn local_files_are_bounded_without_counting_links() {
     assert_eq!(
         parse(json!({"conclusion":"pass", "fields":fields})),
         Err(DeliveryError::TooManyLocalAttachments)
+    );
+}
+
+fn manifest(value: Value) -> Result<Manifest, DeliveryError> {
+    parse_manifest_v1(&serde_json::to_vec(&value).unwrap())
+}
+
+/// A manifest lists standalone files beside its conclusion. They are plain names,
+/// counted with the files the fields reference, and only a manifest carries them.
+#[test]
+fn manifest_files_are_portable_names_counted_with_field_files() {
+    let files = json!([{"file":"report.html"}, {"file":"logs.txt"}]);
+    let parsed = manifest(json!({"conclusion":"pass", "files":files})).unwrap();
+    assert_eq!(parsed.files, ["report.html", "logs.txt"]);
+    assert!(
+        matches!(parsed.delivery, Delivery::Pass { fields, note } if fields.is_empty() && note.is_none())
+    );
+    let parsed = manifest(json!({
+        "conclusion":"fail", "reason":"mismatch", "files":files,
+        "fields":{"report":{"file":"report.html"}},
+    }))
+    .unwrap();
+    assert_eq!(parsed.files, ["report.html", "logs.txt"]);
+    assert_eq!(
+        parsed.delivery,
+        parse(json!({
+            "conclusion":"fail", "reason":"mismatch", "fields":{"report":{"file":"report.html"}},
+        }))
+        .unwrap()
+    );
+    assert_eq!(
+        manifest(json!({"conclusion":"pass", "files":[]}))
+            .unwrap()
+            .files,
+        Vec::<String>::new()
+    );
+    // Outside a manifest the same member is unknown, whatever it holds.
+    for value in [
+        json!({"conclusion":"pass", "files":[]}),
+        json!({"conclusion":"pass", "files":[{"file":"a"}]}),
+        json!({"conclusion":"pass", "files":null}),
+    ] {
+        assert_eq!(
+            parse(value.clone()),
+            Err(DeliveryError::UnexpectedField {
+                pointer: "/files".into()
+            }),
+            "{value}"
+        );
+    }
+    // A block carries no completion output, a standalone list included.
+    assert_eq!(
+        manifest(json!({"conclusion":"blocked","category":"other","reason":"x","files":[]})),
+        Err(DeliveryError::UnexpectedField {
+            pointer: "/files".into()
+        })
+    );
+    for (value, error) in [
+        (
+            json!({"conclusion":"pass", "files":{}}),
+            DeliveryError::InvalidFiles,
+        ),
+        (
+            json!({"conclusion":"pass", "files":"a"}),
+            DeliveryError::InvalidFiles,
+        ),
+        (
+            json!({"conclusion":"pass", "files":["a"]}),
+            DeliveryError::InvalidFile { index: 0 },
+        ),
+        (
+            json!({"conclusion":"pass", "files":[{}]}),
+            DeliveryError::InvalidFile { index: 0 },
+        ),
+        (
+            json!({"conclusion":"pass", "files":[{"file":1}]}),
+            DeliveryError::InvalidFile { index: 0 },
+        ),
+        (
+            json!({"conclusion":"pass", "files":[{"file":"ok"},{"file":"../x"}]}),
+            DeliveryError::InvalidFile { index: 1 },
+        ),
+    ] {
+        assert_eq!(manifest(value.clone()), Err(error), "{value}");
+    }
+    assert_eq!(
+        manifest(json!({"conclusion":"pass", "files":[{"file":"a","path":"x"}]})),
+        Err(DeliveryError::UnexpectedField {
+            pointer: "/files/0/path".into()
+        })
+    );
+    // One budget for both kinds of local file.
+    let mut fields = json!({});
+    for i in 0..MAX_LOCAL_ATTACHMENTS - 1 {
+        fields[format!("report{i}")] = json!({"file":format!("{i}.html")});
+    }
+    let list = json!([{"file":"a"}, {"file":"b"}]);
+    assert_eq!(
+        manifest(json!({"conclusion":"pass", "fields":fields, "files":list})),
+        Err(DeliveryError::TooManyLocalAttachments)
+    );
+    fields["last"] = json!({"file":"last.html"});
+    assert_eq!(
+        manifest(json!({"conclusion":"pass", "fields":fields, "files":[{"file":"a"}]})),
+        Err(DeliveryError::TooManyLocalAttachments)
+    );
+    assert!(manifest(json!({"conclusion":"pass", "fields":fields})).is_ok());
+    assert_eq!(
+        parse_delivery_v1(br#"{"conclusion":"pass","files":[{"file":"a"},{"file":"a"}]}"#),
+        Err(DeliveryError::UnexpectedField {
+            pointer: "/files".into()
+        })
+    );
+}
+
+/// Only a node that takes a standalone file list may publish one; a manifest
+/// without it is judged exactly like its conclusion alone.
+#[test]
+fn node_rules_refuse_a_file_list_on_a_node_without_one() {
+    let empty: OutputSchema = serde_json::from_str("[]").unwrap();
+    let with_list = parse_manifest_v1(br#"{"conclusion":"pass","files":[{"file":"a"}]}"#).unwrap();
+    assert_eq!(
+        NodeRules::default().validate_manifest(&empty, &with_list),
+        Err(SchemaError::FilesNotAccepted)
+    );
+    let takes_files = NodeRules {
+        attachment_list: true,
+        ..NodeRules::default()
+    };
+    assert_eq!(takes_files.validate_manifest(&empty, &with_list), Ok(()));
+    // Every other rule still applies to the conclusion of a manifest with files.
+    assert_eq!(
+        NodeRules::default().validate_manifest(
+            &empty,
+            &Manifest {
+                files: Vec::new(),
+                ..with_list.clone()
+            }
+        ),
+        Ok(())
+    );
+    let bare = parse_manifest_v1(br#"{"conclusion":"pass"}"#).unwrap();
+    assert_eq!(
+        NodeRules {
+            require_output: true,
+            ..NodeRules::default()
+        }
+        .validate_manifest(&empty, &bare),
+        Err(SchemaError::MissingNote)
+    );
+    let noted = parse_manifest_v1(br#"{"conclusion":"pass","note":"done"}"#).unwrap();
+    assert_eq!(
+        NodeRules::default().validate_manifest(&empty, &noted),
+        Err(SchemaError::OutputNotAccepted)
     );
 }
 

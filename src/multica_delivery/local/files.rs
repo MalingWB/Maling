@@ -1,4 +1,5 @@
 //! Blocking I/O outside the draft transaction. Treat all Agent-writable directories as untrusted.
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -10,17 +11,27 @@ use uuid::{Uuid, Variant};
 
 use super::StoreError;
 use crate::multica_delivery::{
-    DeliveryError, FieldValue, MAX_DELIVERY_BYTES, NodeRules, OutputSchema, SchemaError,
-    parse_delivery_v1,
+    DeliveryError, FieldValue, MAX_DELIVERY_BYTES, Manifest, NodeRules, OutputSchema, SchemaError,
+    parse_manifest_v1,
 };
 
 #[cfg(test)]
 mod tests;
 
 pub(super) const MAX_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
-const BUFFER_BYTES: usize = 64 * 1024;
+pub(super) const BUFFER_BYTES: usize = 64 * 1024;
 const RESULT: &str = "result.json";
 const FILES: &str = "files";
+
+/// The managed directories of the private root, each named for its kind and a
+/// fresh UUID. A snapshot is referenced by a committed row; the others live only
+/// as long as the turn or execution that created them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Managed {
+    Turn,
+    Snapshot,
+    Inputs,
+}
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum FileError {
@@ -67,16 +78,16 @@ pub(super) struct DirGuard {
     root: PathBuf,
     path: PathBuf,
     id: String,
-    turn: bool,
+    managed: Managed,
     live: bool,
 }
 
 impl DirGuard {
-    fn create(root: &Path, turn: bool) -> Result<Self, StoreError> {
+    pub(super) fn create(root: &Path, managed: Managed) -> Result<Self, StoreError> {
         super::store::check_root(root)?;
         // A fresh random ID with an exclusive create: an existing path is never adopted.
         let id = Uuid::new_v4().to_string();
-        let path = root.join(managed_name(&id, turn)?);
+        let path = root.join(managed_name(&id, managed)?);
         fs::create_dir(&path).map_err(FileError::from)?;
         #[cfg(unix)]
         File::open(root)
@@ -87,13 +98,18 @@ impl DirGuard {
             root: root.to_owned(),
             path,
             id,
-            turn,
+            managed,
             live: true,
         })
     }
 
     pub(super) fn id(&self) -> &str {
         &self.id
+    }
+
+    /// No directory handle is held: the path is all a caller keeps.
+    pub(super) fn path(&self) -> &Path {
+        &self.path
     }
 
     /// Called only after the reference has committed.
@@ -105,7 +121,7 @@ impl DirGuard {
 impl Drop for DirGuard {
     fn drop(&mut self) {
         if self.live
-            && let Err(error) = remove_registered(&self.root, &self.id, self.turn)
+            && let Err(error) = remove_registered(&self.root, &self.id, self.managed)
         {
             // Startup maintenance removes what is left.
             tracing::warn!(code = "delivery.directory_cleanup_failed", reason = %error);
@@ -138,6 +154,41 @@ struct Input {
     source: Source,
 }
 
+/// The files a manifest delivers, in attachment order: the field files by field
+/// name, then its standalone files in its order. A standalone file is keyed by its
+/// name and frozen once, never beside a field that already names it.
+fn select(manifest: &Manifest, files: &File) -> Result<Vec<Input>, FileError> {
+    let mut sources = Vec::new();
+    let mut named = BTreeSet::new();
+    for (field, value) in manifest.delivery.fields().into_iter().flatten() {
+        if let FieldValue::File(name) = value
+            && named.insert(name.clone())
+        {
+            sources.push(Input {
+                field: field.clone(),
+                name: name.clone(),
+                source: Source::open(files, name)?,
+            });
+        }
+    }
+    for name in &manifest.files {
+        if named.insert(name.clone()) {
+            // File names and schema keys are independent namespaces. Keep the
+            // real name for upload; only the internal snapshot slot must be unique.
+            let mut slot = name.clone();
+            while sources.iter().any(|entry| entry.field == slot) {
+                slot.insert(0, '_');
+            }
+            sources.push(Input {
+                field: slot,
+                name: name.clone(),
+                source: Source::open(files, name)?,
+            });
+        }
+    }
+    Ok(sources)
+}
+
 #[derive(Debug)]
 pub(super) struct OutputDir {
     // Close the pinned handles before reclaiming the directory on Windows.
@@ -148,7 +199,7 @@ pub(super) struct OutputDir {
 
 impl OutputDir {
     pub(super) fn create(root: &Path) -> Result<Self, StoreError> {
-        let dir = DirGuard::create(root, true)?;
+        let dir = DirGuard::create(root, Managed::Turn)?;
         let turn = cap::open_ambient_dir(&dir.path, cap_std::ambient_authority())
             .map_err(FileError::from)?;
         fs::create_dir(dir.path.join(FILES)).map_err(FileError::from)?;
@@ -157,7 +208,7 @@ impl OutputDir {
     }
 
     pub(super) fn path(&self) -> &Path {
-        &self.dir.path
+        self.dir.path()
     }
 
     pub(super) fn files_path(&self) -> PathBuf {
@@ -205,25 +256,18 @@ impl OutputDir {
         let mut result = Vec::with_capacity(candidate.stamp.bytes as usize);
         let mut buffer = vec![0; BUFFER_BYTES];
         let result_digest = candidate.stream(&mut result, &mut buffer)?;
-        let delivery = parse_delivery_v1(&result).map_err(FileError::Delivery)?;
-        schema.validate(&delivery).map_err(FileError::from)?;
+        let manifest = parse_manifest_v1(&result).map_err(FileError::Delivery)?;
+        schema
+            .validate(&manifest.delivery)
+            .map_err(FileError::from)?;
         rules
-            .validate_with_schema(schema, &delivery)
+            .validate_manifest(schema, &manifest)
             .map_err(FileError::from)?;
         if let Some(shared) = shared {
             shared.check_anchors(root)?;
         }
         let files = &shared.unwrap_or(self).files;
-        let mut sources = Vec::new();
-        for (field, value) in delivery.fields().into_iter().flatten() {
-            if let FieldValue::File(name) = value {
-                sources.push(Input {
-                    field: field.clone(),
-                    name: name.clone(),
-                    source: Source::open(files, name)?,
-                });
-            }
-        }
+        let mut sources = select(&manifest, files)?;
         let frozen = Frozen::from_inputs(root, result, &mut sources, &mut buffer)?;
         for (input, attachment) in sources.iter_mut().zip(&frozen.attachments) {
             input
@@ -260,7 +304,7 @@ impl Frozen {
         let dir = if sources.is_empty() {
             None
         } else {
-            let dir = DirGuard::create(root, false)?;
+            let dir = DirGuard::create(root, Managed::Snapshot)?;
             for input in sources {
                 let mut dest = File::create_new(dir.path.join(blob_name(&input.field)))?;
                 let digest = input.source.stream(&mut dest, buffer)?;
@@ -290,7 +334,7 @@ impl Frozen {
     }
 }
 
-pub(super) fn managed_name(id: &str, turn: bool) -> Result<String, FileError> {
+pub(super) fn managed_name(id: &str, managed: Managed) -> Result<String, FileError> {
     let uuid = Uuid::try_parse(id).map_err(|_| FileError::InvalidSnapshot)?;
     if uuid.get_version_num() != 4
         || uuid.get_variant() != Variant::RFC4122
@@ -298,14 +342,18 @@ pub(super) fn managed_name(id: &str, turn: bool) -> Result<String, FileError> {
     {
         return Err(FileError::InvalidSnapshot);
     }
-    let prefix = if turn { "turn-" } else { "snapshot-" };
+    let prefix = match managed {
+        Managed::Turn => "turn-",
+        Managed::Snapshot => "snapshot-",
+        Managed::Inputs => "inputs-",
+    };
     Ok(format!("{prefix}{id}"))
 }
 
 /// Remove one managed directory without following a link; the caller ensures no draft
 /// references it. Never use path-based recursive deletion on provider-controlled paths.
-pub(super) fn remove_registered(root: &Path, id: &str, turn: bool) -> Result<(), FileError> {
-    let name = managed_name(id, turn)?;
+pub(super) fn remove_registered(root: &Path, id: &str, managed: Managed) -> Result<(), FileError> {
+    let name = managed_name(id, managed)?;
     match fs::symlink_metadata(root.join(&name)) {
         Ok(meta) if meta.is_dir() && !is_link(&meta) => (),
         Ok(_) => return Err(FileError::InvalidSnapshot),
@@ -374,7 +422,7 @@ fn clear_directory(dir: &File, depth: usize) -> Result<(), FileError> {
 
 fn snapshot_source(root: &Path, id: &str, attachment: &Attachment) -> Result<Source, FileError> {
     let parent = cap::open_ambient_dir(root, cap_std::ambient_authority())?;
-    let dir = directory(&parent, managed_name(id, false)?.as_ref())?;
+    let dir = directory(&parent, managed_name(id, Managed::Snapshot)?.as_ref())?;
     let source = Source::open(&dir, &blob_name(&attachment.field))?;
     if attachment.bytes > MAX_ATTACHMENT_BYTES || source.stamp.bytes != attachment.bytes {
         return Err(FileError::InvalidSnapshot);

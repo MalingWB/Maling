@@ -2,7 +2,7 @@
 
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
-use super::super::{DeliveryRecord, DeliveryStore, DeliveryTask, StoreError, store};
+use super::super::{DeliveryRecord, DeliveryStore, DeliveryTask, StoreError, settlement, store};
 use super::{SubmissionAuthority, defects};
 
 impl DeliveryStore {
@@ -41,6 +41,8 @@ impl DeliveryStore {
         let mut db = self.connection()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         SubmissionAuthority::authorize(record, live())?;
+        // Confirming or withdrawing is for a row that can still be submitted.
+        settlement::check_slot(&tx, &key)?;
         // The revision moved on between the read and this transaction.
         let Some(current) = tx
             .query_row(

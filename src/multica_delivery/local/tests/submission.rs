@@ -13,6 +13,7 @@ mod creation;
 mod edit;
 mod pending;
 mod references;
+mod settlement;
 mod uploads;
 
 pub(super) fn allow_all(
@@ -212,14 +213,17 @@ fn submit_requires_a_published_draft() {
     );
 }
 
+/// A definite refusal with nothing written may be sent again. A lost answer may not:
+/// the row is closed against the remote instead of being replayed.
 #[test]
-fn conclusion_reject_and_unknown_settle_failed_unknown_and_allow_retry() {
+fn conclusion_rejection_allows_a_resubmission_but_a_lost_answer_does_not() {
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
     let f = DirectFixture::new(&task.owner, "prompt-1", 0);
     let revision = publish(&store, &task, &f, None, 0, PASS);
     let auth = authority(&task, &f, None);
-    let submit = |reply: fn() -> SubmissionReply| {
+    let mut sends = 0;
+    let mut submit = |reply: fn() -> SubmissionReply| {
         store.submit(
             &task,
             revision,
@@ -227,21 +231,54 @@ fn conclusion_reject_and_unknown_settle_failed_unknown_and_allow_retry() {
             |_| unreachable!(),
             |_| unreachable!(),
             |_| unreachable!(),
-            |_| reply(),
+            |_| {
+                sends += 1;
+                reply()
+            },
         )
     };
     let rejected = submit(|| SubmissionReply::Rejected).unwrap();
     assert_eq!(rejected.state, SubmissionState::Failed);
     assert_eq!(rejected.step, Some(SubmissionStep::Conclusion));
     assert_eq!(rejected.detail, Some(Stop::SendRejected));
-    let unknown = submit(|| SubmissionReply::Unknown).unwrap();
-    assert_eq!(unknown.state, SubmissionState::Unknown);
-    assert_eq!(unknown.step, Some(SubmissionStep::Conclusion));
-    assert_eq!(unknown.detail, Some(Stop::SendUnknown));
     let accepted = submit(|| SubmissionReply::Accepted).unwrap();
     assert_eq!(accepted.state, SubmissionState::Accepted);
     assert_eq!(accepted.step, None);
     assert_eq!(record(&store, &task).submission, accepted);
+    assert_eq!(sends, 2);
+
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let f = DirectFixture::new(&task.owner, "prompt-1", 0);
+    let revision = publish(&store, &task, &f, None, 0, PASS);
+    let auth = authority(&task, &f, None);
+    let unknown = store
+        .submit(
+            &task,
+            revision,
+            || Some(auth.clone()),
+            |_| unreachable!(),
+            |_| unreachable!(),
+            |_| unreachable!(),
+            |_| SubmissionReply::Unknown,
+        )
+        .unwrap();
+    assert_eq!(unknown.state, SubmissionState::Unknown);
+    assert_eq!(unknown.step, Some(SubmissionStep::Conclusion));
+    assert_eq!(unknown.detail, Some(Stop::SendUnknown));
+    assert!(matches!(
+        store.submit(
+            &task,
+            revision,
+            || Some(auth.clone()),
+            |_| unreachable!(),
+            |_| unreachable!(),
+            |_| unreachable!(),
+            |_| unreachable!("a lost answer is never sent again"),
+        ),
+        Err(StoreError::NotResubmittable)
+    ));
+    assert_eq!(record(&store, &task).submission, unknown);
 }
 
 #[test]
@@ -430,50 +467,6 @@ fn accepted_submission_survives_reopen_and_blocks_edit_and_resubmit() {
 }
 
 #[test]
-fn resubmitting_clears_manual_check_fields() {
-    let (_tmp, paths, task) = setup();
-    let store = DeliveryStore::open(&paths).unwrap();
-    let f = DirectFixture::new(&task.owner, "prompt-1", 0);
-    let revision = publish(&store, &task, &f, None, 0, PASS);
-    let auth = authority(&task, &f, None);
-    let failed = store
-        .submit(
-            &task,
-            revision,
-            || Some(auth.clone()),
-            |_| unreachable!(),
-            |_| unreachable!(),
-            |_| unreachable!(),
-            |_| SubmissionReply::Rejected,
-        )
-        .unwrap();
-    assert_eq!(failed.state, SubmissionState::Failed);
-    store
-        .record_manual_check(&task, revision, "cannot send yet")
-        .unwrap();
-    let checked = record(&store, &task).submission;
-    assert!(checked.manually_checked_at.is_some());
-    assert_eq!(checked.note.as_deref(), Some("cannot send yet"));
-    let accepted = store
-        .submit(
-            &task,
-            revision,
-            || Some(auth.clone()),
-            |_| unreachable!(),
-            |_| unreachable!(),
-            |_| unreachable!(),
-            |_| SubmissionReply::Accepted,
-        )
-        .unwrap();
-    assert!(accepted.manually_checked_at.is_none());
-    assert!(accepted.note.is_none());
-    let saved = record(&store, &task).submission;
-    assert_eq!(saved, accepted);
-    assert!(saved.manually_checked_at.is_none());
-    assert!(saved.note.is_none());
-}
-
-#[test]
 fn stop_codes_serde_and_unknown_classification() {
     let cases = [
         (Stop::Interrupted, "delivery.interrupted", true),
@@ -520,6 +513,9 @@ fn stop_codes_serde_and_unknown_classification() {
             "delivery_file",
             false,
         ),
+        // A closed row is settled, not pending: its step is known not to be replayed.
+        (Stop::Released, "delivery.released", false),
+        (Stop::RemoteEnded, "delivery.remote_ended", false),
     ];
     for (stop, code, unknown) in cases {
         assert_eq!(stop.code(), code);

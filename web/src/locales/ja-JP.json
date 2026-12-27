@@ -1218,6 +1218,12 @@
       "claim-conflict": "この操作は Multica の現在の状態と競合しています。更新してもう一度お試しください。",
       "connect-cancelled": "接続がキャンセルされました。",
       "invalid-address": "無効な接続アドレス: 有効な http(s) URL である必要があります。",
+      "inputs-unavailable": {
+        "not_loaded": "タスクの入力ファイルを読み込めませんでした。更新してもう一度お試しください。",
+        "unavailable": "タスクの入力ファイルをダウンロードできませんでした。ネットワークまたは Multica の添付ファイルを確認して、もう一度お試しください。",
+        "too_large": "タスクの入力ファイルがこの端末のサイズ上限を超えているため、実行できません。Multica で対処してください。",
+        "unsafe_name": "タスクの入力ファイル名が無効なため、ダウンロードを拒否しました。Multica で添付ファイルを確認してください。"
+      },
       "network-failed": "Multica ネットワーク要求が失敗しました: {{message}}",
       "node-delivery-unavailable": "この端末ではこのセッションを続行できません。Multica で該当する作業項目を確認してください。",
       "register-failed": "Daemon の登録に失敗しました: {{message}}",
@@ -1247,6 +1253,9 @@
       "create_defect_unknown": "作成予定の不具合の作成結果は不明です。",
       "send_rejected": "結論の送信が却下されました。",
       "send_unknown": "結論の送信結果は不明です。",
+      "released": "今回の実行は終了しました。Multica でノードを確認してください。",
+      "remote_ended": "タスクは Multica で終了しているため、送信は不要です。",
+      "not_resubmittable": "この納品はこれ以上送信できません。Multica で結果を確認してください。",
       "not_found": "対応する納品記録が見つかりませんでした。更新してもう一度お試しください。",
       "capacity": "この端末の納品リソースが上限に達しました。しばらくしてからお試しください。",
       "untrusted_root": "この端末の納品ディレクトリを検証できませんでした。確認してもう一度お試しください。",

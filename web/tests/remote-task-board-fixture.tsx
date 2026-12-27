@@ -29,9 +29,9 @@ export const group: RemoteTaskGroupVm = {
   ],
 };
 export type SubmissionItem = Extract<LocalPendingItemVm, { kind: 'submission' }>;
-/** A pending row as the desktop lists it: unknown until a test says otherwise. */
+/** A pending row as the desktop lists it: unknown, so not taken again, until a test says otherwise. */
 export function submission(remoteTaskId: string, overrides: Partial<SubmissionItem> = {}): LocalPendingItemVm {
-  return { kind: 'submission', remoteTaskId, updatedAt: 1_757_379_600, revision: 2, state: 'unknown', step: 'conclusion', ...overrides };
+  return { kind: 'submission', remoteTaskId, updatedAt: 1_757_379_600, revision: 2, state: 'unknown', step: 'conclusion', resubmittable: false, ...overrides };
 }
 /** The page the desktop answers to a pending read; a continuation keeps the registration it was asked for. */
 export function respond(query: LocalPendingQuery, items: LocalPendingItemVm[], options: { nextCursor?: string | null; registrationId?: string } = {}): LocalPendingPageVm {
@@ -55,12 +55,12 @@ export const readyPreview: RemoteQueuePreviewVm = {
 export const absent = (id: string) => document.querySelector(`[data-testid="${id}"]`) === null;
 export const contains = (text: string | null | undefined, expected: string[]) => { for (const part of expected) expect(text, part).toContain(part); };
 export const outcome = (overrides: Partial<RemoteDeliveryOutcomeVm> = {}): RemoteDeliveryOutcomeVm =>
-  ({ revision: 3, conclusion: 'pass', missingResult: false, confirmed: false, submission: { state: 'none' }, ...overrides });
-/** A writable pass draft that was never submitted; tests override the conclusion, stop and facts they need. */
+  ({ revision: 3, conclusion: 'pass', missingResult: false, confirmed: false, resubmittable: true, submission: { state: 'none' }, ...overrides });
+/** A writable pass draft that was never submitted and can still be; tests override the conclusion, stop and facts they need. */
 export function draft(remoteTaskId: string, overrides: Partial<LocalDeliveryDraftVm> = {}): LocalDeliveryDraftVm {
   return {
     remoteTaskId, revision: 2, missingResult: false, conclusion: 'pass', fields: [], attachments: [], defects: [], bugIds: [], bugIdCount: 0,
-    confirmed: false, submission: { state: 'none' }, created: [], writable: true, ...overrides,
+    confirmed: false, submission: { state: 'none' }, created: [], writable: true, resubmittable: true, ...overrides,
   };
 }
 export function deferred<T>() {

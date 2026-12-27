@@ -235,6 +235,10 @@ impl Gateway for Remote {
             content: INPUT.into(),
             output_schema: None,
             node_rules: gold_band::multica_delivery::NodeRules::default(),
+            inputs: Vec::new(),
+            inputs_required: false,
+            auto_execute: None,
+            project_id: None,
         })
     }
 
@@ -392,6 +396,7 @@ async fn exercise(case: Case) {
                     fields: Default::default(),
                     note: None,
                 },
+                attachment_ids: Vec::new(),
             },
         );
         assert_eq!(reply, SubmissionReply::Unknown);

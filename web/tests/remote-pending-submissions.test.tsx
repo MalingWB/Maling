@@ -2,7 +2,9 @@
 import { act } from 'react';
 import { describe, expect, it } from 'vitest';
 import i18n from '@/i18n';
-import type { LocalDeliveryDraftVm, LocalManualCheckVm, LocalPendingCategory, LocalPendingItemVm, LocalPendingPageVm, LocalPendingQuery } from '@/types';
+import type {
+  LocalDeliveryDraftVm, LocalManualCheckVm, LocalPendingCategory, LocalPendingItemVm, LocalPendingPageVm, LocalPendingQuery, RemoteSubmissionOutcomeVm,
+} from '@/types';
 import {
   absent, byId, click, contains, deferred, draft, group, localTask, other, page, press, reads, renderPage, respond, scope,
   select, space, submission, type SubmissionItem, typeInto, unavailable,
@@ -16,8 +18,9 @@ const manualCheck = reads.recordLocalManualCheck;
 const scopeOf = { workspaceId: space.id, bindingGeneration: scope.bindingGeneration };
 const locatorOf = (remoteTaskId: string) => ({ ...scopeOf, runtimeId: page.runtimeId, registrationId: page.registrationId, remoteTaskId });
 
+// A rejected result nothing was written for, and an unsubmitted draft: the desktop takes both again.
 const failed = (remoteTaskId: string, overrides: Partial<SubmissionItem> = {}): LocalPendingItemVm => submission(remoteTaskId, {
-  state: 'failed', step: 'upload', field: 'report', detail: { code: 'delivery.upload_rejected', field: 'report' }, ...overrides,
+  state: 'failed', step: 'upload', field: 'report', resubmittable: true, detail: { code: 'delivery.upload_rejected', field: 'report' }, ...overrides,
 });
 const uploadUnknown = (remoteTaskId: string): LocalPendingItemVm => submission(remoteTaskId, {
   step: 'upload', field: 'report', detail: { code: 'delivery.upload_unknown', field: 'report' },
@@ -31,7 +34,8 @@ function verifyOnly(read: (query: LocalPendingQuery) => LocalPendingPageVm | Pro
   pending.mockImplementation(async query => query.category === 'verify' ? read(query) : respond(query, []));
 }
 const verifyCalls = () => pending.mock.calls.filter(([query]) => query.category === 'verify').map(([query]) => query);
-const unsubmitted = (id: string, missingResult = false) => submission(id, { state: 'none', step: undefined, missingResult });
+const unsubmitted = (id: string, missingResult = false, overrides: Partial<SubmissionItem> = {}) =>
+  submission(id, { state: 'none', step: undefined, missingResult, resubmittable: true, ...overrides });
 const refresh = () => act(async () => reads.subscribeRemoteTaskUpdates.mock.calls.at(-1)![0]());
 
 describe('local pending submissions', () => {
@@ -149,7 +153,7 @@ describe('local pending submissions', () => {
   it('deduplicates a task moving between lists by revision rather than the order of responses', async () => {
     const old = deferred<LocalPendingPageVm>();
     pending.mockImplementation(async query => query.category === 'revise' ? old.promise
-      : respond(query, query.category === 'draft' ? [submission('one', { state: 'none', revision: 4 })] : []));
+      : respond(query, query.category === 'draft' ? [submission('one', { state: 'none', revision: 4, resubmittable: true })] : []));
     const { host } = await renderPage();
     await act(async () => old.resolve(respond({ ...scopeOf, category: 'revise', cursor: null }, [failed('one', { revision: 3 })])));
     expect(host.querySelectorAll('[data-testid="local-pending-item-one"]')).toHaveLength(1);
@@ -343,7 +347,7 @@ describe('local pending submissions', () => {
       i18n.t('errors.delivery.upload_unknown', { field: 'report' }), i18n.t('remote.pending.revision', { revision: 2 })]);
     // The badge already says "to verify": only the sheet spells out the possible duplicate.
     expect(unknownRow).not.toContain(i18n.t('remote.delivery.mayDuplicate'));
-    // An unknown outcome is resubmitted from its sheet; only a failed row is edited in place.
+    // An unknown outcome is only reviewed from its sheet; a failed row is edited in place.
     expect(absent('local-pending-edit-unknown-row')).toBe(true);
     contains(byId('local-pending-view-unknown-row').textContent, [i18n.t('remote.pending.view')]);
     contains(byId('local-pending-manual-check-unknown-row').textContent, [i18n.t('remote.pending.manualCheckAction')]);
@@ -367,6 +371,48 @@ describe('local pending submissions', () => {
     expect(review.mock.calls[1][0]).toEqual({ locator: locatorOf('defect-row'), revision: 2 });
     contains(byId('remote-delivery-sheet').textContent, [i18n.t('remote.delivery.reviewTitle'), i18n.t('remote.delivery.readOnly')]);
     for (const id of ['remote-delivery-edit', 'remote-delivery-submit']) expect(byId(id).matches(':disabled'), id).toBe(true);
+  });
+
+  it('keeps every row the desktop would not take again read-only, whatever its state: no edit entry and a review called "view"', async () => {
+    const stopped = (remoteTaskId: string, code: string) => submission(remoteTaskId, { step: 'upload', field: 'report', detail: { code } });
+    listing({
+      verify: [stopped('released-row', 'delivery.released'), stopped('ended-row', 'delivery.remote_ended'), uploadUnknown('unknown-row')],
+      // A failed result and an unsubmitted draft are refused the same way when the desktop says so.
+      revise: [failed('failed-ended-row', { resubmittable: false, detail: { code: 'delivery.remote_ended' } })],
+      draft: [unsubmitted('closed-row', false, { resubmittable: false })],
+    });
+    const refused = (remoteTaskId: string, submission: RemoteSubmissionOutcomeVm): LocalDeliveryDraftVm =>
+      draft(remoteTaskId, { conclusion: 'fail', reason: 'Why', resubmittable: false, submission });
+    review.mockResolvedValue(refused('failed-ended-row', { state: 'failed', step: 'upload', field: 'report', detail: { code: 'delivery.remote_ended' } }));
+    await renderPage();
+    // Each stop reads as its own explanation where every stop reason is shown.
+    contains(byId('local-pending-item-released-row').textContent, [i18n.t('remote.pending.tab.verify'),
+      `${i18n.t('remote.pending.step.upload')} (report)`, i18n.t('errors.delivery.released')]);
+    contains(byId('local-pending-item-ended-row').textContent, [i18n.t('remote.pending.tab.verify'), i18n.t('errors.delivery.remote_ended')]);
+    contains(byId('local-pending-item-unknown-row').textContent, [i18n.t('errors.delivery.upload_unknown', { field: 'report' })]);
+    contains(byId('local-pending-item-failed-ended-row').textContent, [i18n.t('remote.pending.tab.revise'), i18n.t('errors.delivery.remote_ended')]);
+    contains(byId('local-pending-item-closed-row').textContent, [i18n.t('remote.pending.tab.draft')]);
+    // The field alone decides: a failed row or a draft loses its edit entry, and its review is no
+    // longer announced as a way to submit.
+    for (const id of ['released-row', 'ended-row', 'unknown-row', 'failed-ended-row', 'closed-row']) {
+      expect(absent(`local-pending-edit-${id}`), id).toBe(true);
+      expect(byId(`local-pending-view-${id}`).textContent, id).toContain(i18n.t('remote.pending.view'));
+      expect(byId(`local-pending-view-${id}`).textContent, id).not.toContain(i18n.t('remote.result.reviewAction'));
+    }
+    // The manual note stays where it was: it records the handling and never touches the delivery.
+    for (const id of ['released-row', 'ended-row', 'unknown-row', 'failed-ended-row']) {
+      contains(byId(`local-pending-manual-check-${id}`).textContent, [i18n.t('remote.pending.manualCheckAction')]);
+    }
+    expect(absent('local-pending-manual-check-closed-row')).toBe(true);
+
+    await click(byId('local-pending-view-failed-ended-row'));
+    await act(async () => {});
+    expect(review).toHaveBeenCalledExactlyOnceWith({ locator: locatorOf('failed-ended-row'), revision: 2 });
+    const sheet = byId('remote-delivery-sheet').textContent;
+    contains(sheet, [i18n.t('remote.delivery.reviewTitle'), i18n.t('errors.delivery.remote_ended'), i18n.t('remote.delivery.readOnly')]);
+    for (const id of ['remote-delivery-edit', 'remote-delivery-confirm', 'remote-delivery-submit']) expect(absent(id), id).toBe(true);
+    expect(submit).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
   });
 
   it('records a manual note inline, sends the request once and removes the row without refetching', async () => {

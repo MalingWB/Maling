@@ -6,9 +6,16 @@ import { Button } from '@/components/ui/button';
 import { useEventDrivenRefresh } from '@/lib/use-event-driven-refresh';
 import type { ConversationRunLocatorVm, LocalRunDeliveryVm } from '@/types';
 import { RemoteDeliverySheet } from './RemoteDeliverySheet';
-import { deliveryNoticeActions, deliveryNoticeTextKey } from './remoteTaskDraft';
+import { deliveryNoticeActions, deliveryNoticeTextKey, type DeliveryNoticeAction } from './remoteTaskDraft';
 import { stopError } from './deliveryRevisionModel';
 import { useTaskRead } from './remoteTaskReads';
+
+/** How an entry opens the sheet and how it reads. Only a review that can lead to a submission says so. */
+const ENTRIES: Record<DeliveryNoticeAction, { stage: 'edit' | 'review'; label: string; variant: 'outline' | 'default' }> = {
+  edit: { stage: 'edit', label: 'remote.delivery.edit', variant: 'outline' },
+  review: { stage: 'review', label: 'remote.result.reviewAction', variant: 'default' },
+  view: { stage: 'review', label: 'remote.pending.view', variant: 'outline' },
+};
 
 /** The desktop resolves ownership by local run, including on direct links and after navigation.
  * Keep the conversation mounted while refreshing its delivery, not the other way around. */
@@ -58,9 +65,9 @@ function DeliveryActions({ value: { delivery, locator }, refresh, retire }: {
       <span>{t(deliveryNoticeTextKey(delivery))}</span>
       {reason && <span className="text-xs text-muted-foreground">{displayAppError(t, reason)}</span>}
       <span className="ml-auto flex items-center gap-2">
-        {actions.map(stage => <Button type="button" key={stage} size="sm" variant={stage === 'edit' ? 'outline' : 'default'}
-          data-testid={`remote-notice-${stage}`} onClick={() => setSheet({ revision: delivery.revision, stage })}>
-          {t(stage === 'edit' ? 'remote.delivery.edit' : 'remote.result.reviewAction')}
+        {actions.map(action => <Button type="button" key={action} size="sm" variant={ENTRIES[action].variant}
+          data-testid={`remote-notice-${action}`} onClick={() => setSheet({ revision: delivery.revision, stage: ENTRIES[action].stage })}>
+          {t(ENTRIES[action].label)}
         </Button>)}
       </span>
     </div>}

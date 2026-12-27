@@ -51,6 +51,9 @@ const MULTICA_ERROR_CODES = [
   'workspace-not-found',
 ] as const;
 
+/// multica.inputs-unavailable 的文案是按 params.reason 分行的表，四个原因在每种语言都要有自己的一行。
+const MULTICA_INPUT_REASONS = ['not_loaded', 'unavailable', 'too_large', 'unsafe_name'] as const;
+
 function collectLeaves(node: unknown, prefix = '', out = new Map<string, string>()): Map<string, string> {
   if (typeof node === 'string') {
     out.set(prefix, node);
@@ -115,6 +118,9 @@ describe('remote-domain locale parity', () => {
       }
       expect(lookupLeaf(resource, 'errors.multica.not-configured'), `${lng} not-configured 应保持迁移`).toBeUndefined();
       expect(lookupLeaf(resource, 'errors.remote.source-not-configured')).toBeDefined();
+      for (const reason of MULTICA_INPUT_REASONS) {
+        expect(lookupLeaf(resource, `errors.multica.inputs-unavailable.${reason}`), `${lng} ${reason}`).toEqual(expect.any(String));
+      }
     }
     // 抽查译文仍是迁移前的既有措辞（防止恢复成英文占位）。
     expect(lookupLeaf(jaJP, 'contextManagement.skills.remoteSync.selectAll')).toBe('すべて選択');

@@ -1222,6 +1222,12 @@
       "claim-conflict": "This action conflicts with the current state in Multica. Refresh and try again.",
       "connect-cancelled": "Connection cancelled.",
       "invalid-address": "Invalid connection address: must be a valid http(s) URL.",
+      "inputs-unavailable": {
+        "not_loaded": "The task input files were not loaded. Refresh and try again.",
+        "unavailable": "The task input files could not be downloaded. Check the network or the attachments in Multica, then try again.",
+        "too_large": "A task input file is larger than this device allows, so the task cannot run. Handle it in Multica.",
+        "unsafe_name": "A task input file has an invalid name and was not downloaded. Check the attachments in Multica."
+      },
       "network-failed": "Multica network request failed: {{message}}",
       "node-delivery-unavailable": "This session can’t continue on this device. View the related work item in Multica.",
       "register-failed": "Daemon registration failed: {{message}}",
@@ -1251,6 +1257,9 @@
       "create_defect_unknown": "The outcome of creating a proposed defect is unknown.",
       "send_rejected": "Submitting the conclusion was rejected.",
       "send_unknown": "The outcome of submitting the conclusion is unknown.",
+      "released": "This execution has ended. Confirm the node in Multica.",
+      "remote_ended": "The task has ended in Multica. There is nothing left to submit.",
+      "not_resubmittable": "This delivery can no longer be submitted. Check its result in Multica.",
       "not_found": "The delivery record could not be found. Refresh and try again.",
       "capacity": "Local delivery resources are at capacity. Try again later.",
       "untrusted_root": "The local delivery directory could not be verified. Check it and try again.",

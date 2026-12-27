@@ -313,6 +313,8 @@ export function createPerfDataset(tasks: number, language: () => DesktopLanguage
       return {
         kind: 'submission', remoteTaskId,
         updatedAt: 1757379600 - index * 60, revision: (index % 4) + 1, state, step,
+        // Only a rejected result with nothing written remotely is taken again.
+        resubmittable: state === 'failed',
         ...(step === 'upload' ? { field: 'report' } : step === 'create_defect' ? { ordinal: index % 3 } : {}),
         detail: { code, ...(step === 'upload' ? { field: 'report' } : step === 'create_defect' ? { ordinal: index % 3 } : {}) },
       };

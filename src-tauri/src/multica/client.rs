@@ -9,6 +9,7 @@
 //!
 //! 后端只返回 `MulticaError`（→ `CommandErrorVm { code, params }`），不含任何对客文案。
 
+use std::io::{self, Read};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -111,9 +112,21 @@ pub struct RegisterRequest {
 /// 预览的 `handoff_note` 换成净化版，claim 的 skill 列表剔除 `multica-flow-nodes`。
 pub(crate) const RUNTIME_TASK_DELIVERY_V1: &str = "runtime-task-delivery-v1";
 
+/// E0 能力键（2026-12-27 扩展需求确认单，键名由码灵提出、对方尚未回复）：结论体可带
+/// `attachment_ids`，随通过或不通过受理把文件正式绑定到本任务、节点和轮次（E1）。
+/// 生效面：[`FlowCompleteBody::attachment_ids`] / [`FlowRoundFailBody::attachment_ids`]。
+pub(crate) const RUNTIME_CONCLUSION_ATTACHMENTS_V1: &str = "runtime-conclusion-attachments-v1";
+
+/// E0 能力键：claim 响应的 `flow.inputs` 给出上游最新已结束轮次的正式附件（E2）。回显后
+/// 键缺失表示未加载，领取必须失败；未回显时码灵不要求该键。
+pub(crate) const RUNTIME_FLOW_INPUTS_V1: &str = "runtime-flow-inputs-v1";
+
+/// E0 能力键：任务行快照 `auto_execute` 与自动领取（E3）。本批只声明并读取字段。
+pub(crate) const RUNTIME_AUTO_EXECUTE_V1: &str = "runtime-auto-execute-v1";
+
 /// 本 daemon 声明的全部能力，随每个请求发送；服务端只在注册时读取。
-const CLIENT_CAPABILITIES: &str =
-    "runtime-assets-skill-v1, runtime-assets-workflow-roles-v1, runtime-task-delivery-v1";
+/// 与上面四个常量逐项对应；新增能力时两处同步。
+const CLIENT_CAPABILITIES: &str = "runtime-assets-skill-v1, runtime-assets-workflow-roles-v1, runtime-task-delivery-v1, runtime-conclusion-attachments-v1, runtime-flow-inputs-v1, runtime-auto-execute-v1";
 
 /// 单个执行 runtime。`type` = provider 路由键（如 `claude-acp`，**服务端 runtime 行唯一键
 /// `(workspace_id, daemon_id, provider)` 的一部分，一经绑定不可变**——换值 = 服务端新建
@@ -294,6 +307,34 @@ pub struct DaemonTaskFlowNode {
     pub node_kind: Option<String>,
 }
 
+/// flow 子块的一项上游输入（E2）：某个上游节点最新已结束轮次的正式附件。
+#[derive(Debug, Default, Deserialize, PartialEq)]
+pub struct DaemonTaskFlowInput {
+    #[serde(default)]
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub node_key: Option<String>,
+    #[serde(default)]
+    pub node_name: Option<String>,
+    #[serde(default)]
+    pub round: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_vec_or_null")]
+    pub attachments: Vec<DaemonTaskFlowAttachment>,
+}
+
+/// 上游输入里的一个附件。`filename` 是下载后使用的文件名，`size_bytes` 是应到的字节数。
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct DaemonTaskFlowAttachment {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub filename: String,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+}
+
 /// flow 子块：`workflow` 之外的执行上下文（装配失败时整体缺省）。
 #[derive(Debug, Default, Deserialize)]
 pub struct DaemonTaskFlow {
@@ -309,6 +350,10 @@ pub struct DaemonTaskFlow {
     pub require_output: Option<bool>,
     #[serde(default)]
     pub output_schema: Option<serde_json::Value>,
+    /// E2：只在键出现时有值。`[]` 是确实没有上游文件；键缺失（或 `null`）是未加载，
+    /// 服务端回显 [`RUNTIME_FLOW_INPUTS_V1`] 后不得驱动 Agent。
+    #[serde(default)]
+    pub inputs: Option<Vec<DaemonTaskFlowInput>>,
 }
 
 /// 单条只读预览响应（`AgentTaskResponse` 的消费字段子集）。
@@ -344,6 +389,12 @@ pub struct DaemonTask {
     pub flow_round: Option<u32>,
     #[serde(default)]
     pub flow_node_run_id: Option<String>,
+    /// 任务所属的远端项目（E3.4；旧服务端缺省为 None）。
+    #[serde(default)]
+    pub project_id: Option<String>,
+    /// 任务行快照：是否允许自动执行（E3.1；缺省或旧服务端为 None，按不允许处理）。
+    #[serde(default)]
+    pub auto_execute: Option<bool>,
     /// 任务令牌（`mat_`，仅 claim 响应提供一次；preview 缺失为 None）。
     #[serde(default)]
     pub(crate) auth_token: Option<String>,
@@ -398,6 +449,10 @@ pub(crate) struct FlowCompleteBody {
     pub fields: std::collections::BTreeMap<String, serde_json::Value>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub note: String,
+    /// E1：随结论受理一次性绑定到本任务、节点和轮次的正式附件；为空不发送该键
+    /// （未回显 [`RUNTIME_CONCLUSION_ATTACHMENTS_V1`] 的服务端会静默忽略它）。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attachment_ids: Vec<String>,
 }
 
 /// `POST /api/issues/{issue_id}/flow/round-conclusion` body（reason 必填；bug_ids 始终序列化，
@@ -412,6 +467,9 @@ pub(crate) struct FlowRoundFailBody {
     pub fields: std::collections::BTreeMap<String, serde_json::Value>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub note: String,
+    /// E1：同 [`FlowCompleteBody::attachment_ids`]，不通过结论同样正式绑定。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attachment_ids: Vec<String>,
 }
 
 /// `PUT /api/issues/{issue_id}` 受阻状态分支 body（status + block 三字段）。
@@ -515,7 +573,49 @@ pub(crate) struct DaemonIssueAttachment {
     pub content_type: Option<String>,
 }
 
-/// `GET /api/issues/{id}` 详情（裸 IssueResponse；只消费归属核验字段）。
+/// `GET /api/issues/{id}` 的 `flow`：每个节点只列最新一轮（F5），没有历史轮次接口。
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct DaemonIssueFlow {
+    pub run: Option<DaemonTaskFlowRun>,
+    #[serde(default, deserialize_with = "deserialize_vec_or_null")]
+    pub nodes: Vec<DaemonIssueNode>,
+}
+
+/// `flow.nodes[]` 的一项：节点在本轮的状态与正式产出。
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct DaemonIssueNode {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub round: Option<u32>,
+    #[serde(default)]
+    pub conclusion: Option<String>,
+    #[serde(default)]
+    pub task: Option<DaemonIssueNodeTask>,
+    pub output: Option<DaemonIssueNodeOutput>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct DaemonIssueNodeTask {
+    pub id: Option<String>,
+    pub status: Option<String>,
+}
+
+/// 节点本轮已落库的产出；E1 正式附件不等同于需求的附件总表。
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct DaemonIssueNodeOutput {
+    pub attachments: Option<Vec<DaemonIssueAttachment>>,
+    #[serde(default)]
+    pub fields: Option<serde_json::Value>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// `GET /api/issues/{id}` 详情（裸 IssueResponse；只消费归属核验与收尾核实字段）。
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct DaemonIssueDetail {
     #[serde(default)]
@@ -526,6 +626,8 @@ pub(crate) struct DaemonIssueDetail {
     pub status_category: Option<String>,
     #[serde(default, deserialize_with = "deserialize_vec_or_null")]
     pub attachments: Vec<DaemonIssueAttachment>,
+    #[serde(default)]
+    pub flow: Option<DaemonIssueFlow>,
 }
 
 /// `GET /api/issues/{id}/children` 的子缺陷行。
@@ -562,6 +664,68 @@ struct UploadFileResponse {
     markdown_url: Option<String>,
     #[serde(default)]
     download_url: Option<String>,
+}
+
+/// 在途下载块的队列上限：单文件按块流式复制，内存占用与文件大小无关。
+const DOWNLOAD_QUEUE_CHUNKS: usize = 2;
+
+/// 正在下载的一个附件，作为阻塞 [`Read`] 交给落盘方（E2）。
+///
+/// 异步任务把响应体按块经有界队列转交，文件不会整体进入内存；读取方提前放弃（落盘
+/// 报错或超限）后下一次转交失败，下载随即停止。
+pub(crate) struct AttachmentDownload {
+    chunks: tokio::sync::mpsc::Receiver<Result<Vec<u8>, io::Error>>,
+    pending: Vec<u8>,
+    offset: usize,
+}
+
+impl AttachmentDownload {
+    fn new(mut response: Response) -> Self {
+        let (send, chunks) = tokio::sync::mpsc::channel(DOWNLOAD_QUEUE_CHUNKS);
+        tauri::async_runtime::spawn(async move {
+            loop {
+                let chunk = match response.chunk().await {
+                    Ok(Some(chunk)) => Ok(chunk.to_vec()),
+                    Ok(None) => break,
+                    // 传输错误原文可能带签名下载地址，不向外传。
+                    Err(_) => Err(io::Error::other("attachment download failed")),
+                };
+                if send.send(chunk).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            chunks,
+            pending: Vec::new(),
+            offset: 0,
+        }
+    }
+}
+
+impl Read for AttachmentDownload {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.offset == self.pending.len() {
+            loop {
+                match self.chunks.blocking_recv() {
+                    // 正文结束；读取方放弃后的取消同样读作结束。
+                    None => return Ok(0),
+                    Some(Err(error)) => return Err(error),
+                    Some(Ok(chunk)) if chunk.is_empty() => continue,
+                    Some(Ok(chunk)) => self.pending = chunk,
+                }
+                break;
+            }
+            self.offset = 0;
+        }
+        let len = buf.len().min(self.pending.len() - self.offset);
+        buf[..len].copy_from_slice(&self.pending[self.offset..self.offset + len]);
+        self.offset += len;
+        Ok(len)
+    }
 }
 
 /// 上传请求的逐请求能力声明（F4，答复 `file.go:154-168`）：带上后服务端在附件响应里返回
@@ -1432,9 +1596,20 @@ impl MulticaClient {
     /// `POST /api/daemon/tasks/{task_id}/complete` —— 结束任务（daemon 令牌，单次请求）。
     /// 受阻结论受理后用它释放本机执行：节点仍留在执行者手里，解除受阻时服务端在同一轮
     /// 重新派发任务。
-    pub(crate) async fn daemon_complete_task(&self, task_id: &str) -> DaemonWriteOutcome {
+    ///
+    /// `output` 是写给任务结果（task.result、看板终态行）的摘要，例如待人工核实的事项
+    /// （T4）；`None` 发空体。不传会覆盖需求自身字段的 `completion_output`。
+    pub(crate) async fn daemon_complete_task(
+        &self,
+        task_id: &str,
+        output: Option<&str>,
+    ) -> DaemonWriteOutcome {
         let path = format!("/api/daemon/tasks/{task_id}/complete");
-        self.daemon_post_json(&path, &serde_json::json!({})).await
+        let body = match output {
+            Some(output) => serde_json::json!({ "output": output }),
+            None => serde_json::json!({}),
+        };
+        self.daemon_post_json(&path, &body).await
     }
 
     /// `POST /api/daemon/runtimes/{runtime_id}/recover-orphans` —— daemon 启动后对每个 runtime
@@ -1625,6 +1800,7 @@ impl MulticaClient {
         }
         let resp = match req.json(body).send().await {
             Ok(resp) => resp,
+            Err(error) if error.is_builder() => return DaemonWriteOutcome::Rejected.into(),
             Err(_) => return DaemonWriteOutcome::Unknown.into(),
         };
         let status = resp.status();
@@ -1707,9 +1883,10 @@ impl MulticaClient {
         let resp = self.member_get(&path, workspace_id).await?;
         let status = resp.status();
         if status.is_success() {
-            return resp
-                .json::<DaemonIssueDetail>()
-                .await
+            let bytes = response_bytes(resp, MAX_ISSUE_BYTES).await.ok_or_else(|| {
+                MulticaError::NetworkFailed("issue read failed or exceeded budget".into())
+            })?;
+            return serde_json::from_slice::<DaemonIssueDetail>(&bytes)
                 .map(Some)
                 .map_err(|e| MulticaError::NetworkFailed(format!("decode {path} failed: {e}")));
         }
@@ -1752,6 +1929,23 @@ impl MulticaClient {
         }
     }
 
+    /// `GET /api/attachments/{attachment_id}/download` —— 用 `self.token`（任务令牌）取回
+    /// 附件正文（E2.4）。服务端 302 到重签名的下载地址，由 reqwest 跟随；跨站跳转不再带
+    /// Authorization，签名在地址里。返回的 [`AttachmentDownload`] 在阻塞线程上读取。
+    ///
+    /// 2xx 之外按状态码映射：404（无权或不存在）→ TaskNotFound，401 → TokenInvalid，
+    /// 403 → AuthFailed，其它 → NetworkFailed；传输失败 → NetworkFailed。
+    pub(crate) async fn attachment_download(
+        &self,
+        workspace_id: &str,
+        attachment_id: &str,
+    ) -> Result<AttachmentDownload, MulticaError> {
+        let path = format!("/api/attachments/{attachment_id}/download");
+        let response = self.member_get(&path, workspace_id).await?;
+        map_status(&path, response.status())?;
+        Ok(AttachmentDownload::new(response))
+    }
+
     /// `POST /api/issues` —— 创建缺陷（成员面，单次请求不重试）。
     ///
     /// 200/201：`issue.id` 非空 → Created，否则 Unknown；409：有 `issue.id` → Duplicate，
@@ -1773,6 +1967,7 @@ impl MulticaClient {
             .await
         {
             Ok(resp) => resp,
+            Err(error) if error.is_builder() => return CreateBugOutcome::Rejected,
             Err(_) => return CreateBugOutcome::Unknown,
         };
         let status = resp.status();
@@ -1868,6 +2063,7 @@ impl MulticaClient {
             .await
         {
             Ok(resp) => resp,
+            Err(error) if error.is_builder() => return UploadFileOutcome::Rejected,
             Err(_) => return UploadFileOutcome::Unknown,
         };
         let status = resp.status();
@@ -3199,7 +3395,22 @@ pub(crate) mod tests {
                 .any(|item| item == RUNTIME_TASK_DELIVERY_V1),
             "X-Client-Capabilities: {header}"
         );
+        // E0：三个新能力键同样只能从这个请求头声明；服务端未回显的按不支持处理。
+        for key in [
+            RUNTIME_CONCLUSION_ATTACHMENTS_V1,
+            RUNTIME_FLOW_INPUTS_V1,
+            RUNTIME_AUTO_EXECUTE_V1,
+        ] {
+            assert!(
+                header.split(',').map(str::trim).any(|item| item == key),
+                "X-Client-Capabilities: {header} lacks {key}"
+            );
+        }
         assert!(!body.contains("metadata"), "register body: {body}");
+        assert!(
+            !body.contains("runtime-flow-inputs-v1"),
+            "register body: {body}"
+        );
     }
 
     #[tokio::test]
@@ -4402,7 +4613,11 @@ pub(crate) mod tests {
     async fn daemon_claim_task_parses_task_and_auth_token() {
         let (base, handle) = mock_http_responses(vec![(
             200,
-            r#"{"task":{"id":"task-1","runtime_id":"rt-1","status":"dispatched","flow_node_run_id":"fnr-1","auth_token":"mat_abc123"}}"#,
+            r#"{"task":{"id":"task-1","runtime_id":"rt-1","status":"dispatched","flow_node_run_id":"fnr-1","auth_token":"mat_abc123",
+                "project_id":"proj-1","auto_execute":true,
+                "flow":{"run":{"id":"flow-run-1"},"node":{"id":"node-1"},"round":1,
+                    "inputs":[{"node_id":"n0","node_key":"design","node_name":"设计","round":2,
+                        "attachments":[{"id":"33333333-3333-4333-8333-333333333333","filename":"设计说明.md","content_type":"text/markdown","size_bytes":1234}]}]}}}"#,
         )]);
         let task = test_client(base)
             .daemon_claim_task("rt-1", "task-1")
@@ -4414,6 +4629,27 @@ pub(crate) mod tests {
         assert_eq!(task.status.as_deref(), Some("dispatched"));
         assert_eq!(task.flow_node_run_id.as_deref(), Some("fnr-1"));
         assert_eq!(task.auth_token.as_deref(), Some("mat_abc123"));
+        // E2 / E3：领取响应的任务行字段与结构化上游输入原样读出。
+        assert_eq!(task.project_id.as_deref(), Some("proj-1"));
+        assert_eq!(task.auto_execute, Some(true));
+        let inputs = task.flow.as_ref().unwrap().inputs.as_ref().unwrap();
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].node_key.as_deref(), Some("design"));
+        assert_eq!(inputs[0].round, Some(2));
+        assert_eq!(
+            (
+                inputs[0].attachments[0].id.as_str(),
+                inputs[0].attachments[0].filename.as_str(),
+                inputs[0].attachments[0].content_type.as_deref(),
+                inputs[0].attachments[0].size_bytes,
+            ),
+            (
+                "33333333-3333-4333-8333-333333333333",
+                "设计说明.md",
+                Some("text/markdown"),
+                Some(1234),
+            )
+        );
 
         let requests = handle.join().unwrap();
         assert_eq!(requests.len(), 1);
@@ -4500,6 +4736,28 @@ pub(crate) mod tests {
             .expect_err("invalid task shape must fail");
         assert!(matches!(error, MulticaError::NetworkFailed(_)), "{error:?}");
         assert_eq!(handle.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn claim_response_keeps_missing_empty_and_null_inputs_apart() {
+        // E2：`[]` 是确实没有上游文件；键缺失与 `null` 都是未加载，二者不能混同。
+        let inputs = |flow: &str| {
+            let task: DaemonTask =
+                serde_json::from_str(&format!(r#"{{"id":"task-1","flow":{flow}}}"#)).unwrap();
+            task.flow.unwrap().inputs
+        };
+        assert_eq!(inputs(r#"{"inputs":[]}"#), Some(Vec::new()));
+        assert_eq!(inputs(r#"{}"#), None);
+        assert_eq!(inputs(r#"{"inputs":null}"#), None);
+        // A listed upstream node without attachments is an empty list, not a missing key.
+        let listed =
+            inputs(r#"{"inputs":[{"node_id":"n0","node_key":"dev","attachments":null}]}"#).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].attachments.is_empty());
+        // Task-row fields a server before E3 does not send.
+        let task: DaemonTask = serde_json::from_str(r#"{"id":"task-1"}"#).unwrap();
+        assert_eq!(task.auto_execute, None);
+        assert_eq!(task.project_id, None);
     }
 
     #[tokio::test]
@@ -4609,7 +4867,7 @@ pub(crate) mod tests {
             (500, DaemonWriteOutcome::Unknown),
         ] {
             let (base, handle) = mock_http_responses(vec![(status, "not json")]);
-            let outcome = test_client(base).daemon_complete_task("task-1").await;
+            let outcome = test_client(base).daemon_complete_task("task-1", None).await;
             assert_eq!(outcome, expected, "status {status}");
             let requests = handle.join().unwrap();
             assert_eq!(requests.len(), 1, "single attempt, no replay");
@@ -4626,6 +4884,23 @@ pub(crate) mod tests {
             );
             assert!(!lower.contains("x-workspace-id"), "{request}");
         }
+
+        // T4：收尾释放把待核实摘要放进 `output`；不覆盖需求自身的 `completion_output`。
+        let (base, handle) = mock_http_responses(vec![(200, "not json")]);
+        let outcome = test_client(base)
+            .daemon_complete_task("task-1", Some("请人工核实本次结论"))
+            .await;
+        assert_eq!(outcome, DaemonWriteOutcome::Accepted);
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 1, "single attempt, no replay");
+        assert!(
+            requests[0].starts_with("POST /api/daemon/tasks/task-1/complete HTTP/1.1\r\n"),
+            "{}",
+            requests[0]
+        );
+        let body: serde_json::Value = serde_json::from_str(request_body(&requests[0])).unwrap();
+        assert_eq!(body, json!({"output": "请人工核实本次结论"}));
+        assert!(body.get("completion_output").is_none(), "{body}");
     }
 
     #[tokio::test]
@@ -4763,6 +5038,7 @@ pub(crate) mod tests {
                     node_id: "node-1".into(),
                     fields,
                     note: "all good".into(),
+                    attachment_ids: vec!["att-1".into(), "att-2".into()],
                 },
             )
             .await;
@@ -4791,10 +5067,11 @@ pub(crate) mod tests {
         let body: serde_json::Value = serde_json::from_str(request_body(request)).unwrap();
         assert_eq!(
             body,
-            json!({"node_id":"node-1","fields":{"summary":"done"},"note":"all good"})
+            json!({"node_id":"node-1","fields":{"summary":"done"},"note":"all good",
+                   "attachment_ids":["att-1","att-2"]})
         );
 
-        // 空 fields / 空 note：两个字段都省略（body 为空对象）。
+        // 空 fields / 空 note / 空 attachment_ids：三个字段都省略（body 为空对象）。
         let (base, handle) = mock_http_responses(vec![(200, "{}")]);
         let client = test_client(base).with_token("mat_flow_token");
         let outcome = client
@@ -4918,6 +5195,7 @@ pub(crate) mod tests {
                     bug_ids: vec!["bug-1".into(), "bug-2".into()],
                     fields,
                     note: "see bugs".into(),
+                    attachment_ids: vec!["att-9".into()],
                 },
             )
             .await
@@ -4945,11 +5223,12 @@ pub(crate) mod tests {
                 "reason": "missing target",
                 "bug_ids": ["bug-1", "bug-2"],
                 "fields": {"detail": {"k": 1}},
-                "note": "see bugs"
+                "note": "see bugs",
+                "attachment_ids": ["att-9"]
             })
         );
 
-        // bug_ids 空数组仍出现；fields/note 空时省略字段。
+        // bug_ids 空数组仍出现；fields/note/attachment_ids 空时省略字段。
         let (base, handle) = mock_http_responses(vec![(200, "{}")]);
         let client = test_client(base).with_token("mat_round_token");
         let outcome = client
@@ -4962,6 +5241,7 @@ pub(crate) mod tests {
                     bug_ids: vec![],
                     fields: Default::default(),
                     note: String::new(),
+                    attachment_ids: Vec::new(),
                 },
             )
             .await
@@ -4973,6 +5253,7 @@ pub(crate) mod tests {
         assert_eq!(body, json!({"reason": "failed", "bug_ids": []}));
         assert!(body.get("fields").is_none());
         assert!(body.get("note").is_none());
+        assert!(body.get("attachment_ids").is_none(), "{body}");
     }
 
     #[tokio::test]
@@ -5244,6 +5525,161 @@ pub(crate) mod tests {
             Err(MulticaError::NetworkFailed(_))
         );
         check!(200, "not json", Err(MulticaError::NetworkFailed(_)));
+    }
+
+    /// F5: the issue detail lists each node's latest round with the output that landed.
+    #[tokio::test]
+    async fn get_issue_detail_parses_the_latest_round_and_output_of_every_flow_node() {
+        let body = r#"{
+            "id":"22222222-2222-4222-8222-222222222222",
+            "status":"in_progress",
+            "flow":{
+                "revision":7,
+                "run":{"id":"77777777-7777-4777-8777-777777777777","seq":1,"status":"running"},
+                "nodes":[
+                    {"id":"n1","key":"dev","name":"开发","round":1,"state":"done","conclusion":"passed",
+                     "task":{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","status":"completed","live":false},
+                     "output":{"fields":{"report":"33333333-3333-3333-3333-333333333333"},"note":"done","text":"done"}},
+                    {"id":"n2","key":"test","round":2,"state":"dispatched",
+                     "task":{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","status":"queued","live":true}}
+                ]
+            }
+        }"#;
+        let (base, handle) = mock_http_responses(vec![(200, body)]);
+        let detail = test_client(base)
+            .get_issue_detail("ws-1", "22222222-2222-4222-8222-222222222222")
+            .await
+            .expect("detail must parse")
+            .expect("issue must exist");
+        let nodes = &detail.flow.expect("workflow issue").nodes;
+        assert_eq!(nodes.len(), 2);
+        let done = &nodes[0];
+        assert_eq!(
+            (
+                done.id.as_deref(),
+                done.key.as_deref(),
+                done.state.as_str(),
+                done.round,
+                done.conclusion.as_deref(),
+            ),
+            (Some("n1"), Some("dev"), "done", Some(1), Some("passed"))
+        );
+        let output = done.output.as_ref().expect("a finished round has output");
+        assert_eq!(
+            output.fields.as_ref().unwrap()["report"],
+            "33333333-3333-3333-3333-333333333333"
+        );
+        assert_eq!(output.note.as_deref(), Some("done"));
+        // A round still waiting for its executor has neither conclusion nor output.
+        assert_eq!(
+            (nodes[1].state.as_str(), nodes[1].round),
+            ("dispatched", Some(2))
+        );
+        assert!(nodes[1].conclusion.is_none() && nodes[1].output.is_none());
+
+        let requests = handle.join().unwrap();
+        assert!(
+            requests[0]
+                .starts_with("GET /api/issues/22222222-2222-4222-8222-222222222222 HTTP/1.1\r\n"),
+            "{}",
+            requests[0]
+        );
+
+        // An issue outside any workflow has no flow at all; that is not an error.
+        let (base, handle) = mock_http_responses(vec![(200, r#"{"id":"issue-1"}"#)]);
+        let detail = test_client(base)
+            .get_issue_detail("ws-1", "issue-1")
+            .await
+            .expect("detail must parse")
+            .expect("issue must exist");
+        assert!(detail.flow.is_none());
+        assert_eq!(handle.join().unwrap().len(), 1);
+    }
+
+    // ===== 输入文件下载（E2.4）：任务令牌、跟随 302、流式 =====
+
+    #[tokio::test]
+    async fn attachment_download_follows_the_redirect_and_streams_the_body() {
+        const ID: &str = "33333333-3333-4333-8333-333333333333";
+        // 302 to the re-signed address (a same-site path here), then a body larger than one
+        // read buffer.
+        let body = "附件正文 attachment body ".repeat(2000);
+        let (base, handle) = mock_http_responses(vec![(302, "".to_owned()), (200, body.clone())]);
+        let download = test_client(base)
+            .with_token("mat_input_token")
+            .attachment_download("ws-1", ID)
+            .await
+            .expect("the attachment body must be returned");
+        // The reader blocks, so it is driven from a blocking thread with small buffers.
+        let bytes = tokio::task::spawn_blocking(move || {
+            let mut download = download;
+            let mut bytes = Vec::new();
+            let mut buffer = [0_u8; 7];
+            loop {
+                let read = download.read(&mut buffer).unwrap();
+                if read == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&buffer[..read]);
+            }
+            bytes
+        })
+        .await
+        .unwrap();
+        assert_eq!(String::from_utf8(bytes).unwrap(), body);
+
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(
+            requests[0].starts_with(&format!("GET /api/attachments/{ID}/download HTTP/1.1\r\n")),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[1].starts_with("GET /unexpected-redirect HTTP/1.1\r\n"),
+            "{}",
+            requests[1]
+        );
+        for request in &requests {
+            let lower = request.to_lowercase();
+            assert!(
+                lower.contains("authorization: bearer mat_input_token"),
+                "{request}"
+            );
+            assert!(!lower.contains("pat-test"), "{request}");
+        }
+    }
+
+    #[tokio::test]
+    async fn attachment_download_maps_refusals_and_transport_failures() {
+        macro_rules! check {
+            ($status:expr, $pattern:pat) => {{
+                let (base, handle) =
+                    mock_http_responses(vec![($status, r#"{"error":"sensitive detail"}"#)]);
+                let error = test_client(base)
+                    .attachment_download("ws-1", "att-1")
+                    .await
+                    .err()
+                    .expect("a refused download carries no body");
+                let message = format!("{error:?}");
+                assert!(matches!(error, $pattern), "{message}");
+                assert!(!message.contains("sensitive detail"), "{message}");
+                assert_eq!(handle.join().unwrap().len(), 1, "single attempt, no retry");
+            }};
+        }
+        // 404 is the server's answer for a missing and for an invisible attachment alike.
+        check!(404, MulticaError::TaskNotFound);
+        check!(401, MulticaError::TokenInvalid(_));
+        check!(403, MulticaError::AuthFailed(_));
+        check!(413, MulticaError::NetworkFailed(_));
+        check!(500, MulticaError::NetworkFailed(_));
+        // The connection is lost before any status line.
+        let (base, handle) = mock_http_responses(vec![(0, "")]);
+        assert!(matches!(
+            test_client(base).attachment_download("ws-1", "att-1").await,
+            Err(MulticaError::NetworkFailed(_))
+        ));
+        assert_eq!(handle.join().unwrap().len(), 1);
     }
 
     #[tokio::test]

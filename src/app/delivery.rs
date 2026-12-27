@@ -2,6 +2,7 @@
 //! remote task's deliverable. The provider owns the mutable turn; only the frozen
 //! candidate crosses the boundary between a provider return and the authoritative
 //! completion fact of the Run.
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, ensure};
@@ -61,6 +62,8 @@ pub(super) struct Binding {
     candidate: Mutex<Candidate>,
     // The binding owns the workspace, not a node, attempt or revision.
     shared_files: Option<Arc<WorkflowFiles>>,
+    // Where this task's input files are, when the claim named any. Named for the prompts.
+    inputs_dir: Option<PathBuf>,
 }
 
 struct Candidate {
@@ -238,6 +241,19 @@ impl App {
         )
     }
 
+    /// Name the directory holding this task's input files; the delivery prompts
+    /// offer it to the Agent as read-only input. Call it right after binding,
+    /// while the binding is still this App's alone.
+    pub fn with_delivery_inputs(mut self, path: PathBuf) -> Result<Self> {
+        let binding = self
+            .delivery
+            .as_mut()
+            .and_then(Arc::get_mut)
+            .ok_or(StoreError::InvalidClaim)?;
+        binding.inputs_dir = Some(path);
+        Ok(self)
+    }
+
     fn bind_delivery(
         mut self,
         run: &RunState,
@@ -372,6 +388,7 @@ impl App {
             current_claim: Box::new(live_claim),
             store,
             shared_files,
+            inputs_dir: None,
             candidate: Mutex::new(Candidate {
                 revision: expected_revision,
                 frozen: None,
@@ -929,7 +946,7 @@ impl DeliveryHandle {
                     .shared_files
                     .as_ref()
                     .ok_or(StoreError::InvalidSource)?;
-                let section = shared.system_section(language)?;
+                let section = shared.system_section(language, binding.inputs_dir.as_deref())?;
                 return self.with_admitted_send(attempt_dir, prompt, &run, || Ok(Some(section)));
             }
             DeliveryAccess::Control { .. } => return Err(StoreError::InvalidSource.into()),
@@ -962,7 +979,7 @@ impl DeliveryHandle {
         if let Some(shared) = &binding.shared_files {
             turn = turn.with_shared_files(Arc::clone(shared))?;
         }
-        let section = turn.system_section(language)?;
+        let section = turn.system_section(language, binding.inputs_dir.as_deref())?;
         let previous = slot
             .lock()
             .map_err(|_| StoreError::Unavailable)?

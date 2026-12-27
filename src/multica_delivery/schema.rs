@@ -7,7 +7,7 @@ use serde::{Deserialize, Deserializer};
 use url::Url;
 use uuid::Uuid;
 
-use super::{Delivery, FieldValue, NodeRules};
+use super::{Delivery, FieldValue, Manifest, NodeRules};
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -105,6 +105,10 @@ pub enum SchemaError {
     /// server answers 400 to a conclusion that carries any `fields` or `note`.
     #[error("output_not_accepted")]
     OutputNotAccepted,
+    /// The node binds files only through its `file` fields, so a standalone file
+    /// list in the manifest has nowhere to go.
+    #[error("files_not_accepted")]
+    FilesNotAccepted,
 }
 
 /// Checks a draft against what the server lets the claimed node conclude, so that a
@@ -160,6 +164,19 @@ impl NodeRules {
             // A block carries no completion output.
             Delivery::Blocked { .. } => Ok(()),
         }
+    }
+
+    /// `validate_with_schema`, plus the one rule that needs the whole manifest: a
+    /// standalone file list is output only for a node that takes one.
+    pub fn validate_manifest(
+        &self,
+        schema: &OutputSchema,
+        manifest: &Manifest,
+    ) -> Result<(), SchemaError> {
+        if !self.attachment_list && !manifest.files.is_empty() {
+            return Err(SchemaError::FilesNotAccepted);
+        }
+        self.validate_with_schema(schema, &manifest.delivery)
     }
 }
 

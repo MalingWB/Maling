@@ -78,7 +78,8 @@ pub(super) fn checked_draft(
     let draft = record.draft.as_ref().ok_or(StoreError::NotFound)?;
     let schema = checked_schema(record.output_schema.as_deref())?;
     let mut required = BTreeSet::new();
-    let mut local = false;
+    // E1 permits a file-only conclusion even when the node defines no fields.
+    let mut local = !record.files.is_empty();
     schema
         .validate_with_attachments(draft, |attachment| match attachment {
             AttachmentRef::Local => local = true,
@@ -105,14 +106,13 @@ pub(super) fn checked_draft(
     Ok((local, required))
 }
 
-/// Every reference is verified before any remote write, including reused attachments.
+/// Every reference is verified before any remote write. Nothing of an earlier
+/// submission is verified here: a row that wrote remotely is never submitted again.
 pub(super) fn verify_batch(
     record: &DeliveryRecord,
-    mut required: BTreeSet<ResourceRef>,
-    reused: impl Iterator<Item = Uuid>,
+    required: BTreeSet<ResourceRef>,
     verify: impl FnOnce(VerificationRequest<'_>) -> Result<VerificationEvidence, VerificationError>,
 ) -> Result<(), VerificationError> {
-    required.extend(reused.map(ResourceRef::Attachment));
     if required.is_empty() {
         return Ok(());
     }

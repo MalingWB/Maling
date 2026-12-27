@@ -50,7 +50,7 @@ impl SubmissionState {
         }
     }
 
-    fn parse(value: &str) -> Option<Self> {
+    pub(super) fn parse(value: &str) -> Option<Self> {
         match value {
             "none" => Some(Self::None),
             "sending" => Some(Self::Sending),
@@ -62,7 +62,7 @@ impl SubmissionState {
     }
 
     /// Neither a new draft nor another submission may replace it.
-    fn is_locked(self) -> bool {
+    pub(super) fn is_locked(self) -> bool {
         matches!(self, Self::Sending | Self::Accepted)
     }
 }
@@ -140,6 +140,13 @@ pub enum Stop {
     /// A frozen attachment could not be read before its upload; `reason` is the file error code.
     #[serde(rename = "delivery_file")]
     File { reason: String },
+    /// The task was released with a summary after its conclusion could not be
+    /// confirmed. Nothing is sent for this row again.
+    #[serde(rename = "delivery.released")]
+    Released,
+    /// The remote ended this task without the conclusion; nothing is sent for it again.
+    #[serde(rename = "delivery.remote_ended")]
+    RemoteEnded,
 }
 
 impl Stop {
@@ -155,6 +162,8 @@ impl Stop {
             Self::SendRejected => "delivery.send_rejected",
             Self::SendUnknown => "delivery.send_unknown",
             Self::File { .. } => "delivery_file",
+            Self::Released => "delivery.released",
+            Self::RemoteEnded => "delivery.remote_ended",
         }
     }
 
@@ -191,6 +200,15 @@ pub struct Submission {
 }
 
 impl Submission {
+    /// Record eligibility only. Callers still need an idle task and a live claim.
+    pub fn resubmittable(&self, has_created: bool) -> bool {
+        if has_created || self.state.is_locked() {
+            return false;
+        }
+        // Only a verified empty history reaches the same check as the writer.
+        super::settlement::resubmittable(self.state, self.detail.as_ref(), &CreatedFacts::default())
+    }
+
     /// Read the columns `state, step, detail, updated_at, manually_checked_at, note`.
     pub(super) fn read(row: &Row<'_>) -> Result<Self, StoreError> {
         let corrupt = |_| StoreError::Corrupt;
@@ -241,6 +259,10 @@ pub struct SubmissionRequest<'a> {
     pub revision: u64,
     pub operation_id: Uuid,
     pub delivery: &'a Delivery,
+    /// Every attachment of the draft, by upload ID: the files its fields name, by
+    /// field name, then its standalone files in manifest order. The gateway sends
+    /// them only when the server echoed the capability that takes a file list.
+    pub attachment_ids: Vec<String>,
 }
 
 /// Metadata of one frozen attachment of the published draft. Payloads are opened separately.
@@ -251,12 +273,13 @@ pub struct ReviewAttachment {
     pub bytes: u64,
 }
 
-/// Something an earlier submission created remotely; a retry skips these facts.
+/// Something a submission created remotely. Once the row holds one it is never
+/// submitted again: nothing is replayed, and the facts are what a person checks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CreatedFact {
-    /// A frozen file, by field, that is already an attachment. `url` is the link the
-    /// server returned for it, when its reply carried one.
+    /// A frozen file, by its slot, that is already an attachment. `url` is the link
+    /// the server returned for it, when its reply carried one.
     Upload {
         field: String,
         attachment_id: String,
@@ -270,49 +293,10 @@ pub enum CreatedFact {
     },
 }
 
-impl CreatedFact {
-    fn created_id(&self) -> Option<Uuid> {
-        let raw = match self {
-            Self::Upload { attachment_id, .. } => attachment_id,
-            Self::Defect { defect_id, .. } => defect_id,
-        };
-        Uuid::try_parse(raw).ok().filter(|id| !id.is_nil())
-    }
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreatedFacts(pub Vec<CreatedFact>);
 
 impl CreatedFacts {
-    fn last(&self, matches: impl Fn(&CreatedFact) -> bool) -> Option<Uuid> {
-        self.0.iter().rev().find(|fact| matches(fact))?.created_id()
-    }
-
-    /// A save never changes a frozen file and a new turn drops every fact, so the field
-    /// alone identifies the upload: its attachment and the link the server gave it.
-    pub(super) fn upload(&self, field: &str) -> Option<(Uuid, Option<&str>)> {
-        self.0.iter().rev().find_map(|fact| match fact {
-            CreatedFact::Upload {
-                field: key,
-                attachment_id,
-                url,
-            } if key == field => Some((
-                Uuid::try_parse(attachment_id)
-                    .ok()
-                    .filter(|id| !id.is_nil())?,
-                url.as_deref(),
-            )),
-            _ => None,
-        })
-    }
-
-    /// The defect already created for the proposal at this position with an unchanged title.
-    pub(super) fn defect(&self, ordinal: usize, title: &str) -> Option<Uuid> {
-        self.last(|fact| {
-            matches!(fact, CreatedFact::Defect { ordinal: at, title: text, .. } if *at == ordinal && text == title)
-        })
-    }
-
     pub(super) fn has_defect(&self) -> bool {
         self.0
             .iter()

@@ -7,15 +7,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gold_band::{
-    app::multica_task::{Claim, Gateway, Target},
+    app::multica_task::{Claim, Gateway, InputFile, Target},
     config::{RemoteRetryOwner, RemoteTranscriptOrigin},
     multica_delivery::{
         BlockCategory, DefectSeverity, Delivery, DeliveryFields, FieldValue, FoundStage, NewDefect,
         NodeRules,
         local::{
-            CreateDefectReply, CreateDefectRequest, DeliveryTask, EvidenceRef, PendingScope,
-            ResourceRef, SubmissionReply, SubmissionRequest, UploadReply, UploadRequest,
-            VerificationError, VerificationEvidence, VerificationRequest,
+            CreateDefectReply, CreateDefectRequest, DeliveryTask, EvidenceRef, NodeState,
+            PendingScope, ResourceRef, SubmissionReply, SubmissionRequest, UploadReply,
+            UploadRequest, VerificationError, VerificationEvidence, VerificationRequest,
         },
     },
     runtime::RunState,
@@ -26,20 +26,23 @@ use uuid::Uuid;
 
 use crate::multica::{
     client::{
-        CreateBugOutcome, DaemonIssueAttachment, DaemonIssueChild, DaemonTask, DaemonTaskFlow,
-        DaemonTaskFlowNode, DaemonTaskFlowRun, DaemonWriteOutcome, RUNTIME_TASK_DELIVERY_V1,
-        UploadFileOutcome, UploadedAttachment,
+        CreateBugOutcome, DaemonIssueAttachment, DaemonIssueChild, DaemonIssueDetail,
+        DaemonIssueFlow, DaemonIssueNode, DaemonIssueNodeOutput, DaemonIssueNodeTask, DaemonTask,
+        DaemonTaskFlow, DaemonTaskFlowAttachment, DaemonTaskFlowInput, DaemonTaskFlowNode,
+        DaemonTaskFlowRun, DaemonWriteOutcome, RUNTIME_CONCLUSION_ATTACHMENTS_V1,
+        RUNTIME_FLOW_INPUTS_V1, RUNTIME_TASK_DELIVERY_V1, UploadFileOutcome, UploadedAttachment,
     },
     shared_state,
     state::RuntimeRegistration,
     task::gateway::{
-        CLAIM_TTL, ClaimRejection, Conclusion, ConclusionCheck, HttpGateway, ResourceReply,
-        StartAction, StoredClaim, SubmissionBody, TokenKey, TokenTable, apply_registration,
-        attachment_ids, check_conclusion, create_bug_body, evaluate_verification,
-        execution_enabled, fields_to_json, found_stage_wire, map_claim, map_submission,
-        open_defect_ids, parse_defect_reply, parse_upload_reply, registration_execution_enabled,
+        CLAIM_TTL, ClaimRejection, Conclusion, ConclusionCheck, HttpGateway, Negotiated,
+        ResourceReply, StartAction, StoredClaim, SubmissionBody, TokenKey, TokenTable,
+        apply_registration, attachment_ids, check_conclusion, create_bug_body,
+        evaluate_verification, execution_enabled, fields_to_json, found_stage_wire,
+        input_file_name, map_claim, map_submission, node_state_from_issue, open_defect_ids,
+        parse_defect_reply, parse_upload_reply, registration_execution_enabled,
         retain_claim_after_send, severity_wire, start_action, started_task_matches,
-        submission_reply,
+        submission_reply, task_live_from_status,
     },
 };
 
@@ -111,6 +114,9 @@ fn target_with(workspace: &str, runtime: &str, generation: u64, remote: &str) ->
     target
 }
 
+/// The upstream attachment every fixture claim lists as its input (E2).
+const INPUT_ID: &str = "33333333-3333-4333-8333-333333333333";
+
 fn daemon_task() -> DaemonTask {
     DaemonTask {
         id: Some("remote-task".into()),
@@ -120,6 +126,8 @@ fn daemon_task() -> DaemonTask {
         issue_description: Some("task body".into()),
         agent_id: Some("agent".into()),
         auth_token: Some("mat_secret_token".into()),
+        project_id: Some("project-1".into()),
+        auto_execute: Some(false),
         flow: Some(DaemonTaskFlow {
             run: Some(DaemonTaskFlowRun {
                 id: Some("flow-run".into()),
@@ -130,6 +138,18 @@ fn daemon_task() -> DaemonTask {
                 ..Default::default()
             }),
             round: Some(2),
+            inputs: Some(vec![DaemonTaskFlowInput {
+                node_id: Some("n0".into()),
+                node_key: Some("design".into()),
+                node_name: Some("设计".into()),
+                round: Some(1),
+                attachments: vec![DaemonTaskFlowAttachment {
+                    id: INPUT_ID.into(),
+                    filename: "设计说明.md".into(),
+                    content_type: Some("text/markdown".into()),
+                    size_bytes: Some(1234),
+                }],
+            }]),
             output_schema: None,
             ..Default::default()
         }),
@@ -218,9 +238,15 @@ fn token_table_stops_lease_on_remove_evict_replace_and_prune() {
 }
 
 fn rejected(task: DaemonTask) -> ClaimRejection {
-    map_claim(&target(), task, Instant::now(), CLAIM_TTL)
-        .err()
-        .expect("claim must be rejected")
+    map_claim(
+        &target(),
+        task,
+        Instant::now(),
+        CLAIM_TTL,
+        Negotiated::default(),
+    )
+    .err()
+    .expect("claim must be rejected")
 }
 
 fn request_with<'a>(task: &'a DeliveryTask, delivery: &'a Delivery) -> SubmissionRequest<'a> {
@@ -229,6 +255,7 @@ fn request_with<'a>(task: &'a DeliveryTask, delivery: &'a Delivery) -> Submissio
         revision: 2,
         operation_id: Uuid::new_v4(),
         delivery,
+        attachment_ids: Vec::new(),
     }
 }
 
@@ -377,7 +404,14 @@ fn stored_claim_debug_redacts_the_task_token() {
 fn claim_mapping_accepts_valid_claim_and_defaults_schema_to_empty_array() {
     let now = Instant::now();
     let target = target();
-    let (claim, stored) = map_claim(&target, daemon_task(), now, CLAIM_TTL).unwrap();
+    let (claim, stored) = map_claim(
+        &target,
+        daemon_task(),
+        now,
+        CLAIM_TTL,
+        Negotiated::default(),
+    )
+    .unwrap();
     assert!(claim.target == target);
     assert_eq!(claim.agent_id, "agent");
     assert_eq!(claim.issue_id, "issue");
@@ -396,22 +430,169 @@ fn claim_mapping_accepts_valid_claim_and_defaults_schema_to_empty_array() {
     assert_eq!(stored.schema.as_deref(), Some(&b"[]"[..]));
     assert!(stored.registered.is_none());
     assert_eq!(stored.expires_at, now + CLAIM_TTL);
+    // E2 / E3: the task-row fields and the upstream files come through as answered.
+    assert_eq!(claim.inputs.len(), 1);
+    assert_eq!(claim.inputs[0].id, INPUT_ID);
+    assert_eq!(claim.inputs[0].name, "设计说明.md");
+    assert_eq!(claim.inputs[0].bytes, Some(1234));
+    assert!(!claim.inputs_required);
+    assert_eq!(claim.auto_execute, Some(false));
+    assert_eq!(claim.project_id.as_deref(), Some("project-1"));
 
     // Null output_schema is the same authoritative empty schema; round falls
     // back to task.flow_round and missing description becomes empty content.
+    // A server before E3 answers without the task-row fields: none of them is invented.
     let mut task = daemon_task();
     task.issue_description = None;
     task.flow_round = Some(3);
+    task.project_id = None;
+    task.auto_execute = None;
     {
         let flow = task.flow.as_mut().unwrap();
         flow.round = None;
         flow.output_schema = Some(serde_json::Value::Null);
     }
-    let (claim, stored) = map_claim(&target, task, now, CLAIM_TTL).unwrap();
+    let (claim, stored) = map_claim(&target, task, now, CLAIM_TTL, Negotiated::default()).unwrap();
     assert_eq!(claim.flow_round, 3);
     assert_eq!(claim.content, "");
     assert_eq!(claim.output_schema.as_deref(), Some(&b"[]"[..]));
     assert_eq!(stored.flow_round, 3);
+    assert_eq!(claim.auto_execute, None);
+    assert_eq!(claim.project_id, None);
+}
+
+/// E0/E2: only a server that echoed `runtime-flow-inputs-v1` owes `flow.inputs`. For it a
+/// missing key refuses the claim; for any other server the key is not required.
+#[test]
+fn claim_mapping_requires_inputs_only_when_the_registration_negotiated_them() {
+    let now = Instant::now();
+    let negotiated = Negotiated {
+        inputs_required: true,
+        attachment_list: true,
+    };
+    // The explicit empty list is a valid answer: there simply are no upstream files.
+    let mut empty = daemon_task();
+    empty.flow.as_mut().unwrap().inputs = Some(Vec::new());
+    let (claim, stored) = map_claim(&target(), empty, now, CLAIM_TTL, negotiated).unwrap();
+    assert!(claim.inputs.is_empty());
+    assert!(claim.inputs_required);
+    assert_eq!(
+        claim.node_rules,
+        NodeRules {
+            can_fail: false,
+            require_output: false,
+            attachment_list: true,
+        }
+    );
+    assert_eq!(stored.node_rules, claim.node_rules);
+
+    // A missing key is "not loaded": refused, never read as "no inputs".
+    let mut missing = daemon_task();
+    missing.flow.as_mut().unwrap().inputs = None;
+    assert_eq!(
+        map_claim(&target(), missing, now, CLAIM_TTL, negotiated)
+            .err()
+            .expect("a claim without inputs is refused"),
+        ClaimRejection::MissingInputs
+    );
+    // Without the capability the same answer is accepted with no inputs and no file list.
+    let (claim, _) = map_claim(
+        &target(),
+        daemon_task(),
+        now,
+        CLAIM_TTL,
+        Negotiated::default(),
+    )
+    .unwrap();
+    assert!(!claim.node_rules.attachment_list);
+}
+
+/// Every upstream node's files keep the server's order; a node without files adds nothing.
+#[test]
+fn claim_mapping_flattens_the_inputs_of_every_upstream_node() {
+    let mut task = daemon_task();
+    task.flow.as_mut().unwrap().inputs = Some(vec![
+        DaemonTaskFlowInput {
+            attachments: vec![DaemonTaskFlowAttachment {
+                id: "11111111-1111-4111-8111-111111111111".into(),
+                filename: "a.md".into(),
+                content_type: None,
+                size_bytes: None,
+            }],
+            ..Default::default()
+        },
+        DaemonTaskFlowInput::default(),
+        DaemonTaskFlowInput {
+            attachments: vec![
+                DaemonTaskFlowAttachment {
+                    id: "22222222-2222-4222-8222-222222222222".into(),
+                    filename: "../escape.md".into(),
+                    content_type: None,
+                    size_bytes: Some(7),
+                },
+                DaemonTaskFlowAttachment {
+                    id: "44444444-4444-4444-8444-444444444444".into(),
+                    filename: String::new(),
+                    content_type: None,
+                    size_bytes: Some(0),
+                },
+            ],
+            ..Default::default()
+        },
+    ]);
+    let (claim, _) = map_claim(
+        &target(),
+        task,
+        Instant::now(),
+        CLAIM_TTL,
+        Negotiated::default(),
+    )
+    .unwrap();
+    let listed: Vec<(&str, &str, Option<u64>)> = claim
+        .inputs
+        .iter()
+        .map(|input| (input.id.as_str(), input.name.as_str(), input.bytes))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("11111111-1111-4111-8111-111111111111", "a.md", None),
+            (
+                "22222222-2222-4222-8222-222222222222",
+                "../escape.md",
+                Some(7)
+            ),
+            ("44444444-4444-4444-8444-444444444444", "", Some(0)),
+        ]
+    );
+}
+
+/// E2: a file is written under the server's name, or under its attachment id when that
+/// name is not one usable path component.
+#[test]
+fn input_file_name_falls_back_to_the_attachment_id() {
+    let input = |name: &str| InputFile {
+        id: INPUT_ID.into(),
+        name: name.into(),
+        bytes: None,
+    };
+    assert_eq!(input_file_name(&input("设计说明.md")), "设计说明.md");
+    assert_eq!(
+        input_file_name(&input("report (final).txt")),
+        "report (final).txt"
+    );
+    for unusable in [
+        "",
+        "  ",
+        "../escape.md",
+        "a/b.md",
+        "a\\b.md",
+        "C:report.md",
+        "trailing.",
+        "nul\u{0}",
+    ] {
+        assert_eq!(input_file_name(&input(unusable)), INPUT_ID, "{unusable:?}");
+    }
 }
 
 #[test]
@@ -419,7 +600,14 @@ fn claim_mapping_serializes_explicit_output_schema() {
     let schema = json!({"type": "object", "required": ["summary"]});
     let mut task = daemon_task();
     task.flow.as_mut().unwrap().output_schema = Some(schema.clone());
-    let (claim, stored) = map_claim(&target(), task, Instant::now(), CLAIM_TTL).unwrap();
+    let (claim, stored) = map_claim(
+        &target(),
+        task,
+        Instant::now(),
+        CLAIM_TTL,
+        Negotiated::default(),
+    )
+    .unwrap();
     let expected = serde_json::to_vec(&schema).unwrap();
     assert_eq!(claim.output_schema.as_deref(), Some(expected.as_slice()));
     assert_eq!(stored.schema.as_deref(), Some(expected.as_slice()));
@@ -434,16 +622,23 @@ fn claim_mapping_takes_the_node_rules_from_the_claim() {
         let flow = task.flow.as_mut().unwrap();
         flow.rounds_max = rounds_max;
         flow.require_output = require_output;
-        map_claim(&target(), task, Instant::now(), CLAIM_TTL)
-            .unwrap()
-            .0
-            .node_rules
+        map_claim(
+            &target(),
+            task,
+            Instant::now(),
+            CLAIM_TTL,
+            Negotiated::default(),
+        )
+        .unwrap()
+        .0
+        .node_rules
     };
     assert_eq!(
         rules(Some(1), None),
         NodeRules {
             can_fail: false,
             require_output: false,
+            attachment_list: false,
         }
     );
     assert_eq!(
@@ -451,6 +646,7 @@ fn claim_mapping_takes_the_node_rules_from_the_claim() {
         NodeRules {
             can_fail: true,
             require_output: true,
+            attachment_list: false,
         }
     );
     // The server defaults to a single round. Only an explicit zero means unlimited.
@@ -532,7 +728,16 @@ fn claim_mapping_rejects_incomplete_or_mismatched_tasks() {
     assert_eq!(rejected(task), ClaimRejection::InvalidRound);
 
     // Successfully mapped task returns None only for valid input.
-    assert!(map_claim(&target(), daemon_task(), Instant::now(), CLAIM_TTL).is_ok());
+    assert!(
+        map_claim(
+            &target(),
+            daemon_task(),
+            Instant::now(),
+            CLAIM_TTL,
+            Negotiated::default()
+        )
+        .is_ok()
+    );
 }
 
 // ---- submission mapping ----
@@ -720,6 +925,156 @@ fn submission_body_names_the_claimed_node_in_every_form() {
     assert_eq!(body.node_id(), "node-1");
 }
 
+/// E1: a pass and a fail carry the attachment list that binds their files; a block never does.
+#[test]
+fn submission_body_carries_the_attachment_list_for_pass_and_fail_only() {
+    let ids = vec![
+        "11111111-1111-4111-8111-111111111111".to_owned(),
+        "22222222-2222-4222-8222-222222222222".to_owned(),
+    ];
+    let pass = Delivery::Pass {
+        fields: DeliveryFields::new(),
+        note: None,
+    };
+    // Without a list the key is not sent at all.
+    let SubmissionBody::Complete(body) = map_submission(&pass).unwrap() else {
+        panic!("pass must map to flow complete");
+    };
+    assert_eq!(serde_json::to_value(&body).unwrap(), json!({}));
+    let mut body = map_submission(&pass).unwrap();
+    body.set_attachment_ids(ids.clone());
+    let SubmissionBody::Complete(body) = body else {
+        panic!("pass must map to flow complete");
+    };
+    assert_eq!(
+        serde_json::to_value(&body).unwrap(),
+        json!({"attachment_ids": ids})
+    );
+
+    let fail = Delivery::Fail {
+        fields: DeliveryFields::new(),
+        note: None,
+        reason: "reason".into(),
+        defects: vec![],
+        bug_ids: vec![],
+    };
+    let mut body = map_submission(&fail).unwrap();
+    body.set_attachment_ids(ids.clone());
+    let SubmissionBody::RoundFail(body) = body else {
+        panic!("fail must map to round conclusion");
+    };
+    assert_eq!(
+        serde_json::to_value(&body).unwrap(),
+        json!({"reason": "reason", "bug_ids": [], "attachment_ids": ids})
+    );
+
+    let blocked = Delivery::Blocked {
+        category: BlockCategory::Other,
+        reason: "reason".into(),
+    };
+    let mut body = map_submission(&blocked).unwrap();
+    body.set_attachment_ids(ids);
+    let SubmissionBody::Blocked(body) = body else {
+        panic!("blocked must map to issue status update");
+    };
+    assert!(
+        serde_json::to_value(&body)
+            .unwrap()
+            .get("attachment_ids")
+            .is_none()
+    );
+}
+
+/// T2: the task status says whether the server still holds the task for this runtime.
+#[test]
+fn task_live_ends_on_a_terminal_status_or_an_unknown_task() {
+    assert_eq!(task_live_from_status(Some("running")), Some(true));
+    for other in [
+        "queued",
+        "dispatched",
+        "waiting_local_directory",
+        "deferred",
+    ] {
+        assert_eq!(task_live_from_status(Some(other)), None, "{other}");
+    }
+    for terminal in ["completed", "failed", "cancelled"] {
+        assert_eq!(
+            task_live_from_status(Some(terminal)),
+            Some(false),
+            "{terminal}"
+        );
+    }
+    // 404: the server no longer knows the task, so it cannot hold it for this runtime.
+    assert_eq!(task_live_from_status(None), Some(false));
+}
+
+/// T4: the claimed node is found by its id or by its key and reported as the issue lists it.
+#[test]
+fn node_state_is_read_from_the_issue_by_node_id_or_key() {
+    let done = DaemonIssueNode {
+        id: Some("n1".into()),
+        key: Some("dev".into()),
+        state: "done".into(),
+        round: Some(3),
+        conclusion: Some("passed".into()),
+        task: Some(DaemonIssueNodeTask {
+            id: Some("remote-task".into()),
+            status: Some("completed".into()),
+        }),
+        output: Some(DaemonIssueNodeOutput {
+            attachments: Some(vec![DaemonIssueAttachment {
+                id: Some(INPUT_ID.into()),
+                ..Default::default()
+            }]),
+            fields: Some(json!({"report": INPUT_ID})),
+            note: Some("done".into()),
+        }),
+    };
+    let waiting = DaemonIssueNode {
+        id: Some("n2".into()),
+        key: None,
+        state: "pending".into(),
+        ..Default::default()
+    };
+    let mut detail = DaemonIssueDetail::default();
+    detail.flow = Some(DaemonIssueFlow {
+        nodes: vec![done, waiting],
+        ..Default::default()
+    });
+    let expected = NodeState {
+        task_id: Some("remote-task".into()),
+        attachment_ids: Some(vec![INPUT_ID.into()]),
+        state: "done".into(),
+        round: Some(3),
+        conclusion: Some("passed".into()),
+        fields: Some(json!({"report": INPUT_ID})),
+        note: Some("done".into()),
+    };
+    assert_eq!(node_state_from_issue(&detail, "n1"), Some(expected.clone()));
+    assert_eq!(node_state_from_issue(&detail, "dev"), Some(expected));
+    // A round still waiting for its executor has a state and nothing else.
+    let pending = node_state_from_issue(&detail, "n2").unwrap();
+    assert_eq!(pending.state, "pending");
+    assert_eq!(pending.task_id, None);
+    assert_eq!(pending.attachment_ids, None);
+    assert_eq!(
+        (
+            pending.round,
+            pending.conclusion,
+            pending.fields,
+            pending.note
+        ),
+        (None, None, None, None)
+    );
+    // A node the issue does not list, or an issue outside any workflow.
+    assert_eq!(node_state_from_issue(&detail, "unknown"), None);
+    assert_eq!(node_state_from_issue(&detail, "n"), None);
+    assert_eq!(
+        node_state_from_issue(&DaemonIssueDetail::default(), "dev"),
+        None
+    );
+}
+
 #[test]
 fn run_notice_is_scoped_to_the_registered_uuids_and_registration() {
     let app = tauri::test::mock_app();
@@ -729,7 +1084,14 @@ fn run_notice_is_scoped_to_the_registered_uuids_and_registration() {
     let task = delivery_task(&target);
     let owner = &task.owner;
     let now = Instant::now();
-    let (claim, mut stored) = map_claim(&target, daemon_task(), now, CLAIM_TTL).unwrap();
+    let (claim, mut stored) = map_claim(
+        &target,
+        daemon_task(),
+        now,
+        CLAIM_TTL,
+        Negotiated::default(),
+    )
+    .unwrap();
     stored.registration_id = registration_id;
     assert!(apply_registration(&mut stored, &target, &task));
     gateway
@@ -767,12 +1129,19 @@ fn send_refuses_unknown_claim_and_unsubmitted_defects_without_network() {
     // No claim for this target.
     assert_eq!(
         gateway.send(&target, request_with(&task, &pass)),
-        SubmissionReply::Unknown
+        SubmissionReply::Rejected
     );
 
     let now = Instant::now();
     let key = TokenKey::from_target(&target);
-    let (_, stored) = map_claim(&target, daemon_task(), now, CLAIM_TTL).unwrap();
+    let (_, stored) = map_claim(
+        &target,
+        daemon_task(),
+        now,
+        CLAIM_TTL,
+        Negotiated::default(),
+    )
+    .unwrap();
     gateway
         .claims
         .lock()
@@ -783,11 +1152,18 @@ fn send_refuses_unknown_claim_and_unsubmitted_defects_without_network() {
     assert!(!gateway.live(&target, &task, Some(b"[]")));
     assert_eq!(
         gateway.send(&target, request_with(&task, &pass)),
-        SubmissionReply::Unknown
+        SubmissionReply::Rejected
     );
     assert!(gateway.claims.lock().unwrap().get(&key, now).is_none());
 
-    let (_, mut stored) = map_claim(&target, daemon_task(), now, CLAIM_TTL).unwrap();
+    let (_, mut stored) = map_claim(
+        &target,
+        daemon_task(),
+        now,
+        CLAIM_TTL,
+        Negotiated::default(),
+    )
+    .unwrap();
     assert!(apply_registration(&mut stored, &target, &task));
     stored.registration_id = registration_id.clone();
     gateway
@@ -811,13 +1187,20 @@ fn send_refuses_unknown_claim_and_unsubmitted_defects_without_network() {
         bug_ids: vec![],
     };
     let reply = gateway.send(&target, request_with(&task, &defects));
-    assert_eq!(reply, SubmissionReply::Unknown);
+    assert_eq!(reply, SubmissionReply::Rejected);
     assert!(gateway.claims.lock().unwrap().get(&key, now).is_some());
 
     // Send path without a PAT client fails closed and keeps the claim for a
     // same-process manual continuation.
     let now = Instant::now();
-    let (_, mut stored) = map_claim(&target, daemon_task(), now, CLAIM_TTL).unwrap();
+    let (_, mut stored) = map_claim(
+        &target,
+        daemon_task(),
+        now,
+        CLAIM_TTL,
+        Negotiated::default(),
+    )
+    .unwrap();
     assert!(apply_registration(&mut stored, &target, &task));
     stored.registration_id = registration_id.clone();
     gateway
@@ -827,7 +1210,7 @@ fn send_refuses_unknown_claim_and_unsubmitted_defects_without_network() {
         .insert(key.clone(), stored, now);
     assert_eq!(
         gateway.send(&target, request_with(&task, &pass)),
-        SubmissionReply::Unknown
+        SubmissionReply::Rejected
     );
     assert!(gateway.claims.lock().unwrap().get(&key, now).is_some());
 
@@ -845,7 +1228,7 @@ fn send_refuses_unknown_claim_and_unsubmitted_defects_without_network() {
     assert!(!gateway.live(&target, &task, Some(b"[]")));
     assert_eq!(
         gateway.send(&target, request_with(&task, &pass)),
-        SubmissionReply::Unknown
+        SubmissionReply::Rejected
     );
     assert!(gateway.claims.lock().unwrap().get(&key, now).is_none());
 }
@@ -887,7 +1270,14 @@ fn write_outcomes_map_to_submission_replies() {
 fn stored_task_matching_and_registration_reject_identity_mismatches() {
     let target = target();
     let now = Instant::now();
-    let (_, mut stored) = map_claim(&target, daemon_task(), now, CLAIM_TTL).unwrap();
+    let (_, mut stored) = map_claim(
+        &target,
+        daemon_task(),
+        now,
+        CLAIM_TTL,
+        Negotiated::default(),
+    )
+    .unwrap();
     let task = delivery_task(&target);
     assert!(!started_task_matches(&stored, &target, &task));
     assert!(apply_registration(&mut stored, &target, &task));
@@ -940,7 +1330,14 @@ fn live_requires_matching_task_and_raw_schema_and_drops_expired_claims() {
     let key = TokenKey::from_target(&target);
     let now = Instant::now();
 
-    let (_, mut stored) = map_claim(&target, daemon_task(), now, CLAIM_TTL).unwrap();
+    let (_, mut stored) = map_claim(
+        &target,
+        daemon_task(),
+        now,
+        CLAIM_TTL,
+        Negotiated::default(),
+    )
+    .unwrap();
     assert!(apply_registration(&mut stored, &target, &task));
     stored.registration_id = registration_id.clone();
     gateway
@@ -958,7 +1355,14 @@ fn live_requires_matching_task_and_raw_schema_and_drops_expired_claims() {
     let explicit = json!({"type": "object"});
     let mut explicit_task = daemon_task();
     explicit_task.flow.as_mut().unwrap().output_schema = Some(explicit.clone());
-    let (_, mut stored) = map_claim(&target, explicit_task, now, CLAIM_TTL).unwrap();
+    let (_, mut stored) = map_claim(
+        &target,
+        explicit_task,
+        now,
+        CLAIM_TTL,
+        Negotiated::default(),
+    )
+    .unwrap();
     assert!(apply_registration(&mut stored, &target, &task));
     stored.registration_id = registration_id.clone();
     gateway
@@ -970,7 +1374,14 @@ fn live_requires_matching_task_and_raw_schema_and_drops_expired_claims() {
     assert!(gateway.live(&target, &task, Some(&schema)));
     assert!(!gateway.live(&target, &task, Some(b"[]")));
 
-    let (_, mut expired) = map_claim(&target, daemon_task(), now, Duration::ZERO).unwrap();
+    let (_, mut expired) = map_claim(
+        &target,
+        daemon_task(),
+        now,
+        Duration::ZERO,
+        Negotiated::default(),
+    )
+    .unwrap();
     assert!(apply_registration(&mut expired, &target, &task));
     expired.registration_id = registration_id.clone();
     gateway
@@ -987,7 +1398,14 @@ fn live_requires_matching_task_and_raw_schema_and_drops_expired_claims() {
         Some(b"[]")
     ));
 
-    let (_, mut stored) = map_claim(&target, daemon_task(), now, CLAIM_TTL).unwrap();
+    let (_, mut stored) = map_claim(
+        &target,
+        daemon_task(),
+        now,
+        CLAIM_TTL,
+        Negotiated::default(),
+    )
+    .unwrap();
     assert!(apply_registration(&mut stored, &target, &task));
     stored.registration_id = registration_id;
     gateway
@@ -1018,7 +1436,14 @@ fn start_fails_closed_without_registered_claim_or_pat_client() {
 
     let now = Instant::now();
     let key = TokenKey::from_target(&target);
-    let (_, stored) = map_claim(&target, daemon_task(), now, CLAIM_TTL).unwrap();
+    let (_, stored) = map_claim(
+        &target,
+        daemon_task(),
+        now,
+        CLAIM_TTL,
+        Negotiated::default(),
+    )
+    .unwrap();
     gateway
         .claims
         .lock()
@@ -1031,7 +1456,14 @@ fn start_fails_closed_without_registered_claim_or_pat_client() {
     assert!(!gateway.start(&target, &wrong_issue));
     assert!(gateway.claims.lock().unwrap().get(&key, now).is_none());
 
-    let (_, mut stored) = map_claim(&target, daemon_task(), now, CLAIM_TTL).unwrap();
+    let (_, mut stored) = map_claim(
+        &target,
+        daemon_task(),
+        now,
+        CLAIM_TTL,
+        Negotiated::default(),
+    )
+    .unwrap();
     assert!(apply_registration(&mut stored, &target, &task));
     stored.registration_id = registration_id;
     gateway
@@ -1104,6 +1536,43 @@ fn registration_execution_enabled_checks_id_and_capability() {
         enabled_capabilities: vec![],
     };
     assert!(!registration_execution_enabled(Some(&disabled), "reg"));
+}
+
+/// E0: what a claim may require follows the capabilities the server echoed for the
+/// registration instance. Anything not echoed, or echoed for another instance, is unsupported.
+#[test]
+fn negotiated_capabilities_come_from_the_registration_instance() {
+    let registration = |enabled: &[&str]| RuntimeRegistration {
+        runtime_id: "runtime".into(),
+        registration_id: "reg".into(),
+        enabled_capabilities: enabled.iter().map(|key| key.to_string()).collect(),
+    };
+    assert_eq!(Negotiated::of(&registration(&[])), Negotiated::default());
+    assert_eq!(
+        Negotiated::of(&registration(&[RUNTIME_TASK_DELIVERY_V1])),
+        Negotiated::default()
+    );
+    assert_eq!(
+        Negotiated::of(&registration(&[RUNTIME_FLOW_INPUTS_V1])),
+        Negotiated {
+            inputs_required: true,
+            attachment_list: false,
+        }
+    );
+    let both = registration(&[RUNTIME_CONCLUSION_ATTACHMENTS_V1, RUNTIME_FLOW_INPUTS_V1]);
+    assert_eq!(
+        Negotiated::of(&both),
+        Negotiated {
+            inputs_required: true,
+            attachment_list: true,
+        }
+    );
+    // `has_capability` answers from the saved echo, and never for a key the server left out.
+    assert!(both.has_capability(RUNTIME_CONCLUSION_ATTACHMENTS_V1));
+    assert!(
+        !registration(&[RUNTIME_FLOW_INPUTS_V1]).has_capability(RUNTIME_CONCLUSION_ATTACHMENTS_V1)
+    );
+    assert!(!registration(&[]).has_capability(RUNTIME_FLOW_INPUTS_V1));
 }
 
 #[test]
@@ -1492,9 +1961,13 @@ fn conclusion_check_compares_the_snapshot_with_the_claimed_node_and_round() {
     let check = |snapshot: Option<String>, claimed: &str, round: u32, conclusion: Conclusion| {
         check_conclusion(
             snapshot.as_deref().map(str::as_bytes),
-            claimed,
-            round,
+            &DeliveryTask {
+                flow_node_id: claimed.into(),
+                flow_round: round,
+                ..delivery_task(&target())
+            },
             conclusion,
+            &[],
         )
     };
 
@@ -1696,7 +2169,7 @@ fn upload_and_defect_reply_ids_must_be_uuids() {
 }
 
 #[test]
-fn registration_lock_contention_keeps_claim_and_returns_unknown_outcomes() {
+fn registration_lock_contention_keeps_claim_and_refuses_before_any_write() {
     let app = tauri::test::mock_app();
     let (shared, registration_id) = manage_shared(&app);
     let gateway = HttpGateway::new(app.handle().clone());
@@ -1704,7 +2177,14 @@ fn registration_lock_contention_keeps_claim_and_returns_unknown_outcomes() {
     let task = delivery_task(&target);
     let key = TokenKey::from_target(&target);
     let now = Instant::now();
-    let (_, mut stored) = map_claim(&target, daemon_task(), now, CLAIM_TTL).unwrap();
+    let (_, mut stored) = map_claim(
+        &target,
+        daemon_task(),
+        now,
+        CLAIM_TTL,
+        Negotiated::default(),
+    )
+    .unwrap();
     assert!(apply_registration(&mut stored, &target, &task));
     stored.registration_id = registration_id;
     gateway
@@ -1727,7 +2207,7 @@ fn registration_lock_contention_keeps_claim_and_returns_unknown_outcomes() {
     assert!(!gateway.live(&target, &task, Some(b"[]")));
     assert_eq!(
         gateway.send(&target, request_with(&task, &pass)),
-        SubmissionReply::Unknown
+        SubmissionReply::Rejected
     );
     assert!(matches!(
         verify_with(&gateway, &target, &task, &BTreeSet::new()),
@@ -1747,7 +2227,7 @@ fn registration_lock_contention_keeps_claim_and_returns_unknown_outcomes() {
                 reader: &mut reader,
             },
         ),
-        UploadReply::Unknown
+        UploadReply::Rejected
     ));
     assert!(matches!(
         gateway.create_defect(
@@ -1761,7 +2241,7 @@ fn registration_lock_contention_keeps_claim_and_returns_unknown_outcomes() {
                 evidence: &[],
             },
         ),
-        CreateDefectReply::Unknown
+        CreateDefectReply::Rejected
     ));
     assert!(!gateway.start(&target, &task));
     assert!(
@@ -1843,7 +2323,14 @@ fn gateway_resource_operations_fail_closed_without_registered_claim_or_pat() {
     assert_defaults("missing claim", &task);
 
     // Claimed but never registered.
-    let (_, stored) = map_claim(&target, daemon_task(), now, CLAIM_TTL).unwrap();
+    let (_, stored) = map_claim(
+        &target,
+        daemon_task(),
+        now,
+        CLAIM_TTL,
+        Negotiated::default(),
+    )
+    .unwrap();
     gateway
         .claims
         .lock()
@@ -1870,7 +2357,14 @@ fn gateway_resource_operations_fail_closed_without_registered_claim_or_pat() {
 
     // Matching task but expired claim.
     gateway.claims.lock().unwrap().remove(&key);
-    let (_, mut expired) = map_claim(&target, daemon_task(), now, Duration::ZERO).unwrap();
+    let (_, mut expired) = map_claim(
+        &target,
+        daemon_task(),
+        now,
+        Duration::ZERO,
+        Negotiated::default(),
+    )
+    .unwrap();
     assert!(apply_registration(&mut expired, &target, &task));
     gateway
         .claims

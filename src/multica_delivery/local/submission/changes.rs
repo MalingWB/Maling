@@ -9,7 +9,7 @@ use uuid::Uuid;
 use super::super::{DeliveryRecord, DeliveryTask, StoreError};
 use super::references;
 use crate::multica_delivery::{
-    BlockCategory, Delivery, FieldValue, NewDefect, OutputSchema, parse_delivery_v1,
+    BlockCategory, Delivery, FieldValue, NewDefect, NodeRules, OutputSchema, parse_manifest_v1,
 };
 
 /// What the user chose. Field values are Number or Text only; frozen attachment fields
@@ -134,15 +134,21 @@ pub(super) fn merge(
     Ok(draft)
 }
 
+/// The stored document of a saved draft. Its standalone files are the ones the
+/// published manifest froze: a save never selects or drops a file.
 pub(super) fn encode(
     task: &DeliveryTask,
     delivery: Delivery,
     schema: &OutputSchema,
+    rules: &NodeRules,
+    files: &[String],
 ) -> Result<Vec<u8>, StoreError> {
+    let files = wire_files(files);
     let document = match delivery {
         Delivery::Pass { fields, note } => Document::Pass {
             fields: wire_fields(fields),
             note,
+            files,
         },
         Delivery::Fail {
             fields,
@@ -156,6 +162,7 @@ pub(super) fn encode(
             note,
             defects,
             bug_ids,
+            files,
         },
         Delivery::Blocked { category, reason } => {
             let (category, block_issue_id) = match category {
@@ -176,12 +183,27 @@ pub(super) fn encode(
         }
     };
     let bytes = serde_json::to_vec(&document).map_err(|_| StoreError::InvalidRevision)?;
-    // The stored document is the validated M0 form, never the caller's view of it.
-    let delivery = parse_delivery_v1(&bytes).map_err(|_| StoreError::InvalidRevision)?;
+    // The stored document is the validated v1 form, never the caller's view of it.
+    let manifest = parse_manifest_v1(&bytes).map_err(|_| StoreError::InvalidRevision)?;
     schema
-        .validate(&delivery)
+        .validate(&manifest.delivery)
+        .map_err(|_| StoreError::InvalidRevision)?;
+    rules
+        .validate_manifest(schema, &manifest)
         .map_err(|_| StoreError::InvalidRevision)?;
     Ok(bytes)
+}
+
+fn wire_files(files: &[String]) -> Vec<FileRef> {
+    files
+        .iter()
+        .map(|file| FileRef { file: file.clone() })
+        .collect()
+}
+
+#[derive(Serialize)]
+struct FileRef {
+    file: String,
 }
 
 fn wire_fields(fields: BTreeMap<String, FieldValue>) -> BTreeMap<String, Value> {
@@ -206,6 +228,8 @@ enum Document {
         fields: BTreeMap<String, Value>,
         #[serde(skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        files: Vec<FileRef>,
     },
     Fail {
         #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -217,6 +241,8 @@ enum Document {
         defects: Vec<NewDefect>,
         #[serde(skip_serializing_if = "Vec::is_empty", serialize_with = "write_ids")]
         bug_ids: Vec<Uuid>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        files: Vec<FileRef>,
     },
     Blocked {
         category: &'static str,

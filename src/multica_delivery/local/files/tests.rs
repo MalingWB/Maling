@@ -111,15 +111,163 @@ fn turns_are_isolated_and_only_committed_snapshots_survive() {
         "C0000000-0000-4000-8000-000000000000",
     ] {
         assert_eq!(
-            remove_registered(root, invalid, false),
+            remove_registered(root, invalid, Managed::Snapshot),
             Err(FileError::InvalidSnapshot)
         );
     }
     assert!(snapshot.exists());
-    remove_registered(root, &id, false).unwrap();
-    remove_registered(root, &id, false).unwrap();
+    remove_registered(root, &id, Managed::Snapshot).unwrap();
+    remove_registered(root, &id, Managed::Snapshot).unwrap();
     assert!(!snapshot.exists());
     assert!(retry.path().exists());
+}
+
+const STANDALONE: &str = r#"{"conclusion":"pass","fields":{"report":{"file":"a"}},"files":[
+    {"file":"report.pdf"},{"file":"logs.txt"},{"file":"a"},{"file":"report.pdf"}]}"#;
+
+/// A turn whose `files/` holds the field file and two standalone files.
+fn standalone_turn(root: &Path) -> (OutputDir, std::path::PathBuf) {
+    let output = output_dir(root);
+    let files = output.files_path();
+    for (name, body) in [
+        ("a", "field and listed"),
+        ("report.pdf", "standalone"),
+        ("logs.txt", "standalone too"),
+    ] {
+        fs::write(files.join(name), body).unwrap();
+    }
+    fs::write(output.path().join(RESULT), STANDALONE).unwrap();
+    let files = files.to_path_buf();
+    (output, files)
+}
+
+fn takes_files() -> NodeRules {
+    NodeRules {
+        attachment_list: true,
+        ..NodeRules::default()
+    }
+}
+
+#[test]
+fn standalone_filename_cannot_overwrite_a_field_slot() {
+    let root = private_dir();
+    let output = output_dir(root.path());
+    fs::write(output.files_path().join("field.pdf"), b"field").unwrap();
+    fs::write(output.files_path().join("report"), b"separate").unwrap();
+    fs::write(output.path().join(RESULT), br#"{"conclusion":"pass","fields":{"report":{"file":"field.pdf"}},"files":[{"file":"report"}]}"#).unwrap();
+    let frozen = output
+        .freeze(root.path(), &schema(), &takes_files(), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(frozen.attachments.len(), 2);
+    let first = &frozen.attachments[0];
+    let second = &frozen.attachments[1];
+    assert_eq!(first.field, "report");
+    assert_eq!(second.name, "report");
+    assert_ne!(first.field, second.field);
+    for (entry, body) in [(first, "field"), (second, "separate")] {
+        assert_eq!(
+            io::read_to_string(open_verified(root.path(), frozen.id().unwrap(), entry).unwrap())
+                .unwrap(),
+            body
+        );
+    }
+}
+
+/// A manifest's standalone files are frozen after the field files, each once, in
+/// the one directory the fields use. Only a node that takes the list may publish
+/// one, and the same byte budget covers both kinds of file.
+#[test]
+fn standalone_files_follow_the_field_files_once_within_the_same_limits() {
+    let (temp, _) = turn();
+    let root = temp.path();
+    let (output, _) = standalone_turn(root);
+    let frozen = output
+        .freeze(root, &schema(), &takes_files(), None)
+        .unwrap()
+        .expect("result");
+    let attachments = frozen.attachments.clone();
+    let listed: Vec<(&str, &str)> = attachments
+        .iter()
+        .map(|a| (a.field.as_str(), a.name.as_str()))
+        .collect();
+    // Field files by field name first, then the standalone files in manifest order.
+    assert_eq!(
+        listed,
+        [
+            ("report", "a"),
+            ("report.pdf", "report.pdf"),
+            ("logs.txt", "logs.txt")
+        ]
+    );
+    let id = frozen.id().unwrap().to_string();
+    frozen.persist();
+    drop(output);
+    let read = |index: usize| {
+        io::read_to_string(open_verified(root, &id, &attachments[index]).unwrap()).unwrap()
+    };
+    assert_eq!(read(0), "field and listed");
+    assert_eq!(read(1), "standalone");
+    assert_eq!(read(2), "standalone too");
+    remove_registered(root, &id, Managed::Snapshot).unwrap();
+
+    // A node without the list publishes nothing that names a file. An empty list is no
+    // list, so the conclusion is judged alone; a listed file must exist beside the
+    // field files; the schema still has its say first.
+    let without = r#"{"conclusion":"pass","fields":{"report":{"file":"a"}}}"#;
+    for (rules, result, expected) in [
+        (
+            NodeRules::default(),
+            STANDALONE,
+            Err(FileError::Schema(SchemaError::FilesNotAccepted)),
+        ),
+        (NodeRules::default(), without, Ok(1)),
+        (
+            NodeRules::default(),
+            r#"{"conclusion":"pass","fields":{"report":{"file":"a"}},"files":[]}"#,
+            Ok(1),
+        ),
+        (
+            takes_files(),
+            r#"{"conclusion":"pass","files":[{"file":"absent.txt"}]}"#,
+            Err(FileError::Schema(SchemaError::MissingField {
+                key: "report".into(),
+            })),
+        ),
+        (
+            takes_files(),
+            r#"{"conclusion":"pass","fields":{"report":{"file":"a"}},"files":[{"file":"absent.txt"}]}"#,
+            Err(FileError::Io(io::ErrorKind::NotFound)),
+        ),
+    ] {
+        let (output, _) = standalone_turn(root);
+        fs::write(output.path().join(RESULT), result).unwrap();
+        let frozen = output.freeze(root, &schema(), &rules, None);
+        match expected {
+            Ok(count) => assert_eq!(
+                frozen.unwrap().unwrap().attachments.len(),
+                count,
+                "{result}"
+            ),
+            Err(error) => assert!(
+                matches!(frozen, Err(StoreError::File(found)) if found == error),
+                "{result}"
+            ),
+        }
+    }
+
+    // One byte budget for both kinds of file: 60 MiB + 60 MiB is over.
+    let (output, files) = standalone_turn(root);
+    for name in ["a", "report.pdf"] {
+        File::create(files.join(name))
+            .unwrap()
+            .set_len(60 * 1024 * 1024)
+            .unwrap();
+    }
+    assert!(matches!(
+        output.freeze(root, &schema(), &takes_files(), None),
+        Err(StoreError::File(FileError::AttachmentLimit { field })) if field == "report.pdf"
+    ));
 }
 
 #[test]

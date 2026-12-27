@@ -1218,6 +1218,12 @@
       "claim-conflict": "操作與 Multica 目前的狀態衝突，請重新整理後再試。",
       "connect-cancelled": "已取消連線。",
       "invalid-address": "連線網址無效：必須是合法的 http(s) 網址。",
+      "inputs-unavailable": {
+        "not_loaded": "任務輸入檔案未載入，請重新整理後再試。",
+        "unavailable": "任務輸入檔案無法下載，請檢查網路或在 Multica 查看附件後再試。",
+        "too_large": "任務輸入檔案超過本機大小上限，無法執行，請至 Multica 處理。",
+        "unsafe_name": "任務輸入檔案名稱無效，已拒絕下載，請至 Multica 檢查附件。"
+      },
       "network-failed": "Multica 網路請求失敗：{{message}}",
       "node-delivery-unavailable": "此對話無法在本機繼續，請前往 Multica 查看對應的工作項目。",
       "register-failed": "Daemon 註冊失敗：{{message}}",
@@ -1247,6 +1253,9 @@
       "create_defect_unknown": "建立擬新增缺陷結果不明。",
       "send_rejected": "提交結論被拒絕。",
       "send_unknown": "提交結論結果不明。",
+      "released": "已結束本次執行，請至 Multica 確認該節點。",
+      "remote_ended": "任務已在 Multica 結束，無需再提交。",
+      "not_resubmittable": "這份交付無法再提交，請至 Multica 查看結果。",
       "not_found": "找不到對應的交付記錄，請重新整理後再試。",
       "capacity": "本機交付資源已達上限，請稍後再試。",
       "untrusted_root": "本機交付目錄驗證失敗，請檢查後再試。",

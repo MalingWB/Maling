@@ -186,9 +186,9 @@ describe('remote board perf dataset', () => {
     }
     const [first, revise] = [data.pending(pendingQuery('verify', null)), data.pending(pendingQuery('revise', null))];
     expect(first.items[0]).toMatchObject({ kind: 'submission', remoteTaskId: 'perf-task-1', revision: 1, state: 'unknown', step: 'upload',
-      detail: { code: 'delivery.upload_unknown', field: 'report' } });
+      resubmittable: false, detail: { code: 'delivery.upload_unknown', field: 'report' } });
     expect(first.items[0]).not.toHaveProperty('operationId');
-    expect(revise.items[0]).toMatchObject({ state: 'failed', detail: { code: 'delivery.upload_rejected' } });
+    expect(revise.items[0]).toMatchObject({ state: 'failed', resubmittable: true, detail: { code: 'delivery.upload_rejected' } });
     expect(failure(() => data.pending(pendingQuery('verify', revise.nextCursor!)))).toMatchObject({ code: 'demo.invalid-cursor' });
     expect(failure(() => data.pending({ ...pendingQuery('verify', null), registrationId: 'stale' }))).toMatchObject({ code: 'demo.resource-not-found' });
   });

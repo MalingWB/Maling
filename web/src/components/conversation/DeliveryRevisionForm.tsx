@@ -232,7 +232,8 @@ function DeliveryAttachmentRow({ attachment, retired, disabled, actions }: {
   const testId = `remote-delivery-file-${attachment.field}`;
   return <li className="min-w-0 space-y-1">
     <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
-      <span className="min-w-0 break-words text-xs text-muted-foreground">{attachment.field}</span>
+      {/* A file no field references is known by its name alone. */}
+      {!attachment.independent && <span className="min-w-0 break-words text-xs text-muted-foreground">{attachment.field}</span>}
       {preview ? <Button type="button" variant="link" data-testid={`${testId}-preview`} disabled={disabled} onClick={() => preview(attachment)}
         className="h-auto min-w-0 shrink justify-start whitespace-normal p-0 text-left font-normal [overflow-wrap:anywhere]">
         {attachment.name}

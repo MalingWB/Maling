@@ -8,9 +8,13 @@ const UPLOAD: &str = "2a4c6e8f-1b3d-4f5a-9c7e-8d0b2f4a6c8e";
 const LINK: &str = "/api/attachments/2a4c6e8f-1b3d-4f5a-9c7e-8d0b2f4a6c8e/download";
 
 fn snapshot_dir(store: &DeliveryStore, saved: &DeliveryRecord) -> std::path::PathBuf {
-    store
-        .root
-        .join(files::managed_name(saved.snapshot_id.as_deref().unwrap(), false).unwrap())
+    store.root.join(
+        files::managed_name(
+            saved.snapshot_id.as_deref().unwrap(),
+            files::Managed::Snapshot,
+        )
+        .unwrap(),
+    )
 }
 
 fn publish_report(store: &DeliveryStore, task: &DeliveryTask) -> (DirectFixture, u64) {
@@ -42,6 +46,88 @@ fn confirmed_with(
     };
     edit(&mut confirmation);
     UploadReply::Confirmed(confirmation)
+}
+
+#[test]
+fn standalone_file_without_schema_survives_reopen_and_is_submitted_once() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let f = DirectFixture::new(&task.owner, "standalone", 0);
+    let turn = store
+        .begin(&task, None, f.source.clone(), 0)
+        .unwrap()
+        .with_rules(crate::multica_delivery::NodeRules {
+            attachment_list: true,
+            ..Default::default()
+        });
+    fs::write(turn.path().join("files/report.bin"), BODY).unwrap();
+    write_result(
+        &turn,
+        br#"{"conclusion":"pass","files":[{"file":"report.bin"}]}"#,
+    );
+    let revision = store.promote(turn, &f.finish()).unwrap();
+    drop(store);
+    let store = DeliveryStore::open(&paths).unwrap();
+    let mut uploads = 0;
+    let result = store.submit(
+        &task, revision, || Some(authority(&task, &f, None)),
+        |_| unreachable!(),
+        |request| {
+            uploads += 1;
+            assert_eq!(request.name, "report.bin");
+            receive_upload_at(request, Uuid::parse_str(UPLOAD).unwrap(), Some(LINK))
+        },
+        |_| unreachable!(),
+        |request| {
+            assert!(matches!(request.delivery, Delivery::Pass { fields, note: None } if fields.is_empty()));
+            assert_eq!(request.attachment_ids, [UPLOAD]);
+            SubmissionReply::Accepted
+        },
+    ).unwrap();
+    assert_eq!(uploads, 1);
+    assert_eq!(result.state, SubmissionState::Accepted);
+}
+
+#[test]
+fn same_file_in_multiple_fields_and_manifest_is_uploaded_once() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let schema: &[u8] = br#"[{"key":"summary","type":"file"},{"key":"report","type":"file"}]"#;
+    let f = DirectFixture::new(&task.owner, "both-fields", 0);
+    let turn = store
+        .begin(&task, Some(schema), f.source.clone(), 0)
+        .unwrap()
+        .with_rules(crate::multica_delivery::NodeRules {
+            attachment_list: true,
+            ..Default::default()
+        });
+    fs::write(turn.path().join("files/report.bin"), BODY).unwrap();
+    write_result(&turn, br#"{"conclusion":"pass","fields":{"summary":{"file":"report.bin"},"report":{"file":"report.bin"}},"files":[{"file":"report.bin"}]}"#);
+    let revision = store.promote(turn, &f.finish()).unwrap();
+    assert_eq!(record(&store, &task).attachments.len(), 1);
+    let mut calls = 0;
+    let receipt = store
+        .submit(
+            &task,
+            revision,
+            || Some(authority(&task, &f, Some(schema))),
+            |_| unreachable!(),
+            |request| {
+                calls += 1;
+                receive_upload_at(request, Uuid::parse_str(UPLOAD).unwrap(), Some(LINK))
+            },
+            |_| unreachable!(),
+            |request| {
+                assert_eq!(request.attachment_ids, [UPLOAD]);
+                let fields = request.delivery.fields().unwrap();
+                assert_eq!(fields["report"], FieldValue::Text(UPLOAD.into()));
+                assert_eq!(fields["summary"], fields["report"]);
+                SubmissionReply::Accepted
+            },
+        )
+        .unwrap();
+    assert_eq!(receipt.state, SubmissionState::Accepted);
+    assert_eq!(calls, 1);
 }
 
 #[test]
@@ -112,49 +198,44 @@ fn local_attachment_is_streamed_once_and_replaced_by_its_uploaded_id() {
     );
 }
 
+/// A refused upload fails the submission, so the row may be sent again. A reply
+/// that does not confirm the upload makes it unknown: the row is then closed for
+/// good and the file is never uploaded a second time. Each case has its own row.
 #[test]
 fn upload_rejected_unknown_and_bad_receipts_stop_with_the_right_code() {
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
     let (f, revision) = publish_report(&store, &task);
     let auth = authority(&task, &f, Some(REPORT_SCHEMA));
-    let rejected = store
-        .submit(
+    let refused = |reply: fn() -> UploadReply| {
+        store.submit(
             &task,
             revision,
             || Some(auth.clone()),
             |_| unreachable!(),
-            |_| UploadReply::Rejected,
+            |_| reply(),
             |_| unreachable!(),
             |_| unreachable!(),
         )
-        .unwrap();
-    assert_eq!(rejected.state, SubmissionState::Failed);
-    assert_eq!(
-        rejected.step,
-        Some(SubmissionStep::Upload {
-            field: "report".into()
-        })
-    );
-    assert_eq!(
-        rejected.detail,
-        Some(Stop::UploadRejected {
-            field: "report".into()
-        })
-    );
-    assert!(record(&store, &task).created.0.is_empty());
-
-    let unknown = store
-        .submit(
-            &task,
-            revision,
-            || Some(auth.clone()),
-            |_| unreachable!(),
-            |_| UploadReply::Unknown,
-            |_| unreachable!(),
-            |_| unreachable!(),
-        )
-        .unwrap();
+    };
+    for _ in 0..2 {
+        let rejected = refused(|| UploadReply::Rejected).unwrap();
+        assert_eq!(rejected.state, SubmissionState::Failed);
+        assert_eq!(
+            rejected.step,
+            Some(SubmissionStep::Upload {
+                field: "report".into()
+            })
+        );
+        assert_eq!(
+            rejected.detail,
+            Some(Stop::UploadRejected {
+                field: "report".into()
+            })
+        );
+        assert!(record(&store, &task).created.0.is_empty());
+    }
+    let unknown = refused(|| UploadReply::Unknown).unwrap();
     assert_eq!(unknown.state, SubmissionState::Unknown);
     assert_eq!(
         unknown.detail,
@@ -163,6 +244,18 @@ fn upload_rejected_unknown_and_bad_receipts_stop_with_the_right_code() {
         })
     );
     assert!(record(&store, &task).created.0.is_empty());
+    assert!(matches!(
+        store.submit(
+            &task,
+            revision,
+            || Some(auth.clone()),
+            |_| unreachable!(),
+            |_| unreachable!("an unconfirmed upload is never sent again"),
+            |_| unreachable!(),
+            |_| unreachable!(),
+        ),
+        Err(StoreError::NotResubmittable)
+    ));
 
     fn drain(request: &mut UploadRequest<'_>) {
         let mut bytes = Vec::new();
@@ -195,10 +288,14 @@ fn upload_rejected_unknown_and_bad_receipts_stop_with_the_right_code() {
             drain(&mut request);
             confirmed_with(&request, Uuid::nil(), |_| {})
         }),
+        // The last case confirms without draining the reader.
         Box::new(|request| confirmed_with(&request, Uuid::parse_str(UPLOAD).unwrap(), |_| {})),
     ];
     for (index, receipt) in cases.into_iter().enumerate() {
-        // The last case confirms without draining the reader.
+        let (_tmp, paths, task) = setup();
+        let store = DeliveryStore::open(&paths).unwrap();
+        let (f, revision) = publish_report(&store, &task);
+        let auth = authority(&task, &f, Some(REPORT_SCHEMA));
         let outcome = store
             .submit(
                 &task,
@@ -226,55 +323,66 @@ fn upload_rejected_unknown_and_bad_receipts_stop_with_the_right_code() {
             "case {index}"
         );
         assert!(record(&store, &task).created.0.is_empty(), "case {index}");
+        assert!(matches!(
+            store.submit(
+                &task,
+                revision,
+                || Some(auth.clone()),
+                |_| unreachable!(),
+                |_| unreachable!("case {index}: an unconfirmed upload is never sent again"),
+                |_| unreachable!(),
+                |_| unreachable!(),
+            ),
+            Err(StoreError::NotResubmittable)
+        ));
     }
 }
 
+/// A submission refused at its conclusion after the file was uploaded wrote
+/// remotely: the row is closed, the upload is a fact, and nothing is repeated.
 #[test]
-fn uploaded_facts_skip_reupload_when_send_is_retried() {
+fn a_refused_conclusion_after_an_upload_cannot_be_resubmitted() {
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
     let (f, revision) = publish_report(&store, &task);
     let auth = authority(&task, &f, Some(REPORT_SCHEMA));
-    let id = Uuid::parse_str(UPLOAD).unwrap();
     let rejected = store
         .submit(
             &task,
             revision,
             || Some(auth.clone()),
             |_| unreachable!(),
-            |request| receive_upload(request, id),
+            |request| receive_upload(request, Uuid::parse_str(UPLOAD).unwrap()),
             |_| unreachable!(),
             |_| SubmissionReply::Rejected,
         )
         .unwrap();
     assert_eq!(rejected.state, SubmissionState::Failed);
-    assert_eq!(record(&store, &task).created.0.len(), 1);
-    let calls = AtomicUsize::new(0);
-    let accepted = store
-        .submit(
+    assert_eq!(rejected.detail, Some(Stop::SendRejected));
+    let saved = record(&store, &task);
+    assert_eq!(
+        saved.created.0,
+        [CreatedFact::Upload {
+            field: "report".into(),
+            attachment_id: UPLOAD.into(),
+            url: None,
+        }]
+    );
+    assert!(matches!(
+        store.submit(
             &task,
             revision,
             || Some(auth.clone()),
-            |request| {
-                calls.fetch_add(1, Ordering::Relaxed);
-                assert_eq!(
-                    request.references.iter().copied().collect::<Vec<_>>(),
-                    vec![ResourceRef::Attachment(id)]
-                );
-                allow_all("issue-1")(request)
-            },
-            |_| panic!("upload must not run again"),
-            |_| panic!("create must not run"),
-            |request| {
-                assert!(matches!(request.delivery, Delivery::Pass { fields, .. }
-                        if fields["report"] == FieldValue::Text(UPLOAD.into())));
-                SubmissionReply::Accepted
-            },
-        )
-        .unwrap();
-    assert_eq!(accepted.state, SubmissionState::Accepted);
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
-    assert_eq!(record(&store, &task).created.0.len(), 1);
+            |_| unreachable!("nothing of it is verified again"),
+            |_| unreachable!("the file is not uploaded again"),
+            |_| unreachable!(),
+            |_| unreachable!("the conclusion is not sent again"),
+        ),
+        Err(StoreError::NotResubmittable)
+    ));
+    assert_eq!(record(&store, &task), saved);
+    // The local copy stays: nothing was bound to the file.
+    assert!(saved.snapshot_id.is_some());
 }
 
 #[test]
@@ -285,7 +393,7 @@ fn tampered_snapshot_fails_before_the_submission_slot_is_claimed() {
     let snapshot = record(&store, &task).snapshot_id.unwrap();
     let blob = store
         .root
-        .join(files::managed_name(&snapshot, false).unwrap())
+        .join(files::managed_name(&snapshot, files::Managed::Snapshot).unwrap())
         .join(blake3::hash(b"report").to_hex().to_string());
     let mut tampered = BODY.to_vec();
     tampered[0] ^= 1;
@@ -360,6 +468,19 @@ fn accepted_submission_reclaims_the_local_copy_and_keeps_the_metadata() {
     let reopened = DeliveryStore::open(&paths).unwrap();
     assert!(!snapshot.exists());
     assert_eq!(record(&reopened, &task), after);
+    // A late second click sees a closed submission, not a corrupt missing snapshot.
+    assert!(matches!(
+        reopened.submit(
+            &task,
+            revision,
+            || Some(auth.clone()),
+            |_| unreachable!(),
+            |_| unreachable!(),
+            |_| unreachable!(),
+            |_| unreachable!(),
+        ),
+        Err(StoreError::Conflict)
+    ));
     assert_eq!(used_quota(&reopened), 0);
     assert!(matches!(
         reopened.open_attachment(&task.owner, &task.remote_task_id, revision, "report"),
@@ -368,7 +489,7 @@ fn accepted_submission_reclaims_the_local_copy_and_keeps_the_metadata() {
 }
 
 /// Nothing but acceptance moves the files: a refused or an unknown conclusion leaves
-/// the snapshot, its quota and the local preview as they were for the retry.
+/// the snapshot, its quota and the local preview as they were.
 #[test]
 fn failed_and_unknown_submissions_keep_the_local_copy() {
     for reply in [SubmissionReply::Rejected, SubmissionReply::Unknown] {
@@ -402,8 +523,23 @@ fn failed_and_unknown_submissions_keep_the_local_copy() {
             .read_to_end(&mut bytes)
             .unwrap();
         assert_eq!(bytes, BODY);
-        // The upload itself is a fact the retry reuses.
-        assert!(after.created.upload("report").is_some());
+        // The upload is a remote write, so it is a fact that closes the row.
+        assert!(matches!(
+            &after.created.0[..],
+            [CreatedFact::Upload { field, .. }] if field == "report"
+        ));
+        assert!(matches!(
+            store.submit(
+                &task,
+                revision,
+                || Some(auth.clone()),
+                |_| unreachable!(),
+                |_| unreachable!(),
+                |_| unreachable!(),
+                |_| unreachable!(),
+            ),
+            Err(StoreError::NotResubmittable)
+        ));
     }
 }
 
