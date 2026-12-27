@@ -262,9 +262,20 @@ export const desktopApi: RuntimeApi = {
   },
   async subscribeAppExitRequested(listener) {
     if (!isTauriRuntime()) return noopUnlisten;
+    let lastRequestId: string | undefined;
+    const deliver = (request: AppExitRequestVm) => {
+      if (request.requestId === lastRequestId) return;
+      lastRequestId = request.requestId;
+      listener(request);
+    };
     const unlisten: UnlistenFn = await listen<AppExitRequestVm>(APP_EXIT_REQUESTED_EVENT, (event) => {
-      if (event.payload) listener(event.payload);
+      if (event.payload) deliver(event.payload);
     });
+    // A startup restart can precede the listener. A live event during the
+    // read takes precedence over the snapshot, including a newer request.
+    const pending = await invokeCommand<AppExitRequestVm | null>('get_pending_app_exit')
+      .catch(() => null);
+    if (pending && !lastRequestId) deliver(pending);
     return () => unlisten();
   },
   async subscribeAppExitCancelled(listener) {
@@ -364,8 +375,17 @@ export const desktopApi: RuntimeApi = {
     });
     return () => unlisten();
   },
-  getAgentCommandCatalog(agentType: string, workspacePath: string) {
-    return invokeCommand('get_agent_command_catalog', { agentType, workspacePath });
+  getAgentCommandCatalog(agentType, workspacePath, projectId, includeSkills) {
+    return invokeCommand('get_agent_command_catalog', { agentType, workspacePath, projectId, includeSkills });
+  },
+  probeAgent(agentType, requestId, reason, projectId, workspacePath) {
+    return invokeCommand('probe_agent', { agentType, requestId, reason, projectId, workspacePath });
+  },
+  cancelAgentProbe(requestId) {
+    return invokeCommand('cancel_agent_probe', { requestId });
+  },
+  startAgentDiagnostics() {
+    return invokeCommand('start_agent_diagnostics');
   },
   createAgent(agentType: string, input: ManagedAgentInput) {
     return invokeCommand('create_agent', { agentType, input });
@@ -604,6 +624,18 @@ export const desktopApi: RuntimeApi = {
   getLogPage(query) {
     return invokeCommand('get_log_page', { query });
   },
+  reenterAcpSession(input) {
+    return invokeCommand<import('../types').AcpReentryVm>('reenter_acp_session', { input });
+  },
+  inspectAcpLogDamage(input) {
+    return invokeCommand<import('../types').AcpLogInspectionVm>('inspect_acp_log_damage', { input });
+  },
+  cancelAcpLogInspection(requestId) {
+    return invokeCommand<void>('cancel_acp_log_inspection', { requestId });
+  },
+  repairAcpLogTail(input) {
+    return invokeCommand<import('../types').AcpLogRepairVm>('repair_acp_log_tail', { input });
+  },
   getAcpSession(projectId, taskId, runId, roundId, nodeId, attemptId, query, _fallback, outerNodeId, outerAttemptId) {
     return invokeCommand<AcpSessionVm | null>('get_acp_session', { projectId, taskId, runId, roundId, nodeId, attemptId, query, outerNodeId, outerAttemptId });
   },
@@ -646,11 +678,11 @@ export const desktopApi: RuntimeApi = {
   getConversationQueuedPrompt(projectId, taskId, runId, roundId, nodeId, attemptId, itemId, outerNodeId, outerAttemptId) {
     return invokeCommand('get_conversation_queued_prompt', { projectId, taskId, runId, roundId, nodeId, attemptId, itemId, outerNodeId, outerAttemptId });
   },
-  releaseConversationQueuedPromptEdit(projectId, taskId, runId, roundId, nodeId, attemptId, itemId, outerNodeId, outerAttemptId) {
-    return invokeCommand('release_conversation_queued_prompt_edit', { projectId, taskId, runId, roundId, nodeId, attemptId, itemId, outerNodeId, outerAttemptId });
+  releaseConversationQueuedPromptEdit(projectId, taskId, runId, roundId, nodeId, attemptId, itemId, editRevision, outerNodeId, outerAttemptId) {
+    return invokeCommand('release_conversation_queued_prompt_edit', { projectId, taskId, runId, roundId, nodeId, attemptId, itemId, editRevision, outerNodeId, outerAttemptId });
   },
-  deleteConversationQueuedPrompt(projectId, taskId, runId, roundId, nodeId, attemptId, itemId, outerNodeId, outerAttemptId) {
-    return invokeCommand('delete_conversation_queued_prompt', { projectId, taskId, runId, roundId, nodeId, attemptId, itemId, outerNodeId, outerAttemptId });
+  deleteConversationQueuedPrompt(projectId, taskId, runId, roundId, nodeId, attemptId, itemId, intent, outerNodeId, outerAttemptId) {
+    return invokeCommand('delete_conversation_queued_prompt', { projectId, taskId, runId, roundId, nodeId, attemptId, itemId, intent, outerNodeId, outerAttemptId });
   },
   useConversationQueuedPrompt(projectId, taskId, runId, roundId, nodeId, attemptId, itemId, interruptActive, outerNodeId, outerAttemptId) {
     return invokeCommand('use_conversation_queued_prompt', { projectId, taskId, runId, roundId, nodeId, attemptId, itemId, interruptActive: interruptActive ?? false, outerNodeId, outerAttemptId });

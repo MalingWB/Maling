@@ -21,7 +21,7 @@ vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key }),
 }));
 
-import { RunContextExecutionPlanController } from '@/components/conversation/RunContextExecutionPlanController';
+import { RunContextExecutionPlanController, runExecutionPlanBaselines } from '@/components/conversation/RunContextExecutionPlanController';
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -112,6 +112,20 @@ describe('run context execution plan controller', () => {
       );
     });
   }
+
+  it('never presents Next permissions as Current for an unmatched legacy AUTO snapshot', async () => {
+    const legacy = { ...plan, diverged: true, currentAutoConfig: null, nextAutoConfig: { agentType: 'next-agent', permissionMode: 'read-only' } };
+    api.getConversationExecutionPlan.mockResolvedValue(legacy);
+    await renderController();
+    const current = container.querySelector<HTMLButtonElement>('[role="tab"][value="current"]')
+      ?? [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(tab => tab.textContent === 'executionPlan.currentRun');
+    expect(current?.disabled).toBe(true);
+    expect(container.textContent).not.toContain('executionPlan.unsplit');
+    const baseline = runExecutionPlanBaselines(legacy);
+    expect(baseline.current).not.toEqual(baseline.next);
+    expect(baseline.currentEditable).toBe(false);
+    expect(baseline.next).toEqual({ kind: 'auto', config: legacy.nextAutoConfig });
+  });
 
   it('echoes the current locator from the execution plan view on save', async () => {
     await renderController();

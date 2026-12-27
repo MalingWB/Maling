@@ -9,6 +9,10 @@ use gold_band::{
 use serde_json::{Value, json};
 use std::fs;
 
+#[cfg(windows)]
+#[path = "support/windows_symlink.rs"]
+mod windows_symlink;
+
 fn write(root: &Utf8Path, rel: &str, text: &str) {
     let file = root.join(rel);
     fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -430,13 +434,18 @@ fn material_scope_inventory_keeps_known_broken_manifests_without_default_assets(
     #[cfg(unix)]
     std::os::unix::fs::symlink("missing.json", &manifest).unwrap();
     #[cfg(windows)]
-    if let Err(error) = std::os::windows::fs::symlink_file("missing.json", &manifest) {
-        // Windows may disallow unprivileged symlink creation on a test workstation.
-        if error.raw_os_error() == Some(1314) {
+    {
+        let target = manifest.with_file_name("missing.json");
+        fs::write(&target, "{}").unwrap();
+        if !windows_symlink::create_file_symlink_fixture(
+            target.as_std_path(),
+            manifest.as_std_path(),
+        ) {
             return;
         }
-        panic!("{error}");
+        fs::remove_file(&target).unwrap();
     }
+    assert!(manifest.as_std_path().is_symlink() && !manifest.exists());
     assert_unavailable();
 }
 

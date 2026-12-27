@@ -973,6 +973,8 @@ resume/load 请求都携带 `sessionId`、`cwd`、过滤后的 `mcpServers` 与�
 - 已有连接先在池锁外做健康检查，再持池锁验证相同连接仍在池内并登记使用；与闲置清理的选择和移除互斥。新连接在入池前取得 guard，保持原有进程创建 single-flight，不持全局池锁执行 spawn、RPC 或进程等待。
 - TTL 与容量回收均额外排除使用计数非零的连接。错误返回、取消和正常收尾自动释放 guard；初始化失败后的 replacement 必须携带新 guard，旧 guard 只影响旧 generation。
 - `ActivePromptGuard` 及其 session 取消、drain 和 active owner 语义保持不变；显式 workspace/provider/all 关闭与初始化失败淘汰不受闲置使用保护阻止。standalone 不在全局池中，但在 runtime 中使用同一作用域持有方式。
+- 独占 `AdapterConnectionUse` 自首个读线程创建前开始承担原进程组的释放责任，直到发布给连接池或独立运行时结束。提前失败不会留下仅由读线程持有的活动进程。原生管道写入受阻时，终止不等待 stdin 锁。
+- 连接池只摘除被选中的实例，按 connection generation 匹配 attempt 并按 session 去重。Provider 断开消息泵后的协议关闭仍由原连接承担。匹配 route generation 后才可解除路由，旧响应在绑定或回合换代后不得写回新快照。普通批量关闭后仍可重新获取连接，只有桌面退出关闭后续准入。
 - 保留既有懒清理入口、TTL/LRU 配置和恢复协议；不增加后台调度、凭证 ID、数据库字段或自动重试。此变更修复已证明的 transport 被误回收，不将所有 Provider 恢复失败归为同一原因，也不修改前端消息投影。
 
 ### 验证与自评审
@@ -982,3 +984,13 @@ resume/load 请求都携带 `sessionId`、`cwd`、过滤后的 `mcpServers` 与�
 - 过度设计评审：原 prompt/session 计数无法表达初始化和恢复阶段的连接使用，新增一个作用域计数恰好补足这一不变量；不重复 canonical session 模型，不引入依赖或后台系统。
 - 性能评审：每次取得/释放 guard 为 O(1) 原子计数，复用路径增加一次短暂池锁用于成员重验证；回收候选判断增加一次 O(1) 读取，原 TTL/LRU 扫描复杂度不变。无新增全量历史读取、网络 I/O、队列或 token 热路径日志，锁外进行进程检查与创建，风险不需要单独 benchmark。
 - 验收结果：`cargo test --lib acp:: --quiet` 通过 448 项、忽略 1 项外部历史 fixture；`cargo test --test acp_connection_logging --test acp_claude_execution_policy --quiet` 分别通过 6 项连接测试和 4 项策略测试，3 项子进程 fixture 按设计 ignored。`git diff --check` 通过。未运行真实 Provider 会话或替换用户当前 EXE，桌面安装包需后续构建部署后生效。
+
+## 2026-12-24 重新挂载时的可选 MCP
+
+先按原意图和能力选定方法。连接在首次 resume 或 load 发出前按 sessionId 登记本次恢复，覆盖可选 MCP 重试，直至成功绑定或失败退出。同一连接上同一会话的并发恢复返回 `acp.prompt-session-busy`。已有路由、已有早到帧、恢复期间发生路由绑定或收到目标会话通知，都会阻止自动重试。通知在进入缓冲区前即记为已收到，超过 1 MiB、被容量限制淘汰或 5 秒过期均不清除此事实。退出时移除登记，失败仅清理目标会话的未绑定帧，不注销其他挂载。
+
+resume 成功绑定后继续抑制重放。发送 prompt 前读取当前路由的代次与接收序号，在原有超时预算内消费至该水位，再进入等待新回合阶段。无需额外等待静默窗口。保留可用命令等控制信息，抑制旧正文和工具调用，复用既有隔离集合拦截本回合中相同稳定 ID 的迟到续片。水位之后首次出现且没有可关联 ID 的内容仍遵循原有新回合判定。
+
+仅续接的 load 在禁用外部历史导入时沿用重放抑制和收尾排空。外部历史同步的 load 可能在 RPC 完成前消耗 anchor、导入消息和 Tool Call。通知只关联 sessionId，无法分辨迟到事件属于哪次请求，因此即使暂未看到事件也不在该连接上重发同步 load。失败不调用 finish、不发布同步完成水位，不把已写入的有效 Timeline 项回滚。后续显式恢复仍走原锚点与去重路径。
+
+成功挂载保留期望配置指纹与本次排除项。同一挂载复用不重发 RPC，重建时重新尝试完整集合。详见[故障隔离方案](ACP会话创建时的MCP故障隔离技术方案.md)。

@@ -5,13 +5,13 @@ use super::{
 use crate::{
     config::{
         AcpAdapterConfig, DiagnosticError, ManagedAgentConfig, ManagedAgentId,
-        ProviderDiagnosticSnapshot, SettingsConfig,
+        ProviderDiagnosticSnapshot, ResolvedAgentLaunch, SettingsConfig,
     },
     platform::DesktopPlatform,
-    process::{find_executable_in_paths, resolved_child_path},
+    process::find_executable_in_paths,
     storage::{
-        GoldBandPaths, configuration::with_configuration, load_settings_file, read_json,
-        save_settings_file, write_json,
+        configuration::with_configuration, load_settings_file, read_json, save_settings_file,
+        write_json,
     },
 };
 use anyhow::Result;
@@ -73,27 +73,24 @@ pub fn launch_kind(candidate: &SetupCandidate) -> Result<SetupLaunchKind> {
     )
 }
 
-/// Configured Agents reuse the Agent management domain's canonical Doctor snapshot.
-/// Only unconfigured catalog candidates are eligible for setup-owned probing.
+/// Only an observation of this exact launch can supply the setup choices.
+/// A stale success may be refreshed without overwriting it on probe failure.
 pub fn candidate_detection<'a>(
     candidate: &SetupCandidate,
-    diagnostics: &'a BTreeMap<ManagedAgentId, ProviderDiagnosticSnapshot>,
+    launch: Option<&ResolvedAgentLaunch>,
+    diagnostic: Option<&'a ProviderDiagnosticSnapshot>,
 ) -> CandidateDetection<'a> {
     if candidate.expected_fingerprint.is_none() {
         return CandidateDetection::Probe;
     }
-    let expected_fingerprint = candidate.config.diagnostic_fingerprint().ok();
-    match diagnostics.get(&candidate.id) {
-        Some(diagnostic)
-            if diagnostic.available
-                && expected_fingerprint.is_some()
-                && diagnostic.config_fingerprint == expected_fingerprint =>
-        {
-            CandidateDetection::Reuse(diagnostic)
+    match diagnostic {
+        Some(snapshot) if snapshot.available => {
+            if launch.is_some_and(|l| l.agent_id == candidate.id && l.owns_diagnostic(snapshot)) {
+                CandidateDetection::Reuse(snapshot)
+            } else {
+                CandidateDetection::Probe
+            }
         }
-        // A previous successful Doctor result without the current config fingerprint is
-        // stale, not a failed Agent. Setup may refresh it without overwriting that result.
-        Some(diagnostic) if diagnostic.available => CandidateDetection::Probe,
         diagnostic => CandidateDetection::Unavailable(diagnostic),
     }
 }
@@ -149,18 +146,25 @@ pub fn prepared_adapter(
     cwd: &Path,
     npx_launchable: bool,
 ) -> Result<PreparedAdapter> {
+    let mut adapter = candidate.config.executable_adapter(&candidate.id)?;
+    adapter.env = crate::acp::adapter::resolved_adapter_env(&adapter.env);
+    #[cfg(windows)]
+    crate::acp::adapter::pin_zcode_backend(candidate.id.as_str(), cwd, &mut adapter.env)?;
+    prepare_adapter(candidate, adapter, cwd, npx_launchable)
+}
+
+pub fn prepare_adapter(
+    candidate: &SetupCandidate,
+    mut adapter: AcpAdapterConfig,
+    cwd: &Path,
+    npx_launchable: bool,
+) -> Result<PreparedAdapter> {
     let not_installed = || {
         Ok(PreparedAdapter::Unavailable(
             SetupUnavailableReason::NotInstalled,
         ))
     };
-    let mut adapter = candidate.config.executable_adapter(&candidate.id)?;
-    let path = resolved_child_path(adapter.env.get("PATH").map(OsStr::new));
-    if let Some(path) = path.as_ref() {
-        adapter
-            .env
-            .insert("PATH".into(), path.to_string_lossy().into_owned());
-    }
+    let path = adapter.env.get("PATH").map(OsStr::new);
     if crate::npx_cache::is_npx(&adapter) {
         if let Some(launch) =
             crate::npx_cache::cached_launch(&adapter, &adapter.args, cwd, &adapter.env)
@@ -173,7 +177,7 @@ pub fn prepared_adapter(
         }
         let installed = crate::agent_catalog::builtin_agent(candidate.id.as_str())
             .and_then(|entry| entry.installed_command.as_deref())
-            .and_then(|command| find_executable_in_paths(command, path.as_deref()));
+            .and_then(|command| find_executable_in_paths(command, path));
         if installed.is_none() {
             return not_installed();
         }
@@ -195,7 +199,7 @@ pub fn prepared_adapter(
     let executable = if executable.is_absolute() {
         executable.is_file().then_some(executable)
     } else {
-        find_executable_in_paths(&adapter.command, path.as_deref())
+        find_executable_in_paths(&adapter.command, path)
     };
     let Some(executable) = executable else {
         return not_installed();
@@ -206,11 +210,13 @@ pub fn prepared_adapter(
 
 /// The caller also holds the existing per-Agent/diagnostic commit guard. A failed write is never ready.
 pub fn register_success(
-    paths: &GoldBandPaths,
+    app: &crate::app::App,
     candidate: &SetupCandidate,
+    launch: &ResolvedAgentLaunch,
     diagnostic: &ProviderDiagnosticSnapshot,
     cancelled: &AtomicBool,
 ) -> Result<SettingsConfig> {
+    let paths = &app.paths;
     with_configuration(&paths.user_gold_band_dir(), || {
         if cancelled.load(Ordering::Acquire) {
             return Err(SetupError::new("setup.probe-cancelled").into());
@@ -222,18 +228,32 @@ pub fn register_success(
             .and_then(|agents| agents.get(&candidate.id));
         let actual = existing.map(fingerprint).transpose()?;
         let candidate_fingerprint = fingerprint(&candidate.config)?;
+        let current = |config: &ManagedAgentConfig| {
+            launch.is_current_request(
+                config,
+                app.config.use_local_claude,
+                app.config.require_local_claude_executable,
+            )
+        };
+        // Rechecking a configured candidate owns only the diagnostic. A
+        // concurrent rename or Skills change must survive without a rewrite.
+        // A path repair, by contrast, still needs its exact saved baseline.
+        let observation_only =
+            candidate.expected_fingerprint.as_deref() == Some(candidate_fingerprint.as_str());
         let own_registration = candidate.expected_fingerprint.is_none()
             && actual.as_deref() == Some(candidate_fingerprint.as_str());
-        if actual != candidate.expected_fingerprint && !own_registration {
+        let may_commit = if observation_only {
+            existing.is_some_and(current)
+        } else {
+            actual == candidate.expected_fingerprint || own_registration
+        };
+        if launch.agent_id != candidate.id || !current(&candidate.config) || !may_commit {
             return Err(SetupError::new("setup.configuration-conflict").into());
         }
-        if !diagnostic.available
-            || diagnostic.config_fingerprint.as_deref()
-                != Some(candidate.config.diagnostic_fingerprint()?.as_str())
-        {
+        if !diagnostic.available || !launch.owns_diagnostic(diagnostic) {
             return Err(SetupError::new("setup.agent-unavailable").into());
         }
-        if actual.as_deref() != Some(candidate_fingerprint.as_str()) {
+        if !observation_only && !own_registration {
             settings
                 .agents
                 .get_or_insert_with(Default::default)

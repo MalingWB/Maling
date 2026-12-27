@@ -4,7 +4,7 @@ import type { TFunction } from 'i18next';
 import { ChevronDown, ChevronRight, RefreshCw } from 'lucide-react';
 import type { AgentRegistryVm, GraphEdgeVm, GraphVm, RoundSummaryVm, RunGroupVm, RunSummaryVm, TaskRowVm, WorkflowDsl, WorkflowModelBindings, WorkflowTemplateStore, WorkflowVm } from '../types';
 import { displayAppError, displayStatus, displayWorkflowError } from '../i18n';
-import { getAgentRegistry, getWorkflowTemplates } from '../api';
+import { getWorkflowTemplates } from '../api';
 import { WorkflowRouteFacts } from '@/components/WorkflowRouteFacts';
 import { GraphView } from '../components/GraphView';
 import { WorkflowEditor, parseWorkflowJson } from '../components/WorkflowEditor';
@@ -26,6 +26,7 @@ import { useWorkflowProfileCatalog } from '@/lib/workflow-profile-catalog';
 
 interface WorkflowPageProps {
   vm: WorkflowVm | null;
+  agentRegistry: AgentRegistryVm | null;
   dependencyProjects?: import('@/types').ConversationWorkspaceVm[];
   busy: boolean;
   refreshing: boolean;
@@ -56,7 +57,7 @@ function historyBodyMinHeightFor(pageSize: number) {
   return Math.max(320, pageSize * collapsedRunRowMinHeight);
 }
 
-export function WorkflowPage({ vm, dependencyProjects, busy, refreshing, breadcrumbs, onOpenRound, onRefresh, onStartRun, onStopRun, onSaveWorkflow, onOpenProfileManagement }: WorkflowPageProps) {
+export function WorkflowPage({ vm, dependencyProjects, agentRegistry, busy, refreshing, breadcrumbs, onOpenRound, onRefresh, onStartRun, onStopRun, onSaveWorkflow, onOpenProfileManagement }: WorkflowPageProps) {
   const { t } = useTranslation();
   const [requirementOpen, setRequirementOpen] = useState(false);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
@@ -65,7 +66,6 @@ export function WorkflowPage({ vm, dependencyProjects, busy, refreshing, breadcr
   const [pageSize, setPageSize] = useState(5);
   const [workflowDrawerMode, setWorkflowDrawerMode] = useState<WorkflowDrawerMode | null>(null);
   const [expandedRunId, setExpandedRunId] = useState<string | null>(null);
-  const [agentRegistry, setAgentRegistry] = useState<AgentRegistryVm | null>(null);
   const profileCatalog = useWorkflowProfileCatalog(workflowDrawerMode !== null && workflowDrawerMode !== 'view');
   const [templateStore, setTemplateStore] = useState<WorkflowTemplateStore | null>(null);
   const [savingWorkflow, setSavingWorkflow] = useState(false);
@@ -88,7 +88,6 @@ export function WorkflowPage({ vm, dependencyProjects, busy, refreshing, breadcr
   const openWorkflowDrawer = (mode: WorkflowDrawerMode) => {
     setWorkflowDrawerMode(mode);
     if (mode !== 'view') {
-      if (!agentRegistry) getAgentRegistry().then(setAgentRegistry).catch(() => setAgentRegistry({ agents: [], catalog: [] }));
       if (!templateStore) getWorkflowTemplates().then(setTemplateStore).catch(() => setTemplateStore({ version: '0.1', lastUsedTemplateId: null, lastCreatedWorkflow: null, templates: [] }));
     }
   };
@@ -130,12 +129,10 @@ export function WorkflowPage({ vm, dependencyProjects, busy, refreshing, breadcr
     if (seed) setWorkflowDraft(seed);
   }
 
-  const showValidationIssues = async () => {
+  const showValidationIssues = () => {
     const workflow = workflowDraft ?? parseWorkflowJson(vm.workflowJson) ?? defaultWorkflow;
     if (workflow) setWorkflowDraft(workflow);
     if (workflowDrawerMode === 'view' || workflowDrawerMode === null) setWorkflowDrawerMode('repair');
-    const registry = await (agentRegistry ? Promise.resolve(agentRegistry) : getAgentRegistry());
-    if (!agentRegistry) setAgentRegistry(registry);
     setValidationRequestId((value) => value + 1);
   };
 
@@ -278,7 +275,7 @@ export function WorkflowPage({ vm, dependencyProjects, busy, refreshing, breadcr
               <StatusBadge value={workflowLifecycle.status} label={displayStatus(t, workflowLifecycle.status)} />
             </div>
             {showWorkflowErrorLink ? (
-              <Button type="button" variant="link" size="sm" className="h-auto justify-start px-0 text-sm text-primary underline-offset-4 hover:underline" onClick={() => void showValidationIssues()}>
+              <Button type="button" variant="link" size="sm" className="h-auto justify-start px-0 text-sm text-primary underline-offset-4 hover:underline" onClick={showValidationIssues}>
                 {t('workflow.viewErrorReasons')}
               </Button>
             ) : null}
@@ -295,7 +292,7 @@ export function WorkflowPage({ vm, dependencyProjects, busy, refreshing, breadcr
                 workflowDraft ? (
                   <>
                     {workflowSaveError ? <div className="rounded-lg border border-destructive/25 bg-destructive/5 px-3 py-2 text-sm text-destructive">{workflowSaveError}</div> : null}
-                    <WorkflowEditor value={workflowDraft} dependencyProjects={dependencyProjects} modelBindings={modelBindingsDraft ?? vm.modelBindings} agentRegistry={agentRegistry} profileCatalog={profileCatalog} onOpenProfileManagement={onOpenProfileManagement} defaultWorkflow={defaultWorkflow} workflowTemplates={templateStore} validateTemplateDuplicateId={false} validateModelBindings={false} allowAiDynamic saving={savingWorkflow || busy} validationRequestId={validationRequestId} onSave={saveWorkflow} onChange={(next) => { setWorkflowDraft(next); setWorkflowSaveError(null); }} onModelBindingsChange={setModelBindingsDraft} />
+                    <WorkflowEditor value={workflowDraft} dependencyProjects={dependencyProjects} modelBindings={modelBindingsDraft ?? vm.modelBindings} agentRegistry={agentRegistry} profileCatalog={profileCatalog} onOpenProfileManagement={onOpenProfileManagement} defaultWorkflow={defaultWorkflow} workflowTemplates={templateStore} validateTemplateDuplicateId={false} validateModelBindings={false} allowAiDynamic saving={savingWorkflow || busy} validationRequestId={agentRegistry ? validationRequestId : 0} onSave={saveWorkflow} onChange={(next) => { setWorkflowDraft(next); setWorkflowSaveError(null); }} onModelBindingsChange={setModelBindingsDraft} />
                   </>
                 ) : <EmptyState>{templateStore ? t('workflow.noWorkflowTemplate') : t('common.loading')}</EmptyState>
               ) : vm.task.workflowExists ? (

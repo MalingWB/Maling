@@ -164,8 +164,8 @@ async function buildAssetManifest(themeDirectory, themeId) {
   if (resources.assets.length > MAX_THEME_ASSETS) throw themeError('theme.asset-count-exceeded', `${themeId}: more than ${MAX_THEME_ASSETS} assets`);
   const licenseIds = new Set(licenses.licenses.map((license) => license.id));
   assertUnique(resources.assets.map((asset) => asset.id), `${themeId} asset id`, 'theme.asset-id-duplicate');
-  const records = [];
   const physicalPaths = new Set();
+  const checkedAssets = [];
   for (const source of resources.assets) {
     assertSchema(validateAssetSource, source, `${themeId} asset ${source.id ?? '<unknown>'}`, 'theme.package-invalid');
     if (!licenseIds.has(source.licenseId)) throw themeError('theme.asset-license-missing', `${themeId}: ${source.id} references ${source.licenseId}`);
@@ -173,15 +173,24 @@ async function buildAssetManifest(themeDirectory, themeId) {
     const canonicalPath = (await realpath(sourcePath)).toLocaleLowerCase();
     if (physicalPaths.has(canonicalPath)) throw themeError('theme.asset-id-duplicate', `${themeId}: one physical file cannot have multiple asset ids`);
     physicalPaths.add(canonicalPath);
+    checkedAssets.push({ source, canonicalPath });
+  }
+
+  const records = [];
+  const outputDirectory = join(stageRoot, 'theme-assets', themeId);
+  for (const { source, canonicalPath } of checkedAssets) {
+    // Re-check at consumption: preflight is for diagnostics, not a lasting grant to read.
+    const sourcePath = await resolveAssetPath(themeDirectory, source.path);
+    if ((await realpath(sourcePath)).toLocaleLowerCase() !== canonicalPath) throw themeError('theme.asset-path-invalid', `${source.path}: asset path changed during build`);
     const data = await readFile(sourcePath);
     const extension = extname(sourcePath).toLowerCase();
     const mediaType = validateMediaSignature(source.kind, extension, data, sourcePath);
     const sha256 = createHash('sha256').update(data).digest('hex');
     const safeName = basename(sourcePath).replace(/[^a-zA-Z0-9._-]/gu, '-');
     const outputName = `${sha256.slice(0, 16)}-${safeName}`;
-    const outputDirectory = join(stageRoot, 'theme-assets', themeId);
     await mkdir(outputDirectory, { recursive: true });
-    await copyFile(sourcePath, join(outputDirectory, outputName));
+    // Stage precisely the bytes used for the signature check and content-addressed URL.
+    await writeFile(join(outputDirectory, outputName), data);
     const record = { id: source.id, kind: source.kind, mediaType, bytes: data.byteLength, sha256, outputUrl: `/theme-assets/${themeId}/${outputName}`, required: source.required ?? true, licenseId: source.licenseId };
     if (['icon', 'texture', 'wallpaper', 'preview', 'avatar'].includes(source.kind)) Object.assign(record, inspectImage(source.kind, data, sourcePath));
     if (source.kind === 'font') record.fontMetadata = inspectFont(data, sourcePath);

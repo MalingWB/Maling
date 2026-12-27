@@ -63,6 +63,11 @@ export function PdfViewer({ snapshot, className }: { snapshot: DocumentFileSnaps
         void loaded.destroy();
         return;
       }
+      const first = await loaded.getPage(1);
+      if (cancelled) return;
+      const { width, height } = first.getViewport({ scale: 1 });
+      setLayouts(Array.from({ length: loaded.numPages }, () => ({ width, height })));
+      setCurrentPage(1);
       setPdf(loaded);
       setStatus('ready');
     })().catch((reason: unknown) => {
@@ -81,36 +86,31 @@ export function PdfViewer({ snapshot, className }: { snapshot: DocumentFileSnaps
     };
   }, [snapshot.previewGrant.token]);
 
-  // Measure the first page once, then stream the remaining slot sizes in bounded batches: the
-  // first slots appear before every page has been probed, and large documents stay single-batch.
-  // Batches yield to the event loop so the browser can paint the slots that already exist.
+  // The document becomes ready together with its placeholder slots. Start probing only
+  // after that render commits; a zero-delay timer alone does not establish commit order.
   useEffect(() => {
-    if (!pdf) return;
+    if (!pdf || pdf.numPages > LARGE_DOCUMENT_PAGES) return;
     let cancelled = false;
     void (async () => {
-      const first = await pdf.getPage(1);
-      const base = first.getViewport({ scale: 1 });
-      if (cancelled) return;
-      // Slots beyond what is measured yet keep the first page's size; each batch replaces the
-      // placeholders it measured with the real sizes.
-      const next: PageLayout[] = Array.from({ length: pdf.numPages }, () => ({ width: base.width, height: base.height }));
-      setLayouts([...next]);
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      if (cancelled) return;
-      if (pdf.numPages > LARGE_DOCUMENT_PAGES) return;
-      for (let pageNumber = 2; pageNumber <= pdf.numPages; pageNumber += 1) {
-        const page = await pdf.getPage(pageNumber);
-        if (cancelled) return;
-        const viewport = page.getViewport({ scale: 1 });
-        next[pageNumber - 1] = { width: viewport.width, height: viewport.height };
-        if ((pageNumber - 1) % LAYOUT_BATCH === 0 || pageNumber === pdf.numPages) {
+      for (let start = 2; start <= pdf.numPages; start += LAYOUT_BATCH) {
+        const batch: PageLayout[] = [];
+        for (let n = start; n < start + LAYOUT_BATCH && n <= pdf.numPages; n++) {
+          const page = await pdf.getPage(n);
           if (cancelled) return;
-          setLayouts([...next]);
-          await new Promise((resolve) => setTimeout(resolve, 0));
+          const { width, height } = page.getViewport({ scale: 1 });
+          batch.push({ width, height });
+        }
+        setLayouts(previous => {
+          const next = previous.slice();
+          next.splice(start - 1, batch.length, ...batch);
+          return next;
+        });
+        if (start + LAYOUT_BATCH <= pdf.numPages) {
+          await new Promise(resolve => setTimeout(resolve, 0));
           if (cancelled) return;
         }
       }
-    })().catch(() => { /* a destroyed document rejects mid-probe; the load cleanup already reset the slots */ });
+    })().catch(() => { /* failed size probes keep their existing placeholder */ });
     return () => { cancelled = true; };
   }, [pdf]);
 

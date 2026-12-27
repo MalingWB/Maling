@@ -46,7 +46,7 @@ interface McpServerCardProps {
   /** 触发单 agent 诊断（点击未知态图标）；不提供则未知态不可点击 */
   onDiagnoseAgent?: (agentType: string) => void;
   /** 正在诊断的 agentType（未知态点击后显示 loading） */
-  diagnosingAgentType?: string | null;
+  diagnosingAgentTypes?: ReadonlySet<string>;
   /** agentRegistry 尚未就绪；此时若无兼容性数据，显示「检测中」占位 */
   agentCompatLoading?: boolean;
 }
@@ -64,7 +64,7 @@ export function McpServerCard({
   agentCompatibility,
   agentCompatLoading,
   onDiagnoseAgent,
-  diagnosingAgentType,
+  diagnosingAgentTypes,
 }: McpServerCardProps) {
   const readOnly = useReadOnlyExperience();
   const { t } = useTranslation();
@@ -145,7 +145,7 @@ export function McpServerCard({
               agents={agentCompatibility}
               transport={server.transport}
               transportLabel={transportLabel}
-              diagnosingAgentType={diagnosingAgentType}
+              diagnosingAgentTypes={diagnosingAgentTypes}
               onDiagnoseAgent={readOnly ? undefined : onDiagnoseAgent}
             />
           ) : agentCompatLoading ? (

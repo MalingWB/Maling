@@ -221,6 +221,9 @@ Agent 管理
 - 主窗口关闭与应用退出是两个不同的生命周期动作。前端冲刷编辑队列后，macOS 红色关闭在独立工作区仍打开时隐藏主窗，否则销毁 `main` WebViewWindow。Rust runtime、ACP/MCP 连接和系统 Dock 应用继续存活。Windows/Linux 关闭主窗口进入应用退出事务。Rust 返回关闭结果，前端据此恢复仍打开的窗口，平台信息只用于选择关闭提示文案。Cmd+Q、系统菜单退出、updater 退出和无窗口退出统一由 Rust `DesktopLifecycleCoordinator` 协调。
 - 整应用退出请求与当前工作区保存事务绑定。自动保存阶段最多等待 15 秒。保存失败时先显示、还原并聚焦主窗，再打开保存失败确认。用户决定阶段无倒计时，重试复用同一工作区保存事务并重新计时。取消、自动保存超时或确认窗口不可用时，恢复各窗口的输入并保留本地草稿和运行会话。旧请求或旧保存轮次的回执不能结束新的事务。
 - 应用退出状态为 `Running / ClosingMainWindow / AwaitingFrontend / AwaitingDecision / Cleaning / ReadyToExit`。存在主窗口时，宿主发送带 `requestId` 的退出请求，前端复用同一保存事务并通过 `resolve_app_exit` 返回 `Proceed / Cancel`。发送退出请求失败时取消退出。后端清理最多等待 15 秒，超时后强制终止受管进程组，再按请求退出或重启。
+- 已延期的安装在启动时也经同一重启入口，遵守保存、取消、清理预算和进程退出确认。预检结束不等于安装授权，过期结果不能启动安装器。
+- 同一版本和签名的待安装包最多自动申请一次重启。若未能确认旧进程都已退出，继任进程只恢复待安装项，等下次正常退出或用户主动重启时重新核验。替换为新签名或新版本后重新计算。
+- 主窗口订阅退出事件后补读一次等待处理的退出请求。事件与补读命中同一 requestId 时只保存和回应一次。调用安装器前保留验签通过的包并记录重启已申请。安装器返回成功后清理。失败或安装器接管进程时，下次启动重新核对版本和签名，仍适用的包可手动重试或在正常退出时安装。
 - macOS `RunEvent::Reopen` 和通知点击统一调用 `ensure_main_window()`：已有 `main` 时 show、unminimize、focus；窗口已销毁时使用 `WebviewWindowBuilder::from_config` 从权威 Tauri window config 重建，并继续复用 bootstrap 完成后的显示流程。此处 Dock 指 macOS 系统 Dock，与右侧 `RightWorkspaceDock` 无关。
 - 会话侧栏 Direct 任务在活动态保持 Agent 图标的呼吸效果，该呼吸不因系统 reduced-motion 停止，不增加旋转环或终局状态点。
 - Direct turn 到达终局且对应会话尚未成功呈现时，在 Agent 图标右上角叠加未查看结果点：完成使用 `gold-success`，停止/取消使用 `gold-warning`，失败/异常使用 `gold-danger`。该点表达“未查看的终局事件”，不是 run 的权威状态；不得因查看而修改 `run.status`、`outcome` 或 ACP lifecycle。
@@ -272,7 +275,8 @@ MVP 中应用壳由 `web/src/components/Shell.tsx` 实现：
 - 2026-08-03：修复最大化窗口切换页面时被还原。页面约束同步增加 applied/pending 状态：同约束切换不触发宿主 API；不同约束在最大化期间延迟，恢复普通窗口后由 resize 生命周期应用最新值。禁止使用“先退出再重新最大化”的闪动补偿。
 - 2026-08-04：会话文件入口统一资源化。用户消息附件、Agent artifact、prompt turn 历史原文与 diff 都打开右侧工作区 Tab；旧 composer 上方资产聚合栏和会话内预览 modal 已删除。右侧 Dock/Sheet 继续共享同一资源状态，新增历史资源一律只读，不改变 live workspace 文件的编辑与自动保存语义。
 - 2026-08-04：Conversation 主页面与 session switch payload 删除仅服务旧聚合栏的 `artifacts/attachments` 数组；Round/节点排障入口及按名读取接口保留。会话首屏只携带 change set summary 指针，文件清单和正文分别在卡片/Tab 打开时懒加载。
-- 2026-08-09：桌面生命周期收归 Rust `DesktopLifecycleCoordinator`。macOS 红色关闭只销毁主窗口，Dock 重开可显示或按配置重建；Windows/Linux 关闭、Cmd+Q、菜单退出和 updater 退出统一执行“前端保存握手 → 后端有界清理 → 单次退出”。ACP、MCP、Agent doctor 与登录 Shell 探测统一由 `command-group` 受管进程组拥有，正常退出不再散落调用 `taskkill`、单进程 `kill()` 或手写 Unix PID kill。
+- 2026-08-09：桌面生命周期收归 Rust `DesktopLifecycleCoordinator`。macOS 红色关闭只销毁主窗口，Dock 重开可显示或按配置重建；Windows/Linux 关闭、Cmd+Q、菜单退出和 updater 退出统一执行“前端保存握手 → 后端有界清理 → 单次退出”。ACP、MCP、Agent Doctor 与登录 Shell 探测统一由 `ManagedProcessGroup` 管理。
+- 后台受管进程采用同一创建准入和可撤销的实例控制端。Windows 由创建时的唯一 Job 控制整棵树，组长已退出仍须核对 Job 活动数。Linux 与 macOS 保留原进程组，正常关停先核对成员再回收组长。若持续无法核验整组，最终释放控制端时先撤销所有组信号权限，再非阻塞地尝试回收已退出的直属子进程。整组仍记为未确认。宿主退出先关闭准入，统一截止前向所有仍受管实例提交终止并核对结果。无法核验的实例单独报告。重启后禁止凭磁盘 PID 提示终止进程。
 - 2026-08-09：macOS 发布采用单一可选凭证流水线。基础 bundle 配置使用 ad-hoc identity `-`；无 Apple 凭证时仍由 GitHub macOS runner 生成 arm64/x64 DMG，并对产出的 `.app` 执行 `codesign --verify --deep --strict`。凭证部分配置时立即失败，配置完整时由同一 `tauri-action` 接收证书、Developer ID、Apple ID、app-specific password 与 Team ID 完成签名和公证。产品下载页和应用内不增加未公证分支，产物名不增加 unsigned 后缀。
 - 2026-08-17：Apple Developer Program 凭证未就绪期间，仓库提供外部 macOS 安装脚本；它不是第二套产品 bundle。两条 release workflow 把 release commit 中的安装脚本作为同名 Release 资产发布，并为各平台发布资产生成同名 `.sha256`；用户通过 latest 资产 URL 直接执行脚本，无需 clone 仓库。脚本默认解析 latest，只接受有 sidecar 的新 DMG，并依次验证摘要、磁盘映像、固定 bundle identity 与 codesign；在 `/Applications` 同卷暂存并支持旧 App 恢复，校验通过后才移除 quarantine。历史 Release 不增加兼容 fallback。
 - 2026-08-15：左右栏宽度恢复统一以全局 `sidebar.width` / `rightWorkspace.width` 为唯一持久化事实源。`react-resizable-panels` 的 `defaultSize` 只负责 Panel 首次注册；异步 preference hydrate 到达且对应分隔条尚未被用户操作时，通过 Group canonical layout 事务应用有界像素宽度。用户操作后由本地偏好投影立即接管，并仅在对应分隔条的完成事件持久化一次。工作空间、运行目录及其他右侧资源只能按当前实际宽度响应，禁止请求推荐宽度或改写外层右栏偏好。

@@ -403,7 +403,7 @@ struct AcpAttemptUsageBaseline {
     latest_prompt: AcpPromptTokenUsage,
 }
 
-const USAGE_TRANSACTION_ATTEMPT_SEPARATOR: &str = ":attempt-";
+pub(super) const USAGE_TRANSACTION_ATTEMPT_SEPARATOR: &str = ":attempt-";
 
 /// Journal identity of one real `session/prompt` RPC. Retries of one logical
 /// prompt share `prompt_event_id` but are accounted separately.
@@ -421,6 +421,18 @@ fn journal_has_transaction_for_event(journal_ids: &HashSet<String>, event_id: &s
     journal_ids
         .iter()
         .any(|id| id == event_id || id.starts_with(&prefix))
+}
+
+fn usage_writer(path: &Utf8Path) -> Result<super::ownership::AttemptLease> {
+    let dir = path
+        .parent()
+        .ok_or(super::timeline::maintenance::MaintenanceError::InvalidScope)?;
+    let lease = super::ownership::AttemptLease::try_write(dir)?;
+    super::timeline::maintenance::check_write_under_lease(
+        &lease,
+        super::timeline::maintenance::LogKind::Timeline,
+    )?;
+    Ok(lease)
 }
 
 pub fn append_prompt_started(
@@ -451,6 +463,7 @@ pub(crate) fn append_prompt_started_scoped(
     model: Option<&str>,
     local_only: bool,
 ) -> Result<()> {
+    let _lease = usage_writer(journal_path)?;
     append_jsonl_durable(
         journal_path,
         &AcpPromptUsageJournalEntry::PromptStarted {
@@ -519,6 +532,7 @@ pub fn repair_attempt_usage(
     journal_path: &Utf8Path,
     recover_missing_from_raw: bool,
 ) -> Result<AcpAttemptUsageRecovery> {
+    let _lease = usage_writer(journal_path)?;
     let baseline = ensure_attempt_baseline(snapshot_path, journal_path)?;
     let mut starts = prompt_starts_from_journal(journal_path)?;
     // Raw repair associates by time, not RPC identity. In a mixed attempt it is
@@ -778,6 +792,7 @@ fn append_prompt_completed_inner(
     local_only: bool,
     recovered_from_raw: bool,
 ) -> Result<bool> {
+    let _lease = usage_writer(journal_path)?;
     with_jsonl_file_lock(journal_path, || {
         let completed = prompt_completions_from_journal_unlocked(journal_path)?;
         // One RPC is completed once, whichever turn identity asks to record it.

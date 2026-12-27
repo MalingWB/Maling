@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent, type InputHTMLAttributes, type TextareaHTMLAttributes } from 'react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type Dispatch, type SetStateAction, type InputHTMLAttributes, type TextareaHTMLAttributes } from 'react';
 import { Trans, useTranslation } from 'react-i18next';
 import { createAgent, deleteAgent, doctorAgent, getAgentBindingUsage, updateAgent } from '../api';
 import { openWebTarget } from '@/components/workspace/browser/open-web-target';
 import { useOptionalRightWorkspaceCommands } from '@/components/workspace/right-workspace-context';
 import { useReadOnlyExperience } from '@/components/ReadOnlyExperience';
+import { observeAgentHealth } from '@/hooks/useAgentHealth';
+import { applyAgentDiagnosticUpdate, applyAgentRegistryChange } from '@/lib/agent-diagnostic-update';
 import { displayAppError } from '../i18n';
 import { agentDiagnosticBannerReason, agentDiagnosticHelpReason } from '@/lib/agent-diagnostic';
 import type { AgentBindingUsageVm, AgentCatalogEntryVm, AgentConnectionRequirementsVm, AgentRegistryVm, ManagedAgentDiagnosticVm, ManagedAgentInput, ManagedAgentVm } from '../types';
@@ -28,9 +30,10 @@ import { toneSurfaceClass } from '@/lib/status';
 
 interface AgentManagementPageProps {
   vm: AgentRegistryVm | null;
+  managementIntent?: number;
   loading: boolean;
   onRefresh: () => void;
-  onRegistryChange: (vm: AgentRegistryVm) => void;
+  onRegistryChange: Dispatch<SetStateAction<AgentRegistryVm | null>>;
 }
 
 export type AgentEditorContext = {
@@ -137,14 +140,14 @@ const formFromCatalogAgent = (agentType?: AgentCatalogEntryVm): ManagedAgentInpu
   externalSessionSyncEnabled: false,
 }) : defaultForm();
 
-export function AgentManagementPage({ vm, loading, onRefresh, onRegistryChange }: AgentManagementPageProps) {
+export function AgentManagementPage({ vm, loading, onRefresh, onRegistryChange, managementIntent }: AgentManagementPageProps) {
   const readOnly = useReadOnlyExperience();
   const { t } = useTranslation();
   const [editor, setEditor] = useState<AgentEditorState>(defaultEditorState);
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [diagnosingType, setDiagnosingType] = useState<string | null>(null);
-  const [automaticDiagnosingType, setAutomaticDiagnosingType] = useState<string | null>(null);
+  const [diagnosing, setDiagnosing] = useState<ReadonlySet<string>>(new Set());
+  const [checking, setChecking] = useState<ReadonlySet<string>>(new Set());
   const [deleteDialog, setDeleteDialog] = useState<AgentDeleteDialogState>({ open: false, target: null });
   const [deleteUsage, setDeleteUsage] = useState<AgentBindingUsageVm | null>(null);
   const [deleteUsageLoading, setDeleteUsageLoading] = useState(false);
@@ -173,15 +176,41 @@ export function AgentManagementPage({ vm, loading, onRefresh, onRegistryChange }
     return () => window.clearTimeout(timer);
   }, [notice]);
 
+  const registryReady = vm !== null;
   useEffect(() => {
-    if (!automaticDiagnosingType) return;
-    const diagnostic = vm?.agents.find((agent) => agent.agentType === automaticDiagnosingType)?.diagnostic;
-    if (!diagnostic) return;
-    setAutomaticDiagnosingType(null);
-    setNotice(diagnostic.available
-      ? { tone: 'success', message: t('agentManagement.diagnosticComplete') }
-      : diagnosticFailedNotice(t, diagnostic));
-  }, [automaticDiagnosingType, t, vm]);
+    if (!managementIntent || !registryReady || readOnly) {
+      setChecking(new Set());
+      return;
+    }
+    // Capture the visible set once for this explicit navigation. Registry
+    // events update the view, but must never schedule another round.
+    const pending = new Map<string, () => void>();
+    let disposed = false;
+    queueMicrotask(() => {
+      if (disposed) return;
+      for (const agentType of configuredTypes) {
+        const { result, release } = observeAgentHealth(agentType, 'management');
+        pending.set(agentType, release);
+        void result.then(outcome => {
+          if (!disposed && outcome.status === 'failed') {
+            setNotice(diagnosticFailedNotice(t, null, outcome.error ? displayAppError(t, outcome.error) : undefined));
+          }
+        }, error => {
+          if (!disposed) setNotice(diagnosticFailedNotice(t, null, displayAppError(t, error)));
+        }).finally(() => {
+          if (disposed) return;
+          pending.delete(agentType);
+          setChecking(new Set(pending.keys()));
+        });
+      }
+      setChecking(new Set(pending.keys()));
+    });
+    return () => {
+      disposed = true;
+      for (const release of pending.values()) release();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [managementIntent, readOnly, registryReady]);
 
   const openCreate = (agentType: AgentCatalogEntryVm) => {
     const nextForm = formFromCatalogAgent(agentType);
@@ -279,10 +308,9 @@ export function AgentManagementPage({ vm, loading, onRefresh, onRegistryChange }
       const next = editor.context.mode === 'create'
         ? await createAgent(agentType, currentInput)
         : await updateAgent(agentType, currentInput);
-      onRegistryChange(next);
-      setAutomaticDiagnosingType(agentType);
-      setNotice({ tone: 'success', message: t('agentManagement.savedAndDiagnosing') });
-      window.setTimeout(onRefresh, 250);
+      const edited = vm?.agents.find(agent => agent.agentType === agentType);
+      onRegistryChange(current => applyAgentRegistryChange(current, next, agentType, edited));
+      setNotice({ tone: 'success', message: t('agentManagement.saved') });
       setEditor(closeAgentEditorState);
     } catch (nextError) {
       setError(displayAppError(t, nextError));
@@ -293,20 +321,26 @@ export function AgentManagementPage({ vm, loading, onRefresh, onRegistryChange }
 
   const runDoctor = async (agentType: string) => {
     if (readOnly) return;
-    setDiagnosingType(agentType);
+    setDiagnosing(current => new Set(current).add(agentType));
     setError(null);
     setNotice(null);
     try {
       const next = await doctorAgent(agentType);
-      onRegistryChange(next);
-      const diagnostic = next.agents.find((agent) => agent.agentType === agentType)?.diagnostic;
+      const checked = next.agents.find(agent => agent.agentType === agentType);
+      if (!checked) return;
+      onRegistryChange(current => applyAgentDiagnosticUpdate(current, checked));
+      const diagnostic = checked.diagnostic;
       setNotice(diagnostic?.available
         ? { tone: 'success', message: t('agentManagement.diagnosticComplete') }
         : diagnosticFailedNotice(t, diagnostic));
     } catch (nextError) {
       setNotice(diagnosticFailedNotice(t, null, displayAppError(t, nextError)));
     } finally {
-      setDiagnosingType(null);
+      setDiagnosing(current => {
+        const pending = new Set(current);
+        pending.delete(agentType);
+        return pending;
+      });
     }
   };
 
@@ -314,7 +348,8 @@ export function AgentManagementPage({ vm, loading, onRefresh, onRegistryChange }
     const target = deleteDialog.target;
     if (!target || agentDeleteActionDisabled(deleteUsageLoading, deleteUsage, deleteUsageError)) return;
     try {
-      onRegistryChange(await deleteAgent(target.agentType));
+      const next = await deleteAgent(target.agentType);
+      onRegistryChange(current => applyAgentRegistryChange(current, next, target.agentType));
       deleteUsageRequestIdRef.current += 1;
       setDeleteDialog(closeAgentDeleteDialogState);
     } catch (nextError) {
@@ -437,7 +472,7 @@ export function AgentManagementPage({ vm, loading, onRefresh, onRegistryChange }
               <AgentCard
                 key={agent.agentType}
                 agent={agent}
-                diagnosing={diagnosingType === agent.agentType || automaticDiagnosingType === agent.agentType}
+                diagnosing={diagnosing.has(agent.agentType) || checking.has(agent.agentType)}
                 onRegistryChange={onRegistryChange}
                 onEdit={() => openEdit(agent)}
                 onDelete={() => openDeleteDialog(agent)}
@@ -468,7 +503,7 @@ export function AgentManagementPage({ vm, loading, onRefresh, onRegistryChange }
               diagnostic={editorDiagnostic}
               mode={editor.context.mode}
               formChanged={hasFormChanges}
-              checking={diagnosingType === editor.selectedType || automaticDiagnosingType === editor.selectedType}
+              checking={diagnosing.has(editor.selectedType) || checking.has(editor.selectedType)}
               readOnly={readOnly}
               onCheck={editor.context.mode === 'edit' ? () => void runDoctor(editor.selectedType) : undefined}
             />
@@ -691,7 +726,7 @@ export function AgentManagementPage({ vm, loading, onRefresh, onRegistryChange }
   );
 }
 
-function AgentCard({ agent, diagnosing, onEdit, onDelete, onDoctor, onRegistryChange }: { onRegistryChange: (vm: AgentRegistryVm) => void; agent: ManagedAgentVm; diagnosing: boolean; onEdit: () => void; onDelete: () => void; onDoctor: () => void }) {
+function AgentCard({ agent, diagnosing, onEdit, onDelete, onDoctor, onRegistryChange }: { onRegistryChange: AgentManagementPageProps['onRegistryChange']; agent: ManagedAgentVm; diagnosing: boolean; onEdit: () => void; onDelete: () => void; onDoctor: () => void }) {
   const readOnly = useReadOnlyExperience();
   const { t } = useTranslation();
   const [repairOpen, setRepairOpen] = useState(false);

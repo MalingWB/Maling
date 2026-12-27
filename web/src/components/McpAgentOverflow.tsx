@@ -20,7 +20,7 @@ interface McpAgentOverflowProps {
   agents: McpAgentCompatibility[];
   transport: McpServerVm['transport'];
   transportLabel: string;
-  diagnosingAgentType?: string | null;
+  diagnosingAgentTypes?: ReadonlySet<string>;
   onDiagnoseAgent?: (agentType: string) => void;
 }
 
@@ -28,7 +28,7 @@ export function McpAgentOverflow({
   agents,
   transport,
   transportLabel,
-  diagnosingAgentType,
+  diagnosingAgentTypes,
   onDiagnoseAgent,
 }: McpAgentOverflowProps) {
   const { t } = useTranslation();
@@ -48,7 +48,7 @@ export function McpAgentOverflow({
           agent={agent}
           transport={transport}
           transportLabel={transportLabel}
-          diagnosingAgentType={diagnosingAgentType}
+          diagnosingAgentTypes={diagnosingAgentTypes}
           onDiagnoseAgent={onDiagnoseAgent}
         />
       ))}
@@ -86,7 +86,7 @@ export function McpAgentOverflow({
                     agent={agent}
                     transport={transport}
                     transportLabel={transportLabel}
-                    diagnosingAgentType={diagnosingAgentType}
+                    diagnosingAgentTypes={diagnosingAgentTypes}
                     onDiagnoseAgent={onDiagnoseAgent}
                     expanded
                   />
@@ -104,21 +104,21 @@ function McpAgentCompatibilityControl({
   agent,
   transport,
   transportLabel,
-  diagnosingAgentType,
+  diagnosingAgentTypes,
   onDiagnoseAgent,
   expanded = false,
 }: {
   agent: McpAgentCompatibility;
   transport: McpServerVm['transport'];
   transportLabel: string;
-  diagnosingAgentType?: string | null;
+  diagnosingAgentTypes?: ReadonlySet<string>;
   onDiagnoseAgent?: (agentType: string) => void;
   expanded?: boolean;
 }) {
   const { t } = useTranslation();
   const status = mcpAgentSupportStatus(transport, agent);
   const readOnly = useReadOnlyExperience();
-  const isDiagnosing = diagnosingAgentType === agent.agentType;
+  const isDiagnosing = diagnosingAgentTypes?.has(agent.agentType) ?? false;
   const clickable = status === 'unknown' && !!onDiagnoseAgent && !isDiagnosing;
   const showLoading = shouldShowCompatibilityLoading(status, isDiagnosing);
   const tip = status === 'supported'

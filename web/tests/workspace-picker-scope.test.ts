@@ -33,6 +33,7 @@ const bootstrap = (needsWorkspace: boolean): AppBootstrapVm => ({
     apiKeySet: false,
   },
   updateStatus: {
+    revision: 0,
     status: 'idle',
     checkedAt: null,
     update: null,

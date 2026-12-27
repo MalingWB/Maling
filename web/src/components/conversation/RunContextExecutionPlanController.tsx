@@ -30,7 +30,7 @@ import { readExecutionPlanSaveTarget, writeExecutionPlanSaveTarget } from '@/lib
 import type { ConversationAutoConfigVm, ExecutionPlanSaveResultVm, ExecutionPlanSaveTarget, ExecutionPlanViewVm, WorkflowDsl, WorkflowModelBindings } from '@/types';
 
 export type RunExecutionPlanDraft =
-  | { kind: 'auto'; config: ConversationAutoConfigVm }
+  | { kind: 'auto'; config: ConversationAutoConfigVm; unavailable?: true }
   | { kind: 'workflow'; workflow: WorkflowDsl; modelBindings: WorkflowModelBindings };
 
 type RunPlanSession = ExecutionPlanSession<RunExecutionPlanDraft>;
@@ -60,9 +60,13 @@ export function runExecutionPlanBaselines(plan: ExecutionPlanViewVm): ExecutionP
       { kind: 'workflow', workflow: next, modelBindings: plan.nextModelBindings ?? EMPTY_MODEL_BINDINGS },
     );
   }
-  return executionPlanBaselinesFromView(
-    plan,
-    { kind: 'auto', config: plan.currentAutoConfig ?? plan.nextAutoConfig ?? EMPTY_AUTO_CONFIG },
+  // A legacy Workflow can lack a provable AUTO configuration. Keep Next
+  // editable without showing its permissions as the active Run's settings.
+  return executionPlanBaselinesFromView<RunExecutionPlanDraft>(
+    plan.currentAutoConfig ? plan : { ...plan, currentEditable: false, diverged: true },
+    plan.currentAutoConfig
+      ? { kind: 'auto', config: plan.currentAutoConfig }
+      : { kind: 'auto', config: EMPTY_AUTO_CONFIG, unavailable: true },
     { kind: 'auto', config: plan.nextAutoConfig ?? plan.currentAutoConfig ?? EMPTY_AUTO_CONFIG },
   );
 }
@@ -124,9 +128,12 @@ export function RunContextExecutionPlanController({
       const seeded = previous && liveAtStart
         ? withActiveExecutionPlanDraft(previous, getDraftRef.current())
         : previous;
-      const next = seeded
+      const rebased = seeded
         ? rebaseExecutionPlanSession(seeded, baselines)
         : createExecutionPlanSession(baselines, readExecutionPlanSaveTarget());
+      const next = baselines.current.kind === 'auto' && baselines.current.unavailable
+        ? { ...rebased, activeSide: 'next' as const, split: true, diverged: true, unsplitOpen: false }
+        : rebased;
       sessionRef.current = next;
       setSession(next);
       writeExecutionPlanDraft(currentLocator, next);
@@ -231,6 +238,7 @@ export function RunContextExecutionPlanController({
     <ExecutionPlanSaveBar
       className="px-0"
       session={session}
+      currentUnavailable={session.currentBaseline.kind === 'auto' && session.currentBaseline.unavailable}
       onTargetChange={(target) => {
         writeExecutionPlanSaveTarget(target);
         commit({ ...session, preferredTarget: target }, false);

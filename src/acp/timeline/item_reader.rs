@@ -236,7 +236,7 @@ pub(super) fn with_index<T>(
     operation: impl Fn(&ReadIndex) -> Result<T>,
 ) -> Result<T> {
     let key = crate::storage::normalize_workspace_path(path);
-    with_locator_recovery(path, |_| {
+    with_read_recovery(path, |access, _| {
         // The per-file lock provides single-flight. The LRU lock never covers I/O.
         let mut cached = {
             let mut entries = indexes().lock().unwrap_or_else(|e| e.into_inner());
@@ -245,17 +245,14 @@ pub(super) fn with_index<T>(
                 .position(|entry| entry.key == key)
                 .and_then(|index| entries.remove(index))
         };
-        if !cached
-            .as_mut()
-            .map(|index| index.refresh(path))
-            .transpose()?
-            .unwrap_or(false)
+        if !access.can_publish()
+            || !cached
+                .as_mut()
+                .map(|index| index.refresh(path))
+                .transpose()?
+                .unwrap_or(false)
         {
-            let (index, _) = load_or_rebuild_index_unlocked(
-                path,
-                &timeline_index_path(path),
-                Default::default(),
-            )?;
+            let (index, _) = read_current_index_unlocked(path, Default::default(), access)?;
             let mut projection = ReadIndex {
                 key: key.clone(),
                 signature: timeline_file_signature(path),
@@ -287,10 +284,12 @@ pub(super) fn with_index<T>(
         }
         let index = cached.unwrap();
         let result = operation(&index);
-        retain_index(
-            &mut indexes().lock().unwrap_or_else(|e| e.into_inner()),
-            index,
-        );
+        if access.can_publish() {
+            retain_index(
+                &mut indexes().lock().unwrap_or_else(|e| e.into_inner()),
+                index,
+            );
+        }
         result
     })
 }

@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSub, DropdownMenuSubTrigger, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { useSkillCatalog } from '@/hooks/useAgentCommands';
 import { useMentionWorkspaceFiles } from '@/hooks/useMentionWorkspaceFiles';
 import { changeCandidate, useConnectionCandidates } from '@/lib/connection-candidates';
 import type { SlashCatalogGroup, SlashCatalogItem } from '@/lib/slash-command';
@@ -56,13 +57,14 @@ function WorkspaceFiles({ root, choose, query }: { root: WorkspaceRootRef; choos
   </>;
 }
 
-export function ComposerAddMenu({ groups, root, disabled, docked, textareaRef, rolePickerRef, skillScope, onChoose, onFile, onManage, connection, onConnectionSaved, connectionsOnly = false }: {
+export function ComposerAddMenu({ groups, root, disabled, docked, textareaRef, rolePickerRef, skillScope, hasSkillReferences = false, onChoose, onFile, onManage, connection, onConnectionSaved, connectionsOnly = false }: {
   groups: readonly SlashCatalogGroup[];
   root: WorkspaceRootRef | null;
   disabled: boolean;
   docked?: boolean;
   rolePickerRef?: Ref<{ open: () => void }>;
   skillScope?: string | null;
+  hasSkillReferences?: boolean;
   textareaRef: RefObject<HTMLTextAreaElement | null>;
   onChoose: (item: SlashCatalogItem) => void;
   onFile: (entry: WorkspaceDirectoryEntryVm) => void;
@@ -75,6 +77,7 @@ export function ComposerAddMenu({ groups, root, disabled, docked, textareaRef, r
   const closeFocus = useRef<'default' | 'handled' | 'composer'>('default');
   const trigger = useRef<HTMLButtonElement>(null);
   const [view, setView] = useState<MenuView>({ kind: 'closed' });
+  useSkillCatalog(skillScope, view.kind === 'menu' || hasSkillReferences);
   const connections = useConnectionCandidates(view.kind === 'create', false);
   const triggerLabel = t(connectionsOnly ? 'connections.reference.attach' : 'acp.addMenu');
   const roles = groups.find(group => group.id === 'roles')?.items;

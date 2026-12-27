@@ -448,9 +448,7 @@ pub fn bind_invocation_mcp(req: &mut crate::provider::WorkerInvocation) -> anyho
         &req.runtime_context.project_id,
         Some(req.runtime_context.task_id.clone()),
     )?;
-    let base = req.mcp_servers[server_index].clone();
-    req.mcp_servers[server_index] = mcp::bind_session_config(
-        &base,
+    req.mcp_servers[server_index].bind_memory_session(
         &paths,
         &req.runtime_context.task_id,
         req.runtime_context.language,

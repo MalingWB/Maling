@@ -2,6 +2,7 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, type ReactNode } fr
 import { Brain, ChevronRight, FileText, type LucideIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Command, CommandGroup, CommandItem, CommandList } from '@/components/ui/command';
+import { Button } from '@/components/ui/button';
 import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover';
 import { cn } from '@/lib/utils';
 import {
@@ -36,6 +37,12 @@ const STATUS_LABEL_KEYS = {
   loading: 'acp.mentionLoading',
   empty: 'acp.mentionEmpty',
   error: 'acp.mentionError',
+} as const;
+
+const AGENT_STATUS_LABEL_KEYS = {
+  loading: 'acp.commandChecking',
+  empty: 'acp.commandMissing',
+  error: 'acp.commandFailed',
 } as const;
 
 const MENTION_CATEGORY_ICONS: Record<MentionCategory, LucideIcon> = {
@@ -160,9 +167,17 @@ export function SlashCommandMenu({
                 <div
                   role="status"
                   data-slash-group-status={group.status}
-                  className="flex h-9 items-center px-3 text-xs text-muted-foreground"
+                  className="flex h-9 min-w-0 items-center gap-2 px-3 text-xs text-muted-foreground"
                 >
-                  {t(STATUS_LABEL_KEYS[group.status])}
+                  <span className="min-w-0 truncate">
+                    {t((group.id === 'agent' ? AGENT_STATUS_LABEL_KEYS : STATUS_LABEL_KEYS)[group.status])}
+                  </span>
+                  {group.onRetry ? (
+                    <Button type="button" size="sm" variant="link" className="h-7 shrink-0 px-1"
+                      onMouseDown={event => event.preventDefault()} onClick={group.onRetry}>
+                      {t('common.retry')}
+                    </Button>
+                  ) : null}
                 </div>
               ) : null}
               {group.items.map((item, groupIndex) => {

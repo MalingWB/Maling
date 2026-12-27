@@ -30,7 +30,6 @@ futures-util = "0.3"
 flate2 = "1"
 iana-time-zone = "0.1"
 cron = "0.17"
-command-group = "5.0.1"
 dirs = "6"
 dunce = "1"
 clap = { version = "4", features = ["derive"] }
@@ -93,13 +92,19 @@ serde_json = "1"
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
 winx = "0.36"
-windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_Security"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_Pipes",
+    "Win32_System_JobObjects", "Win32_System_Threading",
+    "Win32_System_Kernel", "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ProcessSnapshotting",
+] }
 winapi-util = "0.1" # by-handle hard-link count before exporting owned skill files
 
 [target.'cfg(not(windows))'.dependencies]
 sys-locale = "0.3"
 
 [target.'cfg(unix)'.dependencies]
+command-group = "5.0.1"
 libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
 uzers = { version = "0.12", default-features = false }

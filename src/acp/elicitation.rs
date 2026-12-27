@@ -11,8 +11,9 @@ use crate::{
         events::current_timestamp,
         interaction::{
             AcpInteractionSettlement, AcpPromptInteractionIdentity, AcpPromptInteractionKind,
-            PendingAcpPromptInteractionState, bind_pending_prompt_interaction_timeline_identity,
-            commit_prompt_interaction_response, write_pending_prompt_interaction,
+            InteractionFilter, PendingAcpPromptInteractionState,
+            bind_pending_prompt_interaction_timeline_identity, commit_prompt_interaction_response,
+            write_pending_prompt_interaction,
         },
         timeline::{
             TimelineIndexedItem, TimelineItemIdentity, append_elicitation_response_item,
@@ -171,12 +172,29 @@ pub fn write_elicitation_response_if_pending(
         Err(_) if !pending_path.exists() => return Ok(false),
         Err(error) => return Err(error),
     };
+    if elicitation_id != pending.identity.interaction_id {
+        return Ok(false);
+    }
+    commit_elicitation_response(attempt_dir, &pending, action, content, decided_at, None)
+}
+
+fn commit_elicitation_response(
+    attempt_dir: &Utf8Path,
+    pending: &PendingElicitationState,
+    action: ElicitationAction,
+    content: Option<Value>,
+    decided_at: String,
+    cleanup: Option<InteractionFilter<'_>>,
+) -> Result<bool> {
+    let elicitation_id = &pending.identity.interaction_id;
+    let pending_path = pending_elicitation_file(attempt_dir, elicitation_id);
+    let response_path = elicitation_response_file(attempt_dir, elicitation_id);
     let timeline = match &pending.timeline_identity {
         Some(identity) => {
             crate::acp::branches::prepare_agent_timeline_storage(attempt_dir)?;
             Some(identity.clone())
         }
-        None => resolve_elicitation_identity(attempt_dir, &pending)?.map(|(identity, _)| identity),
+        None => resolve_elicitation_identity(attempt_dir, pending)?.map(|(identity, _)| identity),
     };
     let response = ElicitationResponseState {
         elicitation_id: elicitation_id.to_string(),
@@ -188,9 +206,22 @@ pub fn write_elicitation_response_if_pending(
         attempt_dir,
         &pending_path,
         &response_path,
-        &pending,
+        pending,
         timeline.as_ref(),
-        &response,
+        || {
+            if cleanup.is_some_and(|owns| !owns(&pending.identity)) {
+                return Ok(false);
+            }
+            let publish = || {
+                write_json(&response_path, &response)?;
+                Ok(true)
+            };
+            if cleanup.is_some() {
+                publish()
+            } else {
+                pending.identity.with_owner(attempt_dir, publish)
+            }
+        },
         |event, revision| {
             elicitation_response_item(
                 event,
@@ -262,6 +293,14 @@ pub fn cancel_pending_elicitation_requests(
     attempt_dir: &Utf8Path,
     decided_at: String,
 ) -> Result<()> {
+    cancel_pending_elicitation_requests_if(attempt_dir, decided_at, &|_| true)
+}
+
+pub(super) fn cancel_pending_elicitation_requests_if(
+    attempt_dir: &Utf8Path,
+    decided_at: String,
+    owns: InteractionFilter<'_>,
+) -> Result<()> {
     let Ok(entries) = fs::read_dir(attempt_dir.as_std_path()) else {
         return Ok(());
     };
@@ -280,25 +319,31 @@ pub fn cancel_pending_elicitation_requests(
         let Ok(pending) = read_json::<PendingElicitationState>(&path) else {
             continue;
         };
+        if !owns(&pending.identity) {
+            continue;
+        }
         let elicitation_id = &pending.identity.interaction_id;
         let response_path = elicitation_response_file(attempt_dir, elicitation_id);
         if response_path.exists() {
-            if let Ok(response) = read_json::<ElicitationResponseState>(&response_path) {
-                upsert_elicitation_response_event(
+            if let Ok(response) = read_json::<ElicitationResponseState>(&response_path)
+                && owns(&pending.identity)
+            {
+                project_elicitation_response(
                     attempt_dir,
-                    elicitation_id,
+                    &pending,
                     &response.action,
                     response.content,
                 )?;
             }
             continue;
         }
-        write_elicitation_response_if_pending(
+        commit_elicitation_response(
             attempt_dir,
-            elicitation_id,
+            &pending,
             ElicitationAction::Cancel,
             None,
             decided_at.clone(),
+            Some(owns),
         )?;
     }
     Ok(())
@@ -316,9 +361,22 @@ pub fn upsert_elicitation_response_event(
     )) else {
         return Ok(());
     };
-    let Some((identity, indexed)) = resolve_elicitation_identity(attempt_dir, &pending)? else {
+    project_elicitation_response(attempt_dir, &pending, action, content)
+}
+
+fn project_elicitation_response(
+    attempt_dir: &Utf8Path,
+    pending: &PendingElicitationState,
+    action: &ElicitationAction,
+    content: Option<Value>,
+) -> Result<()> {
+    let elicitation_id = &pending.identity.interaction_id;
+    let Some((identity, indexed)) = resolve_elicitation_identity(attempt_dir, pending)? else {
         return Ok(());
     };
+    if !pending.identity.matches_timeline_event(&indexed.event) {
+        return Ok(());
+    }
     let timeline_path =
         crate::acp::branches::branch_timeline_path(attempt_dir, &identity.branch_id);
     let _ = append_elicitation_response_item(
@@ -354,8 +412,12 @@ pub fn elicitation_request_settlement(
     )) {
         return Ok(settled(response.action == ElicitationAction::Cancel));
     }
-    if pending_elicitation_file(attempt_dir, elicitation_id).exists() {
-        return Ok(Some(AcpInteractionSettlement::Pending));
+    let pending = pending_elicitation_file(attempt_dir, elicitation_id);
+    if pending.try_exists()? {
+        return read_json::<PendingElicitationState>(&pending)?
+            .identity
+            .pending_settlement(attempt_dir)
+            .map(Some);
     }
     let response_id = format!("{elicitation_id}-response");
     for (_, path) in crate::acp::branches::existing_branch_timeline_paths(attempt_dir)? {

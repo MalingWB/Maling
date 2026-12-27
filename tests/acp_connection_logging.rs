@@ -394,6 +394,77 @@ fn idle_close_is_diagnosable_at_info_level_without_payloads() {
     assert!(!log.contains("DO_NOT_LOG_PAYLOAD"));
 }
 
+#[test]
+fn cancel_ending_in_eof_is_observed_once_during_concurrent_pool_close() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
+    let manager = Arc::new(AdapterConnectionManager::default());
+    let mut config = fixture_config();
+    config
+        .env
+        .insert("GOLD_BAND_EXIT_ON_CANCEL".into(), "1".into());
+    let connection = manager
+        .get_or_spawn("cancel-eof", &config, root.clone(), false, false)
+        .unwrap();
+    let witness = Arc::downgrade(&connection);
+    let pump = connection.register_session_event_pump("s");
+    manager.register_attempt_session(
+        &root,
+        AdapterConnectionKey::new("cancel-eof", root.clone()),
+        connection.generation(),
+        "s".into(),
+        pump.route_generation(),
+    );
+    let active = connection.begin_prompt("s").unwrap();
+    let timeout = Duration::from_secs(5);
+    let request = connection
+        .begin_request("fixture/barrier", json!({}))
+        .unwrap();
+    request.recv_timeout(timeout).unwrap();
+    let peers = 4;
+    let start = Arc::new(Barrier::new(peers + 1));
+    let closers = (0..peers)
+        .map(|_| {
+            let manager = Arc::clone(&manager);
+            let start = Arc::clone(&start);
+            std::thread::spawn(move || {
+                start.wait();
+                manager.close_all_connections_bounded(timeout)
+            })
+        })
+        .collect::<Vec<_>>();
+    let at = std::time::Instant::now();
+    start.wait();
+    while !connection.is_transport_closed() {
+        assert!(
+            at.elapsed() < timeout,
+            "cancel must reach the fixture before forced termination"
+        );
+        std::thread::yield_now();
+    }
+    drop(active);
+    let errors = closers
+        .into_iter()
+        .filter_map(|closer| closer.join().unwrap().err())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        errors.len(),
+        1,
+        "only the original owner reports protocol failure"
+    );
+    assert_eq!(std::fs::read(root.join("cancel-marker")).unwrap(), b"s");
+    assert_eq!(connection.try_wait().unwrap().unwrap().code(), Some(23));
+    assert!(at.elapsed() < timeout);
+    assert!(manager.attempt_session(&root).is_none());
+    manager.close_all_connections_bounded(timeout).unwrap();
+    drop(connection);
+    drop(pump);
+    while witness.strong_count() > 0 {
+        assert!(at.elapsed() < timeout, "readers outlived their transport");
+        std::thread::yield_now();
+    }
+}
+
 // The adapter is another copy of this test binary, not an installed provider.
 #[test]
 #[ignore]
@@ -405,6 +476,16 @@ fn adapter_fixture() {
     std::io::stdout().flush().unwrap();
     for line in std::io::stdin().lock().lines() {
         let frame: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+        if frame["method"] == "session/cancel"
+            && std::env::var("GOLD_BAND_EXIT_ON_CANCEL").as_deref() == Ok("1")
+        {
+            let mut marker = std::fs::File::create_new("cancel-marker").unwrap();
+            marker
+                .write_all(frame["params"]["sessionId"].as_str().unwrap().as_bytes())
+                .unwrap();
+            drop(marker);
+            std::process::exit(23);
+        }
         if frame["method"] == "fixture/exit" {
             std::process::exit(23);
         }
@@ -419,4 +500,43 @@ fn adapter_fixture() {
         );
         std::io::stdout().flush().unwrap();
     }
+}
+
+#[test]
+fn submitted_shutdown_preserves_an_owner_until_exit_confirmation() {
+    use gold_band::acp::connection::ConnectionCloseOutcome;
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+    let manager = AdapterConnectionManager::default();
+    let connection = manager
+        .get_or_spawn(
+            "submission",
+            &fixture_config(),
+            workspace.clone(),
+            false,
+            false,
+        )
+        .unwrap();
+    let outcome = manager
+        .close_workspace_connections_bounded(&workspace, Duration::ZERO)
+        .unwrap();
+    assert!(connection.is_transport_closed());
+    match outcome {
+        ConnectionCloseOutcome::Confirmed => assert!(connection.try_wait().unwrap().is_some()),
+        ConnectionCloseOutcome::Submitted { pending_groups } => {
+            assert_eq!(pending_groups, 1);
+            let start = std::time::Instant::now();
+            while connection.try_wait().unwrap().is_none() {
+                assert!(start.elapsed() < Duration::from_secs(2));
+                std::thread::yield_now();
+            }
+        }
+    }
+    assert!(connection.is_exited());
+    assert_eq!(
+        manager
+            .close_all_connections_bounded(Duration::ZERO)
+            .unwrap(),
+        ConnectionCloseOutcome::Confirmed
+    );
 }

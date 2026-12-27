@@ -8,6 +8,7 @@ use super::intervention::{
 };
 use super::{App, RuntimeInterventionKind, RuntimeLifecycleEvent};
 use crate::{
+    acp::timeline::maintenance::MaintenanceError,
     domain::RunStatus,
     dynamic::{DynamicGraphState, DynamicNodeStatus, DynamicRunPhase, DynamicRunStatus},
     runtime::{NodeState, RunState, TaskState},
@@ -162,6 +163,19 @@ impl RuntimeResumeOffer {
 }
 
 impl App {
+    // Preflight must not persist a legacy graph or its node projections
+    // before the selected attempt has passed its Timeline check.
+    pub(super) fn read_resume_graph(
+        &self,
+        path: &camino::Utf8Path,
+    ) -> anyhow::Result<DynamicGraphState> {
+        crate::dynamic_store::dynamic_graph_from_value_with_migration(
+            read_json(path)?,
+            &self.paths.repo_root,
+        )
+        .map(|(graph, _)| graph)
+    }
+
     /// Read-only admission, before even a legacy run/plan migration, recovery
     /// pause or worker reservation. Inspection and event publication stay local.
     pub(super) fn run_for_continue(&self, task_id: &str, run_id: &str) -> anyhow::Result<RunState> {
@@ -218,26 +232,16 @@ impl App {
         let run: RunState = read_json(&self.paths.run_file(&locator.task_id, &locator.run_id))
             .map_err(|error| read_failure("run-unavailable", error))?;
         let graph = match (&locator.outer_node_id, &locator.outer_attempt_id) {
-            (Some(node), Some(attempt)) => {
-                // Inspection precedes admission, so project old graphs in memory
-                // without the normal loader's graph and node migration writes.
-                let path = self.paths.dynamic_graph_file(
+            (Some(node), Some(attempt)) => Some(
+                self.read_resume_graph(&self.paths.dynamic_graph_file(
                     &locator.task_id,
                     &locator.run_id,
                     &locator.round_id,
                     node,
                     attempt,
-                );
-                let (graph, _) = read_json(&path)
-                    .and_then(|value| {
-                        crate::dynamic_store::dynamic_graph_from_value_with_migration(
-                            value,
-                            &self.paths.repo_root,
-                        )
-                    })
-                    .map_err(|error| read_failure("graph-unavailable", error))?;
-                Some(graph)
-            }
+                ))
+                .map_err(|error| read_failure("graph-unavailable", error))?,
+            ),
             (None, None) => None,
             _ => {
                 return Err(InterventionError::new(
@@ -272,7 +276,7 @@ impl App {
             .map_err(|error| read_failure("lease-unavailable", error))?
         } else {
             super::orchestrator::fixed_run_continue_is_starting(
-                self,
+                &self.paths.runtime_root,
                 &locator.task_id,
                 &locator.run_id,
             )
@@ -514,6 +518,12 @@ impl App {
                 }
             }
         }
+        // Both the offer and its commit-time revalidation use the same durable restriction.
+        crate::acp::timeline::maintenance::check_write(
+            &self.runtime_resume_attempt_dir(locator),
+            crate::acp::timeline::maintenance::LogKind::Timeline,
+        )
+        .map_err(|_| unavailable("history-read-only"))?;
         Ok((
             RuntimeResumeOffer {
                 locator: locator.clone(),
@@ -612,6 +622,12 @@ impl App {
                 if admission.committed_revision().is_none() {
                     if let Some(error) = error.downcast_ref::<InterventionError>() {
                         return Err(error.clone());
+                    }
+                    if let Some(cause) = error.downcast_ref::<MaintenanceError>() {
+                        return Err(InterventionError::from_command_error(
+                            cause.code(),
+                            serde_json::Value::Null,
+                        ));
                     }
                 }
                 let run = self

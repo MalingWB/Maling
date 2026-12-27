@@ -2750,6 +2750,7 @@ mod tests {
         automatic: bool,
     ) -> ScheduledExecutionSnapshot {
         ScheduledExecutionSnapshot {
+            target: crate::scheduler::execution::ScheduledExecutionTarget::Run,
             accepted_at,
             definition_revision,
             content_fingerprint: definition.content_fingerprint.clone(),

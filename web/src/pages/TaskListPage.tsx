@@ -4,7 +4,7 @@ import { Check, ChevronDown, Copy, Plus, RefreshCw, Trash2, Upload, X } from 'lu
 import { useTranslation } from 'react-i18next';
 import type { AgentRegistryVm, CreateTaskInput, TaskListVm, TaskPage, TaskRowVm, WorkflowDsl, WorkflowModelBindings, WorkflowTemplate, WorkflowTemplateStore, WorkflowVm } from '../types';
 import { displayAppError, displayStatus, displayWorkflowError } from '../i18n';
-import { deleteWorkflowTemplate, getAgentRegistry, getWorkflowTemplates, saveWorkflowTemplate, updateWorkflowTemplate } from '../api';
+import { deleteWorkflowTemplate, getWorkflowTemplates, saveWorkflowTemplate, updateWorkflowTemplate } from '../api';
 import { StatusBadge } from '../components/StatusBadge';
 import { activeWorkflowEditorDefinition, validateWorkflowForSave, WorkflowEditor, type WorkflowEditorSessionDraft } from '../components/WorkflowEditor';
 import { AppCard } from '@/components/AppCard';
@@ -33,6 +33,7 @@ type TaskListLoading = 'initial' | 'manual' | null;
 
 interface TaskListPageProps {
   vm: TaskListVm | null;
+  agentRegistry: AgentRegistryVm | null;
   dependencyProjects?: import('@/types').ConversationWorkspaceVm[];
   loading: TaskListLoading;
   breadcrumbs?: ReactNode;
@@ -82,7 +83,7 @@ export function createInitialCreateTaskDraft(): CreateTaskDraftState {
   };
 }
 
-export function TaskListPage({ vm, dependencyProjects, loading, breadcrumbs, onNavigate, onRefresh, onCreateTask, onOpenProfileManagement, createTaskDraft, onCreateTaskDraftChange }: TaskListPageProps) {
+export function TaskListPage({ vm, dependencyProjects, agentRegistry, loading, breadcrumbs, onNavigate, onRefresh, onCreateTask, onOpenProfileManagement, createTaskDraft, onCreateTaskDraftChange }: TaskListPageProps) {
   const { t } = useTranslation();
   const [previewTaskId, setPreviewTaskId] = useState<string | null>(null);
   const [isPreviewOpen, setIsPreviewOpen] = useState(false);
@@ -279,6 +280,7 @@ export function TaskListPage({ vm, dependencyProjects, loading, breadcrumbs, onN
       <CreateTaskSheet
         dependencyProjects={dependencyProjects}
         draft={createTaskDraft}
+        agentRegistry={agentRegistry}
         onDraftChange={onCreateTaskDraftChange}
         onOpenProfileManagement={onOpenProfileManagement}
         onCreateTask={async (input) => {
@@ -294,8 +296,9 @@ export function TaskListPage({ vm, dependencyProjects, loading, breadcrumbs, onN
   );
 }
 
-function CreateTaskSheet({ draft, dependencyProjects, onDraftChange, onCreateTask, onOpenProfileManagement }: {
+function CreateTaskSheet({ draft, dependencyProjects, agentRegistry, onDraftChange, onCreateTask, onOpenProfileManagement }: {
   draft: CreateTaskDraftState;
+  agentRegistry: AgentRegistryVm | null;
   dependencyProjects?: TaskListPageProps['dependencyProjects'];
   onDraftChange: Dispatch<SetStateAction<CreateTaskDraftState>>;
   onCreateTask: (input: CreateTaskInput) => Promise<WorkflowVm | undefined>;
@@ -304,7 +307,6 @@ function CreateTaskSheet({ draft, dependencyProjects, onDraftChange, onCreateTas
   const { t } = useTranslation();
   const profileCatalog = useWorkflowProfileCatalog(draft.open);
   const editorSession = useRef<WorkflowEditorSessionDraft | null>(null);
-  const [agentRegistry, setAgentRegistry] = useState<AgentRegistryVm | null>(null);
   const [templateStore, setTemplateStore] = useState<WorkflowTemplateStore | null>(null);
   const [templatePickerOpen, setTemplatePickerOpen] = useState(false);
   const [deleteTemplateTarget, setDeleteTemplateTarget] = useState<WorkflowTemplate | null>(null);
@@ -358,33 +360,31 @@ function CreateTaskSheet({ draft, dependencyProjects, onDraftChange, onCreateTas
     setFormError(null);
     setWorkflowError(null);
     setWorkflowNotice(null);
-    Promise.all([getAgentRegistry(), getWorkflowTemplates()])
-      .then(([registry, templates]) => {
-        setAgentRegistry(registry);
+    let active = true;
+    getWorkflowTemplates()
+      .then((templates) => {
+        if (!active) return;
         setTemplateStore(templates);
-        if (!draft.initialized) {
-          const selectedTemplate = templates.templates[0] ?? null;
-          const initialWorkflow = selectedTemplate?.workflow ?? templates.lastCreatedWorkflow ?? null;
-          onDraftChange((current) => ({
-            ...current,
-            selectedTemplateId: selectedTemplate?.id ?? null,
-            lastUsedHintDismissed: false,
-            baseWorkflow: initialWorkflow,
-            workflow: initialWorkflow,
-            modelBindings: selectedTemplate?.modelBindings ?? { definitionRevision: '', bindingRevision: 0, bindings: [] },
-            saveTemplateName: '',
-            initialized: true,
-          }));
-          if (!initialWorkflow) setFormError(t('taskList.create.noWorkflowTemplate'));
-        } else if (!draft.workflow) {
-          setFormError(t('taskList.create.noWorkflowTemplate'));
-        }
+        const selectedTemplate = templates.templates[0] ?? null;
+        const initialWorkflow = selectedTemplate?.workflow ?? templates.lastCreatedWorkflow ?? null;
+        onDraftChange((current) => current.initialized ? current : {
+          ...current,
+          selectedTemplateId: selectedTemplate?.id ?? null,
+          lastUsedHintDismissed: false,
+          baseWorkflow: initialWorkflow,
+          workflow: initialWorkflow,
+          modelBindings: selectedTemplate?.modelBindings ?? { definitionRevision: '', bindingRevision: 0, bindings: [] },
+          saveTemplateName: '',
+          initialized: true,
+        });
       })
       .catch((err) => {
+        if (!active) return;
         setFormError(displayAppError(t, err));
         setWorkflowError(displayAppError(t, err));
       });
-  }, [draft.initialized, onDraftChange, open, t]);
+    return () => { active = false; };
+  }, [onDraftChange, open, t]);
 
   const applyImportedRequirement = async (file: File) => {
     if (!/\.(txt|md)$/i.test(file.name)) {

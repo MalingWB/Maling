@@ -172,6 +172,28 @@ it('keeps failures retryable across menu reopen and ignores late results for ano
   expect(onModel).not.toHaveBeenCalled(); expect(onOption).not.toHaveBeenCalled();
 });
 
+it('keeps discovery available for the same model when a previous launch finishes late', async () => {
+  const renderLaunch = (launchGeneration: number) => act(async () => root.render(
+    <TooltipProvider><AcpModelThoughtSelects
+      agentType="cursor" launchGeneration={launchGeneration} models={[{ id: 'a', name: 'A' }]}
+      modelValue="a" modelConfigObserved={false} onModelChange={onModel}
+    /></TooltipProvider>,
+  ));
+  let finish!: (agent: ManagedAgentVm) => void;
+  fetchConfig.mockReturnValueOnce(new Promise<ManagedAgentVm>(resolve => { finish = resolve; }));
+  await renderLaunch(3);
+  await toggleMenu();
+  await act(async () => discoveryItem()!.click());
+  expect(discoveryItem()?.hasAttribute('data-disabled')).toBe(true);
+  await renderLaunch(4);
+  await act(async () => finish({ agentType: 'cursor', launchGeneration: 3, modelBoundCatalogs: { a: [] } } as unknown as ManagedAgentVm));
+  expect(discoveryItem()?.textContent).toBe('获取模型配置');
+  fetchConfig.mockReturnValueOnce(new Promise(() => {}));
+  await act(async () => discoveryItem()!.click());
+  expect(fetchConfig).toHaveBeenCalledTimes(2);
+  expect(fetchConfig).toHaveBeenLastCalledWith('cursor', 'a', 4);
+});
+
 it('follows the caller-supplied observation for session composite sections', async () => {
   const renderSession = (modelConfigObserved: boolean) => act(async () => root.render(<TooltipProvider><AcpModelThoughtSelects
     agentType="cursor" models={[{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }]}

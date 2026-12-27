@@ -248,6 +248,18 @@ describe('browserApi', () => {
       quotes: [],
       attachmentPaths: ['C:/browser/mock.png'],
     });
+    const locator = ['default', 'mock-task', 'run-053', 'round-001', 'dev', 'attempt-001', 'browser-queued-1'] as const;
+    const first = restored.editRevision;
+    expect(first).toBeGreaterThan(0);
+    await browserApi.releaseConversationQueuedPromptEdit(...locator, first);
+    const second = await browserApi.getConversationQueuedPrompt(...locator);
+    expect(second.editRevision).toBeGreaterThan(first);
+    await browserApi.releaseConversationQueuedPromptEdit(...locator, first);
+    await expect(browserApi.deleteConversationQueuedPrompt(...locator, { confirmEdit: first }))
+      .rejects.toMatchObject({ code: 'conversation.prompt-queue-revision-conflict' });
+    await expect(browserApi.getConversationQueuedPrompt(...locator))
+      .rejects.toMatchObject({ code: 'conversation.prompt-queue-item-editing' });
+    await browserApi.releaseConversationQueuedPromptEdit(...locator, second.editRevision);
   });
 
   it('serves the authoritative hidden-prompt fixture for right-workspace deep-link verification', async () => {

@@ -57,6 +57,7 @@ export const mockUpdaterSettings: UpdaterSettingsVm = {
   pollIntervalMinutes: 240,
 };
 export const mockUpdateStatus: UpdateStatusVm = {
+  revision: 0,
   status: 'idle',
   checkedAt: null,
   update: null,
@@ -583,8 +584,11 @@ function mockCatalogEntry(input: Partial<AgentCatalogEntryVm> & Pick<AgentCatalo
 }
 
 export const mockAgentRegistry: AgentRegistryVm = {
+  observationRevision: 1,
   agents: [
     {
+      observationRevision: 1,
+      launchGeneration: 1,
       agentType: 'claude-acp',
       displayName: 'Claude',
       command: 'npx',
@@ -627,6 +631,8 @@ export const mockAgentRegistry: AgentRegistryVm = {
       }],
     },
     {
+      observationRevision: 1,
+      launchGeneration: 1,
       agentType: 'codex-acp',
       displayName: 'Codex',
       command: 'npx',
@@ -650,6 +656,8 @@ export const mockAgentRegistry: AgentRegistryVm = {
       ],
     },
     {
+      observationRevision: 1,
+      launchGeneration: 1,
       agentType: 'gemini',
       displayName: 'Gemini',
       command: 'npx',

@@ -200,42 +200,35 @@ describe('document viewers', () => {
     }
   });
 
-  it('pdf samples page sizes progressively and the getPage order starts at page 1 and moves forward', async () => {
-    const pageRequests: number[] = [];
-    const makePage = (size: number) => ({ getViewport: ({ scale }: { scale: number }) => ({ width: size * scale, height: size * 1.5 * scale }), render: vi.fn(async () => ({ promise: Promise.resolve() })), streamTextContent: () => ({}) });
-    const pages = [makePage(595), makePage(500), makePage(612)];
-    const pdfDocument = { numPages: 3, getPage: vi.fn(async (n: number) => { pageRequests.push(n); return pages[n - 1]!; }), destroy: vi.fn(async () => undefined) };
-    vi.mocked(getDocument).mockReturnValue({ promise: Promise.resolve(pdfDocument) } as unknown as ReturnType<typeof getDocument>);
-    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, arrayBuffer: async () => new ArrayBuffer(10) })));
-    // No page is reported visible, so every getPage call in this test belongs to the sampling
-    // pipeline; slot rendering is covered by the other cases.
-    vi.stubGlobal('IntersectionObserver', class { observe() {} disconnect() {} unobserve() {} takeRecords() { return []; } readonly root = null; readonly rootMargin = ''; readonly thresholds = []; });
+  it('commits the first page slots before probing the remaining page sizes', async () => {
     const host = document.body.appendChild(document.createElement('div'));
     const root = createRoot(host);
-    // Mutation callbacks run as React commits each layout publish, so the snapshot is taken at
-    // the exact moment the first slot enters the DOM, not after the whole probe settled.
-    let firstSlotRequests: number[] | null = null;
-    const mutation = new MutationObserver(() => {
-      if (firstSlotRequests === null && host.querySelector('[data-page-number]')) firstSlotRequests = [...pageRequests];
-    });
-    mutation.observe(host, { childList: true, subtree: true });
+    const pageRequests: number[] = [];
+    let slotsAtSecondRequest = 0;
+    let finishSecond!: () => void;
+    const second = new Promise<void>(resolve => { finishSecond = resolve; });
+    const pdfDocument = { numPages: 3, getPage: vi.fn(async (n: number) => {
+      pageRequests.push(n);
+      if (n === 2) {
+        slotsAtSecondRequest = host.querySelectorAll('[data-page-number]').length;
+        await second;
+      }
+      return { getViewport: () => ({ width: 500 + n, height: 800 }) };
+    }), destroy: vi.fn() };
+    vi.mocked(getDocument).mockReturnValue({ promise: Promise.resolve(pdfDocument) } as unknown as ReturnType<typeof getDocument>);
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(10) })));
+    vi.stubGlobal('IntersectionObserver', class { observe() {} disconnect() {} });
+    const widths = () => [...host.querySelectorAll<HTMLElement>('[data-page-number]')].map(el => el.style.width);
     try {
       await act(async () => root.render(<PdfViewer snapshot={snapshot('pdf')} />));
-      // The first slot appears before every remaining page has been probed.
-      await act(async () => { await vi.waitFor(() => expect(host.querySelectorAll('[data-page-number]').length).toBeGreaterThan(0), { timeout: 8_000 }); });
-      const requestedWhenFirstSlotVisible = firstSlotRequests ?? [...pageRequests];
-      await act(async () => { await vi.waitFor(() => expect(host.querySelectorAll('[data-page-number]')).toHaveLength(3), { timeout: 8_000 }); });
-      // Sampling starts at page 1; each next page is probed only after the previous one.
-      expect(pageRequests[0]).toBe(1);
-      expect(pageRequests.indexOf(2)).toBeGreaterThan(pageRequests.indexOf(1));
-      expect(pageRequests.indexOf(3)).toBeGreaterThan(pageRequests.indexOf(2));
-      // The first visible slot landed before every page had been probed.
-      expect(requestedWhenFirstSlotVisible.length).toBeLessThan(3);
-      // Slots carry the sampled per-page widths (not the page-1 width for page 2/3).
-      const slotWidths = [...host.querySelectorAll<HTMLElement>('[data-page-number]')].map((el) => el.style.width);
-      expect(new Set(slotWidths).size).toBeGreaterThan(1);
+      expect(pageRequests).toEqual([1, 2]);
+      expect(slotsAtSecondRequest).toBe(3);
+      expect(new Set(widths()).size).toBe(1);
+      await act(async () => finishSecond());
+      expect(pageRequests).toEqual([1, 2, 3]);
+      expect(new Set(widths()).size).toBe(3);
     } finally {
-      mutation.disconnect();
+      finishSecond();
       await act(async () => root.unmount());
     }
   });

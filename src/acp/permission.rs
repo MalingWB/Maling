@@ -10,8 +10,9 @@ use crate::{
         events::current_timestamp,
         interaction::{
             AcpInteractionSettlement, AcpPromptInteractionIdentity, AcpPromptInteractionKind,
-            PendingAcpPromptInteractionState, bind_pending_prompt_interaction_timeline_identity,
-            commit_prompt_interaction_response, write_pending_prompt_interaction,
+            InteractionFilter, PendingAcpPromptInteractionState,
+            bind_pending_prompt_interaction_timeline_identity, commit_prompt_interaction_response,
+            write_pending_prompt_interaction,
         },
         timeline::{
             TimelineIndexedItem, TimelineItemIdentity, permission_response_item,
@@ -52,6 +53,14 @@ pub fn cancel_pending_permission_requests(
     attempt_dir: &Utf8Path,
     decided_at: String,
 ) -> Result<()> {
+    cancel_pending_permission_requests_if(attempt_dir, decided_at, &|_| true)
+}
+
+pub(super) fn cancel_pending_permission_requests_if(
+    attempt_dir: &Utf8Path,
+    decided_at: String,
+    owns: InteractionFilter<'_>,
+) -> Result<()> {
     let Ok(entries) = fs::read_dir(attempt_dir.as_std_path()) else {
         return Ok(());
     };
@@ -71,16 +80,20 @@ pub fn cancel_pending_permission_requests(
             continue;
         };
         let request_id = &pending.identity.interaction_id;
-        if write_permission_response_if_pending(
-            attempt_dir,
-            request_id,
-            None,
-            true,
-            decided_at.clone(),
-        )? {
-            let response_path = permission_response_file(attempt_dir, request_id);
-            with_file_lock(&response_path, || remove_file_if_exists(&path))?;
+        if !owns(&pending.identity) || permission_response_file(attempt_dir, request_id).exists() {
+            continue;
         }
+        commit_permission_response(
+            attempt_dir,
+            &pending,
+            PermissionResponseState {
+                request_id: request_id.clone(),
+                option_id: None,
+                cancelled: true,
+                decided_at: decided_at.clone(),
+            },
+            Some(owns),
+        )?;
     }
     Ok(())
 }
@@ -172,6 +185,31 @@ pub fn write_permission_response_if_pending(
         Err(_) if !pending_path.exists() => return Ok(false),
         Err(error) => return Err(error),
     };
+    commit_permission_response(
+        attempt_dir,
+        &pending,
+        PermissionResponseState {
+            request_id: request_id.to_string(),
+            option_id,
+            cancelled,
+            decided_at,
+        },
+        None,
+    )
+}
+
+fn commit_permission_response(
+    attempt_dir: &Utf8Path,
+    pending: &PendingPermissionState,
+    response: PermissionResponseState,
+    cleanup: Option<InteractionFilter<'_>>,
+) -> Result<bool> {
+    let request_id = &response.request_id;
+    if request_id != &pending.identity.interaction_id {
+        return Ok(false);
+    }
+    let pending_path = pending_permission_file(attempt_dir, request_id);
+    let response_path = permission_response_file(attempt_dir, request_id);
     let timeline = match &pending.timeline_identity {
         Some(identity) => {
             crate::acp::branches::prepare_agent_timeline_storage(attempt_dir)?;
@@ -180,26 +218,35 @@ pub fn write_permission_response_if_pending(
         None => resolve_permission_identity(attempt_dir, request_id, None)?
             .map(|(identity, _)| identity),
     };
-    let response = PermissionResponseState {
-        request_id: request_id.to_string(),
-        option_id,
-        cancelled,
-        decided_at,
-    };
     commit_prompt_interaction_response(
         attempt_dir,
         &pending_path,
         &response_path,
-        &pending,
+        pending,
         timeline.as_ref(),
-        &response,
+        || {
+            if cleanup.is_some_and(|owns| !owns(&pending.identity)) {
+                return Ok(false);
+            }
+            if cleanup.is_none() {
+                return pending.identity.with_owner(attempt_dir, || {
+                    write_json(&response_path, &response)?;
+                    Ok(true)
+                });
+            }
+            write_json(&response_path, &response)?;
+            // A new occurrence can reuse this file as soon as the
+            // response lock is released. Remove only our own pending file.
+            remove_file_if_exists(&pending_path)?;
+            Ok(true)
+        },
         |event, revision| {
             permission_response_item(
                 event,
                 revision,
                 request_id,
                 response.option_id.clone(),
-                cancelled,
+                response.cancelled,
                 &response.decided_at,
             )
         },
@@ -363,8 +410,12 @@ pub fn permission_request_settlement(
             AcpInteractionSettlement::Answered
         }));
     }
-    if pending_permission_file(attempt_dir, request_id).exists() {
-        return Ok(Some(AcpInteractionSettlement::Pending));
+    let pending = pending_permission_file(attempt_dir, request_id);
+    if pending.try_exists()? {
+        return read_json::<PendingPermissionState>(&pending)?
+            .identity
+            .pending_settlement(attempt_dir)
+            .map(Some);
     }
     let item_id = format!("permission-{request_id}");
     for (_, path) in crate::acp::branches::existing_branch_timeline_paths(attempt_dir)? {

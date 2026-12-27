@@ -28,6 +28,7 @@ import type { UpdateStatusVm } from '@/types';
 
 const update = { version: '0.18.0', currentVersion: '0.17.2', notes: '## Notes\n\nShip it.' };
 const status = (overrides: Partial<UpdateStatusVm> = {}): UpdateStatusVm => ({
+  revision: 1,
   status: 'available',
   checkedAt: null,
   update,

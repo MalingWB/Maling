@@ -16,8 +16,9 @@
 - 用户 Stop 走 `session/cancel`，保持 runtime 立即 `Paused + ProcessInterrupted`。
 - session release / app close 走 bounded `session/close`；`run_kill / kill_run / killRun` 产生链路废弃。
 - 诊断会话 cleanup 走 `session/delete` first，fallback `session/close`。
+- [进程树与桌面退出](ACP进程树回收与桌面退出技术方案.md)补充了关闭边界。独立连接和未发布连接使用已有关联租约持有回收责任，发布给池后才转移。批量关闭与单会话 Stop 分离。每批只使用一个绝对截止时间，先按本代连接分组处理协议，预留时间向所有原进程组提交终止并集中核验。关闭协议无响应时不得将回合强行写为已取消。
 - adapter 生命周期从 attempt 级进程改为 `provider_id + workspace_root` 级长连接。
-- `provider.pid` 降级为 adapter process metadata，只用于诊断和 orphan cleanup，不再参与业务状态判断。
+- `provider.pid` 降级为 adapter process metadata，只用于诊断，不再参与业务状态判断。
 - 不恢复 `acp.cancel-requested` 文件。
 
 ## 2. 协议语义
@@ -122,7 +123,7 @@ Zed 参考：
 | 旧 UI / 新 UI 侧边栏 Run Stop | 整个 run 写 `Paused + ProcessInterrupted`，所有 active leaf 一起暂停，已 completed leaf 不被覆盖 | 对当前 attempt 及 AI-DYNAMIC active descendants 的 live sessions 发 `session/cancel` | 不 kill |
 | 历史 killed run | 只读兼容展示，不再由新入口生成 | 不补发协议 | 不参与新的 adapter 操作 |
 | app close | running runs 写 `Paused + ProcessInterrupted` | 对所有 live connections 的 sessions 做 bounded `session/close` | 正常退出 adapter 长连接；close 失败记录/返回，不静默吞掉 |
-| crash recovery | running runs 写 `Paused + ProcessInterrupted` | 无 live connection，不补发协议 | `provider.pid` 仅用于 orphan cleanup |
+| crash recovery | running runs 写 `Paused + ProcessInterrupted` | 无 live connection，不补发协议 | `provider.pid` 只作排障提示，禁止按提示终止进程 |
 | recoverable runtime abnormal | active attempt 写 `Paused + RuntimeAbnormal`，允许 runtime continue | 继续复用原 sessionId；若 transport 已断开则下次 continue 重新拉起 connection | 不 kill adapter 作为成功兜底 |
 | diagnostic cleanup | 不影响业务 runtime | doctor 成功后删除临时目录；失败时保留有界 raw/timeline/diagnostics bundle | 移除诊断 `provider.pid`，释放诊断 session/connection |
 | 正常 attempt 完成 | success/failure 按现有 workflow | session idle/reusable 或按策略 close | adapter 留在长连接中复用 |
@@ -261,7 +262,7 @@ PromptState: Running | CancelRequested | CancelObserved | Settled | TimedOut
 5. startup recovery：
    - 持久化 `run.status=Running` 的 run 收敛为 `Paused + ProcessInterrupted`。
    - 不从 pid 推断业务状态。
-   - `provider.pid` 只做确定属于 Gold Band 的 orphan adapter cleanup。
+   - `provider.pid` 不能证明进程归属，不用于发信号。
 
 6. `orchestrator` continue guard：
    - 删除“`provider.pid` exists => wait for provider shutdown”的业务判断。
@@ -295,7 +296,6 @@ PromptState: Running | CancelRequested | CancelObserved | Settled | TimedOut
 - 记录当前 adapter connection pid。
 - 诊断展示。
 - app close / config restart 后的进程资源清理记录。
-- crash 后 live handle 丢失时 orphan cleanup。
 
 禁止用途：
 
@@ -308,7 +308,7 @@ PromptState: Running | CancelRequested | CancelObserved | Settled | TimedOut
 实现要求：
 
 - 当前进程内优先使用 `AdapterConnectionHandle` 管理 child process。
-- 只有 crash/restart 后没有 live handle 时，才读取 `provider.pid` 做 orphan cleanup。
+- 进程终止只能通过启动时保留的原始实例控制端。重启后没有该控制端，仍保留原有 `provider.pid`，不主动终止或删除其他实例的提示。
 
 ### 5.6 前端与旧 UI 入口
 
@@ -350,7 +350,7 @@ PromptState: Running | CancelRequested | CancelObserved | Settled | TimedOut
 6. `run_pause` / 旧 UI Run Stop 已改为 pause/interrupted 语义，普通停止不再按 `provider.pid` kill adapter。
 7. `session/prompt` 正常返回 `stopReason=cancelled/canceled/interrupted` 时，ACP session metadata 保持 `cancelled`，不会被写成 `completed`。
 
-第二轮已继续落地 Phase B-D 的主链路：JSON-RPC transport 已拆为 `src/acp/connection.rs`，普通 ACP worker 改为通过 `provider_id + workspace_root` 级 connection manager 复用 adapter process；`session/update` 与 permission request 通过 `sessionId` 路由回对应 attempt，request/response 通过 pending request id 路由；普通 runtime release 不再无条件 kill adapter。app close 已接入 bounded `session/close`，`run_kill / kill_run / killRun` 产生链路已废弃，agent/provider/MCP 配置保存作为 connection restart boundary；普通 workspace 切换不关闭旧 workspace connection，以支持新 UI 多 workspace 并存。配置保存遇到 active prompt 会先阻断并提示用户停止会话；正常停止并成功 drain 后仍保留原 ACP `sessionId`，continue 使用原 `sessionId` 恢复同一业务会话；cancel drain timeout 只隔离不可安全复用的 live route/attached runtime，仍保留原 session identity，后续 continue 必须通过 `session/resume` 或 `session/load` 恢复，缺少恢复引用或能力时返回结构化错误，禁止创建新 session。`orchestrator` 的 `provider.pid exists => wait` continue guard 已删除，`provider.pid` 只保留为 adapter process metadata / orphan cleanup 线索。
+第二轮已继续落地 Phase B-D 的主链路：JSON-RPC transport 已拆为 `src/acp/connection.rs`，普通 ACP worker 改为通过 `provider_id + workspace_root` 级 connection manager 复用 adapter process；`session/update` 与 permission request 通过 `sessionId` 路由回对应 attempt，request/response 通过 pending request id 路由；普通 runtime release 不再无条件 kill adapter。app close 已接入 bounded `session/close`，`run_kill / kill_run / killRun` 产生链路已废弃，agent/provider/MCP 配置保存作为 connection restart boundary；普通 workspace 切换不关闭旧 workspace connection，以支持新 UI 多 workspace 并存。配置保存遇到 active prompt 会先阻断并提示用户停止会话；正常停止并成功 drain 后仍保留原 ACP `sessionId`，continue 使用原 `sessionId` 恢复同一业务会话；cancel drain timeout 只隔离不可安全复用的 live route/attached runtime，仍保留原 session identity，后续 continue 必须通过 `session/resume` 或 `session/load` 恢复，缺少恢复引用或能力时返回结构化错误，禁止创建新 session。`orchestrator` 的 `provider.pid exists => wait` continue guard 已删除，`provider.pid` 只保留为 adapter process metadata。
 
 ### Phase B：抽出 JSON-RPC transport
 
@@ -391,7 +391,7 @@ PromptState: Running | CancelRequested | CancelObserved | Settled | TimedOut
 1. 配置保存接入 adapter restart boundary。
 2. app close 先 close sessions，再关闭 connection。
 3. startup recovery 只依据 persisted runtime/session lifecycle 收敛业务状态。
-4. `provider.pid` 只用于 orphan cleanup。
+4. `provider.pid` 只用于诊断。
 5. 删除 pid-based continue guard。
 
 ## 7. 单元测试与回归测试
@@ -523,10 +523,7 @@ PromptState: Running | CancelRequested | CancelObserved | Settled | TimedOut
    - harness 需要模拟同一 adapter process 内多个 sessions 并发 prompt，交错返回 JSON-RPC response、`session/update` 和 permission request，验证 response 按 request id、timeline/permission 按 `sessionId` 路由。
    - 还需要覆盖 cancel A 不影响 B、close A 不影响 B、transport disconnect 后 active runtime 收敛为 `Paused + ProcessInterrupted`、continue 重新 spawn connection 且继续使用原 ACP `sessionId`。
 
-3. `provider.pid` orphan cleanup 安全模型：
-   - 本轮已完成降权：`provider.pid` 不再推导 running/stopping/continue/stop 成功，不参与 UI 状态。
-   - 后续如果要在 crash 后清理残留 adapter process，不能只凭 pid 文件 kill。必须校验 pid 仍存在、command line/cwd/env/启动 marker 能证明它是 Gold Band 为对应 workspace/provider 启动的 adapter，且 pid 未被系统复用。
-   - 建议增加 per-process nonce/marker 文件或启动 env marker；清理失败只记录诊断，不影响业务 continue，也不全局 kill `claude.exe` / `node.exe`。
+3. `provider.pid` 的安全边界已由[进程树回收与桌面退出方案](ACP进程树回收与桌面退出技术方案.md)覆盖。进程名、路径、环境、创建时间或 PID 均不能代替受管实例的系统资源。
 
 ## 11. 会话停止继续与 Timeline 运行态恢复根因修复（2026-08-20）
 

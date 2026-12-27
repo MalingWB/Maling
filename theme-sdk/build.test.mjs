@@ -374,6 +374,18 @@ test('rejects escaped and symbolic-link asset paths', async (t) => {
   });
 });
 
+test('validates the entire resource declaration before inspecting or staging any asset', async () => {
+  const result = await withBuildFixture(async (directory) => {
+    const theme = join(directory, 'themes', 'gold-band');
+    const resources = JSON.parse(await readFile(join(theme, 'resources.json'), 'utf8'));
+    await writeFile(join(theme, resources.assets[0].path), Buffer.alloc(0));
+    resources.assets.at(-1).licenseId = 'not-declared';
+    await writeFile(join(theme, 'resources.json'), JSON.stringify(resources));
+  });
+  assert.notEqual(result.status, 0);
+  assert.match(buildOutput(result), /theme\.asset-license-missing/u);
+});
+
 test('rejects duplicate IDs and case-insensitive physical-file aliases', async (t) => {
   await t.test('duplicate stable id', async () => {
     const result = await withBuildFixture(async (directory) => {

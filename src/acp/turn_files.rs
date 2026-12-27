@@ -266,6 +266,15 @@ impl TurnFileStore {
         }
     }
 
+    fn writer(&self) -> Result<super::ownership::AttemptLease> {
+        let lease = super::ownership::AttemptLease::try_write(&self.attempt_dir)?;
+        super::timeline::maintenance::check_write_under_lease(
+            &lease,
+            super::timeline::maintenance::LogKind::Timeline,
+        )?;
+        Ok(lease)
+    }
+
     pub fn capture_event_diffs(
         &self,
         turn_id: &str,
@@ -280,6 +289,7 @@ impl TurnFileStore {
         if diffs.is_empty() {
             return Ok(0);
         }
+        let _lease = self.writer()?;
         let existing = self.load_mutations()?;
         let existing_keys = existing
             .iter()
@@ -362,6 +372,7 @@ impl TurnFileStore {
     }
 
     pub fn capture_attachment_baseline(&self, turn_id: &str) -> Result<()> {
+        let _lease = self.writer()?;
         let path = self.attachment_baseline_path(turn_id);
         if path.exists() {
             return Ok(());
@@ -465,6 +476,7 @@ impl TurnFileStore {
         attachment_delta: &TurnAttachmentDelta,
         include_attachments: bool,
     ) -> Result<Option<TurnFileChangeSet>> {
+        let _lease = self.writer()?;
         let mutations = self
             .load_mutations()?
             .into_iter()
@@ -987,7 +999,7 @@ impl TurnFileStore {
         Ok(scanned)
     }
 
-    fn mutation_journal_path(&self) -> Utf8PathBuf {
+    pub(super) fn mutation_journal_path(&self) -> Utf8PathBuf {
         self.attempt_dir.join("acp.turn-file-mutations.jsonl")
     }
 
@@ -1003,7 +1015,7 @@ impl TurnFileStore {
             .join(format!("{}.json", stable_id(turn_id)))
     }
 
-    fn blob_path(&self, hash: &str) -> Utf8PathBuf {
+    pub(super) fn blob_path(&self, hash: &str) -> Utf8PathBuf {
         self.attempt_dir
             .join("acp.file-blobs")
             .join(&hash[..2])
@@ -1236,7 +1248,7 @@ fn legacy_change_set_schema_version() -> u32 {
     1
 }
 
-fn mutation_key(
+pub(super) fn mutation_key(
     turn_id: &str,
     tool_call_id: &str,
     event_seq: u64,
@@ -1336,7 +1348,7 @@ fn detect_line_ending(content: &str) -> &'static str {
     }
 }
 
-fn validate_hash(hash: &str) -> Result<()> {
+pub(super) fn validate_hash(hash: &str) -> Result<()> {
     if hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         Ok(())
     } else {

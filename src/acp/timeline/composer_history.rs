@@ -157,6 +157,7 @@ pub(crate) fn migrate_raw_agent_initial_text(attempt_dir: &Utf8Path) -> Result<b
     if !path.exists() {
         return Ok(false);
     }
+    let _lease = begin_timeline_write(&path)?;
     with_locator_recovery(&path, |_| {
         let (mut index, _) = load_or_rebuild_index_unlocked(
             &path,

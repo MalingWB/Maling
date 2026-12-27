@@ -40,12 +40,15 @@ fn invocation_with_memory(
     req.runtime_context.project_root = root.clone();
     req.adapter_workspace_dir = root;
     req.runtime_context.project_id = paths.project_id.clone();
-    req.mcp_servers = vec![serde_json::json!({
-        "name": gold_band::memory::mcp::SERVER_NAME,
-        "command": "gold-band",
-        "args": [gold_band::memory::mcp::FLAG],
-        "env": []
-    })];
+    req.mcp_servers = vec![
+        serde_json::json!({
+            "name": gold_band::memory::mcp::SERVER_NAME,
+            "command": "gold-band",
+            "args": [gold_band::memory::mcp::FLAG],
+            "env": []
+        })
+        .into(),
+    ];
     (temp, paths, req)
 }
 

@@ -1,3 +1,6 @@
+#[path = "fixtures/git_environment.rs"]
+mod git_environment;
+
 use camino::Utf8PathBuf;
 use gold_band::app::App;
 use gold_band::config::ProviderDiagnosticSnapshot;
@@ -247,7 +250,12 @@ fn with_available_claude_diagnostics(app: App) -> App {
         Ok(std::collections::BTreeMap::from([(
             "claude-acp".to_string(),
             ProviderDiagnosticSnapshot {
-                config_fingerprint: None,
+                config_fingerprint: Some(
+                    gold_band::config::catalog_agent_default_config("claude-acp")
+                        .unwrap()
+                        .diagnostic_fingerprint(&"claude-acp".parse().unwrap())
+                        .unwrap(),
+                ),
                 available: true,
                 error: None,
                 checked_at: "2026-08-17T00:00:00Z".to_string(),
@@ -2565,6 +2573,9 @@ fn ai_dynamic_foreground_continue_resumes_every_paused_leaf_until_run_settles() 
 
 #[test]
 fn ai_dynamic_run_rejects_non_git_workspace_before_provider() {
+    if git_environment::rerun_if_needed() {
+        return;
+    }
     let temp = tempdir().unwrap();
     let repo_root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
     let task_id = "task-ai-dynamic-non-git-prompt";
@@ -2581,6 +2592,9 @@ fn ai_dynamic_run_rejects_non_git_workspace_before_provider() {
 
 #[test]
 fn ai_dynamic_worktree_fanout_is_rejected_before_provider_in_non_git_workspace() {
+    if git_environment::rerun_if_needed() {
+        return;
+    }
     let temp = tempdir().unwrap();
     let repo_root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
     let task_id = "task-ai-dynamic-non-git-worktree-fanout";
@@ -3711,7 +3725,7 @@ fn ai_dynamic_workflow_invocation_pause_and_continue_resume_child_run() {
 
     let store = app
         .save_workflow_template(
-            "Child Flow".to_string(),
+            "Resume Child Flow".to_string(),
             serde_json::from_str(&format!(
                 r#"{{
                     "version": "0.1",
@@ -3737,7 +3751,7 @@ fn ai_dynamic_workflow_invocation_pause_and_continue_resume_child_run() {
     let child_template = store
         .templates
         .iter()
-        .find(|template| template.name == "Child Flow")
+        .find(|template| template.name == "Resume Child Flow")
         .unwrap();
     *workflow_id.lock().unwrap() = child_template.workflow.id.clone();
 
@@ -3831,7 +3845,7 @@ fn ai_dynamic_workflow_invocation_pause_and_continue_uses_user_message_render_mo
 
     let store = app
         .save_workflow_template(
-            "Child Flow".to_string(),
+            "Resume Message Flow".to_string(),
             serde_json::from_str(&format!(
                 r#"{{
                     "version": "0.1",
@@ -3857,7 +3871,7 @@ fn ai_dynamic_workflow_invocation_pause_and_continue_uses_user_message_render_mo
     let child_template = store
         .templates
         .iter()
-        .find(|template| template.name == "Child Flow")
+        .find(|template| template.name == "Resume Message Flow")
         .unwrap();
     *workflow_id.lock().unwrap() = child_template.workflow.id.clone();
 
@@ -3920,7 +3934,7 @@ fn ai_dynamic_pause_all_running_sessions_recursively_pauses_child_run() {
 
     let store = app
         .save_workflow_template(
-            "Child Flow".to_string(),
+            "Pause Child Flow".to_string(),
             serde_json::from_str(&format!(
                 r#"{{
                     "version": "0.1",
@@ -3946,7 +3960,7 @@ fn ai_dynamic_pause_all_running_sessions_recursively_pauses_child_run() {
     let child_template = store
         .templates
         .iter()
-        .find(|template| template.name == "Child Flow")
+        .find(|template| template.name == "Pause Child Flow")
         .unwrap();
     *workflow_id.lock().unwrap() = child_template.workflow.id.clone();
 
@@ -4003,7 +4017,7 @@ fn ai_dynamic_workflow_invocation_uses_frozen_allowed_snapshot() {
 
     let store = app
         .save_workflow_template(
-            "Child Flow".to_string(),
+            "Frozen Snapshot Flow".to_string(),
             serde_json::from_str(&format!(
                 r#"{{
                     "version": "0.1",
@@ -4029,7 +4043,7 @@ fn ai_dynamic_workflow_invocation_uses_frozen_allowed_snapshot() {
     let child_template = store
         .templates
         .iter()
-        .find(|template| template.name == "Child Flow")
+        .find(|template| template.name == "Frozen Snapshot Flow")
         .unwrap();
     *workflow_id.lock().unwrap() = child_template.workflow.id.clone();
 
