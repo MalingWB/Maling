@@ -426,9 +426,7 @@ fn workflow_output_finalize_turn_carries_no_delivery_section() {
     assert_published_pass(&finished, "dev", None, 2);
 }
 
-#[test]
-fn workflow_continued_worker_publishes_only_its_second_attempt() {
-    let temp = tempdir().unwrap();
+fn continued_worker_command() -> CreateConversationTaskCommand {
     let mut dev = worker(
         "dev",
         Some(serde_json::json!({
@@ -436,14 +434,40 @@ fn workflow_continued_worker_publishes_only_its_second_attempt() {
         })),
     );
     dev["success_condition"] = serde_json::json!({"expression": "$.result == true"});
-    let command = workflow_command(
+    workflow_command(
         serde_json::json!([dev]),
         serde_json::json!([
             { "from": "dev", "to": "$end", "on": "success" },
             { "from": "dev", "to": "dev", "on": "failure", "session": "continue" }
         ]),
+    )
+}
+
+#[test]
+fn workflow_continued_worker_cannot_publish_the_previous_attempts_result() {
+    let temp = tempdir().unwrap();
+    let finished = run_fixture(
+        &temp,
+        "delivery-workflow-continue-missing",
+        &continued_worker_command(),
     );
-    let finished = run_fixture(&temp, "delivery-workflow-continue", &command);
+    let run = success(&finished);
+    assert_eq!(run.current_attempt.as_deref(), Some("attempt-002"));
+    let saved = record(&finished);
+    assert_eq!(saved.source.locator.attempt_id, "attempt-002");
+    assert_eq!(saved.revision, 3);
+    assert!(saved.has_missing_result());
+    assert!(saved.draft.is_none());
+}
+
+#[test]
+fn workflow_continued_worker_publishes_only_its_second_attempt() {
+    let temp = tempdir().unwrap();
+    let finished = run_fixture(
+        &temp,
+        "delivery-workflow-continue",
+        &continued_worker_command(),
+    );
     let run = success(&finished);
     assert_eq!(run.current_attempt.as_deref(), Some("attempt-002"));
 
@@ -550,89 +574,53 @@ fn workflow_only_the_final_worker_owns_the_delivery() {
     assert_published_pass(&finished, "review", None, 2);
 }
 
-enum StagedPath {
-    Direct,
-    Intermediate,
-    FailedPredecessor,
-}
-
-fn staged_fixture(temp: &tempfile::TempDir, script: &str, path: StagedPath) -> Finished {
-    staged_fixture_with_claim(temp, script, path, || true)
-}
-
-fn staged_fixture_with_claim(
+/// No profile or goal opts in. A control turn between business turns must not
+/// receive the workspace, while the author can select files from both Workers.
+fn shared_fixture(
     temp: &tempfile::TempDir,
     script: &str,
-    path: StagedPath,
     current: impl Fn() -> bool + Send + Sync + 'static,
 ) -> Finished {
-    let mut dev = worker(
+    let dev = worker(
         "dev",
         Some(serde_json::json!({"kind":"json","artifact":"implementation-result"})),
     );
-    dev["goal"] = serde_json::json!(format!(
-        "Prepare report. {}",
-        crate::multica_delivery::local::MATERIALS_MARKER
-    ));
-    let mut edges = vec![];
-    if matches!(path, StagedPath::FailedPredecessor) {
-        // ACP succeeds with {"status":"done"} and a valid manifest, but the
-        // workflow rejects this result. Both edges lead to the same reviewer.
-        dev["output"]["schema"] = serde_json::json!({"status":"string"});
-        dev["success_condition"] = serde_json::json!({"expression": r#"$.status == "approved""#});
-        edges.push(serde_json::json!({"from":"dev", "to":"review", "on":"failure"}));
-    }
-    let intermediate = matches!(path, StagedPath::Intermediate);
-    let mut nodes = vec![dev];
-    if intermediate {
-        nodes.push(worker("check", None));
-        edges.push(serde_json::json!({"from":"dev", "to":"check", "on":"success"}));
-    }
-    nodes.push(worker("review", None));
-    edges.extend([
-        serde_json::json!({"from": if intermediate { "check" } else { "dev" }, "to":"review", "on":"success"}),
-        serde_json::json!({"from":"review", "to":"$end", "on":"success"}),
-    ]);
-    let command = workflow_command(serde_json::json!(nodes), serde_json::json!(edges));
+    let command = workflow_command(
+        serde_json::json!([dev, worker("check", None), worker("review", None)]),
+        serde_json::json!([
+            {"from":"dev", "to":"check", "on":"success"},
+            {"from":"check", "to":"review", "on":"success"},
+            {"from":"review", "to":"$end", "on":"success"}
+        ]),
+    );
     run_fixture_with(temp, script, &command, |app, run, claim| {
-        let schema = br#"[{"key":"report","name":"Report","type":"file","required":true}]"#;
-        let app = app
-            .with_delivery(
-                run,
-                claim.clone(),
-                Some(schema.to_vec()),
-                crate::multica_delivery::NodeRules::default(),
-                0,
-                move |live| {
-                    (live.uuid.as_ref() == Some(&claim.owner.run_uuid) && current())
-                        .then(|| claim.clone())
-                },
-            )
-            .unwrap();
-        if script == "delivery-workflow-materials-direrror" {
-            app.delivery.as_ref().unwrap().fail_next_materials_dir();
-        }
-        app
+        let schema =
+            br#"[{"key":"report","type":"file","required":true},{"key":"checks","type":"file"}]"#;
+        app.with_delivery(
+            run,
+            claim.clone(),
+            Some(schema.to_vec()),
+            crate::multica_delivery::NodeRules::default(),
+            0,
+            move |live| {
+                (live.uuid.as_ref() == Some(&claim.owner.run_uuid) && current())
+                    .then(|| claim.clone())
+            },
+        )
+        .unwrap()
     })
 }
 
-/// The claim is rechecked after the optional directory preparation: once it is
-/// revoked there, the stale producer prompt never reaches the wire.
 #[test]
-fn workflow_materials_recheck_claim_after_directory_preparation() {
+fn workflow_rechecks_claim_before_sending_shared_files() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let temp = tempdir().unwrap();
     let checks = Arc::new(AtomicUsize::new(0));
     let observed = checks.clone();
-    let finished = staged_fixture_with_claim(
-        &temp,
-        "delivery-workflow-materials",
-        StagedPath::Direct,
-        move || {
-            // Admit binding and the first prepare-time check, then revoke the claim.
-            observed.fetch_add(1, Ordering::SeqCst) < 2
-        },
-    );
+    let finished = shared_fixture(&temp, "delivery-workflow-shared", move || {
+        // Admit binding and the first prepare-time check, then revoke the claim.
+        observed.fetch_add(1, Ordering::SeqCst) < 2
+    });
     let wire = finished.paths.repo_root.join("wire-prompts.jsonl");
     assert!(
         !wire.try_exists().unwrap() || wire_prompts(&finished).is_empty(),
@@ -646,99 +634,79 @@ fn workflow_materials_recheck_claim_after_directory_preparation() {
     finished.cleanup.unwrap();
 }
 
-/// The published bytes of the `report` attachment at a revision.
-fn report_attachment(finished: &Finished, revision: u64) -> String {
-    use std::io::Read;
-    let mut content = String::new();
-    DeliveryStore::open(&finished.paths)
-        .unwrap()
-        .open_attachment(
+#[test]
+fn workflow_unmarked_workers_share_files_across_retries_but_only_the_author_publishes() {
+    let temp = tempdir().unwrap();
+    let finished = shared_fixture(&temp, "delivery-workflow-shared-retry", || true);
+    success(&finished);
+    let wire = wire_prompts(&finished);
+    assert_eq!(
+        prompts(&finished),
+        [
+            ("dev".to_string(), false),
+            ("dev".to_string(), false),
+            ("dev".to_string(), false),
+            ("check".to_string(), false),
+            ("review".to_string(), true)
+        ]
+    );
+    let shared = std::path::Path::new(wire[0]["shared"].as_str().unwrap());
+    for row in [&wire[1], &wire[3], &wire[4]] {
+        assert_eq!(row["shared"], wire[0]["shared"]);
+    }
+    assert!(wire[2]["shared"].is_null(), "hidden finalize");
+    let author = std::path::Path::new(wire[4]["directory"].as_str().unwrap());
+    assert_ne!(Some(author), shared.parent());
+    assert!(!shared.exists());
+    assert!(!author.exists());
+    // The retried author publishes its own current result, never the stale
+    // first attempt, over the files the earlier unmarked workers shared.
+    let published = assert_author(&finished, "review", None, 2);
+    assert!(!published.has_missing_result());
+    assert!(
+        matches!(
+            &published.draft,
+            Some(Delivery::Pass { note: Some(note), .. }) if note == "current"
+        ),
+        "unexpected draft: {:?}",
+        published.draft
+    );
+    let saved = record(&finished);
+    assert_eq!(saved.attachments.len(), 2);
+    let store = DeliveryStore::open(&finished.paths).unwrap();
+    let open = |field: &str| {
+        store.open_attachment(
             &finished.claim.owner,
             &finished.claim.remote_task_id,
-            revision,
-            "report",
+            saved.revision,
+            field,
         )
-        .unwrap()
-        .read_to_string(&mut content)
-        .unwrap();
-    content
+    };
+    for (field, expected) in [("report", "verified"), ("checks", "checked")] {
+        assert_eq!(
+            std::io::read_to_string(open(field).unwrap()).unwrap(),
+            expected
+        );
+    }
+    assert!(matches!(open("unused.txt"), Err(StoreError::NotFound)));
 }
 
 #[test]
-fn workflow_materials_directory_failure_still_sends_dev_and_publishes_final_file() {
+fn workflow_ignores_forged_shared_result_when_author_writes_nothing() {
     let temp = tempdir().unwrap();
-    let finished = staged_fixture(
-        &temp,
-        "delivery-workflow-materials-direrror",
-        StagedPath::Direct,
-    );
+    let finished = shared_fixture(&temp, "delivery-workflow-shared-missing", || true);
     success(&finished);
-    let wire = wire_prompts(&finished);
-    assert_eq!(wire.len(), 3, "{wire:?}");
-    for (row, node, delivery) in [
-        (&wire[0], "dev", false),
-        (&wire[1], "dev", false),
-        (&wire[2], "review", true),
-    ] {
-        assert_eq!(row["node"], node);
-        assert_eq!(row["delivery"], delivery);
-        assert!(row["materials"].is_null());
-    }
-    assert!(wire[2]["offered"].is_null());
-    assert_published_pass(&finished, "review", None, 2);
-    assert_eq!(report_attachment(&finished, 2), "final report");
+    assert_missing_result(&finished, "review", None, 2);
 }
 
 #[test]
-fn workflow_materials_successful_retry_offers_only_the_new_snapshot() {
+fn workflow_missing_shared_attachment_does_not_publish_a_partial_or_missing_result() {
     let temp = tempdir().unwrap();
-    let finished = staged_fixture(
-        &temp,
-        "delivery-workflow-materials-retry",
-        StagedPath::Direct,
-    );
+    let finished = shared_fixture(&temp, "delivery-workflow-shared-absent", || true);
     success(&finished);
-    let wire = wire_prompts(&finished);
-    assert_eq!(wire.len(), 4, "{wire:?}");
-    assert_eq!(wire[0]["node"], "dev");
-    assert_eq!(wire[1]["node"], "dev");
-    assert_ne!(wire[0]["materials"], wire[1]["materials"]);
-    for row in &wire[..2] {
-        assert!(!std::path::Path::new(row["materials"].as_str().unwrap()).exists());
-    }
-    assert!(wire[..3].iter().all(|row| row["delivery"] == false));
-    assert!(wire[2..].iter().all(|row| row["materials"].is_null()));
-    assert_eq!(wire[3]["node"], "review");
-    assert_eq!(wire[3]["delivery"], true);
-    let offered = &wire[3]["offered"];
-    assert_eq!(offered.as_object().unwrap().len(), 3);
-    assert_eq!(offered["type"], "text/html");
-    let record = record(&finished);
-    assert_eq!(
-        record.revision, 2,
-        "only the final worker begins and publishes"
-    );
-    assert_eq!(record.source.locator.node_id, "review");
-    assert!(matches!(&record.draft.unwrap().fields().unwrap()["report"],
-        crate::multica_delivery::FieldValue::Material(id) if id == &offered["id"]));
-    assert_eq!(report_attachment(&finished, record.revision), "verified");
-}
-
-/// Materials reach an author only across a direct success edge: an intermediate
-/// node or a failed predecessor leaves the author without an offer.
-#[test]
-fn workflow_materials_require_a_direct_success_edge() {
-    for path in [StagedPath::Intermediate, StagedPath::FailedPredecessor] {
-        let temp = tempdir().unwrap();
-        let finished = staged_fixture(&temp, "delivery-workflow-materials", path);
-        success(&finished);
-        let wire = wire_prompts(&finished);
-        assert!(wire[0]["materials"].is_string());
-        let author = wire.last().unwrap();
-        assert_eq!(author["delivery"], true);
-        assert!(author["offered"].is_null());
-        assert_unsettled(&record(&finished), 1);
-    }
+    let saved = record(&finished);
+    assert_unsettled(&saved, 1);
+    assert!(saved.attachments.is_empty());
 }
 
 /// Publication reads the latest plan. A Worker appended after dispatch becomes

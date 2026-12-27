@@ -441,9 +441,7 @@ pub(super) fn started_task_matches(
 fn field_to_json(value: &FieldValue) -> serde_json::Value {
     match value {
         FieldValue::Number(number) => serde_json::Value::Number(number.clone()),
-        FieldValue::Text(text) | FieldValue::File(text) | FieldValue::Material(text) => {
-            serde_json::Value::String(text.clone())
-        }
+        FieldValue::Text(text) | FieldValue::File(text) => serde_json::Value::String(text.clone()),
     }
 }
 

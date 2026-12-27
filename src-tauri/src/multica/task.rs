@@ -7,7 +7,7 @@ use anyhow::{Result, ensure};
 use gold_band::{
     app::{
         CreateConversationTaskCommand,
-        multica_task::{self, Claim, Gateway, Outcome, Target},
+        multica_task::{self, Claim, Gateway, LaunchMode, Outcome, Target},
         observability::TranscriptDelivery,
     },
     config::RemoteTranscriptOrigin,
@@ -66,6 +66,7 @@ async fn run<R: Runtime>(
         target,
         command,
         Launch {
+            mode: LaunchMode::Manual,
             registration,
             source_content,
             started,
@@ -78,6 +79,7 @@ async fn run<R: Runtime>(
 /// The preview and the one local launch receipt belong to the original registration,
 /// never to whichever registration happens to be current after the queue wait.
 struct Launch {
+    mode: LaunchMode,
     registration: Arc<RuntimeRegistration>,
     source_content: String,
     started: tokio::sync::oneshot::Sender<ConversationRunLocatorVm>,
@@ -93,6 +95,7 @@ async fn run_pinned<R: Runtime>(
 ) -> Result<Outcome> {
     let shared = bridge::shared_multica_state(&app).ok_or(MulticaError::RuntimeOffline)?;
     let Launch {
+        mode,
         registration,
         source_content,
         started,
@@ -139,6 +142,7 @@ async fn run_pinned<R: Runtime>(
         let outcome = multica_task::run(
             &worker,
             target,
+            mode,
             &command,
             &source_content,
             gateway.clone(),

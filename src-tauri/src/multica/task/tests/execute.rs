@@ -9,6 +9,7 @@ use crate::multica::task::{
 };
 use gold_band::{
     acp::client,
+    app::multica_task::LaunchMode,
     dsl::WorkflowDsl,
     storage::{StoragePathConfig, active_storage_path_config, configure_storage_paths},
 };
@@ -82,7 +83,6 @@ struct MockGateway {
     claims: AtomicUsize,
     calls: Mutex<Vec<&'static str>>,
     registered_task: OnceLock<String>,
-    finish: Mutex<Option<mpsc::Receiver<()>>>,
     refuse_start: bool,
 }
 
@@ -95,7 +95,6 @@ impl MockGateway {
             claims: AtomicUsize::new(0),
             calls: Mutex::new(Vec::new()),
             registered_task: OnceLock::new(),
-            finish: Mutex::new(None),
             refuse_start: false,
         })
     }
@@ -155,11 +154,6 @@ impl Gateway for MockGateway {
         if target != &self.target || request.task.owner.project_id != self.project_id {
             return SubmissionReply::Rejected;
         }
-        if let Some(finish) = self.finish.lock().unwrap().take() {
-            finish
-                .recv_timeout(WAIT)
-                .expect("claim IPC waited for the delivery to finish");
-        }
         self.calls.lock().unwrap().push("send");
         SubmissionReply::Accepted
     }
@@ -184,14 +178,17 @@ fn remote_command_preserves_composer_choices_and_rejects_the_old_wire_shape() {
     assert_eq!(command.content, "edited");
     assert_eq!(command.selected_branch.as_deref(), Some("topic"));
     assert_eq!(json!(command.work_location), input["workLocation"]);
-    assert!(
-        serde_json::from_value::<StartRemoteTaskRequest>(json!({
-            "locator": { "workspaceId":"ws", "bindingGeneration":0, "runtimeId":"runtime",
-                "registrationId":"registration", "remoteTaskId":REMOTE },
-            "sourceContent":"preview", "input": input, "supplement":"legacy"
-        }))
-        .is_err()
-    );
+    let request = json!({
+        "locator": { "workspaceId":"ws", "bindingGeneration":0, "runtimeId":"runtime",
+            "registrationId":"registration", "remoteTaskId":REMOTE },
+        "sourceContent":"preview", "input": input
+    });
+    assert!(serde_json::from_value::<StartRemoteTaskRequest>(request.clone()).is_ok());
+    for (key, value) in [("supplement", "legacy"), ("launchMode", "automatic")] {
+        let mut invalid = request.clone();
+        invalid[key] = json!(value);
+        assert!(serde_json::from_value::<StartRemoteTaskRequest>(invalid).is_err());
+    }
 }
 
 #[tokio::test]
@@ -203,6 +200,7 @@ async fn replacement_after_preflight_cannot_claim_for_the_old_preview() {
     let gateway = MockGateway::new(&target, &project, INPUT);
     let (started, receipt) = tokio::sync::oneshot::channel();
     let launch = crate::multica::task::Launch {
+        mode: LaunchMode::Manual,
         registration,
         source_content: INPUT.into(),
         started,
@@ -491,7 +489,7 @@ fn core_exe() -> String {
 
 #[tokio::test]
 #[ignore = "requires GB_TEST_CORE_ACP_EXE pointing to the gold-band libtest executable"]
-async fn start_direct_remote_task_executes_and_reports_submission() {
+async fn start_direct_remote_task_executes_and_leaves_a_pending_draft() {
     let exe = core_exe();
     let Some(home) = isolated_home() else {
         return;
@@ -521,7 +519,19 @@ async fn start_direct_remote_task_executes_and_reports_submission() {
     let mut request = start_request(&target, &registration_id, &project);
     request.input.content = "edited request + handoff + only local note".into();
     let (release, hold) = mpsc::channel();
-    *gateway.finish.lock().unwrap() = Some(hold);
+    // A manual run has no automatic transport to fence. Hold the actual run
+    // completion instead: the start receipt must arrive before it is released.
+    let hold = Mutex::new(hold);
+    desktop
+        .lifecycle_bus()
+        .subscribe_inline(Arc::new(move |event| {
+            if matches!(event, RuntimeLifecycleEvent::RunCompleted { .. }) {
+                hold.lock()
+                    .unwrap()
+                    .recv_timeout(WAIT)
+                    .expect("claim IPC waited for run completion");
+            }
+        }));
     let settled = completion(&app, &request);
 
     let started = start_remote_queued_task(app.handle().clone(), request)
@@ -530,7 +540,7 @@ async fn start_direct_remote_task_executes_and_reports_submission() {
     assert_eq!(started.project_id, project);
     assert_eq!(&started.task_id, gateway.registered_task.get().unwrap());
     assert!(started.task_uuid.is_some());
-    // The command returned while the transport is still fenced by this gate.
+    // The command returned while run completion is still fenced by this gate.
     assert_eq!(
         *gateway.calls.lock().unwrap(),
         ["claim", "register", "start"]
@@ -552,11 +562,11 @@ async fn start_direct_remote_task_executes_and_reports_submission() {
     assert_eq!(vm["delivery"]["revision"], 2);
     assert_eq!(vm["delivery"]["conclusion"], "pass");
     assert_eq!(vm["delivery"]["missingResult"], false);
-    assert_eq!(vm["delivery"]["submission"], json!({"state": "accepted"}));
+    assert_eq!(vm["delivery"]["submission"], json!({"state": "none"}));
     assert_eq!(gateway.claims.load(Ordering::SeqCst), 1);
     assert_eq!(
         *gateway.calls.lock().unwrap(),
-        ["claim", "register", "start", "send"]
+        ["claim", "register", "start"]
     );
     let wire = std::fs::read_to_string(paths.repo_root.join("wire-prompt.json")).unwrap();
     assert!(wire.contains("edited request + handoff"), "{wire}");
@@ -570,7 +580,7 @@ async fn start_direct_remote_task_executes_and_reports_submission() {
 
 #[tokio::test]
 #[ignore = "requires GB_TEST_CORE_ACP_EXE pointing to the gold-band libtest executable"]
-async fn start_workflow_remote_task_uses_saved_template_and_reports_submission() {
+async fn start_workflow_remote_task_uses_saved_template_and_leaves_a_pending_draft() {
     let exe = core_exe();
     let Some(home) = isolated_home() else {
         return;
@@ -644,11 +654,11 @@ async fn start_workflow_remote_task_uses_saved_template_and_reports_submission()
     assert_eq!(vm["delivery"]["revision"], 2);
     assert_eq!(vm["delivery"]["conclusion"], "pass");
     assert_eq!(vm["delivery"]["missingResult"], false);
-    assert_eq!(vm["delivery"]["submission"], json!({"state": "accepted"}));
+    assert_eq!(vm["delivery"]["submission"], json!({"state": "none"}));
     assert_eq!(gateway.claims.load(Ordering::SeqCst), 1);
     assert_eq!(
         *gateway.calls.lock().unwrap(),
-        ["claim", "register", "start", "send"]
+        ["claim", "register", "start"]
     );
     let journal = std::fs::read_to_string(paths.repo_root.join("wire-prompts.jsonl"))
         .expect("workflow fixture journal");

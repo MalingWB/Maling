@@ -6,7 +6,7 @@ use std::sync::Arc;
 use gold_band::{
     app::{
         CreateConversationTaskCommand,
-        multica_task::{Gateway, Target},
+        multica_task::{Gateway, LaunchMode, Target},
     },
     multica_delivery::local::{PendingScope, StoreError},
     provider::ConversationPromptInput,
@@ -186,6 +186,7 @@ pub(crate) async fn start_remote_queued_task<R: Runtime>(
     // rechecks that exact instance at admission, registration, start and bind.
     let (started, receipt) = tokio::sync::oneshot::channel();
     let launch = Launch {
+        mode: LaunchMode::Manual,
         registration: registration.clone(),
         source_content,
         started,

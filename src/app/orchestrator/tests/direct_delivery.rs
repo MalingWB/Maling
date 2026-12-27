@@ -167,7 +167,12 @@ fn run_direct_follow_ups(app: &App, run: &RunState, claim: &DeliveryTask) -> Res
     let (_, first_dir) = wire_delivery(first_wire[0]["text"].as_str().unwrap());
     // Same request, session, Attempt and successful Run. The manual path has no
     // automatic scheduler: exercise its real admission and claim boundaries.
-    for (operation, revision) in [("chat", 2), ("work", 2), ("lost-before-begin", 4)] {
+    for (operation, revision) in [
+        ("chat", 2),
+        ("no-result", 2),
+        ("work", 3),
+        ("lost-before-begin", 5),
+    ] {
         let submission = AcpPromptSubmission {
             turn_id: operation.into(),
             operation_id: format!("op-{operation}"),
@@ -250,6 +255,10 @@ fn run_direct_follow_ups(app: &App, run: &RunState, claim: &DeliveryTask) -> Res
             conn.execute_batch("BEGIN IMMEDIATE")?;
             *writer.lock().unwrap() = Some(conn);
         }
+        let skip_result = paths.repo_root.join("wire-skip-result");
+        if operation == "no-result" {
+            std::fs::write(&skip_result, b"")?;
+        }
         current.register_acp_direct_session(&context, None);
         let sent =
             current.run_admitted_acp_prompt(prepared.prompt, owner.clone(), |prompt, owner| {
@@ -291,6 +300,9 @@ fn run_direct_follow_ups(app: &App, run: &RunState, claim: &DeliveryTask) -> Res
                     }),
                 )
             });
+        if operation == "no-result" {
+            std::fs::remove_file(skip_result)?;
+        }
         let finish = |turn_id: &str, outcome| {
             current.clone_for_background().emit_acp_turn_finished(
                 context.clone(),
@@ -354,15 +366,21 @@ fn run_direct_follow_ups(app: &App, run: &RunState, claim: &DeliveryTask) -> Res
         finish(INITIAL_DIRECT_TURN_ID, AcpTurnOutcome::Completed);
         let pending = load();
         assert_eq!(pending.revision, revision + 1);
-        assert_eq!(pending.source.prompt_id, operation);
-        assert!(pending.draft.is_none());
+        assert_eq!(pending.source, before.source);
+        assert_eq!(pending.draft, before.draft);
         assert!(
             !pending.has_missing_result(),
             "initial finish settled {operation}"
         );
         finish(operation, result.turn_outcome);
         let record = load();
+        if operation == "no-result" {
+            assert_eq!(record, pending);
+            assert!(current.published_delivery(run).is_none());
+            continue;
+        }
         assert_eq!(record.revision, pending.revision + 1);
+        assert_eq!(record.source.prompt_id, operation);
         assert_eq!(record.source.locator, *l);
         assert_eq!(
             record.source.prompt_event_id,

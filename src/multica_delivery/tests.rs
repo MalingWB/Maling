@@ -42,7 +42,7 @@ fn pass_preserves_values_until_schema_validation() {
 fn fail_separates_proposals_existing_ids_and_local_references() {
     let delivery = parse(json!({
         "conclusion":"fail", "reason":"金额不一致", "note":"复现稳定",
-        "fields":{"report":{"file":"报告 1.html"}, "logs":{"material_id":"m1"}},
+        "fields":{"report":{"file":"报告 1.html"}, "logs":{"file":"logs.txt"}},
         "defects":[{"title":"退款差异", "severity":"major", "found_stage":"test"}],
         "bug_ids":[ID]
     }))
@@ -54,7 +54,7 @@ fn fail_separates_proposals_existing_ids_and_local_references() {
             note: Some("复现稳定".into()),
             fields: DeliveryFields::from([
                 ("report".into(), FieldValue::File("报告 1.html".into())),
-                ("logs".into(), FieldValue::Material("m1".into())),
+                ("logs".into(), FieldValue::File("logs.txt".into())),
             ]),
             defects: vec![NewDefect {
                 title: "退款差异".into(),
@@ -330,13 +330,22 @@ fn rejects_invalid_field_shapes_and_ambiguous_local_references() {
         json!(["a"]),
         json!({}),
         json!({"file":1}),
-        json!({"material_id":" "}),
-        json!({"material_id":"m1", "file":"a"}),
     ] {
         assert_eq!(
             parse(json!({"conclusion":"pass", "fields":{"result":value}})),
             Err(DeliveryError::InvalidField {
                 field: "result".into()
+            })
+        );
+    }
+    for reference in [
+        json!({"material_id":"m1"}),
+        json!({"material_id":"m1", "file":"a"}),
+    ] {
+        assert_eq!(
+            parse(json!({"conclusion":"pass", "fields":{"result":reference}})),
+            Err(DeliveryError::UnexpectedField {
+                pointer: "/fields/result/material_id".into()
             })
         );
     }
@@ -384,17 +393,13 @@ fn file_is_a_single_portable_name_not_a_path_device_or_stream() {
 }
 
 #[test]
-fn files_and_materials_share_a_limit_without_counting_links() {
+fn local_files_are_bounded_without_counting_links() {
     let mut fields = json!({"link":"https://example.org/report.html"});
     for i in 0..MAX_LOCAL_ATTACHMENTS {
-        fields[format!("report{i}")] = if i % 2 == 0 {
-            json!({"file":format!("{i}.html")})
-        } else {
-            json!({"material_id":format!("m{i}")})
-        };
+        fields[format!("report{i}")] = json!({"file":format!("{i}.html")});
     }
     assert!(parse(json!({"conclusion":"pass", "fields":fields})).is_ok());
-    fields["extra"] = json!({"material_id":"extra"});
+    fields["extra"] = json!({"file":"extra"});
     assert_eq!(
         parse(json!({"conclusion":"pass", "fields":fields})),
         Err(DeliveryError::TooManyLocalAttachments)

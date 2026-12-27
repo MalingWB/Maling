@@ -1,10 +1,12 @@
 //! Contract-level HTTP integration for the real gateway: claim -> start ->
-//! real ACP direct execution -> conclusion over the expected wire paths.
+//! real ACP direct execution -> review in the original run -> explicit submission.
 
 use super::*;
 use crate::multica::task::{
+    delivery_actions::{LocalDeliveryRequest, get_local_delivery_state, submit_local_delivery},
     execute::start_remote_queued_task,
     gateway::{HttpGateway, TokenKey, apply_registration},
+    pending::{LocalPendingQuery, list_local_pending_submissions},
     tests::execute::{completion, direct_request as start_request},
 };
 use gold_band::{
@@ -345,7 +347,49 @@ async fn http_gateway_claims_starts_executes_and_submits_pass_over_contract_http
     assert_eq!(vm["delivery"]["revision"], 2);
     assert_eq!(vm["delivery"]["conclusion"], "pass");
     assert_eq!(vm["delivery"]["confirmed"], false);
-    assert_eq!(vm["delivery"]["submission"], json!({"state": "accepted"}));
+    assert_eq!(vm["delivery"]["submission"], json!({"state": "none"}));
+    for event in collected {
+        deliver_test_event(app.handle(), event, || {}).await;
+    }
+    assert!(!shared.lock().unwrap().active_runs.contains_key(REMOTE));
+
+    // The worker is gone. Its original run and the pending list must still resolve
+    // the same draft; only the explicit command may consume the retained claim.
+    let session = get_local_delivery_state(app.handle().clone(), started)
+        .await
+        .unwrap()
+        .expect("the completed session still owns a pending delivery");
+    let session = json!(session);
+    assert_eq!(session["locator"], vm["locator"]);
+    assert_eq!(session["delivery"], vm["delivery"]);
+    let page = list_local_pending_submissions(
+        app.handle().clone(),
+        LocalPendingQuery {
+            workspace_id: target.scope.workspace_id.clone(),
+            binding_generation: target.generation,
+            category: "draft".into(),
+            cursor: None,
+            registration_id: Some(registration_id),
+        },
+    )
+    .await
+    .unwrap();
+    let page = json!(page);
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["remoteTaskId"], REMOTE);
+    assert_eq!(items[0]["revision"], session["delivery"]["revision"]);
+    assert_eq!(items[0]["state"], "none");
+    let submitted = submit_local_delivery(
+        app.handle().clone(),
+        LocalDeliveryRequest {
+            locator: serde_json::from_value(session["locator"].clone()).unwrap(),
+            revision: session["delivery"]["revision"].as_u64().unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(json!(submitted)["submission"], json!({"state": "accepted"}));
 
     let mut requests = server.join().unwrap();
     assert!(requests[1].starts_with("POST /api/daemon/tasks/remote-task/start "));
@@ -425,10 +469,6 @@ async fn http_gateway_claims_starts_executes_and_submits_pass_over_contract_http
 
     let wire = std::fs::read_to_string(paths.repo_root.join("wire-prompt.json")).unwrap();
     assert!(wire.contains("direct fixture request"), "{wire}");
-    for event in collected {
-        deliver_test_event(app.handle(), event, || {}).await;
-    }
-    assert!(!shared.lock().unwrap().active_runs.contains_key(REMOTE));
 }
 
 #[tokio::test]

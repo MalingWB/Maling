@@ -32,7 +32,6 @@ pub enum FieldValue {
     /// Includes links and existing attachment IDs until the schema identifies their type.
     Text(String),
     File(String),
-    Material(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -298,33 +297,22 @@ fn parse_fields(value: Option<Value>) -> Result<DeliveryFields, DeliveryError> {
             Value::Number(number) => FieldValue::Number(number),
             Value::String(text) => FieldValue::Text(text),
             Value::Object(mut reference) => {
-                if let Some(key) = reference
-                    .keys()
-                    .find(|k| !matches!(k.as_str(), "file" | "material_id"))
-                {
+                if let Some(key) = reference.keys().find(|key| key.as_str() != "file") {
                     return Err(DeliveryError::UnexpectedField {
                         pointer: json_pointer(["fields", &field, key]),
                     });
                 }
-                if reference.len() != 1 {
+                let Some(Value::String(name)) = reference.remove("file") else {
                     return Err(DeliveryError::InvalidField { field });
-                }
+                };
                 attachments += 1;
                 if attachments > MAX_LOCAL_ATTACHMENTS {
                     return Err(DeliveryError::TooManyLocalAttachments);
                 }
-                if let Some(Value::String(name)) = reference.remove("file") {
-                    if !safe_file_name(&name) {
-                        return Err(DeliveryError::UnsafeFileName { field });
-                    }
-                    FieldValue::File(name)
-                } else if let Some(Value::String(id)) = reference.remove("material_id")
-                    && valid_key(&id)
-                {
-                    FieldValue::Material(id)
-                } else {
-                    return Err(DeliveryError::InvalidField { field });
+                if !safe_file_name(&name) {
+                    return Err(DeliveryError::UnsafeFileName { field });
                 }
+                FieldValue::File(name)
             }
             _ => return Err(DeliveryError::InvalidField { field }),
         };

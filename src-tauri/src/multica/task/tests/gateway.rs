@@ -546,8 +546,8 @@ fn submission_mapping_serializes_pass_fields_and_empty_output() {
         FieldValue::File("00000000-0000-4000-8000-000000000001".into()),
     );
     fields.insert(
-        "material".into(),
-        FieldValue::Material("https://example.invalid/ref".into()),
+        "link".into(),
+        FieldValue::Text("https://example.invalid/ref".into()),
     );
     let pass = Delivery::Pass {
         fields: fields.clone(),
@@ -563,7 +563,7 @@ fn submission_mapping_serializes_pass_fields_and_empty_output() {
                 "count": 7,
                 "text": "hello",
                 "file": "00000000-0000-4000-8000-000000000001",
-                "material": "https://example.invalid/ref"
+                "link": "https://example.invalid/ref"
             },
             "note": "done"
         })

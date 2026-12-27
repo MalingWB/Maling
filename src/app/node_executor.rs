@@ -827,8 +827,6 @@ pub(crate) fn build_worker_invocation(
         &runtime_context,
         &super::delivery::DeliveryNode {
             workflow,
-            round,
-            profile_content: profile_content.as_deref(),
             direct_first_turn: session_mode == SessionMode::New
                 && round.trigger == crate::domain::RoundTrigger::Initial
                 && prompt_envelope == crate::dsl::PromptEnvelopeMode::RawAgent

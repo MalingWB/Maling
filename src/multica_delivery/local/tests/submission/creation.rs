@@ -245,7 +245,7 @@ fn retry_creates_only_the_defect_with_a_changed_title_after_edit() {
 }
 
 #[test]
-fn a_fresh_turn_starts_without_the_created_facts_of_the_previous_one() {
+fn only_a_published_replacement_discards_the_previous_submission_and_created_facts() {
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
     let f = DirectFixture::new(&task.owner, "prompt-1", 0);
@@ -269,11 +269,27 @@ fn a_fresh_turn_starts_without_the_created_facts_of_the_previous_one() {
     assert_eq!(unknown.state, SubmissionState::Unknown);
     assert_eq!(defect_id(&store, &task), [first]);
 
-    // Editing the same turn keeps the fact; the next turn does not inherit it.
+    let retry = DirectFixture::new(&task.owner, "prompt-2", 0);
+    let absent = store
+        .begin(&task, None, retry.source.clone(), revision)
+        .unwrap();
+    let retained = store.promote(absent, &retry.finish()).unwrap();
+    let saved = record(&store, &task);
+    assert_eq!(saved.submission, unknown);
+    assert_eq!(saved.source, f.source);
+    assert_eq!(saved.confirmed_revision, None);
+    assert_eq!(defect_id(&store, &task), [first]);
+    // The old confirmation cannot authorize a new revision, or block reconfirming it.
+    store
+        .confirm_defects(&task, retained, || Some(auth.clone()))
+        .unwrap();
+    assert_eq!(record(&store, &task).confirmed_revision, Some(retained));
+
+    // Editing the same draft keeps the fact; a new publication does not inherit it.
     let edited = store
         .save(
             &task,
-            revision,
+            retained,
             DraftInput {
                 conclusion: DraftConclusion::Fail,
                 reason: Some("mismatch".into()),
@@ -285,11 +301,18 @@ fn a_fresh_turn_starts_without_the_created_facts_of_the_previous_one() {
         )
         .unwrap();
     assert_eq!(defect_id(&store, &task), [first]);
-    let retry = DirectFixture::new(&task.owner, "prompt-2", 0);
-    store
-        .begin(&task, None, retry.source.clone(), edited)
+    let replacement = DirectFixture::new(&task.owner, "prompt-3", 0);
+    let turn = store
+        .begin(&task, None, replacement.source.clone(), edited)
         .unwrap();
-    assert!(record(&store, &task).created.0.is_empty());
+    assert_eq!(defect_id(&store, &task), [first]);
+    write_result(&turn, &draft_with(&["one"], &[]));
+    store.promote(turn, &replacement.finish()).unwrap();
+    let saved = record(&store, &task);
+    assert_eq!(saved.source, replacement.source);
+    assert_eq!(saved.confirmed_revision, None);
+    assert_eq!(saved.submission.state, SubmissionState::None);
+    assert!(saved.created.0.is_empty());
 }
 
 #[test]

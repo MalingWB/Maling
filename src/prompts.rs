@@ -114,8 +114,8 @@ pub const RUNTIME_INVALID_OUTPUT_REPAIR: LocalizedText =
     localized_prompt!("runtime/invalid_output_repair.md");
 pub const RUNTIME_SCHEDULED_TASK_CONTEXT: LocalizedText =
     localized_prompt!("runtime/scheduled_task_context.md");
-pub const RUNTIME_REMOTE_TASK_MATERIALS: LocalizedText =
-    localized_prompt_zh_en!("runtime/remote_task_materials.md");
+pub const RUNTIME_REMOTE_TASK_SHARED_FILES: LocalizedText =
+    localized_prompt_zh_en!("runtime/remote_task_shared_files.md");
 pub const RUNTIME_REMOTE_TASK_DELIVERY: LocalizedText =
     localized_prompt_zh_en!("runtime/remote_task_delivery.md");
 pub const RUNTIME_ARTIFACT_FINALIZE: LocalizedText =
@@ -276,8 +276,8 @@ pub const BUNDLED_PROMPTS: &[(&str, LocalizedText)] = &[
         RUNTIME_SCHEDULED_TASK_CONTEXT,
     ),
     (
-        "runtime/remote_task_materials.md",
-        RUNTIME_REMOTE_TASK_MATERIALS,
+        "runtime/remote_task_shared_files.md",
+        RUNTIME_REMOTE_TASK_SHARED_FILES,
     ),
     (
         "runtime/remote_task_delivery.md",

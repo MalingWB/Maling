@@ -1,15 +1,12 @@
 use std::path::Path;
 
-use super::{
-    DeliveryTurn, MaterialTurn,
-    files::{Attachment, MAX_ATTACHMENT_BYTES, MAX_MATERIALS_BYTES},
-};
+use super::{DeliveryTurn, StoreError, WorkflowFiles, files::MAX_ATTACHMENT_BYTES};
 use crate::config::DesktopLanguage;
 use crate::multica_delivery::{
     MAX_DELIVERY_BYTES, MAX_LOCAL_ATTACHMENTS, MAX_NEW_DEFECTS, MAX_OUTPUT_CHARS, NodeRules,
 };
-use crate::prompts::{self, RUNTIME_REMOTE_TASK_DELIVERY, RUNTIME_REMOTE_TASK_MATERIALS};
-use crate::provider::{PromptHiddenSection, file_mime_type};
+use crate::prompts::{self, RUNTIME_REMOTE_TASK_DELIVERY, RUNTIME_REMOTE_TASK_SHARED_FILES};
+use crate::provider::PromptHiddenSection;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum DeliveryPromptError {
@@ -21,28 +18,24 @@ pub enum DeliveryPromptError {
     Render,
 }
 
-impl MaterialTurn {
+impl WorkflowFiles {
     pub(crate) fn system_section(
         &self,
         language: DesktopLanguage,
-    ) -> Result<PromptHiddenSection, DeliveryPromptError> {
-        let directory = self
-            .output
-            .path()
-            .to_str()
-            .ok_or(DeliveryPromptError::InvalidDirectory)?;
+    ) -> Result<PromptHiddenSection, StoreError> {
+        self.check()?;
+        let directory = self.output.files_path();
         let content = prompts::render(
-            RUNTIME_REMOTE_TASK_MATERIALS.resolve(language),
+            RUNTIME_REMOTE_TASK_SHARED_FILES.resolve(language),
             serde_json::json!({
-                "materials_dir": directory,
-                "manifest_kib": MAX_MATERIALS_BYTES / 1024,
+                "shared_files": directory.to_str().ok_or(StoreError::Unavailable)?,
                 "max_attachments": MAX_LOCAL_ATTACHMENTS,
                 "attachment_mib": MAX_ATTACHMENT_BYTES / (1024 * 1024),
             }),
         )
-        .map_err(|_| DeliveryPromptError::Render)?;
+        .map_err(|_| StoreError::Unavailable)?;
         Ok(PromptHiddenSection {
-            title: "Gold Band remote task materials".into(),
+            title: "Gold Band remote task shared files".into(),
             content,
         })
     }
@@ -57,32 +50,25 @@ impl DeliveryTurn {
             RUNTIME_REMOTE_TASK_DELIVERY.resolve(language),
             self.path(),
             self.schema_json(),
-            self.material_entries().map(|(_, attachment)| attachment),
+            self.shared_files
+                .as_ref()
+                .map(|shared| shared.output.files_path())
+                .as_deref(),
             &self.rules,
         )
     }
 }
 
-fn render_section<'a>(
+fn render_section(
     template: &str,
     directory: &Path,
     schema_json: &[u8],
-    materials: impl IntoIterator<Item = &'a Attachment>,
+    shared_files: Option<&Path>,
     rules: &NodeRules,
 ) -> Result<PromptHiddenSection, DeliveryPromptError> {
-    // Never serialize the private manifest, snapshot location or file digests.
-    let summaries: Vec<_> = materials
-        .into_iter()
-        .map(|a| {
-            serde_json::json!({
-                "id": a.field,
-                "name": a.name,
-                "type": file_mime_type(Path::new(&a.name)),
-            })
-        })
-        .collect();
-    let materials_json =
-        (!summaries.is_empty()).then(|| serde_json::Value::Array(summaries).to_string());
+    let shared_files = shared_files
+        .map(|path| path.to_str().ok_or(DeliveryPromptError::InvalidDirectory))
+        .transpose()?;
     let delivery_dir = directory
         .to_str()
         .ok_or(DeliveryPromptError::InvalidDirectory)?;
@@ -94,7 +80,7 @@ fn render_section<'a>(
         serde_json::json!({
             "delivery_dir": delivery_dir,
             "schema_json": schema_json,
-            "materials_json": materials_json,
+            "shared_files": shared_files,
             "result_kib": MAX_DELIVERY_BYTES / 1024,
             "max_defects": MAX_NEW_DEFECTS,
             "max_attachments": MAX_LOCAL_ATTACHMENTS,
@@ -128,7 +114,7 @@ mod tests {
                 template,
                 Path::new(dir),
                 schema.as_bytes(),
-                &[],
+                None,
                 &NodeRules::default(),
             )
             .unwrap();
@@ -158,6 +144,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn workflow_templates_distinguish_the_turn_manifest_from_the_shared_files() {
+        let turn = r"C:private	urn-1";
+        let shared = r"C:private	urn-2iles";
+        for template in [
+            RUNTIME_REMOTE_TASK_DELIVERY.zh_cn,
+            RUNTIME_REMOTE_TASK_DELIVERY.en,
+        ] {
+            let section = render_section(
+                template,
+                Path::new(turn),
+                b"[]",
+                Some(Path::new(shared)),
+                &NodeRules::default(),
+            )
+            .unwrap();
+            assert_eq!(section.content.matches(turn).count(), 1);
+            assert_eq!(section.content.matches(shared).count(), 1);
+            assert!(section.content.contains(r#"{"file":"report.html"}"#));
+            assert!(!section.content.contains("files/"));
+            assert!(!section.content.contains("material_id"));
+        }
+    }
+
     /// A node with a single round does not offer `fail`; a node that requires output says so.
     #[test]
     fn delivery_template_follows_the_node_rules() {
@@ -177,7 +187,8 @@ mod tests {
                 "must include a nonblank `note`",
             ),
         ] {
-            let section = render_section(template, Path::new("turn"), b"[]", &[], &single).unwrap();
+            let section =
+                render_section(template, Path::new("turn"), b"[]", None, &single).unwrap();
             assert!(!section.content.contains("- `fail`"), "{}", section.content);
             // A single-round prompt may mention fail only in the explicit prohibition.
             assert_eq!(section.content.matches("`fail`").count(), 1);
@@ -185,7 +196,7 @@ mod tests {
                 assert!(section.content.contains(marker), "missing {marker}");
             }
             let open = NodeRules::default();
-            let section = render_section(template, Path::new("turn"), b"[]", &[], &open).unwrap();
+            let section = render_section(template, Path::new("turn"), b"[]", None, &open).unwrap();
             assert!(section.content.contains("- `fail`"), "{}", section.content);
             assert!(!section.content.contains(refusal), "{}", section.content);
             assert!(!section.content.contains(written), "{}", section.content);
@@ -213,7 +224,7 @@ mod tests {
     fn delivery_prompt_rejects_missing_variables_and_invalid_encoding() {
         let dir = Path::new("turn");
         assert_eq!(
-            render_section("{{ unknown }}", dir, b"[]", &[], &NodeRules::default()).unwrap_err(),
+            render_section("{{ unknown }}", dir, b"[]", None, &NodeRules::default()).unwrap_err(),
             DeliveryPromptError::Render
         );
         assert_eq!(
@@ -221,7 +232,7 @@ mod tests {
                 RUNTIME_REMOTE_TASK_DELIVERY.en,
                 dir,
                 &[0xff],
-                &[],
+                None,
                 &NodeRules::default(),
             )
             .unwrap_err(),

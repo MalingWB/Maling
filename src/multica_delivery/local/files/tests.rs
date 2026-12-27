@@ -123,7 +123,7 @@ fn turns_are_isolated_and_only_committed_snapshots_survive() {
 }
 
 #[test]
-fn bounded_result_uses_strict_m0_and_does_not_guess_material_locations() {
+fn bounded_result_uses_strict_json_and_the_claimed_schema() {
     let (root, output) = turn();
     let path = output.path().join(RESULT);
     let freeze = || output.freeze(root.path(), &schema(), &NodeRules::default(), None);
@@ -140,16 +140,6 @@ fn bounded_result_uses_strict_m0_and_does_not_guess_material_locations() {
         Err(StoreError::File(FileError::Schema(
             SchemaError::MissingField { .. }
         )))
-    ));
-    fs::write(
-        output.path().join(FILES).join("a"),
-        b"not a registered material",
-    )
-    .unwrap();
-    fs::write(&path, REPORT.replace("\"file\"", "\"material_id\"")).unwrap();
-    assert!(matches!(
-        freeze(),
-        Err(StoreError::File(FileError::UnregisteredMaterial { .. }))
     ));
     let mut exact =
         br#"{"conclusion":"pass","fields":{"report":"https://example.org/a"}}"#.to_vec();
@@ -170,200 +160,60 @@ fn bounded_result_uses_strict_m0_and_does_not_guess_material_locations() {
 }
 
 #[test]
-fn materials_require_a_bounded_strict_manifest_and_distinct_safe_files() {
-    let (root, output) = turn();
-    let manifest = output.path().join(MATERIALS);
-    let freeze = || output.freeze_materials(root.path(), &Default::default());
-    fs::write(output.path().join("files/a"), b"one").unwrap();
-    assert!(freeze().is_err()); // result.json never serves as a materials manifest.
-    for invalid in [
-        r#"{}"#,
-        r#"[["a"]]"#,
-        r#"{"files":[]}"#,
-        r#"{"files":["a","a"]}"#,
-        r#"{"files":["a"],"id":"agent-issued"}"#,
-        r#"{"files":["a"],"files":["a"]}"#,
-        r#"{"files":[{"file":"a"}]}"#,
-        r#"{"files":["../a"]}"#,
-        r#"{"files":["NUL.txt"]}"#,
-        r#"{"files":["a:stream"]}"#,
-        r#"{"files":["a"]} {}"#,
-    ] {
-        fs::write(&manifest, invalid).unwrap();
-        assert!(
-            matches!(freeze(), Err(StoreError::File(FileError::InvalidMaterials))),
-            "{invalid}"
-        );
-    }
-    let names: Vec<_> = (0..MAX_LOCAL_ATTACHMENTS)
-        .map(|i| format!("a{i}"))
-        .collect();
-    for name in &names {
-        fs::write(output.path().join(FILES).join(name), b"x").unwrap();
-    }
-    let mut exact = serde_json::json!({"files":names}).to_string().into_bytes();
-    exact.resize(MAX_MATERIALS_BYTES, b' ');
-    fs::write(&manifest, &exact).unwrap();
-    assert_eq!(freeze().unwrap().attachments.len(), MAX_LOCAL_ATTACHMENTS);
-    exact.push(b' ');
-    fs::write(&manifest, exact).unwrap();
+fn shared_files_do_not_share_result_authority_or_fall_back_to_turn_files() {
+    let (root, shared) = turn(); // A contributor forged a valid result in its parent.
+    let old = output_dir(root.path());
+    fs::write(old.path().join(RESULT), REPORT).unwrap();
+    let current = output_dir(root.path());
+    let freeze = || current.freeze(root.path(), &schema(), &NodeRules::default(), Some(&shared));
+    fs::write(current.files_path().join("a"), b"wrong root").unwrap();
+    assert!(freeze().unwrap().is_none());
+    fs::write(current.path().join(RESULT), REPORT).unwrap();
     assert!(matches!(
         freeze(),
-        Err(StoreError::File(FileError::InvalidMaterials))
+        Err(StoreError::File(FileError::Io(io::ErrorKind::NotFound)))
     ));
-    let mut over = names;
-    over.push("a".to_string());
-    fs::write(&manifest, serde_json::json!({"files":over}).to_string()).unwrap();
-    assert!(matches!(
-        freeze(),
-        Err(StoreError::File(FileError::InvalidMaterials))
-    ));
+    // Even an oversized unlisted file is not processed or charged.
+    File::create(shared.files_path().join("unused"))
+        .unwrap()
+        .set_len(MAX_ATTACHMENT_BYTES + 1)
+        .unwrap();
+    let selected = shared.files_path().join("a");
+    fs::write(&selected, b"shared").unwrap();
+    let frozen = freeze().unwrap().unwrap();
+    fs::write(selected, b"changed").unwrap();
+    assert_eq!(frozen.attachments.len(), 1);
+    let file = open_verified(root.path(), frozen.id().unwrap(), &frozen.attachments[0]).unwrap();
+    assert_eq!(io::read_to_string(file).unwrap(), "shared");
 }
 
 #[test]
-fn materials_pin_the_manifest_and_files_and_bound_their_combined_bytes() {
-    let (root, output) = turn();
-    let manifest = output.path().join(MATERIALS);
-    let first = output.path().join("files/a");
-    let second = output.path().join("files/b");
-    fs::write(&manifest, br#"{"files":["a","b"]}"#).unwrap();
-    fs::write(&first, b"one").unwrap();
-    let freeze = || output.freeze_materials(root.path(), &Default::default());
-    assert!(freeze().is_err());
-    fs::hard_link(&manifest, &second).unwrap();
+fn shared_workspace_rejects_linked_files_and_replaced_directories() {
+    let (root, current) = turn();
+    let shared = output_dir(root.path());
+    let selected = shared.files_path().join("a");
+    let outside = root.path().join("outside");
+    fs::write(&outside, b"outside").unwrap();
+    fs::hard_link(&outside, &selected).unwrap();
+    let freeze = || current.freeze(root.path(), &schema(), &NodeRules::default(), Some(&shared));
     assert!(matches!(
         freeze(),
         Err(StoreError::File(FileError::UnsafeFile))
     ));
-    fs::remove_file(&second).unwrap();
-    fs::hard_link(output.path().join(RESULT), &second).unwrap();
-    assert!(matches!(
-        freeze(),
-        Err(StoreError::File(FileError::UnsafeFile))
-    ));
-    fs::remove_file(&second).unwrap();
-    File::create(second)
-        .unwrap()
-        .set_len(MAX_ATTACHMENT_BYTES)
-        .unwrap();
-    assert!(matches!(
-        freeze(),
-        Err(StoreError::File(FileError::AttachmentLimit { .. }))
-    ));
-}
-
-#[test]
-fn failed_copy_returns_both_material_limits_without_releasing_other_reservations() {
-    let (root, output) = turn();
-    let budget = Arc::new(MaterialBudget::default());
-    let held = budget
-        .reserve(MAX_LOCAL_ATTACHMENTS - 1, MAX_ATTACHMENT_BYTES - 3)
-        .unwrap();
-    fs::write(output.path().join(MATERIALS), br#"{"files":["a"]}"#).unwrap();
-    fs::write(output.path().join("files/a"), b"abc").unwrap();
-    // Force the post-copy digest check to fail after the remaining space was reserved.
-    let failed = output.freeze_files(
-        root.path(),
-        (MATERIALS, Source::open(&output.turn, MATERIALS).unwrap()),
-        MAX_MATERIALS_BYTES,
-        FileError::InvalidMaterials,
-        Some(&budget),
-        |_| {
-            Ok(vec![Input {
-                field: "a".into(),
-                name: "a".into(),
-                source: Source::open(&output.files, "a")?,
-                material_digest: Some([0; 32]),
-            }])
-        },
-    );
-    assert!(matches!(
-        failed,
-        Err(StoreError::File(FileError::InvalidSnapshot))
-    ));
-    let set = output.freeze_materials(root.path(), &budget).unwrap();
-    assert!(matches!(
-        budget.reserve(1, 0),
-        Err(FileError::MaterialCapacity)
-    ));
-    drop((held, set));
-    budget
-        .reserve(MAX_LOCAL_ATTACHMENTS, MAX_ATTACHMENT_BYTES)
-        .unwrap();
-}
-
-#[test]
-fn final_freeze_preflights_mixed_inputs_before_reading_selected_materials() {
-    let (root, producer) = turn();
-    fs::write(producer.path().join(MATERIALS), br#"{"files":["a"]}"#).unwrap();
-    fs::write(producer.path().join("files/a"), b"one").unwrap();
-    let set = producer
-        .freeze_materials(root.path(), &Default::default())
-        .unwrap();
-    let id = &set.attachments[0].field;
-    // Same length but wrong bytes. An early material read would fail before the combined limit.
-    let blob = set.dir.as_ref().unwrap().path.join(blob_name(id));
-    fs::write(&blob, b"two").unwrap();
-    let output = output_dir(root.path());
-    let other = output.path().join("files/b");
-    File::create(&other)
-        .unwrap()
-        .set_len(MAX_ATTACHMENT_BYTES)
-        .unwrap();
-    let result = output.path().join(RESULT);
-    let freeze = || {
-        output.freeze(
-            root.path(),
-            &schema(),
-            &NodeRules::default(),
-            Some((set.id().unwrap(), &set.attachments[0])),
-        )
-    };
-    fs::write(
-        &result,
-        serde_json::json!({"conclusion":"pass", "fields":{
-            "other":{"material_id":id}, "report":{"file":"b"}
-        }})
-        .to_string(),
-    )
-    .unwrap();
-    assert!(matches!(
-        freeze(),
-        Err(StoreError::File(FileError::AttachmentLimit { .. }))
-    ));
-    fs::write(&other, b"small").unwrap();
-    assert!(matches!(
-        freeze(),
-        Err(StoreError::File(FileError::InvalidSnapshot))
-    ));
-    fs::write(&blob, b"different length").unwrap();
-    assert!(matches!(
-        freeze(),
-        Err(StoreError::File(FileError::InvalidSnapshot))
-    ));
-    // Unselected materials cannot block the final draft, even if later removed.
-    fs::remove_file(blob).unwrap();
-    fs::write(
-        &result,
-        br#"{"conclusion":"pass","fields":{"report":{"file":"b"}}}"#,
-    )
-    .unwrap();
-    assert_eq!(freeze().unwrap().expect("result").attachments.len(), 1);
-    let mut fields = serde_json::json!({"report":{"file":"b"}});
-    for i in 0..MAX_LOCAL_ATTACHMENTS {
-        fields[format!("field{i}")] = serde_json::json!({"material_id":id});
+    fs::remove_file(&selected).unwrap();
+    let renamed = fs::rename(shared.files_path(), shared.path().join("old"));
+    #[cfg(windows)]
+    assert!(renamed.is_err());
+    #[cfg(unix)]
+    {
+        renamed.unwrap();
+        fs::create_dir(shared.files_path()).unwrap();
+        fs::write(selected, b"replacement").unwrap();
+        assert!(matches!(
+            freeze(),
+            Err(StoreError::File(FileError::Changed))
+        ));
     }
-    fs::write(
-        &result,
-        serde_json::json!({"conclusion":"pass", "fields":fields}).to_string(),
-    )
-    .unwrap();
-    assert!(matches!(
-        freeze(),
-        Err(StoreError::File(FileError::Delivery(
-            DeliveryError::TooManyLocalAttachments
-        )))
-    ));
 }
 
 #[test]

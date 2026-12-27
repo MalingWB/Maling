@@ -119,7 +119,11 @@ impl DeliverySource {
         Self::dispatched_workflow(call)
     }
 
-    /// The Author handle already checked this attempt's final Worker at dispatch.
+    pub(super) fn is_workflow(&self) -> bool {
+        self.producer == Producer::Workflow
+    }
+
+    /// Dispatch already checked the static Worker and chose its access level.
     pub(crate) fn dispatched_workflow(call: &DeliveryInvocation<'_>) -> Option<Self> {
         if !running(call.run) {
             return None;
@@ -358,51 +362,16 @@ fn successful(run: &RunState) -> bool {
         && run.execution.phase == RuntimeExecutionPhase::Terminal
 }
 
-/// A marked intermediate worker offers files to its successor; it never authors a draft.
-pub(crate) const MATERIALS_MARKER: &str = "<!-- gold-band:upstream-upload -->";
-
-fn declares_materials(goal: Option<&str>, profile_content: Option<&str>) -> bool {
-    [goal, profile_content]
-        .into_iter()
-        .flatten()
-        .any(|text| text.contains(MATERIALS_MARKER))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WorkflowDesignation {
-    Final,
-    Materials,
-    Prohibited,
-}
-
-/// A successful sink always authors the draft, even when marked; failure edges are rework paths.
-pub(crate) fn workflow_node_designation(
-    workflow: &crate::dsl::ValidatedWorkflow,
-    node_id: &str,
-    goal: Option<&str>,
-    profile_content: Option<&str>,
-) -> WorkflowDesignation {
-    let is_sink = workflow
-        .raw
-        .edges
-        .iter()
-        .filter(|edge| edge.from == node_id && edge.on == crate::dsl::EdgeOutcome::Success)
-        .all(|edge| edge.to == crate::dsl::END_NODE);
-    if is_sink {
-        WorkflowDesignation::Final
-    } else if declares_materials(goal, profile_content) {
-        WorkflowDesignation::Materials
-    } else {
-        WorkflowDesignation::Prohibited
-    }
-}
-
-/// The one static node whose successful completion carries the Run's deliverable.
+/// Only a static Worker whose success ends the path can author a draft.
+/// Failure edges may still route to rework or a new round.
 pub(crate) fn final_worker(workflow: &ValidatedWorkflow, id: &str) -> bool {
-    // Profile markers can only distinguish Materials from Prohibited, never Final.
-    matches!(workflow.get_node(id), Some(NodeDsl::Worker(worker))
-        if workflow_node_designation(workflow, id, worker.goal.as_deref(), None)
-            == WorkflowDesignation::Final)
+    matches!(workflow.get_node(id), Some(NodeDsl::Worker(_)))
+        && workflow
+            .raw
+            .edges
+            .iter()
+            .filter(|edge| edge.from == id && edge.on == crate::dsl::EdgeOutcome::Success)
+            .all(|edge| edge.to == crate::dsl::END_NODE)
 }
 
 #[cfg(test)]

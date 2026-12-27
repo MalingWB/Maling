@@ -1,8 +1,7 @@
-//! Blocking I/O outside the draft transaction; only the issued turn directory is untrusted.
+//! Blocking I/O outside the draft transaction. Treat all Agent-writable directories as untrusted.
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::SystemTime;
 
 use cap_primitives::fs as cap;
@@ -11,8 +10,8 @@ use uuid::{Uuid, Variant};
 
 use super::StoreError;
 use crate::multica_delivery::{
-    DeliveryError, FieldValue, MAX_DELIVERY_BYTES, MAX_LOCAL_ATTACHMENTS, NodeRules, OutputSchema,
-    SchemaError, parse_delivery_v1, safe_file_name,
+    DeliveryError, FieldValue, MAX_DELIVERY_BYTES, NodeRules, OutputSchema, SchemaError,
+    parse_delivery_v1,
 };
 
 #[cfg(test)]
@@ -20,8 +19,6 @@ mod tests;
 
 pub(super) const MAX_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
 const BUFFER_BYTES: usize = 64 * 1024;
-pub(super) const MAX_MATERIALS_BYTES: usize = 64 * 1024;
-const MATERIALS: &str = "materials.json";
 const RESULT: &str = "result.json";
 const FILES: &str = "files";
 
@@ -35,14 +32,8 @@ pub enum FileError {
     Changed,
     #[error("delivery_attachment_limit")]
     AttachmentLimit { field: String },
-    #[error("delivery_invalid_materials")]
-    InvalidMaterials,
-    #[error("delivery_material_capacity")]
-    MaterialCapacity,
     #[error("delivery_directory_capacity")]
     DirectoryCapacity,
-    #[error("delivery_material_unregistered")]
-    UnregisteredMaterial { field: String },
     #[error("delivery_invalid_snapshot")]
     InvalidSnapshot,
     #[error("delivery_invalid_result")]
@@ -68,51 +59,6 @@ pub(super) struct Attachment {
 // A field occurs once; neither its key nor the Agent's filename becomes a path component.
 fn blob_name(field: &str) -> String {
     blake3::hash(field.as_bytes()).to_hex().to_string()
-}
-
-/// In-flight material copies of one binding; published drafts have their own quota.
-#[derive(Debug, Default)]
-pub(super) struct MaterialBudget {
-    used: parking_lot::Mutex<MaterialUsage>,
-}
-
-#[derive(Debug, Default)]
-struct MaterialUsage {
-    count: usize,
-    bytes: u64,
-}
-
-#[derive(Debug)]
-struct MaterialReservation {
-    budget: Arc<MaterialBudget>,
-    usage: MaterialUsage,
-}
-
-impl MaterialBudget {
-    fn reserve(
-        self: &Arc<Self>,
-        count: usize,
-        bytes: u64,
-    ) -> Result<MaterialReservation, FileError> {
-        let mut used = self.used.lock();
-        if count > MAX_LOCAL_ATTACHMENTS - used.count || bytes > MAX_ATTACHMENT_BYTES - used.bytes {
-            return Err(FileError::MaterialCapacity);
-        }
-        used.count += count;
-        used.bytes += bytes;
-        Ok(MaterialReservation {
-            budget: Arc::clone(self),
-            usage: MaterialUsage { count, bytes },
-        })
-    }
-}
-
-impl Drop for MaterialReservation {
-    fn drop(&mut self) {
-        let mut used = self.budget.used.lock();
-        used.count -= self.usage.count;
-        used.bytes -= self.usage.bytes;
-    }
 }
 
 /// A directory created under the private root; dropping it removes it unless persisted.
@@ -172,8 +118,6 @@ pub(super) struct Frozen {
     pub(super) result: Vec<u8>,
     pub(super) attachments: Vec<Attachment>,
     dir: Option<DirGuard>,
-    // Binding-local capacity follows live references; the shared quota stays charged on drop.
-    _reservation: Option<MaterialReservation>,
 }
 
 impl Frozen {
@@ -188,18 +132,10 @@ impl Frozen {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MaterialsManifest {
-    files: Vec<String>,
-}
-
 struct Input {
     field: String,
     name: String,
     source: Source,
-    // Required for all already-frozen inputs, including a previous published draft.
-    material_digest: Option<[u8; 32]>,
 }
 
 #[derive(Debug)]
@@ -224,7 +160,11 @@ impl OutputDir {
         &self.dir.path
     }
 
-    fn check_anchors(&self, root: &Path) -> Result<(), FileError> {
+    pub(super) fn files_path(&self) -> PathBuf {
+        self.path().join(FILES)
+    }
+
+    pub(super) fn check_anchors(&self, root: &Path) -> Result<(), FileError> {
         if self.path().parent() != Some(root) {
             return Err(FileError::Changed);
         }
@@ -239,57 +179,15 @@ impl OutputDir {
         Ok(())
     }
 
-    pub(super) fn freeze_materials(
-        &self,
-        root: &Path,
-        budget: &Arc<MaterialBudget>,
-    ) -> Result<Frozen, StoreError> {
-        self.check_anchors(root)?;
-        self.freeze_files(
-            root,
-            (MATERIALS, Source::open(&self.turn, MATERIALS)?),
-            MAX_MATERIALS_BYTES,
-            FileError::InvalidMaterials,
-            Some(budget),
-            |bytes| {
-                // Serde accepts positional arrays for structs; this wire format is object-only.
-                if bytes.trim_ascii_start().first() != Some(&b'{') {
-                    return Err(FileError::InvalidMaterials);
-                }
-                let manifest: MaterialsManifest =
-                    serde_json::from_slice(bytes).map_err(|_| FileError::InvalidMaterials)?;
-                if !(1..=MAX_LOCAL_ATTACHMENTS).contains(&manifest.files.len())
-                    || !manifest.files.iter().all(|name| safe_file_name(name))
-                {
-                    return Err(FileError::InvalidMaterials);
-                }
-                let mut seen = std::collections::HashSet::new();
-                let mut inputs = Vec::with_capacity(manifest.files.len());
-                for name in manifest.files {
-                    let source = Source::open(&self.files, &name)?;
-                    // Also reject filesystem aliases, not just repeated JSON strings.
-                    if !seen.insert(source.stamp.identity) {
-                        return Err(FileError::InvalidMaterials);
-                    }
-                    inputs.push(Input {
-                        field: Uuid::new_v4().to_string(),
-                        name,
-                        source,
-                        material_digest: None,
-                    });
-                }
-                Ok(inputs)
-            },
-        )
-    }
-
-    pub(super) fn freeze<'a>(
+    pub(super) fn freeze(
         &self,
         root: &Path,
         schema: &OutputSchema,
         rules: &NodeRules,
-        materials: impl IntoIterator<Item = (&'a str, &'a Attachment)> + Clone,
+        shared: Option<&OutputDir>,
     ) -> Result<Option<Frozen>, StoreError> {
+        // Result authority is always turn-local. Resolve every listed file in
+        // exactly one pinned directory, never by falling back to a second path.
         self.check_anchors(root)?;
         // Only the first no-follow lookup attests absence; a later NotFound is an error.
         let meta = match cap::stat(&self.turn, RESULT.as_ref(), cap::FollowSymlinks::No) {
@@ -300,74 +198,42 @@ impl OutputDir {
             }
             Err(error) => return Err(FileError::from(error).into()),
         };
-        self.freeze_files(
-            root,
-            (RESULT, Source::open_observed(&self.turn, RESULT, meta)?),
-            MAX_DELIVERY_BYTES,
-            FileError::Delivery(DeliveryError::TooLarge),
-            None,
-            |bytes| {
-                let delivery = parse_delivery_v1(bytes).map_err(FileError::Delivery)?;
-                schema.validate(&delivery)?;
-                rules.validate(&delivery)?;
-                let mut inputs = Vec::new();
-                for (field, value) in delivery.fields().into_iter().flatten() {
-                    let (name, source, material_digest) = match value {
-                        FieldValue::Material(id) => {
-                            let (snapshot, material) = materials
-                                .clone()
-                                .into_iter()
-                                .find(|(_, a)| &a.field == id)
-                                .ok_or_else(|| FileError::UnregisteredMaterial {
-                                    field: field.clone(),
-                                })?;
-                            let source = snapshot_source(root, snapshot, material)?;
-                            (&material.name, source, Some(material.digest))
-                        }
-                        FieldValue::File(name) => (name, Source::open(&self.files, name)?, None),
-                        FieldValue::Number(_) | FieldValue::Text(_) => continue,
-                    };
-                    inputs.push(Input {
-                        field: field.clone(),
-                        name: name.clone(),
-                        source,
-                        material_digest,
-                    });
-                }
-                Ok(inputs)
-            },
-        )
-        .map(Some)
-    }
-
-    fn freeze_files(
-        &self,
-        root: &Path,
-        (manifest, mut candidate): (&str, Source),
-        limit: usize,
-        too_large: FileError,
-        budget: Option<&Arc<MaterialBudget>>,
-        resolve: impl FnOnce(&[u8]) -> Result<Vec<Input>, FileError>,
-    ) -> Result<Frozen, StoreError> {
-        if candidate.stamp.bytes > limit as u64 {
-            return Err(too_large.into());
+        let mut candidate = Source::open_observed(&self.turn, RESULT, meta)?;
+        if candidate.stamp.bytes > MAX_DELIVERY_BYTES as u64 {
+            return Err(FileError::Delivery(DeliveryError::TooLarge).into());
         }
         let mut result = Vec::with_capacity(candidate.stamp.bytes as usize);
         let mut buffer = vec![0; BUFFER_BYTES];
         let result_digest = candidate.stream(&mut result, &mut buffer)?;
-        let mut sources = resolve(&result)?;
-        let frozen = Frozen::from_inputs(root, result, &mut sources, budget, &mut buffer)?;
-        // Mutable inputs must still match their handles; private material bytes keep their digest.
-        for (input, attachment) in sources.iter_mut().zip(&frozen.attachments) {
-            if input.material_digest.is_none() {
-                input
-                    .source
-                    .verify(&self.files, &input.name, attachment.digest, &mut buffer)?;
+        let delivery = parse_delivery_v1(&result).map_err(FileError::Delivery)?;
+        schema.validate(&delivery).map_err(FileError::from)?;
+        rules.validate(&delivery).map_err(FileError::from)?;
+        if let Some(shared) = shared {
+            shared.check_anchors(root)?;
+        }
+        let files = &shared.unwrap_or(self).files;
+        let mut sources = Vec::new();
+        for (field, value) in delivery.fields().into_iter().flatten() {
+            if let FieldValue::File(name) = value {
+                sources.push(Input {
+                    field: field.clone(),
+                    name: name.clone(),
+                    source: Source::open(files, name)?,
+                });
             }
         }
-        candidate.verify(&self.turn, manifest, result_digest, &mut buffer)?;
+        let frozen = Frozen::from_inputs(root, result, &mut sources, &mut buffer)?;
+        for (input, attachment) in sources.iter_mut().zip(&frozen.attachments) {
+            input
+                .source
+                .verify(files, &input.name, attachment.digest, &mut buffer)?;
+        }
+        candidate.verify(&self.turn, RESULT, result_digest, &mut buffer)?;
         self.check_anchors(root)?;
-        Ok(frozen)
+        if let Some(shared) = shared {
+            shared.check_anchors(root)?;
+        }
+        Ok(Some(frozen))
     }
 }
 
@@ -377,7 +243,6 @@ impl Frozen {
         root: &Path,
         result: Vec<u8>,
         sources: &mut [Input],
-        budget: Option<&Arc<MaterialBudget>>,
         buffer: &mut [u8],
     ) -> Result<Self, StoreError> {
         let mut remaining = MAX_ATTACHMENT_BYTES;
@@ -388,10 +253,6 @@ impl Frozen {
                     field: input.field.clone(),
                 })?;
         }
-        let bytes = MAX_ATTACHMENT_BYTES - remaining;
-        let reservation = budget
-            .map(|budget| budget.reserve(sources.len(), bytes))
-            .transpose()?;
         let mut attachments = Vec::with_capacity(sources.len());
         // A zero-byte file still needs a blob and a registered directory.
         let dir = if sources.is_empty() {
@@ -401,12 +262,6 @@ impl Frozen {
             for input in sources {
                 let mut dest = File::create_new(dir.path.join(blob_name(&input.field)))?;
                 let digest = input.source.stream(&mut dest, buffer)?;
-                if input
-                    .material_digest
-                    .is_some_and(|expected| expected != digest)
-                {
-                    return Err(FileError::InvalidSnapshot.into());
-                }
                 dest.sync_all()?;
                 if dest.metadata()?.len() != input.source.stamp.bytes {
                     return Err(FileError::Changed.into());
@@ -420,7 +275,7 @@ impl Frozen {
             }
             #[cfg(unix)]
             {
-                File::open(dir.path())?.sync_all()?;
+                File::open(&dir.path)?.sync_all()?;
                 File::open(root)?.sync_all()?;
             }
             Some(dir)
@@ -429,7 +284,6 @@ impl Frozen {
             result,
             attachments,
             dir,
-            _reservation: reservation,
         })
     }
 }

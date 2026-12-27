@@ -127,9 +127,7 @@ impl NodeRules {
                 .values()
                 .map(|value| match value {
                     FieldValue::Number(number) => number.to_string().chars().count(),
-                    FieldValue::Text(text)
-                    | FieldValue::File(text)
-                    | FieldValue::Material(text) => characters(text),
+                    FieldValue::Text(text) | FieldValue::File(text) => characters(text),
                 })
                 .sum::<usize>();
         if written > super::MAX_OUTPUT_CHARS {
@@ -165,7 +163,7 @@ pub(super) enum AttachmentRef {
 }
 
 impl OutputSchema {
-    /// Checks shape only; the Runtime still resolves materials and verifies ownership.
+    /// Checks shape only; the Runtime still resolves filenames and verifies ownership.
     pub fn validate(&self, delivery: &Delivery) -> Result<(), SchemaError> {
         self.validate_with_attachments(delivery, |_| {})
     }
@@ -212,7 +210,7 @@ impl FieldRule {
                     || DateTime::parse_from_rfc3339(text).is_ok()
             }
             (Kind::Link, FieldValue::Text(text)) => http_link(text),
-            (Kind::File, FieldValue::File(_) | FieldValue::Material(_)) => {
+            (Kind::File, FieldValue::File(_)) => {
                 return Ok(Some(AttachmentRef::Local));
             }
             (Kind::File, FieldValue::Text(text)) => {
@@ -274,7 +272,7 @@ mod tests {
                 Err(SchemaError::MissingField { .. })
             ));
             // Zero is a valid number. The server, not this contract, applies the gate.
-            data["fields"] = json!({"pass_rate":0,"report":{"material_id":"m1"}});
+            data["fields"] = json!({"pass_rate":0,"report":{"file":"report.html"}});
             check(&schema, data.clone()).unwrap();
             data["fields"]["pass_rate"] = json!("95");
             assert_eq!(

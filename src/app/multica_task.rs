@@ -27,6 +27,14 @@ use crate::{
     runtime::RunState,
 };
 
+/// How the trusted backend started this execution, independent of the remote
+/// task's metadata and the local Direct/Workflow choice. Never an IPC input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LaunchMode {
+    Manual,
+    Automatic,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Target {
     pub scope: PendingScope,
@@ -186,6 +194,7 @@ impl Drop for ReleaseGuard {
 pub fn run<Guard>(
     app: &App,
     target: Target,
+    launch_mode: LaunchMode,
     command: &CreateConversationTaskCommand,
     source_content: &str,
     gateway: Arc<dyn Gateway>,
@@ -317,7 +326,8 @@ pub fn run<Guard>(
             return Err(error);
         }
     };
-    if run.status != RunStatus::Completed || run.outcome != Some(RunOutcome::Success) {
+    let succeeded = run.status == RunStatus::Completed && run.outcome == Some(RunOutcome::Success);
+    if !succeeded {
         report(&stopped_text(&run), failure_reason(run.outcome));
     }
     let mut record = store.load(&task.owner, &task.remote_task_id)?;
@@ -327,12 +337,13 @@ pub fn run<Guard>(
             StoreError::InvalidClaim
         );
     }
-    let published =
-        if run.status == RunStatus::Completed && run.outcome == Some(RunOutcome::Success) {
-            worker.published_delivery(&run)
-        } else {
-            None
-        };
+    // Manual launches leave every published conclusion for the original session.
+    // Even verification belongs to submission, not to draft publication.
+    let published = if launch_mode == LaunchMode::Automatic && succeeded {
+        worker.published_delivery(&run)
+    } else {
+        None
+    };
     let ready = published.filter(|(source, revision)| {
         record.as_ref().is_some_and(|row| {
             row.source == *source

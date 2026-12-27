@@ -59,13 +59,13 @@ pub(super) fn merge(record: &DeliveryRecord, input: DraftInput) -> Result<Delive
     // Input values are Number or Text only; frozen references come from the stored draft.
     if fields
         .values()
-        .any(|value| matches!(value, FieldValue::File(_) | FieldValue::Material(_)))
+        .any(|value| matches!(value, FieldValue::File(_)))
     {
         return Err(invalid());
     }
     // A frozen attachment field cannot be removed or pointed at another file.
     for (key, value) in stored_fields(record) {
-        if let FieldValue::File(text) | FieldValue::Material(text) = value {
+        if let FieldValue::File(text) = value {
             if fields.get(key) != Some(&FieldValue::Text(text.clone())) {
                 return Err(invalid());
             }
@@ -170,7 +170,6 @@ fn wire_fields(fields: BTreeMap<String, FieldValue>) -> BTreeMap<String, Value> 
                 FieldValue::Number(number) => Value::Number(number),
                 FieldValue::Text(text) => Value::String(text),
                 FieldValue::File(name) => json!({"file": name}),
-                FieldValue::Material(id) => json!({"material_id": id}),
             };
             (key, value)
         })

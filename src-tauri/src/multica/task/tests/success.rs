@@ -1,7 +1,9 @@
 //! Explicit cross-crate tests: the core libtest executable is the ACP adapter.
 use super::*;
+use crate::multica::task::{Launch, run_pinned};
 use gold_band::{
     acp::client,
+    app::multica_task::LaunchMode,
     domain::RunStatus,
     multica_delivery::{
         Delivery,
@@ -108,7 +110,7 @@ impl Gateway for AcceptedRemote {
     }
 }
 
-async fn submitted(fixture: &str, command: CreateConversationTaskCommand) {
+async fn automatically_submitted(fixture: &str, command: CreateConversationTaskCommand) {
     let exe = std::env::var("GB_TEST_CORE_ACP_EXE")
         .expect("set GB_TEST_CORE_ACP_EXE to the core libtest executable");
     let path = std::path::Path::new(&exe);
@@ -168,12 +170,19 @@ async fn submitted(fixture: &str, command: CreateConversationTaskCommand) {
                 send.try_send(event).unwrap();
             }
         }));
-    let result = run(
-        app.handle(),
-        &project,
+    let (started, _) = tokio::sync::oneshot::channel();
+    let launch = Launch {
+        mode: LaunchMode::Automatic,
+        registration: shared.lock().unwrap().runtime_ids["ws"].clone(),
+        source_content: command.content.clone(),
+        started,
+    };
+    let result = run_pinned(
+        app.handle().clone(),
+        project.clone(),
         target,
         command,
-        None,
+        launch,
         remote.clone(),
     )
     .await;
@@ -225,7 +234,7 @@ async fn submitted(fixture: &str, command: CreateConversationTaskCommand) {
 async fn direct_submits_the_stdio_delivery_and_releases_the_desktop_mapping() {
     let mut direct = command();
     direct.content = "direct fixture request".into();
-    submitted("direct-delivery", direct).await;
+    automatically_submitted("direct-delivery", direct).await;
 }
 
 #[tokio::test]
@@ -246,5 +255,5 @@ async fn workflow_submits_the_final_worker_delivery_and_releases_the_desktop_map
         })).unwrap(),
         model_bindings: Default::default(),
     });
-    submitted("delivery-workflow", workflow).await;
+    automatically_submitted("delivery-workflow", workflow).await;
 }

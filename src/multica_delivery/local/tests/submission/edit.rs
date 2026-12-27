@@ -168,25 +168,40 @@ fn a_draft_whose_defects_were_created_must_stay_a_fail() {
 }
 
 #[test]
-fn a_turn_still_running_cannot_be_completed_by_a_save() {
+fn a_running_turn_cannot_authorize_editing_or_submitting_the_retained_draft() {
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
     let f = DirectFixture::new(&task.owner, "prompt-1", 0);
     let published = publish(&store, &task, &f, None, 0, PASS);
     let next = DirectFixture::new(&task.owner, "prompt-2", 0);
-    // The claim is valid, so only the missing draft can refuse the save.
     let auth = authority(&task, &next, None);
-    let revision = store
-        .begin(&task, None, next.source, published)
-        .unwrap()
-        .revision();
+    let turn = store.begin(&task, None, next.source, published).unwrap();
+    let revision = turn.revision();
+    // A real change, so only the running turn's authority can refuse the save.
+    let edited = DraftInput {
+        note: Some("edited while a new turn runs".into()),
+        ..DraftInput::default()
+    };
     assert!(matches!(
-        store.save(&task, revision, DraftInput::default(), || Some(
-            auth.clone()
-        )),
-        Err(StoreError::InvalidRevision)
+        store.save(&task, revision, edited, || Some(auth.clone())),
+        Err(StoreError::InvalidClaim)
     ));
-    assert_eq!(record(&store, &task).revision, revision);
+    assert!(matches!(
+        store.submit(
+            &task,
+            revision,
+            || Some(auth.clone()),
+            |_| unreachable!(),
+            |_| unreachable!(),
+            |_| unreachable!(),
+            |_| unreachable!(),
+        ),
+        Err(StoreError::InvalidClaim)
+    ));
+    let saved = record(&store, &task);
+    assert_eq!(saved.revision, revision);
+    assert_eq!(saved.source, f.source);
+    assert_eq!(saved.submission.state, SubmissionState::None);
 }
 
 #[test]
@@ -197,7 +212,6 @@ fn save_rejects_bad_field_values_and_missing_frozen_reference() {
     let auth = authority(&task, &f, Some(REPORT_SCHEMA));
     for bad in [
         fields(&[("report", FieldValue::File("report.bin".into()))]),
-        fields(&[("report", FieldValue::Material("m1".into()))]),
         fields(&[("report", FieldValue::Text("other.bin".into()))]),
         fields(&[]),
     ] {
@@ -462,7 +476,9 @@ fn save_requires_authority_and_cas_revision() {
     ));
     let saved = record(&store, &task);
     assert_eq!(saved.revision, revision + 1);
-    assert!(saved.draft.is_none());
+    assert_eq!(saved.source, f.source);
+    assert!(matches!(saved.draft, Some(Delivery::Pass { .. })));
+    assert_eq!(snapshot_dirs(&store), 1);
 }
 
 #[test]

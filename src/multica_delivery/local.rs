@@ -1,7 +1,7 @@
 //! Backend-only delivery candidates. Call from a blocking worker. No claim credentials,
 //! remote writes or inference of execution success from the presence of a file.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -33,9 +33,8 @@ mod tests;
 
 const MAX_SCHEMA_BYTES: usize = 64 * 1024;
 const MAX_COMMITTED_BYTES: u64 = 10 * files::MAX_ATTACHMENT_BYTES;
-// Field keys, file names, JSON keys, length and digest must fit in the manifest.
-const MAX_MANIFEST_BYTES: usize =
-    MAX_DELIVERY_BYTES + MAX_LOCAL_ATTACHMENTS * (files::MAX_MATERIALS_BYTES + 256);
+// Keys and filenames are already bounded by the result; allow metadata and digest per entry.
+const MAX_MANIFEST_BYTES: usize = MAX_DELIVERY_BYTES + MAX_LOCAL_ATTACHMENTS * 256;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -137,18 +136,20 @@ impl DeliveryTask {
     }
 }
 
-/// Single-use directory bound to the designated producer; producing reserves no revision.
-pub(crate) struct MaterialTurn {
+/// One ephemeral files workspace per Workflow binding. Its parent is never
+/// a source of result.json, and no directory listing is part of the protocol.
+pub(crate) struct WorkflowFiles {
     root: PathBuf,
     task: DeliveryTask,
     output: files::OutputDir,
 }
 
-/// Temporary, private to the producer's lifetime and the turns explicitly given it.
-pub(crate) struct FrozenMaterials {
-    root: PathBuf,
-    task: DeliveryTask,
-    files: files::Frozen,
+impl WorkflowFiles {
+    fn check(&self) -> Result<(), StoreError> {
+        store::check_root(&self.root)?;
+        self.output.check_anchors(&self.root)?;
+        Ok(())
+    }
 }
 
 /// Single-use authority to freeze this invocation; dropping abandons the output.
@@ -161,7 +162,7 @@ pub struct DeliveryTurn {
     schema: OutputSchema,
     output_schema: Option<Vec<u8>>,
     rules: NodeRules,
-    materials: Vec<Arc<FrozenMaterials>>,
+    shared_files: Option<Arc<WorkflowFiles>>,
 }
 
 impl DeliveryTurn {
@@ -171,45 +172,16 @@ impl DeliveryTurn {
         self
     }
 
-    pub(crate) fn with_materials(
+    pub(crate) fn with_shared_files(
         mut self,
-        materials: Arc<FrozenMaterials>,
+        shared: Arc<WorkflowFiles>,
     ) -> Result<Self, StoreError> {
-        let snapshot = materials.files.id().ok_or(StoreError::InvalidSource)?;
-        if self.task != materials.task
-            || self.root != materials.root
-            || materials.files.attachments.is_empty()
-            || self
-                .materials
-                .iter()
-                .any(|set| set.files.id() == Some(snapshot))
-        {
+        if !self.source.is_workflow() || self.task != shared.task || self.root != shared.root {
             return Err(StoreError::InvalidSource);
         }
-        // IDs must be unambiguous across the whole offer, not merely within one producer.
-        let mut ids: HashSet<_> = self.material_entries().map(|(_, a)| &a.field).collect();
-        if ids.len() + materials.files.attachments.len() > super::MAX_LOCAL_ATTACHMENTS
-            || materials
-                .files
-                .attachments
-                .iter()
-                .any(|a| !ids.insert(&a.field))
-        {
-            return Err(StoreError::InvalidSource);
-        }
-        self.materials.push(materials);
+        shared.check()?;
+        self.shared_files = Some(shared);
         Ok(self)
-    }
-
-    // The prompt and the resolver traverse exactly the same authorized snapshots.
-    fn material_entries(&self) -> impl Iterator<Item = (&str, &files::Attachment)> + Clone {
-        self.materials.iter().flat_map(|set| {
-            let snapshot = set.files.id().expect("snapshot checked by with_materials");
-            set.files
-                .attachments
-                .iter()
-                .map(move |attachment| (snapshot, attachment))
-        })
     }
 
     pub fn path(&self) -> &Path {
@@ -367,9 +339,6 @@ const RECORD_SQL: &str = "SELECT task, output_schema, revision, source, result, 
 pub struct DeliveryStore {
     root: PathBuf,
     db: Mutex<Connection>,
-    material_budget: Arc<files::MaterialBudget>,
-    #[cfg(test)]
-    fail_materials_dir: std::sync::atomic::AtomicBool,
 }
 
 // Claim admission precedes the first durable row; share the gap across all workers and stores.
@@ -423,16 +392,7 @@ impl DeliveryStore {
         Ok(Self {
             root,
             db: Mutex::new(db),
-            material_budget: Default::default(),
-            #[cfg(test)]
-            fail_materials_dir: Default::default(),
         })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fail_next_materials_dir(&self) {
-        self.fail_materials_dir
-            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn connection(&self) -> Result<MutexGuard<'_, Connection>, StoreError> {
@@ -481,37 +441,16 @@ impl DeliveryStore {
         }
     }
 
-    pub(crate) fn begin_materials(&self, task: &DeliveryTask) -> Result<MaterialTurn, StoreError> {
+    pub(crate) fn workflow_files(
+        &self,
+        task: &DeliveryTask,
+    ) -> Result<Arc<WorkflowFiles>, StoreError> {
         task.validate()?;
-        #[cfg(test)]
-        if self
-            .fail_materials_dir
-            .swap(false, std::sync::atomic::Ordering::Relaxed)
-        {
-            return Err(FileError::Io(std::io::ErrorKind::PermissionDenied).into());
-        }
-        Ok(MaterialTurn {
+        Ok(Arc::new(WorkflowFiles {
             root: self.root.clone(),
             task: task.clone(),
             output: files::OutputDir::create(&self.root)?,
-        })
-    }
-
-    pub(crate) fn freeze_materials(
-        &self,
-        turn: MaterialTurn,
-    ) -> Result<FrozenMaterials, StoreError> {
-        if self.root != turn.root {
-            return Err(StoreError::InvalidSource);
-        }
-        store::check_root(&self.root)?;
-        Ok(FrozenMaterials {
-            root: turn.root,
-            task: turn.task,
-            files: turn
-                .output
-                .freeze_materials(&self.root, &self.material_budget)?,
-        })
+        }))
     }
 
     /// First use expects revision 0; every begin or publication advances it. A failed CAS keeps the draft.
@@ -535,7 +474,7 @@ impl DeliveryStore {
         output_schema: Option<&[u8]>,
         source: DeliverySource,
         expected_revision: u64,
-        admit: impl FnOnce(store::PendingTurn<'_>) -> Result<Option<String>, E>,
+        admit: impl FnOnce(store::PendingTurn<'_>) -> Result<(), E>,
     ) -> Result<DeliveryTurn, E> {
         task.validate()?;
         if !source.validate(&task.owner) {
@@ -545,7 +484,7 @@ impl DeliveryStore {
         let revision = store::next_revision(expected_revision)?;
         store::check_root(&self.root)?;
         let output = files::OutputDir::create(&self.root)?;
-        let retired = {
+        {
             let mut conn = self.connection()?;
             let pending = store::PendingTurn::stage(
                 &mut conn,
@@ -555,10 +494,8 @@ impl DeliveryStore {
                 expected_revision,
                 revision,
             )?;
-            admit(pending)?
-        };
-        // The new revision is already durable. Never tell the caller to replay it.
-        self.discard_snapshot(retired.as_deref());
+            admit(pending)?;
+        }
         Ok(DeliveryTurn {
             root: self.root.clone(),
             task: task.clone(),
@@ -568,7 +505,7 @@ impl DeliveryStore {
             schema,
             output_schema: output_schema.map(<[u8]>::to_vec),
             rules: NodeRules::default(),
-            materials: Vec::new(),
+            shared_files: None,
         })
     }
 

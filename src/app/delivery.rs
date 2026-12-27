@@ -4,10 +4,6 @@
 //! completion fact of the Run.
 use std::sync::{Arc, Mutex};
 
-mod materials;
-use crate::multica_delivery::local::FrozenMaterials;
-use materials::{MaterialCall, Staged};
-
 use anyhow::{Result, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
 
@@ -29,14 +25,14 @@ use crate::{
     },
     config::{ConversationRunMode, DesktopLanguage},
     domain::{RunOutcome, RunStatus},
-    dsl::{ValidatedWorkflow, validate_workflow_snapshot},
+    dsl::{NodeDsl, ValidatedWorkflow, validate_workflow_snapshot},
     execution_plan::load_workflow_projection,
     multica_delivery::{
         NodeRules,
         local::{
             DeliveryCompletion, DeliveryControl, DeliveryFinish, DeliveryInvocation,
             DeliverySource, DeliveryStore, DeliveryTask, DeliveryTurn, DirectDeliveryTurn,
-            FrozenDelivery, StoreError, direct_event_matches,
+            FrozenDelivery, StoreError, WorkflowFiles, direct_event_matches, final_worker,
         },
         safe_file_name,
     },
@@ -63,8 +59,8 @@ pub(super) struct Binding {
     current_claim: Box<dyn Fn(&RunState) -> Option<DeliveryTask> + Send + Sync>,
     store: DeliveryStore,
     candidate: Mutex<Candidate>,
-    // The one immediately preceding Staged call is not a draft revision.
-    staged: Mutex<Option<Arc<Staged>>>,
+    // The binding owns the workspace, not a node, attempt or revision.
+    shared_files: Option<Arc<WorkflowFiles>>,
 }
 
 struct Candidate {
@@ -121,11 +117,8 @@ pub struct DeliveryHandle {
 enum DeliveryAccess {
     Author {
         slot: Arc<Mutex<Option<DeliveryTurn>>>,
-        materials: Vec<Arc<FrozenMaterials>>,
     },
-    Materials {
-        slot: Arc<Mutex<Option<MaterialCall>>>,
-    },
+    SharedFiles,
     // A retry may replace a candidate without changing the attempt locator.
     Control {
         revision: u64,
@@ -161,8 +154,6 @@ fn attempt_locator(context: &PromptRuntimeContext, task_uuid: &str) -> PromptFil
 /// turn of a Direct conversation.
 pub(crate) struct DeliveryNode<'a> {
     pub workflow: &'a ValidatedWorkflow,
-    pub round: &'a crate::runtime::RoundState,
-    pub profile_content: Option<&'a str>,
     pub direct_first_turn: bool,
 }
 
@@ -366,6 +357,10 @@ impl App {
             live_claim(&current).as_ref() == Some(&task),
             StoreError::InvalidClaim
         );
+        let store = DeliveryStore::open(&self.paths)?;
+        let shared_files = (mode == ConversationRunMode::Workflow)
+            .then(|| store.workflow_files(&task))
+            .transpose()?;
         self.delivery = Some(Arc::new(Binding {
             paths: self.paths.clone(),
             initial_locator: locator,
@@ -375,8 +370,8 @@ impl App {
             output_schema,
             rules,
             current_claim: Box::new(live_claim),
-            store: DeliveryStore::open(&self.paths)?,
-            staged: Mutex::new(None),
+            store,
+            shared_files,
             candidate: Mutex::new(Candidate {
                 revision: expected_revision,
                 frozen: None,
@@ -427,7 +422,7 @@ impl App {
             StoreError::InvalidSource
         );
         let handle = binding
-            .handle(&locator, context)?
+            .handle(&locator, context, true)?
             .ok_or(StoreError::InvalidSource)?;
         Ok(Some(handle))
     }
@@ -505,6 +500,8 @@ impl App {
         if context.project_id != binding.paths.project_id
             || context.task_id != binding.initial_locator.task_id
             || context.run_id != binding.initial_locator.run_id
+            || context.runtime_node_id.is_some()
+            || context.runtime_attempt_id.is_some()
             || binding.follow_up.is_some()
         {
             return Ok(None);
@@ -534,24 +531,17 @@ impl App {
         {
             return Ok(None);
         }
-        let owns_deliverable = match binding.mode {
-            ConversationRunMode::Direct => node.direct_first_turn,
+        let author = match binding.mode {
+            ConversationRunMode::Direct if node.direct_first_turn => true,
             ConversationRunMode::Workflow => {
-                return binding.workflow_handle(
-                    &locator,
-                    context,
-                    node.workflow,
-                    node.round,
-                    node.profile_content,
-                );
+                let Some(NodeDsl::Worker(_)) = node.workflow.get_node(&locator.node_id) else {
+                    return Ok(None);
+                };
+                final_worker(node.workflow, &locator.node_id)
             }
-            // No binding exists for AUTO: bind_delivery refuses it.
-            ConversationRunMode::Auto => false,
+            _ => return Ok(None),
         };
-        if !owns_deliverable {
-            return Ok(None);
-        }
-        binding.handle(&locator, context)
+        binding.handle(&locator, context, author)
     }
 
     /// Called after a control decision left a bound Workflow run
@@ -624,18 +614,12 @@ fn matches_locator(run: &RunState, l: &PromptFileAttemptLocator) -> bool {
 }
 
 impl Binding {
-    #[cfg(test)]
-    pub(super) fn fail_next_materials_dir(&self) {
-        self.store.fail_next_materials_dir();
-    }
-
-    /// Offer the deliverable to one provider call. The caller has already decided
-    /// that this node can carry the deliverable; the handle exists only while the
-    /// durable Run cursor is exactly this attempt.
+    /// Only the exact active attempt may see the task workspace or author a draft.
     fn handle(
         self: &Arc<Self>,
         locator: &PromptFileAttemptLocator,
         context: &PromptRuntimeContext,
+        author: bool,
     ) -> Result<Option<DeliveryHandle>> {
         let run = current_run(&self.paths, locator, &self.task)?;
         Ok((context.attempt_dir == self.attempt_dir(locator)
@@ -648,9 +632,12 @@ impl Binding {
         .then(|| DeliveryHandle {
             binding: Arc::clone(self),
             locator: locator.clone(),
-            access: DeliveryAccess::Author {
-                slot: Arc::new(Mutex::new(None)),
-                materials: Vec::new(),
+            access: if author {
+                DeliveryAccess::Author {
+                    slot: Arc::new(Mutex::new(None)),
+                }
+            } else {
+                DeliveryAccess::SharedFiles
             },
         }))
     }
@@ -714,8 +701,7 @@ impl Binding {
         run: &RunState,
         l: &PromptFileAttemptLocator,
         prompt: &AcpPromptRetryState,
-        access: &DeliveryAccess,
-    ) -> Result<(DeliverySource, Vec<Arc<FrozenMaterials>>)> {
+    ) -> Result<DeliverySource> {
         let call = self.call(run, l, prompt);
         let source = match self.mode {
             ConversationRunMode::Direct => DeliverySource::direct(
@@ -730,11 +716,7 @@ impl Binding {
             // No binding exists for AUTO: bind_delivery refuses it.
             ConversationRunMode::Auto => None,
         };
-        let materials = match access {
-            DeliveryAccess::Author { materials, .. } => materials.clone(),
-            _ => Vec::new(),
-        };
-        Ok((source.ok_or(StoreError::InvalidSource)?, materials))
+        Ok(source.ok_or(StoreError::InvalidSource)?)
     }
 
     fn accepts_control(&self, mode: UserPromptRenderMode) -> bool {
@@ -851,7 +833,7 @@ impl Binding {
 }
 
 impl DeliveryHandle {
-    /// Only an admitted visible author passes a capability on to the ACP send.
+    /// Only an admitted visible business turn passes a capability on to the ACP send.
     /// A hidden control records the claimed ID, not the scheduler's logical ID.
     pub(crate) fn admitted(
         &self,
@@ -869,7 +851,7 @@ impl DeliveryHandle {
         }
         match (&self.access, visibility) {
             (
-                DeliveryAccess::Author { .. } | DeliveryAccess::Materials { .. },
+                DeliveryAccess::Author { .. } | DeliveryAccess::SharedFiles,
                 PromptVisibility::Visible,
             ) => Some(self.clone()),
             (DeliveryAccess::Control { revision }, PromptVisibility::Hidden) => {
@@ -918,8 +900,8 @@ impl DeliveryHandle {
         })
     }
 
-    /// Called by the actual send of the visible business prompt. Allocates this
-    /// attempt's output directory and retires any earlier candidate of the task.
+    /// Contributors get the shared files only. A fresh result directory belongs
+    /// exclusively to this send of the author, including on retries.
     pub(crate) fn prepare(
         &self,
         attempt_dir: &Utf8Path,
@@ -940,32 +922,21 @@ impl DeliveryHandle {
             ensure!(prompt.prompt_id == turn, StoreError::InvalidSource);
         }
         let run = binding.owned_run(locator)?;
-        let (source, materials) = binding.source(&run, locator, prompt, &self.access)?;
+        let source = binding.source(&run, locator, prompt)?;
         let slot = match &self.access {
-            DeliveryAccess::Materials { slot } => {
-                let (mut call, section) =
-                    binding.prepare_materials(slot, source, language)?.unzip();
-                // Even an omitted offer needs admission. Keep the rejected or displaced
-                // call outside the closure so directory cleanup runs under neither lock.
-                self.with_admitted_send(attempt_dir, prompt, &run, || {
-                    if call.is_some() {
-                        let mut slot = slot.lock().map_err(|_| StoreError::Unavailable)?;
-                        std::mem::swap(&mut *slot, &mut call);
-                    }
-                    Ok(())
-                })?;
-                drop(call);
-                return Ok(section);
+            DeliveryAccess::SharedFiles => {
+                let shared = binding
+                    .shared_files
+                    .as_ref()
+                    .ok_or(StoreError::InvalidSource)?;
+                let section = shared.system_section(language)?;
+                return self.with_admitted_send(attempt_dir, prompt, &run, || Ok(Some(section)));
             }
-            DeliveryAccess::Control { .. } => {
-                return Err(StoreError::InvalidSource.into());
-            }
-            DeliveryAccess::Author { slot, .. } => slot,
+            DeliveryAccess::Control { .. } => return Err(StoreError::InvalidSource.into()),
+            DeliveryAccess::Author { slot } => slot,
         };
-        // Serialize begin with the candidate it replaces, so each turn observes
-        // the latest revision. The snapshot the store replaced is removed by
-        // begin_checked after the writer; this binding's own earlier candidate is
-        // dropped after the candidate lock.
+        // Serialize begins against the latest revision. Only a valid publication
+        // replaces a saved draft; release the earlier in-flight candidate outside the lock.
         let (turn, retired) = {
             let mut candidate = binding
                 .candidate
@@ -988,8 +959,8 @@ impl DeliveryHandle {
         drop(retired);
         // The prompt offers, and the freeze check enforces, what this node allows.
         let mut turn = turn.with_rules(binding.rules);
-        for set in materials {
-            turn = turn.with_materials(set)?;
+        if let Some(shared) = &binding.shared_files {
+            turn = turn.with_shared_files(Arc::clone(shared))?;
         }
         let section = turn.system_section(language)?;
         let previous = slot
@@ -1003,19 +974,8 @@ impl DeliveryHandle {
     /// Take the actual business turn before projection can run a hidden prompt.
     /// Release the call-local mutex before discarding files or freezing attachments.
     pub(crate) fn provider_finished(&mut self, success: bool) {
-        let slot = match &self.access {
-            DeliveryAccess::Author { slot, .. } => slot,
-            DeliveryAccess::Control { .. } => return,
-            DeliveryAccess::Materials { slot } => {
-                let call = slot.lock().ok().and_then(|mut slot| slot.take());
-                if success
-                    && let Some(call) = call
-                    && let Err(error) = self.binding.freeze_materials(call)
-                {
-                    report_delivery_error("materials", &error);
-                }
-                return;
-            }
+        let DeliveryAccess::Author { slot } = &self.access else {
+            return;
         };
         let Some(turn) = slot.lock().ok().and_then(|mut slot| slot.take()) else {
             return;

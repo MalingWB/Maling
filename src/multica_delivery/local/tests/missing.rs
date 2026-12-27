@@ -391,31 +391,3 @@ fn inconsistent_missing_rows_are_rejected_by_load() {
         );
     }
 }
-
-#[test]
-fn missing_material_manifest_or_authorized_blob_is_not_a_missing_result() {
-    let (_tmp, paths, task) = setup();
-    let store = DeliveryStore::open(&paths).unwrap();
-    let producer = material_turn(&store, &task, &["report.html"]);
-    let materials = Arc::new(store.freeze_materials(producer).unwrap());
-    let id = &materials.files.attachments[0].field;
-    let result = serde_json::json!({"conclusion":"pass","fields":{"report":{"material_id":id}}});
-    let dir = files::managed_name(materials.files.id().unwrap(), false).unwrap();
-    let mut entries = fs::read_dir(store.root.join(dir)).unwrap();
-    let blob = entries.next().unwrap().unwrap().path();
-    assert!(entries.next().is_none());
-    drop(entries);
-    fs::remove_file(blob).unwrap();
-    let f = DirectFixture::new(&task.owner, "prompt-1", 0);
-    let turn = store
-        .begin(&task, Some(REPORT_SCHEMA), f.source.clone(), 0)
-        .unwrap()
-        .with_materials(materials)
-        .unwrap();
-    write_result(&turn, result.to_string().as_bytes());
-    assert!(matches!(
-        store.promote(turn, &f.finish()),
-        Err(StoreError::File(FileError::Io(ErrorKind::NotFound)))
-    ));
-    assert_pending(&store, &task, 1);
-}

@@ -275,7 +275,7 @@ fn resolve_attachments(
         return Ok(());
     };
     for (field, value) in fields {
-        if matches!(value, FieldValue::File(_) | FieldValue::Material(_)) {
+        if matches!(value, FieldValue::File(_)) {
             *value = FieldValue::Text(uploaded.get(field).ok_or(StoreError::Corrupt)?.to_string());
         }
     }

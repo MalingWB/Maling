@@ -7,14 +7,15 @@ use super::direct_delivery::direct_command;
 use super::workflow_auto_delivery::single_worker_command;
 use super::*;
 use crate::app::CreateConversationTaskCommand;
-use crate::app::multica_task::{Claim, Gateway, Outcome, Target, run};
+use crate::app::multica_task::{Claim, Gateway, LaunchMode, Outcome, Target, run};
 use crate::config::RemoteTranscriptOrigin;
 use crate::multica_delivery::{
     BlockCategory, Delivery, NodeRules,
     local::{
-        DeliveryRecord, DeliveryStore, DeliveryTask, PendingScope, ResourceBinding, Stop,
-        StoreError, Submission, SubmissionReply, SubmissionRequest, SubmissionState,
-        SubmissionStep, VerificationError, VerificationEvidence, VerificationRequest,
+        CreateDefectReply, CreateDefectRequest, DeliveryRecord, DeliveryStore, DeliveryTask,
+        PendingScope, ResourceBinding, Stop, StoreError, Submission, SubmissionReply,
+        SubmissionRequest, SubmissionState, SubmissionStep, UploadReply, UploadRequest,
+        VerificationError, VerificationEvidence, VerificationRequest,
     },
 };
 use crate::storage::GoldBandPaths;
@@ -136,11 +137,13 @@ impl Remote {
         self: &Arc<Self>,
         app: &App,
         command: CreateConversationTaskCommand,
+        mode: LaunchMode,
         preview: Option<&str>,
     ) -> anyhow::Result<Outcome> {
         let result = run(
             app,
             self.claim.target.clone(),
+            mode,
             &command,
             preview.unwrap_or(&command.content),
             self.clone(),
@@ -228,6 +231,16 @@ impl Gateway for Remote {
         self.admission != Admission::LostAfterStart
     }
 
+    fn upload(&self, _: &Target, _: UploadRequest<'_>) -> UploadReply {
+        self.calls.lock().unwrap().push("upload");
+        UploadReply::Unknown
+    }
+
+    fn create_defect(&self, _: &Target, _: CreateDefectRequest<'_>) -> CreateDefectReply {
+        self.calls.lock().unwrap().push("create");
+        CreateDefectReply::Unknown
+    }
+
     fn send(&self, target: &Target, request: SubmissionRequest<'_>) -> SubmissionReply {
         self.check_target(target);
         assert_eq!(request.task, self.task());
@@ -301,12 +314,14 @@ fn configured_remote(
     (temp, app, command, remote)
 }
 
-fn execute(
+fn execute_automatic(
     fixture: &str,
     configure: impl FnOnce(&mut Remote),
 ) -> (tempfile::TempDir, Arc<Remote>, Outcome) {
     let (temp, app, command, remote) = configured_remote(fixture, direct_command(), configure);
-    let outcome = remote.execute(&app, command, None).unwrap();
+    let outcome = remote
+        .execute(&app, command, LaunchMode::Automatic, None)
+        .unwrap();
     (temp, remote, outcome)
 }
 
@@ -326,7 +341,7 @@ fn is_invalid_claim(result: &anyhow::Result<Outcome>) -> bool {
 fn unsuccessful_execution_reports_the_task_failure() {
     let (_temp, app, command, remote) =
         configured_remote("direct-delivery-error", direct_command(), |_| {});
-    let result = remote.execute(&app, command, None);
+    let result = remote.execute(&app, command, LaunchMode::Manual, None);
     if let Ok(outcome) = &result {
         assert_ne!(
             (outcome.run.status, outcome.run.outcome),
@@ -349,11 +364,56 @@ fn unsuccessful_execution_reports_the_task_failure() {
     assert_eq!(reasons, ["agent_error"]);
 }
 
-/// The production entry submits the draft its own Run published and reports the
+#[test]
+fn manual_runs_leave_every_conclusion_in_the_original_session_without_submission() {
+    for (fixture, command) in [
+        ("direct-delivery", direct_command()),
+        ("delivery-workflow", single_worker_command(None)),
+        ("direct-delivery-fail", direct_command()),
+        ("direct-delivery-fail-defects", direct_command()),
+        ("direct-delivery-blocked", direct_command()),
+    ] {
+        let (_temp, app, command, remote) = configured_remote(fixture, command, |_| {});
+        let outcome = remote
+            .execute(&app, command, LaunchMode::Manual, None)
+            .unwrap();
+        assert_eq!(outcome.run.status, RunStatus::Completed, "{fixture}");
+        assert_eq!(outcome.run.outcome, Some(RunOutcome::Success), "{fixture}");
+        let record = outcome.record.unwrap();
+        assert_eq!(remote.reopen().unwrap(), record, "{fixture}");
+        assert_eq!(record.task, outcome.task);
+        assert_eq!(record.source.locator.task_id, outcome.run.task_id);
+        assert_eq!(record.source.locator.run_id, outcome.run.id);
+        assert_eq!(record.revision, 2);
+        assert_eq!(record.submission.state, SubmissionState::None, "{fixture}");
+        assert_eq!(record.confirmed_revision, None);
+        assert_eq!(remote.release_count(), 0);
+        assert_eq!(
+            remote.trail(),
+            "ready claim register start live",
+            "{fixture}"
+        );
+        match (fixture, record.draft) {
+            ("direct-delivery" | "delivery-workflow", Some(Delivery::Pass { .. })) => {}
+            ("direct-delivery-fail", Some(Delivery::Fail { bug_ids, .. })) => {
+                assert_eq!(bug_ids.len(), 1)
+            }
+            ("direct-delivery-fail-defects", Some(Delivery::Fail { defects, .. })) => {
+                assert_eq!(defects.len(), 1)
+            }
+            ("direct-delivery-blocked", Some(Delivery::Blocked { .. })) => {}
+            (_, draft) => panic!("{fixture}: unexpected draft {draft:?}"),
+        }
+    }
+}
+
+/// The automatic entry submits the draft its own Run published and reports the
 /// durable submission back. The claimed task is never released on this path.
 fn assert_submitted(fixture: &str, command: CreateConversationTaskCommand, node: Option<&str>) {
     let (_temp, app, command, remote) = configured_remote(fixture, command, |_| {});
-    let outcome = remote.execute(&app, command, None).unwrap();
+    let outcome = remote
+        .execute(&app, command, LaunchMode::Automatic, None)
+        .unwrap();
     assert_eq!(outcome.run.status, RunStatus::Completed);
     assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
     assert_eq!(remote.release_count(), 0);
@@ -383,7 +443,7 @@ fn assert_submitted(fixture: &str, command: CreateConversationTaskCommand, node:
 }
 
 #[test]
-fn direct_and_workflow_runs_submit_the_published_delivery() {
+fn automatic_direct_and_workflow_runs_submit_the_published_delivery() {
     assert_submitted("direct-delivery", direct_command(), None);
     assert_submitted(
         "delivery-workflow",
@@ -402,7 +462,11 @@ fn offline_or_wrong_target_stops_before_registration_and_start() {
             configured_remote("direct-delivery", direct_command(), |remote| {
                 remote.admission = admission;
             });
-        assert!(remote.execute(&app, command, None).is_err());
+        assert!(
+            remote
+                .execute(&app, command, LaunchMode::Manual, None)
+                .is_err()
+        );
         assert_eq!(remote.trail(), expected);
         assert!(remote.registered.get().is_none());
         assert!(!app.paths.repo_root.join("wire-prompt.json").exists());
@@ -423,7 +487,7 @@ fn reserved_queued_target_is_refused_before_the_gateway() {
         )
         .unwrap();
     let error = remote
-        .execute(&app, command, None)
+        .execute(&app, command, LaunchMode::Manual, None)
         .err()
         .expect("a target with a held reservation is refused");
     assert!(
@@ -453,7 +517,7 @@ fn claimed_task_is_released_only_between_claim_and_confirmed_start() {
             configured_remote("direct-delivery", direct_command(), |remote| {
                 refusal.apply(remote);
             });
-        let result = remote.execute(&app, command, None);
+        let result = remote.execute(&app, command, LaunchMode::Manual, None);
         assert!(is_invalid_claim(&result), "{refusal:?}");
         assert_eq!(remote.release_count(), releases, "{refusal:?}");
         assert_eq!(remote.trail(), calls, "{refusal:?}");
@@ -476,6 +540,7 @@ fn claim_lost_after_the_confirmed_start_keeps_the_registered_run_without_executi
     let result = run(
         &app,
         remote.claim.target.clone(),
+        LaunchMode::Manual,
         &command,
         &command.content,
         remote.clone(),
@@ -501,7 +566,9 @@ fn claim_lost_after_the_confirmed_start_keeps_the_registered_run_without_executi
 #[test]
 fn successful_direct_without_a_draft_never_sends() {
     let (_temp, app, command, remote) = configured_remote("role-command", direct_command(), |_| {});
-    let outcome = remote.execute(&app, command, None).unwrap();
+    let outcome = remote
+        .execute(&app, command, LaunchMode::Automatic, None)
+        .unwrap();
     assert_eq!(outcome.run.status, RunStatus::Completed);
     assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
     let record = outcome.record.unwrap();
@@ -519,7 +586,9 @@ fn single_round_node_is_not_offered_fail_and_its_fail_draft_stays_unpublished() 
         configured_remote("direct-delivery-fail", direct_command(), |remote| {
             remote.claim.node_rules.can_fail = false;
         });
-    let outcome = remote.execute(&app, command, None).unwrap();
+    let outcome = remote
+        .execute(&app, command, LaunchMode::Manual, None)
+        .unwrap();
     assert_eq!(outcome.run.status, RunStatus::Completed);
     assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
     let record = outcome.record.unwrap();
@@ -541,7 +610,9 @@ fn node_requiring_output_rejects_a_draft_without_a_note() {
         configured_remote("direct-delivery", direct_command(), |remote| {
             remote.claim.node_rules.require_output = true;
         });
-    let outcome = remote.execute(&app, command, None).unwrap();
+    let outcome = remote
+        .execute(&app, command, LaunchMode::Manual, None)
+        .unwrap();
     assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
     let record = outcome.record.unwrap();
     assert!(
@@ -559,7 +630,9 @@ fn node_requiring_output_rejects_a_draft_without_a_note() {
 fn oversized_output_is_not_published() {
     let (_temp, app, command, remote) =
         configured_remote("direct-delivery-long", direct_command(), |_| {});
-    let outcome = remote.execute(&app, command, None).unwrap();
+    let outcome = remote
+        .execute(&app, command, LaunchMode::Manual, None)
+        .unwrap();
     assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
     let record = outcome.record.unwrap();
     assert!(record.draft.is_none(), "oversized draft published");
@@ -569,12 +642,12 @@ fn oversized_output_is_not_published() {
 /// With the default rules nothing is withheld: the same fixtures publish as before.
 #[test]
 fn default_rules_keep_fail_and_noteless_pass_publishable() {
-    let (_, _, outcome) = execute("direct-delivery-fail", |_| {});
+    let (_, _, outcome) = execute_automatic("direct-delivery-fail", |_| {});
     assert!(matches!(
         outcome.record.unwrap().draft,
         Some(Delivery::Fail { .. })
     ));
-    let (_, _, outcome) = execute("direct-delivery", |_| {});
+    let (_, _, outcome) = execute_automatic("direct-delivery", |_| {});
     assert!(matches!(
         outcome.record.unwrap().draft,
         Some(Delivery::Pass { .. })
@@ -587,7 +660,9 @@ fn direct_checks_the_original_preview_but_executes_the_edited_prompt() {
         configured_remote("direct-delivery", direct_command(), |_| {});
     let previewed = command.content.clone();
     command.content = "user edit\n\nhandoff\n\nadditional instructions".into();
-    let outcome = remote.execute(&app, command, Some(&previewed)).unwrap();
+    let outcome = remote
+        .execute(&app, command, LaunchMode::Manual, Some(&previewed))
+        .unwrap();
     assert_eq!(outcome.run.status, RunStatus::Completed);
     assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
     let blocks: serde_json::Value =
@@ -602,7 +677,7 @@ fn direct_checks_the_original_preview_but_executes_the_edited_prompt() {
 
 #[test]
 fn fail_without_proposed_defects_submits_after_verifying_references() {
-    let (_temp, remote, outcome) = execute("direct-delivery-fail", |_| {});
+    let (_temp, remote, outcome) = execute_automatic("direct-delivery-fail", |_| {});
     assert_eq!(outcome.run.status, RunStatus::Completed);
     assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
     let record = outcome.record.unwrap();
@@ -625,7 +700,7 @@ fn fail_without_proposed_defects_submits_after_verifying_references() {
 
 #[test]
 fn fail_with_proposed_defects_waits_for_manual_confirmation() {
-    let (_temp, remote, outcome) = execute("direct-delivery-fail-defects", |_| {});
+    let (_temp, remote, outcome) = execute_automatic("direct-delivery-fail-defects", |_| {});
     assert_eq!(outcome.run.status, RunStatus::Completed);
     assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
     let record = outcome.record.unwrap();
@@ -641,7 +716,7 @@ fn fail_with_proposed_defects_waits_for_manual_confirmation() {
 
 #[test]
 fn blocked_delivery_submits_and_persists_acceptance() {
-    let (_temp, remote, outcome) = execute("direct-delivery-blocked", |_| {});
+    let (_temp, remote, outcome) = execute_automatic("direct-delivery-blocked", |_| {});
     assert_eq!(outcome.run.status, RunStatus::Completed);
     assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
     let record = outcome.record.unwrap();
@@ -662,7 +737,7 @@ fn blocked_delivery_submits_and_persists_acceptance() {
 /// pending list, not a lost draft: the execution itself stays successful.
 #[test]
 fn automatic_submission_failure_keeps_execution_success_and_records_the_stop() {
-    let (_temp, remote, outcome) = execute("direct-delivery-fail", |remote| {
+    let (_temp, remote, outcome) = execute_automatic("direct-delivery-fail", |remote| {
         remote.verify_unavailable = true;
     });
     assert_eq!(outcome.run.status, RunStatus::Completed);

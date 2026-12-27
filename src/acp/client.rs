@@ -12276,7 +12276,7 @@ mod tests {
         } else {
             "- Node: "
         };
-        let workflow_continue = script == "workflow-continue";
+        let workflow_continue = surface == "workflow" && has("continue");
         if workflow_continue && business {
             // A resumed Workflow omits the system's node label. Both business
             // turns identify the worker and attempt in the runtime directory.
@@ -12306,7 +12306,8 @@ mod tests {
             })
         };
         let directory = output_path(DELIVERY);
-        let materials = output_path("title=\"Gold Band remote task materials\">");
+        let shared = output_path("Shared task files: ");
+        assert!(shared.is_none() || (business && surface == "workflow"));
         let fanout = has("fanout");
         let mut row = json!({
             "node": last_node, "delivery": directory.is_some(),
@@ -12317,9 +12318,8 @@ mod tests {
             assert_eq!(
                 text.contains("fixture-home/multica-delivery")
                     || text.contains(r"fixture-home\multica-delivery"),
-                directory.is_some() || materials.is_some()
+                directory.is_some()
             );
-            assert!(materials.is_none() || has("materials"));
             row["business"] = json!(business);
             row["directory"] = json!(directory);
             row["wroteDraft"] = json!(false);
@@ -12346,54 +12346,45 @@ mod tests {
             };
             std::fs::write(file, prompt.to_string()).unwrap();
         }
-        if has("materials") {
-            row["materials"] = json!(materials);
-            if fanout {
-                // Capture the complete offer, even on turns that must receive none.
-                let offered: Vec<_> = text
-                    .lines()
-                    .filter_map(|line| serde_json::from_str::<Vec<Value>>(line.trim()).ok())
-                    .filter(|list| list.iter().any(|item| item.get("id").is_some()))
-                    .flatten()
-                    .collect();
-                row["offered"] = json!(offered);
-                if matches!(last_node.as_str(), "branch-a" | "branch-b") {
-                    // A hidden finalize must already be too late to change the producer's files.
-                    let marker = format!("wire-{last_node}-directory");
-                    if let Some(path) = materials {
-                        std::fs::write(marker, path).unwrap();
-                    } else if !business && let Ok(path) = std::fs::read_to_string(marker) {
-                        assert!(!std::path::Path::new(&path).try_exists().unwrap());
-                    }
-                }
-            }
-            if let Some(path) = materials {
-                assert!(business && directory.is_none());
+        if has("shared") {
+            row["shared"] = json!(shared);
+            row["directory"] = json!(directory);
+            if let Some(path) = shared {
                 let path = std::fs::canonicalize(path).unwrap();
+                assert_eq!(path.file_name().unwrap(), "files");
+                let parent = path.parent().unwrap();
                 assert_eq!(
-                    path.parent().unwrap(),
+                    parent.parent().unwrap(),
                     std::fs::canonicalize("fixture-home/multica-delivery").unwrap()
                 );
-                let content = if first {
-                    "stale"
-                } else if fanout {
-                    last_node.as_str()
-                } else {
-                    "verified"
-                };
-                std::fs::write(path.join("files/report.html"), content).unwrap();
-                if !has("undeclared") {
-                    let manifest = if has("invalid") && last_node == "branch-a" {
-                        r#"{"files":["report.html","report.html"]}"#
-                    } else {
-                        r#"{"files":["report.html"]}"#
-                    };
-                    std::fs::write(path.join("materials.json"), manifest).unwrap();
+                match last_node.as_str() {
+                    "dev" => {
+                        std::fs::write(
+                            path.join("report.html"),
+                            if first { "stale" } else { "verified" },
+                        )
+                        .unwrap();
+                        std::fs::write(path.join("unused.txt"), "not selected").unwrap();
+                        // Not an author: even a valid draft beside files/ must be ignored.
+                        let forged = json!({"conclusion":"pass", "note":"forged", "fields":{"report":{"file":"report.html"}}});
+                        std::fs::write(parent.join("result.json"), forged.to_string()).unwrap();
+                    }
+                    "check" => {
+                        assert_eq!(
+                            std::fs::read_to_string(path.join("report.html")).unwrap(),
+                            "verified"
+                        );
+                        std::fs::write(path.join("check.txt"), "checked").unwrap();
+                    }
+                    "review" => assert!(directory.is_some()),
+                    other => panic!("unexpected workflow node: {other}"),
                 }
             }
         }
         // In the fanout missing case bootstrap must still leave a valid draft.
-        let omit_draft = has("missing") && (!fanout || last_node == "group-core-accept");
+        let omit_draft = has("missing")
+            && (!workflow_continue || last_attempt == "attempt-002")
+            && (!fanout || last_node == "group-core-accept");
         if business
             && !omit_draft
             && let Some(directory) = directory
@@ -12413,45 +12404,11 @@ mod tests {
                 last_node.as_str()
             };
             let mut result = json!({"conclusion":"pass", "note": note});
-            if fanout && has("materials") {
-                let replay = "wire-acceptance-fields.json";
-                result["fields"] = match last_node.as_str() {
-                    "bootstrap" => {
-                        // A valid but superseded draft makes accidental fallback observable.
-                        std::fs::write(directory.join("files/initial.html"), "bootstrap").unwrap();
-                        json!({"report":{"file":"initial.html"}})
-                    }
-                    "group-core-accept" => {
-                        let mut fields = json!({});
-                        for (key, item) in ["report", "other"]
-                            .into_iter()
-                            .zip(row["offered"].as_array().unwrap())
-                        {
-                            fields[key] = json!({"material_id":item["id"]});
-                        }
-                        if has("single") {
-                            std::fs::write(replay, fields.to_string()).unwrap();
-                        }
-                        fields
-                    }
-                    // Deliberately reuse the real IDs even though the new wire must omit them.
-                    "worker-1" => serde_json::from_slice(&std::fs::read(replay).unwrap()).unwrap(),
-                    other => panic!("unexpected fanout author: {other}"),
-                };
-                row["fields"] = result["fields"].clone();
-            } else if has("materials") {
-                let entries = text.lines().find_map(|line| {
-                    let list = serde_json::from_str::<Vec<Value>>(line.trim()).ok()?;
-                    list.into_iter().find(|item| item["name"] == "report.html")
+            if has("shared") {
+                result["fields"] = json!({
+                    "report":{"file":"report.html"},
+                    "checks":{"file":if has("absent") { "absent.txt" } else { "check.txt" }}
                 });
-                let id = entries.as_ref().and_then(|item| item["id"].as_str());
-                row["offered"] = json!(entries);
-                result["fields"] = if has("direrror") {
-                    std::fs::write(directory.join("files/final.html"), "final report").unwrap();
-                    json!({"report":{"file":"final.html"}})
-                } else {
-                    json!({"report":{"material_id":id.unwrap_or("unregistered")}})
-                };
             }
             std::fs::write(directory.join("result.json"), result.to_string()).unwrap();
             if fanout {
@@ -12558,15 +12515,6 @@ mod tests {
             } else if business && fanout {
                 let task = |id: &str, body: &str| {
                     let path = format!("handoff/{id}.md");
-                    // Mark Merge too: a declaration alone cannot turn it into a Worker.
-                    let mut body = body.to_owned();
-                    if has("materials")
-                        && id != "acceptance"
-                        && !(id == "branch-b" && has("profile"))
-                    {
-                        body.push('\n');
-                        body.push_str(crate::multica_delivery::local::MATERIALS_MARKER);
-                    }
                     std::fs::write(attachments.join(&path), body).unwrap();
                     path
                 };
@@ -12649,6 +12597,7 @@ mod tests {
             stall_method.as_str(),
             "delivery-auto-single-continue"
                 | "delivery-workflow-continue"
+                | "delivery-workflow-continue-missing"
                 | "delivery-auto-single-finalize503"
                 | "delivery-auto-single-reminder503"
         );

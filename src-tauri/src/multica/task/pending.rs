@@ -257,11 +257,11 @@ pub(crate) fn draft_vm(
                 },
                 current: current.map(|value| match value {
                     FieldValue::Number(number) => serde_json::Value::Number(number.clone()),
-                    FieldValue::Text(text)
-                    | FieldValue::File(text)
-                    | FieldValue::Material(text) => serde_json::Value::String(text.clone()),
+                    FieldValue::Text(text) | FieldValue::File(text) => {
+                        serde_json::Value::String(text.clone())
+                    }
                 }),
-                frozen: matches!(current, Some(FieldValue::File(_) | FieldValue::Material(_))),
+                frozen: matches!(current, Some(FieldValue::File(_))),
                 key: spec.key,
                 name: spec.name,
                 required: spec.required,

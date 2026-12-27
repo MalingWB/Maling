@@ -367,6 +367,49 @@ async fn writes_require_registration_input_gateway_capability_and_readiness() {
 }
 
 #[tokio::test]
+async fn previous_result_is_read_only_while_the_task_is_running() {
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let (app, _, target) = desktop(home);
+    let handle = app.handle().clone();
+    let gateway = FakeGateway::new(&target);
+    gateway.install(&app);
+    seed(
+        &app,
+        &target.scope.origin,
+        &[Seed::new(REMOTE, "none", None, 1)],
+    );
+    let request = for_task(&target, &registration_id(&app), REMOTE, 1);
+    let shared = app.state::<SharedMulticaState>().inner().clone();
+    shared.lock().unwrap().register_active_run(
+        REMOTE,
+        ActiveRemoteRun {
+            transcript_delivery: Default::default(),
+            workspace_id: target.scope.workspace_id.clone(),
+            local_project_id: "project-1".into(),
+            local_task_id: "task-1".into(),
+            local_run_id: "run-1".into(),
+            issue_id: Some("issue-1".into()),
+            title: None,
+            started_at: "1Z".into(),
+            issue_kind: None,
+        },
+    );
+    let review_result = json!(review(handle.clone(), request.clone()).await.unwrap());
+    assert_eq!(review_result["writable"], false);
+    writes(&handle, &request, "delivery.conflict").await;
+    assert!(gateway.calls().is_empty());
+    shared.lock().unwrap().drop_active_run(REMOTE);
+    assert_eq!(
+        json!(review(handle.clone(), request.clone()).await.unwrap())["writable"],
+        true
+    );
+    submit(handle, request).await.unwrap();
+    assert_eq!(gateway.calls(), ["send"]);
+}
+
+#[tokio::test]
 async fn conversation_delivery_is_scoped_to_the_exact_managed_run_and_current_claim() {
     use crate::view_models_conversation::ConversationRunLocatorVm;
     let Some(home) = isolated_home() else {

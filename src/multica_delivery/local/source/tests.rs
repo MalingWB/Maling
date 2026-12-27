@@ -456,23 +456,32 @@ fn assert_recovered_pass(
 }
 
 #[test]
-fn materials_declaration_requires_marker_in_goal_or_profile() {
-    let marker = MATERIALS_MARKER;
-    assert!(declares_materials(Some(&format!("goal {marker}")), None));
-    assert!(declares_materials(
-        None,
-        Some(&format!("角色正文\n{marker}\n收尾"))
-    ));
-    assert!(!declares_materials(
-        Some("goal 无标记"),
-        Some("角色正文也没有")
-    ));
-    assert!(!declares_materials(None, None));
-    // 标记文本需完整：前缀片段不算声明。
-    assert!(!declares_materials(
-        Some("<!-- gold-band:upstream-uploa"),
-        None
-    ));
+fn workflow_files_require_the_exact_claim_and_store_root() {
+    let (_tmp, paths, task) = setup();
+    let (_other, other_paths, _) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let other = DeliveryStore::open(&other_paths).unwrap();
+    let mut foreign = task.clone();
+    foreign.flow_round += 1;
+    for (index, shared) in [
+        store.workflow_files(&foreign).unwrap(),
+        other.workflow_files(&task).unwrap(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let f = DirectFixture::new(&task.owner, "worker", index as u32);
+        let source = DeliverySource::dispatched_workflow(&DeliveryInvocation {
+            run: &f.running(),
+            ..f.invocation(ConversationRunMode::Workflow)
+        })
+        .unwrap();
+        let turn = store.begin(&task, None, source, index as u64).unwrap();
+        assert!(matches!(
+            turn.with_shared_files(shared),
+            Err(StoreError::InvalidSource)
+        ));
+    }
 }
 
 #[test]
@@ -480,7 +489,7 @@ fn workflow_requires_a_real_successful_final_worker_at_the_current_cursor() {
     let workflow = validate_workflow(serde_json::from_value(json!({
         "version": VERSION, "id": "delivery", "entry": "stage",
         "nodes": [
-            {"type":"worker", "id":"stage", "provider":"claude-acp", "goal":MATERIALS_MARKER},
+            {"type":"worker", "id":"stage", "provider":"claude-acp"},
             {"type":"worker", "id":"final", "provider":"claude-acp"}
         ],
         "edges": [{"from":"stage", "to":"final", "on":"success"}, {"from":"final", "to":"$end", "on":"success"}]

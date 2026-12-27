@@ -162,6 +162,20 @@ impl<R: Runtime> Pinned<R> {
         }
     }
 
+    /// A new turn keeps the previous result readable, not writable. Use the existing
+    /// remote execution registration rather than treating the presence of a draft as idle.
+    fn ensure_idle(&self) -> CommandResult<()> {
+        let state = self.shared.try_lock().map_err(|_| pending::conflict())?;
+        if state
+            .active_runs
+            .get(&self.remote_task_id)
+            .is_some_and(|run| run.workspace_id == self.scope.workspace_id)
+        {
+            return Err(pending::conflict());
+        }
+        Ok(())
+    }
+
     /// The backend view the store compares the record against; None once the claim is lost.
     fn live(
         &self,
@@ -172,6 +186,7 @@ impl<R: Runtime> Pinned<R> {
         let target = self.target();
         move || {
             current()?;
+            self.ensure_idle().ok()?;
             gateway
                 .live(&target, &record.task, record.output_schema.as_deref())
                 .then(|| SubmissionAuthority {
@@ -212,6 +227,7 @@ fn ready_gateway<R: Runtime>(pinned: &Pinned<R>) -> CommandResult<Arc<dyn Gatewa
     if !gateway.ready(&pinned.target()) {
         return Err(pending::ipc_error(MulticaError::RuntimeOffline));
     }
+    pinned.ensure_idle()?;
     Ok(gateway)
 }
 

@@ -199,11 +199,9 @@ pub(super) fn next_revision(current: u64) -> Result<u64, StoreError> {
         .ok_or(StoreError::Conflict)
 }
 
-/// A staged replacement of one task's turn. Commit names the snapshot the replaced
-/// revision referenced; the caller removes it outside every lock.
+/// Reserve a turn revision. Only publication can retire a committed snapshot.
 pub(crate) struct PendingTurn<'a> {
     tx: rusqlite::Transaction<'a>,
-    retired: Option<String>,
 }
 
 impl<'a> PendingTurn<'a> {
@@ -221,24 +219,15 @@ impl<'a> PendingTurn<'a> {
         let source = encode(next)?;
         let now = chrono::Utc::now().timestamp_millis();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current: Option<(u64, bool, Vec<u8>, Option<String>, u64)> = tx
+        let current: Option<(u64, bool, Vec<u8>)> = tx
             .query_row(
-                "SELECT revision, task=?2 AND output_schema IS ?3 AS matches_claim, source,
-                        snapshot_id, attachment_bytes
+                "SELECT revision, task=?2 AND output_schema IS ?3 AS matches_claim, source
                  FROM deliveries WHERE task_key=?1",
                 params![key, binding, schema],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                },
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        let retired = match current {
+        match current {
             None if expected == 0 => {
                 tx.execute(
                     "INSERT INTO deliveries (task_key,task,output_schema,revision,source,created)
@@ -250,10 +239,9 @@ impl<'a> PendingTurn<'a> {
                      VALUES (?1,?2,?3,'none',?4)",
                     params![key, scope, task.remote_task_id, now],
                 )?;
-                None
             }
             None => return Err(StoreError::Conflict),
-            Some((current, matches_claim, prior, snapshot, bytes)) => {
+            Some((current, matches_claim, prior)) => {
                 if current != expected || !matches_claim {
                     return Err(StoreError::Conflict);
                 }
@@ -266,37 +254,26 @@ impl<'a> PendingTurn<'a> {
                 {
                     return Err(StoreError::Conflict);
                 }
-                tx.execute(
-                    // A fresh turn starts with no remote facts of its own.
-                    "UPDATE deliveries SET revision=?2,source=?3,missing_result=0,result=NULL,
-                            snapshot_id=NULL,attachments=NULL,attachment_bytes=0,confirmed_revision=NULL,
-                            created=X'5B5D'
-                     WHERE task_key=?1 AND revision=?4",
-                    params![key, revision, source, expected],
-                )?;
-                // Until the old files are gone their bytes still belong to quota.
-                if bytes != 0 && tx.execute("UPDATE quota SET used=used-?1", [bytes])? != 1 {
-                    return Err(StoreError::Corrupt);
-                }
-                // A submission still sending, or already accepted, keeps this task.
+                // Revision fences the new turn. The retained draft still belongs to its
+                // author and keeps its remote facts, but confirmation is revision-bound.
                 if tx.execute(
-                    "UPDATE submissions SET state='none',step=NULL,detail=NULL,
-                            manually_checked_at=NULL,note=NULL,updated_at=?2
-                     WHERE task_key=?1 AND state NOT IN ('sending','accepted')",
-                    params![key, now],
+                    "UPDATE deliveries SET revision=?2,missing_result=0,confirmed_revision=NULL,
+                            source=CASE WHEN result IS NULL THEN ?3 ELSE source END
+                     WHERE task_key=?1 AND revision=?4
+                       AND (SELECT state FROM submissions WHERE task_key=?1) NOT IN ('sending','accepted')",
+                    params![key, revision, source, expected],
                 )? != 1
                 {
                     return Err(StoreError::Conflict);
                 }
-                snapshot
             }
-        };
-        Ok(Self { tx, retired })
+        }
+        Ok(Self { tx })
     }
 
-    pub(crate) fn commit(self) -> Result<Option<String>, StoreError> {
+    pub(crate) fn commit(self) -> Result<(), StoreError> {
         self.tx.commit()?;
-        Ok(self.retired)
+        Ok(())
     }
 }
 
@@ -320,7 +297,7 @@ impl DeliveryStore {
             &self.root,
             &turn.schema,
             &turn.rules,
-            turn.material_entries(),
+            turn.shared_files.as_ref().map(|shared| &shared.output),
         )?;
         Ok(FrozenDelivery {
             root: self.root.clone(),
@@ -346,39 +323,34 @@ impl DeliveryStore {
             Some(files) if files.id().is_some() => Some(encode(&files.attachments)?),
             _ => None,
         };
-        let mut published = PublishedSnapshot(None);
-        let mut conn = self.connection()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(StoreError::Sqlite)?;
-        operation(PendingPublication {
-            tx,
-            candidate: &mut candidate,
-            manifest: manifest.as_deref(),
-            published: &mut published,
-        })
+        let mut published = PublishedSnapshot::default();
+        let result = {
+            let mut conn = self.connection()?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(StoreError::Sqlite)?;
+            operation(PendingPublication {
+                tx,
+                candidate: &mut candidate,
+                manifest: manifest.as_deref(),
+                published: &mut published,
+            })
+        };
+        self.discard_snapshot(published.retired.as_deref());
+        result
     }
-}
-
-/// Charge the shared disk budget for a referenced snapshot; the caller commits or rolls back.
-pub(super) fn charge_quota(tx: &rusqlite::Transaction<'_>, bytes: u64) -> Result<(), StoreError> {
-    if bytes != 0
-        && tx.execute(
-            "UPDATE quota SET used=used+?1 WHERE used+?1<=?2",
-            params![bytes, MAX_COMMITTED_BYTES],
-        )? != 1
-    {
-        return Err(StoreError::Capacity);
-    }
-    Ok(())
 }
 
 // Detach after releasing both locks, even if the caller unwinds after commit.
-struct PublishedSnapshot(Option<files::Frozen>);
+#[derive(Default)]
+struct PublishedSnapshot {
+    files: Option<files::Frozen>,
+    retired: Option<String>,
+}
 
 impl Drop for PublishedSnapshot {
     fn drop(&mut self) {
-        if let Some(files) = self.0.take() {
+        if let Some(files) = self.files.take() {
             files.persist();
         }
     }
@@ -427,8 +399,24 @@ impl PendingPublication<'_> {
         } = self;
         let key = &candidate.key;
         let prev = candidate.revision;
+        // The submission slot can change independently of revision. Check both under
+        // the writer before touching the old snapshot or its quota.
+        let (has_draft, retired, prior_bytes): (bool, Option<String>, u64) = tx
+            .query_row(
+                "SELECT result IS NOT NULL, snapshot_id, attachment_bytes
+                 FROM deliveries JOIN submissions USING(task_key)
+                 WHERE task_key=?1 AND revision=?2 AND state NOT IN ('sending','accepted')",
+                params![key, prev],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?
+            .ok_or(StoreError::Conflict)?;
+        if has_draft && candidate.files.is_none() {
+            // No publication receipt: returning the reservation revision keeps the
+            // previous draft readable without attributing it to this invocation.
+            return Ok(prev);
+        }
         let next = next_revision(prev)?;
-        let missing = candidate.files.is_none();
         let (result, snapshot, bytes) = match &candidate.files {
             Some(files) => (
                 Some(files.result.as_slice()),
@@ -437,21 +425,43 @@ impl PendingPublication<'_> {
             ),
             None => (None, None, 0),
         };
-        // A revision names exactly one state of its row, so it is the only CAS term.
         if tx.execute(
             "UPDATE deliveries SET revision=?3,result=?4,snapshot_id=?5,attachments=?6,
-                    attachment_bytes=?7,missing_result=?8
+                    attachment_bytes=?7,missing_result=?4 IS NULL,source=?8,
+                    confirmed_revision=NULL,created=X'5B5D'
              WHERE task_key=?1 AND revision=?2",
-            params![key, prev, next, result, snapshot, manifest, bytes, missing],
+            params![
+                key,
+                prev,
+                next,
+                result,
+                snapshot,
+                manifest,
+                bytes,
+                encode(&candidate.source)?
+            ],
         )? != 1
         {
             return Err(StoreError::Conflict);
         }
-        if !missing {
-            charge_quota(&tx, bytes)?;
+        if has_draft {
+            tx.execute(
+                "UPDATE submissions SET state='none',step=NULL,detail=NULL,
+                        manually_checked_at=NULL,note=NULL,updated_at=?2 WHERE task_key=?1",
+                params![key, chrono::Utc::now().timestamp_millis()],
+            )?;
+        }
+        if bytes != prior_bytes
+            && tx.execute(
+                "UPDATE quota SET used=used-?1+?2 WHERE used>=?1 AND used-?1+?2<=?3",
+                params![prior_bytes, bytes, MAX_COMMITTED_BYTES],
+            )? != 1
+        {
+            return Err(StoreError::Capacity);
         }
         tx.commit()?;
-        published.0 = candidate.files.take();
+        published.files = candidate.files.take();
+        published.retired = retired;
         Ok(next)
     }
 }
