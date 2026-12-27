@@ -313,10 +313,12 @@ mod tests {
             &root,
             &dir.path().join("src/c.txt"),
             &dir.path().join("dst"),
-            Some("bad:name"),
+            Some("bad/name"),
         )
         .unwrap_err();
         assert_eq!(invalid.code, "workspace-file.name-invalid");
+        assert_eq!(invalid.params["reason"], "invalid-character");
+        assert_eq!(std::fs::read(dir.path().join("src/c.txt")).unwrap(), b"c");
     }
 
     #[test]
