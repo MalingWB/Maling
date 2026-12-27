@@ -7,7 +7,7 @@ use super::direct_delivery::direct_command;
 use super::workflow_auto_delivery::single_worker_command;
 use super::*;
 use crate::app::CreateConversationTaskCommand;
-use crate::app::multica_task::{Claim, Gateway, LaunchMode, Outcome, Target, run};
+use crate::app::multica_task::{Claim, Gateway, LaunchMode, Outcome, Target, failure_reason, run};
 use crate::config::RemoteTranscriptOrigin;
 use crate::multica_delivery::{
     BlockCategory, Delivery, NodeRules,
@@ -361,7 +361,23 @@ fn unsuccessful_execution_reports_the_task_failure() {
         .iter()
         .map(|(_, reason)| reason.clone())
         .collect();
-    assert_eq!(reasons, ["agent_error"]);
+    // A technical failure the server does not retry on its own.
+    assert_eq!(reasons, ["agent_error.unknown"]);
+}
+
+/// The server retries six reasons automatically and its own `timeout` is one of them.
+/// A killed run is an Agent timeout; every other technical failure is an unknown error.
+#[test]
+fn failure_reason_keeps_local_failures_out_of_the_retried_timeout() {
+    for (outcome, reason) in [
+        (Some(RunOutcome::Killed), "agent_error.agent_timeout"),
+        (Some(RunOutcome::Failure), "agent_error.unknown"),
+        (Some(RunOutcome::Success), "agent_error.unknown"),
+        (None, "agent_error.unknown"),
+    ] {
+        assert_eq!(failure_reason(outcome), reason);
+        assert_ne!(failure_reason(outcome), "timeout");
+    }
 }
 
 #[test]
@@ -373,7 +389,10 @@ fn manual_runs_leave_every_conclusion_in_the_original_session_without_submission
         ("direct-delivery-fail-defects", direct_command()),
         ("direct-delivery-blocked", direct_command()),
     ] {
-        let (_temp, app, command, remote) = configured_remote(fixture, command, |_| {});
+        // Only a node that requires a written result takes the Workflow fixture's note.
+        let (_temp, app, command, remote) = configured_remote(fixture, command, |remote| {
+            remote.claim.node_rules.require_output = fixture == "delivery-workflow";
+        });
         let outcome = remote
             .execute(&app, command, LaunchMode::Manual, None)
             .unwrap();
@@ -410,7 +429,11 @@ fn manual_runs_leave_every_conclusion_in_the_original_session_without_submission
 /// The automatic entry submits the draft its own Run published and reports the
 /// durable submission back. The claimed task is never released on this path.
 fn assert_submitted(fixture: &str, command: CreateConversationTaskCommand, node: Option<&str>) {
-    let (_temp, app, command, remote) = configured_remote(fixture, command, |_| {});
+    // The Workflow fixture writes its node name as a note. A node takes a note
+    // without field definitions only when it requires a written result.
+    let (_temp, app, command, remote) = configured_remote(fixture, command, |remote| {
+        remote.claim.node_rules.require_output = node.is_some();
+    });
     let outcome = remote
         .execute(&app, command, LaunchMode::Automatic, None)
         .unwrap();
@@ -563,19 +586,102 @@ fn claim_lost_after_the_confirmed_start_keeps_the_registered_run_without_executi
     assert_ne!(run.outcome, Some(RunOutcome::Success));
 }
 
-#[test]
-fn successful_direct_without_a_draft_never_sends() {
-    let (_temp, app, command, remote) = configured_remote("role-command", direct_command(), |_| {});
+/// An automatic execution owes the server a conclusion. When the Run succeeds with
+/// nothing it could submit, the entry ends the task as a technical failure exactly
+/// once, with the reason the server does not retry; the Run itself stays a success.
+fn assert_reports_empty_output(
+    fixture: &str,
+    command: CreateConversationTaskCommand,
+    configure: impl FnOnce(&mut Remote),
+) {
+    let (_temp, app, command, remote) = configured_remote(fixture, command, configure);
     let outcome = remote
         .execute(&app, command, LaunchMode::Automatic, None)
         .unwrap();
     assert_eq!(outcome.run.status, RunStatus::Completed);
     assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
     let record = outcome.record.unwrap();
+    assert_eq!(&record.task, remote.task());
+    assert!(record.draft.is_none(), "a result was published after all");
+    assert_eq!(record.submission.state, SubmissionState::None);
+    assert_eq!(remote.reopen().unwrap(), record);
+    assert_eq!(remote.trail(), "ready claim register start live fail");
+    assert_eq!(
+        *remote.failures.lock().unwrap(),
+        [(
+            "execution produced no result".to_owned(),
+            "agent_error.empty_or_unparseable_output".to_owned()
+        )]
+    );
+    assert!(remote.intent.get().is_none());
+    assert_eq!(remote.release_count(), 0);
+}
+
+#[test]
+fn automatic_run_without_a_result_reports_an_empty_output_failure_once() {
+    // The Agent finished the business work without writing any result.
+    assert_reports_empty_output("role-command", direct_command(), |_| {});
+    // The result it wrote is one the node cannot take, so nothing was published.
+    assert_reports_empty_output("delivery-workflow", single_worker_command(None), |_| {});
+}
+
+/// A manual launch keeps the decision with the user: an empty result is not reported.
+#[test]
+fn manual_run_without_a_result_reports_nothing() {
+    let (_temp, app, command, remote) = configured_remote("role-command", direct_command(), |_| {});
+    let outcome = remote
+        .execute(&app, command, LaunchMode::Manual, None)
+        .unwrap();
+    assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
+    let record = outcome.record.unwrap();
     assert!(record.has_missing_result() && record.draft.is_none());
     assert_eq!(record.submission.state, SubmissionState::None);
     assert_eq!(remote.trail(), "ready claim register start live");
+    assert!(remote.failures.lock().unwrap().is_empty());
     assert_eq!(remote.release_count(), 0);
+}
+
+/// A node with neither field definitions nor a required written result takes a bare
+/// conclusion only: the server answers 400 to any `fields` or `note`. The prompt says
+/// so, a bare `pass` still publishes, and one that carries a note never does.
+#[test]
+fn node_without_output_publishes_only_a_bare_conclusion() {
+    let (_temp, app, command, remote) =
+        configured_remote("direct-delivery", direct_command(), |_| {});
+    let outcome = remote
+        .execute(&app, command, LaunchMode::Manual, None)
+        .unwrap();
+    assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
+    assert!(matches!(
+        outcome.record.unwrap().draft,
+        Some(Delivery::Pass { fields, note }) if fields.is_empty() && note.is_none()
+    ));
+    let wire = std::fs::read_to_string(app.paths.repo_root.join("wire-prompt.json")).unwrap();
+    assert!(
+        wire.contains("this node accepts no output, so write no `note` and no `fields`"),
+        "{wire}"
+    );
+    assert!(!wire.contains("`fields` is an object"), "{wire}");
+    assert_eq!(remote.trail(), "ready claim register start live");
+
+    // The same node with a draft that carries a note: the Workflow fixture writes one.
+    let (_temp, app, command, remote) =
+        configured_remote("delivery-workflow", single_worker_command(None), |_| {});
+    let outcome = remote
+        .execute(&app, command, LaunchMode::Manual, None)
+        .unwrap();
+    assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
+    let record = outcome.record.unwrap();
+    assert!(
+        record.draft.is_none(),
+        "output the node refuses was published: {:?}",
+        record.draft
+    );
+    // The Agent did write a result: it was refused, not missing.
+    assert!(!record.has_missing_result());
+    assert_eq!(record.submission.state, SubmissionState::None);
+    assert_eq!(remote.trail(), "ready claim register start live");
+    assert!(remote.failures.lock().unwrap().is_empty());
 }
 
 /// The server refuses "fail" on a node with a single round. The prompt withholds that
@@ -625,11 +731,14 @@ fn node_requiring_output_rejects_a_draft_without_a_note() {
     assert!(wire.contains("must include a nonblank `note`"), "{wire}");
 }
 
-/// A conclusion longer than the server accepts is not published either.
+/// A conclusion longer than the server accepts is not published either. The node takes
+/// a note, so the length is the only rule the draft breaks.
 #[test]
 fn oversized_output_is_not_published() {
     let (_temp, app, command, remote) =
-        configured_remote("direct-delivery-long", direct_command(), |_| {});
+        configured_remote("direct-delivery-long", direct_command(), |remote| {
+            remote.claim.node_rules.require_output = true;
+        });
     let outcome = remote
         .execute(&app, command, LaunchMode::Manual, None)
         .unwrap();

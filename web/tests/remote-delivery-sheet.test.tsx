@@ -254,6 +254,28 @@ describe('remote delivery sheet', () => {
     expect(absent('local-pending-item-two')).toBe(true);
   });
 
+  it('shows the defect description in the review and sends it back unchanged when the editor saves', async () => {
+    const description = '1. Retry the refund twice.\n2. The balance drops twice.';
+    review.mockResolvedValue(sheetDraft({ conclusion: 'fail', reason: 'Why', defects: [{ ...defect, description }] }));
+    save.mockResolvedValue(sheetDraft({ revision: 4, conclusion: 'fail', reason: 'Why', defects: [{ ...defect, description, severity: 'major' }] }));
+    await openSheet('review');
+    expect(byId('remote-delivery-defect-description-0').textContent).toBe(description);
+    await click(byId('remote-delivery-edit'));
+    const shown = () => [...document.querySelectorAll<HTMLElement>('[data-testid^="remote-delivery-defect-description-"]')];
+    expect(shown().map(node => node.textContent)).toEqual([description]);
+    expect(shown()[0].querySelector('input, textarea')).toBeNull();
+    // Only the severity is edited; the description goes back as it was stored.
+    await select(defectInputs('severity')[0].dataset.testid!, i18n.t('remote.pending.defectSeverity.major'));
+    expect(disabled('remote-delivery-save')).toBe(false);
+    await click(byId('remote-delivery-save'));
+    expect(save.mock.calls[0][0]).toMatchObject({ revision: 3, draft: { defects: [
+      { title: 'Retry not handled', severity: 'major', foundStage: 'test', description },
+    ] } });
+    await act(async () => {});
+    // The saved draft is shown again as the review, description included.
+    expect(byId('remote-delivery-defect-description-0').textContent).toBe(description);
+  });
+
   it('disables every write entry and explains why when the draft is not writable', async () => {
     review.mockResolvedValue(sheetDraft({ conclusion: 'fail', reason: 'Why', defects: [defect], writable: false }));
     await openSheet('edit');
@@ -459,5 +481,62 @@ describe('remote delivery sheet', () => {
     await act(async () => late.resolve(sheetDraft({ conclusion: 'fail', reason: 'Late secret' })));
     expect(text()).toContain('Fresh draft');
     expect(document.body.textContent).not.toContain('Late secret');
+  });
+
+  // The board has no right workspace: a delivery file can be saved or opened remotely, not previewed.
+  const file = (field: string, name: string, extra: Partial<LocalDeliveryDraftVm['attachments'][number]> = {}) => ({ field, name, bytes: 10, ...extra });
+  const reportLink = 'https://m.example/files/report';
+
+  it('saves a delivery file and opens its remote link from the board without offering a preview', async () => {
+    review.mockResolvedValue(sheetDraft({ attachments: [file('report', 'report.md', { markdownUrl: reportLink }), file('evidence', 'evidence.png', { bytes: 2048 })] }));
+    reads.pickSaveDestination.mockResolvedValue('D:/out/report.md');
+    reads.exportLocalDeliveryFile.mockResolvedValue(undefined);
+    await openSheet('review');
+    contains(text(), ['report', 'report.md', formatSize(10), 'evidence.png', formatSize(2048)]);
+    expect(absent('remote-delivery-file-report-preview')).toBe(true);
+    expect(absent('remote-delivery-file-evidence-preview')).toBe(true);
+    await click(byId('remote-delivery-file-report-remote'));
+    expect(reads.openExternalUrl).toHaveBeenCalledExactlyOnceWith(reportLink);
+    expect(absent('remote-delivery-file-evidence-remote')).toBe(true);
+    await click(byId('remote-delivery-file-report-save'));
+    expect(reads.pickSaveDestination).toHaveBeenCalledExactlyOnceWith('report.md');
+    expect(reads.exportLocalDeliveryFile).toHaveBeenCalledExactlyOnceWith({ locator, revision: 3, field: 'report', destination: 'D:/out/report.md' });
+    expect(absent('remote-delivery-file-evidence-save')).toBe(false);
+  });
+
+  it('exports one file at a time, stays silent when the save dialog is cancelled and shows a failed export where it happened', async () => {
+    review.mockResolvedValue(sheetDraft({ attachments: [file('report', 'report.md')] }));
+    const exporting = deferred<void>();
+    reads.pickSaveDestination.mockResolvedValue('D:/out/report.md');
+    reads.exportLocalDeliveryFile.mockReturnValueOnce(exporting.promise).mockRejectedValueOnce({ code: 'delivery.io', params: {} });
+    await openSheet('review');
+    await click(byId('remote-delivery-file-report-save'));
+    expect(disabled('remote-delivery-file-report-save')).toBe(true);
+    expect(byId('remote-delivery-file-report-save').textContent).toContain(i18n.t('remote.delivery.savingFile'));
+    await click(byId('remote-delivery-file-report-save'));
+    expect(reads.exportLocalDeliveryFile).toHaveBeenCalledTimes(1);
+    await act(async () => exporting.resolve());
+    expect(disabled('remote-delivery-file-report-save')).toBe(false);
+    expect(text()).not.toContain(i18n.t('errors.delivery.io'));
+    await click(byId('remote-delivery-file-report-save'));
+    expect(text()).toContain(i18n.t('errors.delivery.io'));
+    expect(disabled('remote-delivery-file-report-save')).toBe(false);
+    reads.pickSaveDestination.mockResolvedValueOnce(null);
+    await click(byId('remote-delivery-file-report-save'));
+    expect(reads.exportLocalDeliveryFile).toHaveBeenCalledTimes(2);
+    expect(text()).not.toContain(i18n.t('errors.delivery.io'));
+  });
+
+  it('keeps only the remote link once the submission was accepted and the local copy is gone', async () => {
+    review.mockResolvedValue(sheetDraft({ submission: { state: 'accepted' }, attachments: [file('report', 'report.md', { markdownUrl: reportLink })] }));
+    reads.exportLocalDeliveryFile.mockResolvedValue(undefined);
+    await openSheet('review', outcome({ submission: { state: 'accepted' } }));
+    contains(text(), ['report.md', formatSize(10)]);
+    expect(absent('remote-delivery-file-report-preview')).toBe(true);
+    expect(absent('remote-delivery-file-report-save')).toBe(true);
+    await click(byId('remote-delivery-file-report-remote'));
+    expect(reads.openExternalUrl).toHaveBeenCalledExactlyOnceWith(reportLink);
+    expect(reads.pickSaveDestination).not.toHaveBeenCalled();
+    expect(reads.exportLocalDeliveryFile).not.toHaveBeenCalled();
   });
 });

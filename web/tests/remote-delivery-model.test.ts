@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import i18n, { displayAppError } from '@/i18n';
 import type { DraftFieldVm, LocalDeliveryDraftVm } from '@/types';
 import {
-  buildDraftInput, canEdit, canSubmit, createFormState, evaluateDraft, mayDuplicate, stopError, willCreateDefect,
+  buildDraftInput, canEdit, canSubmit, createFormState, evaluateDraft, mayDuplicate, newDefect, stopError, willCreateDefect,
   type DraftFormState,
 } from '@/components/conversation/deliveryRevisionModel';
 
@@ -55,6 +55,20 @@ describe('delivery draft model', () => {
     expect(buildDraftInput(source, edit(form, { note: ' ', bugIdsText: ' ', defects: [] })))
       .toEqual({ conclusion: 'fail', fields, reason: 'Fails' });
     expect(buildDraftInput(source, edit(form, { conclusion: '' }))).toBeNull();
+  });
+
+  it('sends a stored defect description back unchanged, while a defect the user adds carries none', () => {
+    const description = '1. Retry the refund twice.\n2. The balance drops twice.';
+    const source = draft({ reason: 'Why', defects: [{ ...defect, description }] });
+    const form = createFormState(source);
+    // The Agent's text alone makes nothing changed.
+    verdict(source, form, { valid: true, changed: false });
+    // Another field of the defect is edited: its description is still sent as it was stored.
+    const edited = edit(form, { defects: [{ ...form.defects[0], severity: 'critical' }, newDefect()] });
+    expect(buildDraftInput(source, edited)!.defects).toEqual([
+      { title: 'Retry bug', severity: 'critical', foundStage: 'test', description },
+      { title: '', severity: 'major', foundStage: 'test' },
+    ]);
   });
 
   it('frozen fields echo their current value and editable fields follow their kind, including prototype-named keys', () => {

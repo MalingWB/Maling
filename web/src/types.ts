@@ -297,6 +297,19 @@ export interface LocalPendingAttachmentVm {
   field: string;
   name: string;
   bytes: number;
+  /** The file was uploaded and has a stable download link. An accepted submission recycles the local copy, so this is all that remains. */
+  markdownUrl?: string | null;
+}
+
+/** A local copy of a delivery file, addressed the way the delivery draft is. */
+export interface LocalDeliveryFileRequest {
+  locator: RemoteQueueLocator;
+  revision: number;
+  field: string;
+}
+
+export interface LocalDeliveryFileExportRequest extends LocalDeliveryFileRequest {
+  destination: string;
 }
 
 export interface LocalPendingDefectVm {
@@ -304,6 +317,8 @@ export interface LocalPendingDefectVm {
   title: string;
   severity: LocalPendingDefectSeverity;
   foundStage: LocalPendingFoundStage;
+  /** The defect's own text, written by the Agent; a save sends it back unchanged. */
+  description?: string;
 }
 
 export type LocalPendingBlockCategory = 'upstream' | 'issue' | 'other';
@@ -441,6 +456,8 @@ export interface DefectInput {
   title: string;
   severity: LocalPendingDefectSeverity;
   foundStage: LocalPendingFoundStage;
+  /** The stored description, passed through so an edit does not drop it. */
+  description?: string;
 }
 
 /// 整份交付稿；保存是整稿替换。

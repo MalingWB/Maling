@@ -84,6 +84,8 @@ struct MockGateway {
     calls: Mutex<Vec<&'static str>>,
     registered_task: OnceLock<String>,
     refuse_start: bool,
+    /// The rules of the claimed node; a fixture that writes a note needs a written result.
+    rules: Mutex<gold_band::multica_delivery::NodeRules>,
 }
 
 impl MockGateway {
@@ -96,6 +98,7 @@ impl MockGateway {
             calls: Mutex::new(Vec::new()),
             registered_task: OnceLock::new(),
             refuse_start: false,
+            rules: Mutex::new(Default::default()),
         })
     }
 }
@@ -117,7 +120,7 @@ impl Gateway for MockGateway {
             flow_round: 1,
             content: self.content.clone(),
             output_schema: None,
-            node_rules: gold_band::multica_delivery::NodeRules::default(),
+            node_rules: *self.rules.lock().unwrap(),
         })
     }
 
@@ -622,6 +625,11 @@ async fn start_workflow_remote_task_uses_saved_template_and_leaves_a_pending_dra
         .registration_id
         .clone();
     let gateway = MockGateway::new(&target, &project, "workflow fixture request");
+    // The workflow fixture writes a note, so its node requires a written result.
+    *gateway.rules.lock().unwrap() = gold_band::multica_delivery::NodeRules {
+        require_output: true,
+        ..Default::default()
+    };
     let erased: Arc<dyn Gateway> = gateway.clone();
     app.manage(erased);
     let mut request = start_request(&target, &registration_id, &project);

@@ -21,7 +21,7 @@ impl DeliveryStore {
             return Err(StoreError::Conflict);
         }
         let schema = checked_schema(record.output_schema.as_deref())?;
-        let result = changes::encode(task, changes::merge(&record, input)?, &schema)?;
+        let result = changes::encode(task, changes::merge(&record, input, &schema)?, &schema)?;
         let key = store::key(&task.owner, &task.remote_task_id)?;
         let revision = store::next_revision(expected_revision)?;
         let mut db = self.connection()?;

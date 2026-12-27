@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use super::*;
 use crate::config::{DesktopLanguage, RemoteTranscriptOrigin};
-use crate::multica_delivery::{BlockCategory, FieldValue};
+use crate::multica_delivery::{BlockCategory, FieldValue, SchemaError};
 use source::DirectFixture;
 
 mod cleanup;
@@ -46,6 +46,15 @@ pub(super) fn setup() -> (tempfile::TempDir, GoldBandPaths, DeliveryTask) {
 
 pub(super) fn write_result(turn: &DeliveryTurn, result: &[u8]) {
     fs::write(turn.path().join("result.json"), result).unwrap();
+}
+
+/// A node that requires a written result: the only kind without field definitions
+/// that accepts a `note`.
+pub(super) fn written(rules: NodeRules) -> NodeRules {
+    NodeRules {
+        require_output: true,
+        ..rules
+    }
 }
 
 pub(super) fn record(store: &DeliveryStore, task: &DeliveryTask) -> DeliveryRecord {
@@ -235,7 +244,8 @@ fn retry_fences_late_writes_across_store_instances_and_binds_the_actual_finish()
     ));
     let new = peer
         .begin(&task, None, retry.source.clone(), old.revision())
-        .unwrap();
+        .unwrap()
+        .with_rules(written(NodeRules::default()));
     assert_ne!(old.path(), new.path());
     write_result(&new, br#"{"conclusion":"pass","note":"current"}"#);
     let revision = peer.promote(new, &retry.finish()).unwrap();
@@ -761,6 +771,175 @@ fn schema_is_strict_before_reservation_and_enforced_at_freeze() {
     assert_eq!(saved.revision, 1);
     assert!(saved.draft.is_none());
     assert!(!saved.has_missing_result());
+}
+
+/// The server answers 400 to a conclusion with output from a node that has neither
+/// field definitions nor a required written result. Publication and a manual save
+/// refuse it first; a bare conclusion publishes, and so does a note on a node that
+/// requires one.
+#[test]
+fn node_without_output_publishes_only_a_bare_conclusion() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let bare = DirectFixture::new(&task.owner, "prompt-1", 0);
+    let turn = store.begin(&task, None, bare.source.clone(), 0).unwrap();
+    write_result(&turn, br#"{"conclusion":"pass","fields":{}}"#);
+    let revision = store.promote(turn, &bare.finish()).unwrap();
+    assert_eq!(revision, 2);
+    assert!(matches!(
+        record(&store, &task).draft,
+        Some(Delivery::Pass { fields, note }) if fields.is_empty() && note.is_none()
+    ));
+
+    let mut current = revision;
+    for (retry, result, refused) in [
+        (
+            1,
+            br#"{"conclusion":"pass","note":"done"}"#.as_slice(),
+            SchemaError::OutputNotAccepted,
+        ),
+        (
+            2,
+            // A field the node never defined is refused by the schema first.
+            br#"{"conclusion":"pass","fields":{"summary":"done"}}"#,
+            SchemaError::UnexpectedField {
+                key: "summary".into(),
+            },
+        ),
+        (
+            3,
+            br#"{"conclusion":"fail","reason":"missed","note":"why"}"#,
+            SchemaError::OutputNotAccepted,
+        ),
+    ] {
+        let next = DirectFixture::new(&task.owner, "prompt-2", retry);
+        let turn = store
+            .begin(&task, None, next.source.clone(), current)
+            .unwrap();
+        current = turn.revision();
+        write_result(&turn, result);
+        assert!(
+            matches!(
+                store.promote(turn, &next.finish()),
+                Err(StoreError::File(FileError::Schema(error))) if error == refused
+            ),
+            "retry {retry}"
+        );
+        // A refused result is no publication: the bare draft is still the current one.
+        let saved = record(&store, &task);
+        assert_eq!(saved.revision, current);
+        assert_eq!(saved.source, bare.source);
+        assert!(!saved.has_missing_result());
+    }
+
+    let f = DirectFixture::new(&task.owner, "prompt-3", 0);
+    let turn = store
+        .begin(&task, None, f.source.clone(), current)
+        .unwrap()
+        .with_rules(written(NodeRules::default()));
+    write_result(&turn, br#"{"conclusion":"pass","note":"done"}"#);
+    let noted = store.promote(turn, &f.finish()).unwrap();
+    // A turn reserves one revision and its publication takes the next.
+    assert_eq!(noted, current + 2);
+    assert!(
+        matches!(record(&store, &task).draft, Some(Delivery::Pass { note: Some(note), .. }) if note == "done")
+    );
+
+    let auth = authority(&task, &f, None);
+    let edit = |rules: NodeRules| DraftInput {
+        note: Some("edited".into()),
+        node_rules: rules,
+        ..DraftInput::default()
+    };
+    assert!(matches!(
+        store.save(&task, noted, edit(NodeRules::default()), || Some(
+            auth.clone()
+        )),
+        Err(StoreError::NodeRule(SchemaError::OutputNotAccepted))
+    ));
+    assert_eq!(record(&store, &task).revision, noted);
+    let next = store
+        .save(&task, noted, edit(written(NodeRules::default())), || {
+            Some(auth.clone())
+        })
+        .unwrap();
+    assert_eq!(next, noted + 1);
+    assert!(
+        matches!(record(&store, &task).draft, Some(Delivery::Pass { note: Some(note), .. }) if note == "edited")
+    );
+}
+
+/// Attachment metadata outlives the local copy on an accepted row only. In any other
+/// state, or with a snapshot but no manifest, the row is corrupt.
+#[test]
+fn attachment_metadata_without_a_snapshot_reads_only_after_acceptance() {
+    let publish_report = |store: &DeliveryStore, task: &DeliveryTask| {
+        let f = DirectFixture::new(&task.owner, "prompt-1", 0);
+        let turn = store
+            .begin(task, Some(REPORT_SCHEMA), f.source.clone(), 0)
+            .unwrap();
+        fs::write(turn.path().join("files/report.html"), b"bytes").unwrap();
+        write_result(
+            &turn,
+            br#"{"conclusion":"pass","fields":{"report":{"file":"report.html"}}}"#,
+        );
+        store.promote(turn, &f.finish()).unwrap()
+    };
+    for (state, accepted) in [
+        ("accepted", true),
+        ("none", false),
+        ("sending", false),
+        ("failed", false),
+        ("unknown", false),
+    ] {
+        let (_tmp, paths, task) = setup();
+        let store = DeliveryStore::open(&paths).unwrap();
+        let revision = publish_report(&store, &task);
+        store
+            .connection()
+            .unwrap()
+            .execute_batch(&format!(
+                "UPDATE submissions SET state='{state}';
+                 UPDATE deliveries SET snapshot_id=NULL,attachment_bytes=0;"
+            ))
+            .unwrap();
+        let loaded = store.load(&task.owner, &task.remote_task_id);
+        if accepted {
+            let saved = loaded.unwrap().unwrap();
+            assert_eq!(saved.submission.state, SubmissionState::Accepted);
+            assert_eq!(saved.snapshot_id, None);
+            assert_eq!(saved.attachments.len(), 1);
+            assert_eq!(saved.attachments[0].name, "report.html");
+            assert_eq!(saved.attachments[0].bytes, 5);
+            // The metadata is display only: there is no payload left to open.
+            assert!(matches!(
+                store.open_attachment(&task.owner, &task.remote_task_id, revision, "report"),
+                Err(StoreError::NotFound)
+            ));
+        } else {
+            let readable = loaded.as_ref().is_ok_and(|row| row.is_some());
+            assert!(
+                matches!(loaded, Err(StoreError::Corrupt)),
+                "{state}: readable={readable}"
+            );
+        }
+    }
+
+    // A snapshot without its manifest is corrupt in every state, acceptance included.
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    publish_report(&store, &task);
+    store
+        .connection()
+        .unwrap()
+        .execute_batch(
+            "UPDATE submissions SET state='accepted'; UPDATE deliveries SET attachments=NULL;",
+        )
+        .unwrap();
+    assert!(matches!(
+        store.load(&task.owner, &task.remote_task_id),
+        Err(StoreError::Corrupt)
+    ));
 }
 
 #[test]

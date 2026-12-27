@@ -135,6 +135,8 @@ fn a_draft_whose_defects_were_created_must_stay_a_fail() {
     let auth = authority(&task, &f, None);
     let pass = |note: &str| DraftInput {
         note: Some(note.into()),
+        // The note needs a node that takes a written result.
+        node_rules: written(NodeRules::default()),
         ..DraftInput::default()
     };
     // Until a defect is created the conclusion is still the user's choice.
@@ -177,9 +179,10 @@ fn a_running_turn_cannot_authorize_editing_or_submitting_the_retained_draft() {
     let auth = authority(&task, &next, None);
     let turn = store.begin(&task, None, next.source, published).unwrap();
     let revision = turn.revision();
-    // A real change, so only the running turn's authority can refuse the save.
+    // A real change the node takes, so only the running turn's authority can refuse it.
     let edited = DraftInput {
         note: Some("edited while a new turn runs".into()),
+        node_rules: written(NodeRules::default()),
         ..DraftInput::default()
     };
     assert!(matches!(
@@ -395,6 +398,8 @@ fn save_rejects_unchanged_draft_and_resets_submission_state() {
             revision,
             DraftInput {
                 note: Some("new".into()),
+                // The note needs a node that takes a written result.
+                node_rules: written(NodeRules::default()),
                 ..DraftInput::default()
             },
             || Some(auth.clone()),
@@ -418,6 +423,8 @@ fn save_rejects_unchanged_draft_and_resets_submission_state() {
             next,
             DraftInput {
                 note: Some("new".into()),
+                // The note needs a node that takes a written result.
+                node_rules: written(NodeRules::default()),
                 ..DraftInput::default()
             },
             || Some(auth.clone()),
@@ -563,4 +570,116 @@ fn save_validates_against_claim_schema() {
             if fields.get("summary") == Some(&FieldValue::Text("new".into()))
                 && fields.get("report") == Some(&FieldValue::File("report.bin".into()))
     ));
+}
+
+/// The edit form submits no description. A proposal the user keeps at its position
+/// under the same title keeps what the report wrote; a renamed or moved one starts
+/// over, and a description the form does carry replaces the stored one.
+#[test]
+fn saving_a_fail_keeps_the_description_of_an_untouched_proposal() {
+    use crate::multica_delivery::{DefectSeverity, FoundStage, NewDefect};
+
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let f = DirectFixture::new(&task.owner, "prompt-1", 0);
+    let with = |title: &str, description: &str| NewDefect {
+        title: title.into(),
+        severity: DefectSeverity::Major,
+        found_stage: FoundStage::Test,
+        description: Some(description.into()),
+    };
+    let report = serde_json::json!({
+        "conclusion": "fail",
+        "reason": "mismatch",
+        "defects": [
+            with("wrong total", "steps for the total"),
+            with("wrong currency", "steps for the currency"),
+            with("wrong date", "steps for the date"),
+        ],
+    });
+    let revision = publish(&store, &task, &f, None, 0, report.to_string().as_bytes());
+    let auth = authority(&task, &f, None);
+    let proposals = |revision: u64| -> Vec<NewDefect> {
+        let Some(Delivery::Fail { defects, .. }) = record(&store, &task).draft else {
+            panic!("expected a Fail draft at revision {revision}");
+        };
+        defects
+    };
+    let descriptions = |revision: u64| {
+        proposals(revision)
+            .into_iter()
+            .map(|defect| defect.description)
+            .collect::<Vec<_>>()
+    };
+    let form = |titles: &[&str]| DraftInput {
+        conclusion: DraftConclusion::Fail,
+        reason: Some("mismatch".into()),
+        // Titles, severities and stages only, as the transitional form sends them.
+        defects: titles
+            .iter()
+            .map(|title| NewDefect {
+                description: None,
+                ..with(title, "")
+            })
+            .collect(),
+        ..DraftInput::default()
+    };
+    // Every proposal is published with the description the report wrote for it.
+    assert_eq!(
+        descriptions(revision),
+        [
+            Some("steps for the total".to_owned()),
+            Some("steps for the currency".to_owned()),
+            Some("steps for the date".to_owned()),
+        ]
+    );
+    // After the form renames the middle one, only that one loses its description.
+    let expected = [
+        Some("steps for the total".to_owned()),
+        None,
+        Some("steps for the date".to_owned()),
+    ];
+    let next = store
+        .save(
+            &task,
+            revision,
+            form(&["wrong total", "renamed", "wrong date"]),
+            || Some(auth.clone()),
+        )
+        .unwrap();
+    assert_eq!(next, revision + 1);
+    assert_eq!(descriptions(next), expected);
+    let titles: Vec<String> = proposals(next)
+        .into_iter()
+        .map(|defect| defect.title)
+        .collect();
+    assert_eq!(titles, ["wrong total", "renamed", "wrong date"]);
+
+    // The same titles at other positions are different proposals.
+    let next = store
+        .save(
+            &task,
+            next,
+            form(&["wrong date", "wrong total", "wrong currency"]),
+            || Some(auth.clone()),
+        )
+        .unwrap();
+    assert_eq!(descriptions(next), [None, None, None]);
+    let mut typed = form(&["wrong date", "wrong total", "wrong currency"]);
+    typed.defects[2].description = Some("typed in the form".into());
+    let next = store
+        .save(&task, next, typed, || Some(auth.clone()))
+        .unwrap();
+    assert_eq!(
+        descriptions(next),
+        [None, None, Some("typed in the form".to_owned())]
+    );
+    // The stored document is still the strict v1 form, descriptions included.
+    let stored: Option<Vec<u8>> = store
+        .connection()
+        .unwrap()
+        .query_row("SELECT result FROM deliveries", [], |row| row.get(0))
+        .unwrap();
+    let parsed = crate::multica_delivery::parse_delivery_v1(&stored.unwrap()).unwrap();
+    assert_eq!(parsed, record(&store, &task).draft.unwrap());
 }

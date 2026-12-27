@@ -2,17 +2,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::{TransactionBehavior, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
 use super::super::{
     CreatedFact, CreatedFacts, DeliveryRecord, DeliveryStore, DeliveryTask, StoreError, store,
 };
 use super::{
-    CreateDefectReply, CreateDefectRequest, ResourceRef, Stop, Submission, SubmissionAuthority,
-    SubmissionReply, SubmissionRequest, SubmissionState, SubmissionStep, UploadReply,
-    UploadRequest, VerificationError, VerificationEvidence, VerificationRequest, defects,
-    references,
+    CreateDefectReply, CreateDefectRequest, EvidenceRef, ResourceRef, Stop, Submission,
+    SubmissionAuthority, SubmissionReply, SubmissionRequest, SubmissionState, SubmissionStep,
+    UploadReply, UploadRequest, VerificationError, VerificationEvidence, VerificationRequest,
+    defects, references,
     uploads::{self, PreparedUpload},
 };
 use crate::multica_delivery::{Delivery, FieldValue};
@@ -132,6 +132,8 @@ impl Drive<'_> {
     }
 
     /// The last write of a submission. Nothing else may leave the `sending` state.
+    /// Acceptance gives up the local copies in the same transaction; their directory
+    /// goes once the writer is released.
     fn settle(
         &mut self,
         state: SubmissionState,
@@ -142,14 +144,27 @@ impl Drive<'_> {
         let updated_at = chrono::Utc::now().timestamp_millis();
         let encoded = step.as_ref().map(SubmissionStep::encode);
         let detail_bytes = detail.as_ref().map(store::encode).transpose()?;
-        if self.store.connection()?.execute(
-            "UPDATE submissions SET state=?2,step=?3,detail=?4,updated_at=?5
-             WHERE task_key=?1 AND state='sending'",
-            params![self.key, state.as_str(), encoded, detail_bytes, updated_at],
-        )? != 1
-        {
-            return Err(StoreError::Conflict);
-        }
+        let retired = {
+            let mut db = self.store.connection()?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if tx.execute(
+                "UPDATE submissions SET state=?2,step=?3,detail=?4,updated_at=?5
+                 WHERE task_key=?1 AND state='sending'",
+                params![self.key, state.as_str(), encoded, detail_bytes, updated_at],
+            )? != 1
+            {
+                return Err(StoreError::Conflict);
+            }
+            // Only acceptance makes the remote the holder of the frozen files.
+            let retired = if state == SubmissionState::Accepted {
+                self.reclaim(&tx)?
+            } else {
+                None
+            };
+            tx.commit()?;
+            retired
+        };
+        self.store.discard_snapshot(retired.as_deref());
         Ok(Submission {
             state,
             step,
@@ -158,6 +173,33 @@ impl Drive<'_> {
             manually_checked_at: None,
             note: None,
         })
+    }
+
+    /// The accepted conclusion bound the frozen files to the node. The row keeps their
+    /// metadata for display and gives up its snapshot and its share of the quota.
+    /// Nothing is read from disk: a snapshot that was never there reclaims nothing.
+    fn reclaim(&self, tx: &rusqlite::Transaction<'_>) -> Result<Option<String>, StoreError> {
+        let (snapshot, bytes): (Option<String>, u64) = tx
+            .query_row(
+                "SELECT snapshot_id, attachment_bytes FROM deliveries WHERE task_key=?1",
+                params![self.key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or(StoreError::Corrupt)?;
+        if bytes > 0
+            && tx.execute(
+                "UPDATE quota SET used=used-?1 WHERE used>=?1",
+                params![bytes],
+            )? != 1
+        {
+            return Err(StoreError::Corrupt);
+        }
+        tx.execute(
+            "UPDATE deliveries SET snapshot_id=NULL, attachment_bytes=0 WHERE task_key=?1",
+            params![self.key],
+        )?;
+        Ok(snapshot)
     }
 
     /// End where a step stopped; a local failure is recorded and still returned.
@@ -189,7 +231,8 @@ impl Drive<'_> {
         // Attachments an earlier submission already uploaded are referenced again.
         let reused = pending
             .iter()
-            .filter_map(|file| self.created.upload(&file.attachment().field));
+            .filter_map(|file| self.created.upload(&file.attachment().field))
+            .map(|(id, _)| id);
         // Ownership of every reference is verified before the first remote write.
         if let Err(error) = references::verify_batch(record, required, reused, verify) {
             return self.halt(error.into(), Some(error.into()));
@@ -199,26 +242,52 @@ impl Drive<'_> {
             let attachment = file.attachment().clone();
             let field = attachment.field.clone();
             // A fact of this field skips the upload: a save never changes a frozen file.
-            let id = match self.created.upload(&field) {
-                Some(id) => id,
+            let existing = self
+                .created
+                .upload(&field)
+                .map(|(id, url)| (id, url.map(str::to_owned)));
+            let (id, url) = match existing {
+                Some(existing) => existing,
                 None => {
                     self.enter(SubmissionStep::Upload {
                         field: field.clone(),
                     })?;
                     match file.send(self.task, self.revision, self.operation_id, &mut *upload) {
-                        Ok(id) => {
+                        Ok((id, url)) => {
                             self.created(CreatedFact::Upload {
-                                field,
+                                field: field.clone(),
                                 attachment_id: id.to_string(),
+                                url: url.clone(),
                             })?;
-                            id
+                            (id, url)
                         }
                         Err(halt) => return self.halt(halt.0, halt.1),
                     }
                 }
             };
-            uploaded.insert(attachment.field, id);
+            uploaded.insert(
+                field,
+                Uploaded {
+                    attachment_id: id.to_string(),
+                    url,
+                },
+            );
         }
+        // Every frozen file of the report is evidence of each created defect, in the
+        // order the manifest lists them and with the link of whichever submission
+        // uploaded it.
+        let evidence: Vec<EvidenceRef<'_>> = record
+            .attachments
+            .iter()
+            .map(|attachment| {
+                let uploaded = uploaded.get(&attachment.field).ok_or(StoreError::Corrupt)?;
+                Ok(EvidenceRef {
+                    name: &attachment.name,
+                    attachment_id: &uploaded.attachment_id,
+                    markdown_url: uploaded.url.as_deref(),
+                })
+            })
+            .collect::<Result<_, StoreError>>()?;
         let mut created = Vec::new();
         for (ordinal, proposal) in defects::proposals(record).iter().enumerate() {
             // A fact of this position with an unchanged title skips the creation.
@@ -232,6 +301,7 @@ impl Drive<'_> {
                         self.operation_id,
                         ordinal,
                         proposal,
+                        &evidence,
                         &mut *create,
                     ) {
                         Ok(id) => {
@@ -265,10 +335,16 @@ impl Drive<'_> {
     }
 }
 
+/// One frozen file as the remote holds it after this submission's upload step.
+struct Uploaded {
+    attachment_id: String,
+    url: Option<String>,
+}
+
 /// The conclusion names each frozen attachment by the ID of its upload.
 fn resolve_attachments(
     draft: &mut Delivery,
-    uploaded: &BTreeMap<String, Uuid>,
+    uploaded: &BTreeMap<String, Uploaded>,
 ) -> Result<(), StoreError> {
     // A block carries no completion fields, so it names no attachment.
     let (Delivery::Pass { fields, .. } | Delivery::Fail { fields, .. }) = draft else {
@@ -276,7 +352,13 @@ fn resolve_attachments(
     };
     for (field, value) in fields {
         if matches!(value, FieldValue::File(_)) {
-            *value = FieldValue::Text(uploaded.get(field).ok_or(StoreError::Corrupt)?.to_string());
+            *value = FieldValue::Text(
+                uploaded
+                    .get(field)
+                    .ok_or(StoreError::Corrupt)?
+                    .attachment_id
+                    .clone(),
+            );
         }
     }
     Ok(())

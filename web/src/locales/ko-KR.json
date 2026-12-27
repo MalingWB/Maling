@@ -3734,7 +3734,10 @@
       "fieldFilePlaceholder": "HTTP(S) 링크 또는 기존 첨부 파일 UUID",
       "fieldDatePlaceholder": "YYYY-MM-DD",
       "noReferences": "없음",
-      "staleResult": "전달 초안이 변경되었습니다. 새로고침하여 최신 상태를 확인하세요."
+      "staleResult": "전달 초안이 변경되었습니다. 새로고침하여 최신 상태를 확인하세요.",
+      "saveFileAs": "다른 이름으로 저장",
+      "savingFile": "저장 중…",
+      "viewInMultica": "Multica에서 보기"
     },
     "pending": {
       "tab": {

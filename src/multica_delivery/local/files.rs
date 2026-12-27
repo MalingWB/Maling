@@ -207,7 +207,9 @@ impl OutputDir {
         let result_digest = candidate.stream(&mut result, &mut buffer)?;
         let delivery = parse_delivery_v1(&result).map_err(FileError::Delivery)?;
         schema.validate(&delivery).map_err(FileError::from)?;
-        rules.validate(&delivery).map_err(FileError::from)?;
+        rules
+            .validate_with_schema(schema, &delivery)
+            .map_err(FileError::from)?;
         if let Some(shared) = shared {
             shared.check_anchors(root)?;
         }

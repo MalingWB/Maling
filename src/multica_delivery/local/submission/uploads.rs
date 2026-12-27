@@ -31,6 +31,8 @@ pub struct UploadConfirmation {
     pub operation_id: Uuid,
     pub field: String,
     pub attachment_id: Uuid,
+    /// The link the server returns for the attachment; None when its reply has none.
+    pub markdown_url: Option<String>,
 }
 
 pub(super) struct PreparedUpload {
@@ -68,14 +70,15 @@ impl PreparedUpload {
         &self.attachment
     }
 
-    /// Upload exactly the verified bytes. Only a complete, matching receipt confirms.
+    /// Upload exactly the verified bytes. Only a complete, matching receipt confirms,
+    /// and it names the attachment and the link the server gives it.
     pub(super) fn send(
         &mut self,
         task: &DeliveryTask,
         revision: u64,
         operation_id: Uuid,
         upload: impl FnOnce(UploadRequest<'_>) -> UploadReply,
-    ) -> Result<Uuid, Halt> {
+    ) -> Result<(Uuid, Option<String>), Halt> {
         // A changed file proves the transport was never entered.
         if !files::Stamp::get(&self.file).is_ok_and(|stamp| stamp == self.stamp) {
             return Err(Halt::local(FileError::Changed));
@@ -121,7 +124,7 @@ impl PreparedUpload {
                     && reader.hash.finalize().as_bytes() == &a.digest
                     && files::Stamp::get(&self.file).is_ok_and(|stamp| stamp == self.stamp) =>
             {
-                Ok(receipt.attachment_id)
+                Ok((receipt.attachment_id, receipt.markdown_url))
             }
             UploadReply::Confirmed(_) | UploadReply::Unknown => Err(unknown()),
         }

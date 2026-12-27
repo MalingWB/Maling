@@ -3566,6 +3566,11 @@ export const browserApi: RuntimeApi = {
   confirmLocalDeliveryDefects: remoteTaskUnavailable,
   revokeLocalDeliveryDefects: remoteTaskUnavailable,
   submitLocalDelivery: remoteTaskUnavailable,
+  readLocalDeliveryFile: remoteTaskUnavailable,
+  exportLocalDeliveryFile: remoteTaskUnavailable,
+  pickSaveDestination() {
+    return Promise.resolve(null);
+  },
   getRemoteExecutionSummary(workspaceId) {
     return Promise.resolve({ bindingGeneration: 0, workspaceId, tasks: [], syncComplete: false });
   },

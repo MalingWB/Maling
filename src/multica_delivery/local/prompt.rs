@@ -55,6 +55,7 @@ impl DeliveryTurn {
                 .map(|shared| shared.output.files_path())
                 .as_deref(),
             &self.rules,
+            self.schema.accepts_output(&self.rules),
         )
     }
 }
@@ -65,6 +66,7 @@ fn render_section(
     schema_json: &[u8],
     shared_files: Option<&Path>,
     rules: &NodeRules,
+    accepts_output: bool,
 ) -> Result<PromptHiddenSection, DeliveryPromptError> {
     let shared_files = shared_files
         .map(|path| path.to_str().ok_or(DeliveryPromptError::InvalidDirectory))
@@ -87,6 +89,7 @@ fn render_section(
             "attachment_mib": MAX_ATTACHMENT_BYTES / (1024 * 1024),
             "can_fail": rules.can_fail,
             "require_output": rules.require_output,
+            "accepts_output": accepts_output,
             "output_chars": MAX_OUTPUT_CHARS,
         }),
     )
@@ -116,6 +119,7 @@ mod tests {
                 schema.as_bytes(),
                 None,
                 &NodeRules::default(),
+                true,
             )
             .unwrap();
             assert_eq!(section.content.matches(dir).count(), 1);
@@ -133,6 +137,7 @@ mod tests {
                 "`block_issue_id`",
                 "`bug_ids`",
                 "`defects`",
+                "`description`",
                 "blocker|critical|major|minor|trivial",
                 "dev|test|regression|production",
             ] {
@@ -157,7 +162,12 @@ mod tests {
                 Path::new(turn),
                 b"[]",
                 Some(Path::new(shared)),
-                &NodeRules::default(),
+                // A node that requires a written result takes output without fields.
+                &NodeRules {
+                    require_output: true,
+                    ..NodeRules::default()
+                },
+                true,
             )
             .unwrap();
             assert_eq!(section.content.matches(turn).count(), 1);
@@ -188,7 +198,7 @@ mod tests {
             ),
         ] {
             let section =
-                render_section(template, Path::new("turn"), b"[]", None, &single).unwrap();
+                render_section(template, Path::new("turn"), b"[]", None, &single, true).unwrap();
             assert!(!section.content.contains("- `fail`"), "{}", section.content);
             // A single-round prompt may mention fail only in the explicit prohibition.
             assert_eq!(section.content.matches("`fail`").count(), 1);
@@ -196,11 +206,77 @@ mod tests {
                 assert!(section.content.contains(marker), "missing {marker}");
             }
             let open = NodeRules::default();
-            let section = render_section(template, Path::new("turn"), b"[]", None, &open).unwrap();
+            let section =
+                render_section(template, Path::new("turn"), b"[]", None, &open, true).unwrap();
             assert!(section.content.contains("- `fail`"), "{}", section.content);
             assert!(!section.content.contains(refusal), "{}", section.content);
             assert!(!section.content.contains(written), "{}", section.content);
         }
+    }
+
+    /// A node with neither field definitions nor a required written result takes a bare
+    /// conclusion: the prompt withholds `note`, `fields` and every field rule with them.
+    #[test]
+    fn delivery_template_offers_no_output_to_a_node_that_takes_none() {
+        for (template, bare, field_rules, definitions) in [
+            (
+                RUNTIME_REMOTE_TASK_DELIVERY.zh_cn,
+                "只写 `conclusion`，本节点不接受产出，不写 `note` 和 `fields`。",
+                "的 `fields` 是按下方",
+                "领取时的字段定义",
+            ),
+            (
+                RUNTIME_REMOTE_TASK_DELIVERY.en,
+                "write `conclusion` alone: this node accepts no output, so write no `note` and no `fields`.",
+                "`fields` is an object keyed by",
+                "The field definitions from the claim",
+            ),
+        ] {
+            let rules = NodeRules::default();
+            for shared in [None, Some(Path::new("shared"))] {
+                let section =
+                    render_section(template, Path::new("turn"), b"[]", shared, &rules, false)
+                        .unwrap();
+                assert!(section.content.contains(bare), "{}", section.content);
+                for withheld in [field_rules, definitions, "[]"] {
+                    assert!(
+                        !section.content.contains(withheld),
+                        "unexpected {withheld:?}: {}",
+                        section.content
+                    );
+                }
+                // The general limits and the other conclusions are still stated.
+                for kept in ["result.json", "`blocked`", "`block_issue_id`", "16000"] {
+                    assert!(section.content.contains(kept), "missing {kept}");
+                }
+                assert!(!section.content.contains("{{"), "{}", section.content);
+            }
+            // With output to take, the same template states the field rules and does
+            // not mention withholding anything.
+            let section =
+                render_section(template, Path::new("turn"), b"[]", None, &rules, true).unwrap();
+            assert!(!section.content.contains(bare), "{}", section.content);
+            for stated in [field_rules, definitions] {
+                assert!(section.content.contains(stated), "missing {stated}");
+            }
+        }
+    }
+
+    /// The turn derives the flag from its own validated schema and rules.
+    #[test]
+    fn accepts_output_follows_the_schema_and_the_written_result_requirement() {
+        let empty = crate::multica_delivery::local::checked_schema(None).unwrap();
+        let fields = crate::multica_delivery::local::checked_schema(Some(
+            b"[{\"key\":\"x\",\"type\":\"text\"}]",
+        ))
+        .unwrap();
+        let written = NodeRules {
+            require_output: true,
+            ..NodeRules::default()
+        };
+        assert!(!empty.accepts_output(&NodeRules::default()));
+        assert!(empty.accepts_output(&written));
+        assert!(fields.accepts_output(&NodeRules::default()));
     }
 
     #[test]
@@ -224,9 +300,24 @@ mod tests {
     fn delivery_prompt_rejects_missing_variables_and_invalid_encoding() {
         let dir = Path::new("turn");
         assert_eq!(
-            render_section("{{ unknown }}", dir, b"[]", None, &NodeRules::default()).unwrap_err(),
+            render_section(
+                "{{ unknown }}",
+                dir,
+                b"[]",
+                None,
+                &NodeRules::default(),
+                true,
+            )
+            .unwrap_err(),
             DeliveryPromptError::Render
         );
+        // A context without the node's output flag is not a render of the template.
+        let incomplete = serde_json::json!({
+            "delivery_dir": "turn", "schema_json": "[]", "shared_files": null,
+            "result_kib": 256, "max_defects": 20, "max_attachments": 10, "attachment_mib": 100,
+            "can_fail": true, "require_output": false, "output_chars": 16000,
+        });
+        assert!(prompts::render(RUNTIME_REMOTE_TASK_DELIVERY.en, incomplete).is_err());
         assert_eq!(
             render_section(
                 RUNTIME_REMOTE_TASK_DELIVERY.en,
@@ -234,6 +325,7 @@ mod tests {
                 &[0xff],
                 None,
                 &NodeRules::default(),
+                true,
             )
             .unwrap_err(),
             DeliveryPromptError::InvalidSchemaEncoding

@@ -219,29 +219,47 @@ pub(super) fn freeze_report(
     remote_task_id: &str,
     body: &[u8],
 ) {
+    freeze_files(
+        app,
+        origin,
+        remote_task_id,
+        &[("report", "report.html", body)],
+    );
+}
+
+/// Put real frozen files on disk and point the draft at them, as a publication does.
+/// Each entry is `(field, file name, body)`; the draft must already name each file.
+pub(super) fn freeze_files(
+    app: &tauri::App<MockRuntime>,
+    origin: &RemoteTranscriptOrigin,
+    remote_task_id: &str,
+    files: &[(&str, &str, &[u8])],
+) {
     // Open the store before the files exist: a start removes snapshots no row names.
     let connection = database(app);
     let paths = app.state::<DesktopState>().app().unwrap().paths.clone();
-    let blob = delivery_root(&paths)
-        .join("snapshot-11111111-1111-4111-8111-111111111111")
-        .join(blake3::hash(b"report").to_hex().to_string());
-    std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
-    std::fs::write(&blob, body).unwrap();
-    let manifest = serde_json::to_vec(&json!([{
-        "field": "report",
-        "name": "report.html",
-        "bytes": body.len(),
-        "digest": blake3::hash(body).as_bytes(),
-    }]))
-    .unwrap();
+    let snapshot = delivery_root(&paths).join("snapshot-11111111-1111-4111-8111-111111111111");
+    std::fs::create_dir_all(&snapshot).unwrap();
+    let mut manifest = Vec::new();
+    let mut bytes = 0_u64;
+    for (field, name, body) in files {
+        let blob = snapshot.join(blake3::hash(field.as_bytes()).to_hex().to_string());
+        std::fs::write(&blob, body).unwrap();
+        manifest.push(json!({
+            "field": field,
+            "name": name,
+            "bytes": body.len(),
+            "digest": blake3::hash(body).as_bytes(),
+        }));
+        bytes += body.len() as u64;
+    }
     let (task_key, _) = keys(origin, "ws", remote_task_id);
-    let bytes = body.len() as u64;
     connection
         .execute(
             "UPDATE deliveries SET snapshot_id='11111111-1111-4111-8111-111111111111',
                     attachments=?2, attachment_bytes=?3
              WHERE task_key=?1",
-            params![task_key, manifest, bytes],
+            params![task_key, serde_json::to_vec(&manifest).unwrap(), bytes],
         )
         .unwrap();
     // A publication charges the same bytes to the shared disk budget.

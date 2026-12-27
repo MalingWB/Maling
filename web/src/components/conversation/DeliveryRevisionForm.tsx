@@ -1,6 +1,7 @@
-import { useState, type ChangeEvent } from 'react';
+import { useRef, useState, type ChangeEvent } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Loader2 } from 'lucide-react';
+import { ExternalLink, Loader2 } from 'lucide-react';
+import { openExternalUrl } from '@/api';
 import { formatSize } from '@/lib/attachment-service';
 import { displayAppError } from '@/i18n';
 import { Button } from '@/components/ui/button';
@@ -22,16 +23,25 @@ export const DELIVERY_FOOTER_CLASS = 'shrink-0 space-y-2 border-t border-border/
 
 const FIELD_PLACEHOLDERS = { date: 'fieldDatePlaceholder', link: 'fieldLinkPlaceholder', file: 'fieldFilePlaceholder' } as const;
 
+/** What the page offers for a delivery file; every place that lists the attachments passes the same. */
+export interface DeliveryAttachmentActions {
+  /** Opens the local copy read-only in the right workspace. Absent where the page has none. */
+  preview?: (attachment: LocalPendingAttachmentVm) => void;
+  /** Writes the local copy to a path the user picks. */
+  saveAs: (attachment: LocalPendingAttachmentVm) => Promise<void>;
+}
+
 export interface DeliveryRevisionFormProps {
   draft: LocalDeliveryDraftVm;
   busy: boolean;
   error: unknown;
+  attachmentActions: DeliveryAttachmentActions;
   onSave: (input: DraftInput) => void;
   onBack: () => void;
   onClearError: () => void;
 }
 
-export function DeliveryRevisionForm({ draft, busy, error, onSave, onBack, onClearError }: DeliveryRevisionFormProps) {
+export function DeliveryRevisionForm({ draft, busy, error, attachmentActions, onSave, onBack, onClearError }: DeliveryRevisionFormProps) {
   const { t } = useTranslation();
   // The form draft lives here alone: a keystroke re-renders this subtree only.
   const [form, setForm] = useState<DraftFormState>(() => createFormState(draft));
@@ -80,7 +90,7 @@ export function DeliveryRevisionForm({ draft, busy, error, onSave, onBack, onCle
         </section>
       )}
 
-      <DeliveryAttachments attachments={draft.attachments} />
+      <DeliveryAttachments attachments={draft.attachments} retired={draft.submission.state === 'accepted'} disabled={busy} actions={attachmentActions} />
 
       {!blocked && <div className="space-y-2">
         <Label htmlFor="remote-delivery-note">{t('remote.pending.noteLabel')}{draft.requireOutput && ' *'}</Label>
@@ -180,22 +190,66 @@ export function DeliveryErrorLine({ error }: { error: unknown }) {
   </p>;
 }
 
-export function DeliveryAttachments({ attachments }: { attachments: LocalPendingAttachmentVm[] }) {
+export function DeliveryAttachments({ attachments, retired, disabled, actions }: {
+  attachments: LocalPendingAttachmentVm[];
+  /** An accepted submission recycled the local copies: only the remote links remain. */
+  retired: boolean;
+  disabled: boolean;
+  actions: DeliveryAttachmentActions;
+}) {
   const { t } = useTranslation();
   if (attachments.length === 0) return null;
   return <section className="space-y-2">
     <h3 className="text-xs font-medium text-muted-foreground">{t('remote.pending.attachmentsLabel')}</h3>
     <ul className="space-y-1">
       {attachments.map((attachment, index) => (
-        <li key={`${attachment.field}\u0000${attachment.name}\u0000${index}`}
-          className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
-          <span className="min-w-0 break-words text-xs text-muted-foreground">{attachment.field}</span>
-          <span className="min-w-0 break-words">{attachment.name}</span>
-          <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{formatSize(attachment.bytes)}</span>
-        </li>
+        <DeliveryAttachmentRow key={`${attachment.field}\u0000${attachment.name}\u0000${index}`} attachment={attachment}
+          retired={retired} disabled={disabled} actions={actions} />
       ))}
     </ul>
   </section>;
+}
+
+function DeliveryAttachmentRow({ attachment, retired, disabled, actions }: {
+  attachment: LocalPendingAttachmentVm; retired: boolean; disabled: boolean; actions: DeliveryAttachmentActions;
+}) {
+  const { t } = useTranslation();
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const inFlight = useRef(false);
+  // Without a local copy there is nothing to open or save; a page without a right workspace only saves.
+  const preview = retired ? undefined : actions.preview;
+  const url = attachment.markdownUrl;
+  async function saveAs() {
+    if (disabled || inFlight.current) return;
+    inFlight.current = true;
+    setSaving(true);
+    setError(null);
+    try { await actions.saveAs(attachment); }
+    catch (failure) { setError(failure); }
+    finally { inFlight.current = false; setSaving(false); }
+  }
+  const testId = `remote-delivery-file-${attachment.field}`;
+  return <li className="min-w-0 space-y-1">
+    <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+      <span className="min-w-0 break-words text-xs text-muted-foreground">{attachment.field}</span>
+      {preview ? <Button type="button" variant="link" data-testid={`${testId}-preview`} disabled={disabled} onClick={() => preview(attachment)}
+        className="h-auto min-w-0 shrink justify-start whitespace-normal p-0 text-left font-normal [overflow-wrap:anywhere]">
+        {attachment.name}
+      </Button> : <span className="min-w-0 break-words">{attachment.name}</span>}
+      <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{formatSize(attachment.bytes)}</span>
+      <span className="flex shrink-0 flex-wrap items-center gap-1">
+        {!retired && <Button type="button" variant="ghost" size="xs" data-testid={`${testId}-save`} disabled={disabled || saving} onClick={() => void saveAs()}>
+          {saving && <Loader2 className="animate-spin" />}
+          {saving ? t('remote.delivery.savingFile') : t('remote.delivery.saveFileAs')}
+        </Button>}
+        {url && <Button type="button" variant="ghost" size="xs" data-testid={`${testId}-remote`} onClick={() => void openExternalUrl(url)}>
+          <ExternalLink />{t('remote.delivery.viewInMultica')}
+        </Button>}
+      </span>
+    </div>
+    {error !== null && <DeliveryErrorLine error={error} />}
+  </li>;
 }
 
 function DraftField({ field, value, disabled, onChange }: {
@@ -274,6 +328,9 @@ function DefectRow({ defect, index, disabled, onChange, onRemove }: {
       <Label htmlFor={id('title')}>{t('remote.delivery.defectTitle')}</Label>
       <Input id={id('title')} data-testid={id('title')} aria-required="true" disabled={disabled} value={defect.title}
         onChange={event => onChange({ title: event.target.value })} />
+      {/* The Agent's text of the defect, shown as it is and sent back unchanged with the save. */}
+      {defect.description && <p data-testid={id('description')}
+        className="whitespace-pre-wrap text-xs text-muted-foreground [overflow-wrap:anywhere]">{defect.description}</p>}
     </div>
     <div className="grid gap-3 sm:grid-cols-2">
       <DefectSelect id={id('severity')} label={t('remote.delivery.defectSeverity')} value={defect.severity}

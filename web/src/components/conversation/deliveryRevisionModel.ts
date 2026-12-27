@@ -9,6 +9,8 @@ export interface DefectDraft {
   title: string;
   severity: LocalPendingDefectSeverity;
   foundStage: LocalPendingFoundStage;
+  /** The Agent's text of a stored defect, kept as it is; a defect the user adds has none. */
+  description?: string;
 }
 
 /** What the editor holds; it is dropped when the edit layer unmounts. */
@@ -159,6 +161,7 @@ export function createFormState(draft: LocalDeliveryDraftVm): DraftFormState {
     bugIdsText: draft.bugIds.join('\n'),
     defects: draft.defects.map(defect => ({
       key: ++defectKeys, title: defect.title, severity: defect.severity, foundStage: defect.foundStage,
+      description: defect.description,
     })),
   };
 }
@@ -193,6 +196,8 @@ export function buildDraftInput(draft: LocalDeliveryDraftVm, form: DraftFormStat
     ...(bugIds.length > 0 ? { bugIds } : {}),
     ...(form.defects.length > 0 ? { defects: form.defects.map((defect): DefectInput => ({
       title: defect.title.trim(), severity: defect.severity, foundStage: defect.foundStage,
+      // Sent back as it was: the whole draft is replaced, so leaving it out would drop the Agent's text.
+      ...(defect.description !== undefined && { description: defect.description }),
     })) } : {}),
   };
 }

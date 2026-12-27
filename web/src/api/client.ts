@@ -117,6 +117,8 @@ import type {
   LocalDeliveryDraftVm,
   LocalDeliveryReviewRequest,
   SaveLocalDeliveryRequest,
+  LocalDeliveryFileRequest,
+  LocalDeliveryFileExportRequest,
   RemoteQueueLocator,
   LocalRunDeliveryVm,
   RemoteIssueLocator,
@@ -713,6 +715,12 @@ export interface RuntimeApi {
   submitLocalDelivery(request: LocalDeliveryReviewRequest): Promise<LocalDeliveryDraftVm>;
   /** 当前会话的待处理交付；无匹配的运行或领取上下文时为 null。 */
   getLocalDeliveryState(run: ConversationRunLocatorVm): Promise<LocalRunDeliveryVm | null>;
+  /** 交付附件的本地副本，与附件预览同一 ContentVm；受理后副本已回收。 */
+  readLocalDeliveryFile(request: LocalDeliveryFileRequest): Promise<ContentVm>;
+  /** 把交付附件的本地副本写到用户选择的位置。 */
+  exportLocalDeliveryFile(request: LocalDeliveryFileExportRequest): Promise<void>;
+  /** 另存对话框；用户取消时为 null。 */
+  pickSaveDestination(defaultName: string): Promise<string | null>;
   getRemoteExecutionSummary(workspaceId: string): Promise<RemoteExecutionSummaryVm>;
   getRemoteExecutionHistory(workspaceId: string): Promise<RemoteExecutionSummaryVm>;
   /// 移出终态行的「最近完成」本地历史条目（真删除，刷新不复活）；不存在时幂等成功。

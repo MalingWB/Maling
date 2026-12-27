@@ -21,7 +21,8 @@ mod tests;
 pub const MAX_DELIVERY_BYTES: usize = 256 * 1024;
 pub const MAX_LOCAL_ATTACHMENTS: usize = 10;
 pub const MAX_NEW_DEFECTS: usize = 20;
-/// The server accepts at most this many characters in a conclusion's fields and note together.
+/// The server accepts at most this many characters in a conclusion's fields and note
+/// together. A proposed defect's description keeps the same bound per item.
 pub const MAX_OUTPUT_CHARS: usize = 16_000;
 
 pub type DeliveryFields = BTreeMap<String, FieldValue>;
@@ -39,6 +40,9 @@ pub struct NewDefect {
     pub title: String,
     pub severity: DefectSeverity,
     pub found_stage: FoundStage,
+    /// What the report established about the problem; absent when it wrote none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
@@ -203,7 +207,8 @@ pub fn parse_delivery_v1(bytes: &[u8]) -> Result<Delivery, DeliveryError> {
 fn parse_note(value: Option<Value>) -> Result<Option<String>, DeliveryError> {
     match value {
         None => Ok(None),
-        Some(Value::String(note)) => Ok(Some(note)),
+        // A blank note is no note: a node that takes no output must never be sent one.
+        Some(Value::String(note)) => Ok((!note.trim().is_empty()).then_some(note)),
         _ => Err(DeliveryError::InvalidNote),
     }
 }
@@ -269,6 +274,7 @@ fn parse_defects(value: Option<Value>) -> Result<Vec<NewDefect>, DeliveryError> 
                 title: nonblank(defect.remove("title")).ok_or_else(invalid)?,
                 severity: defect_enum(defect.remove("severity")).ok_or_else(invalid)?,
                 found_stage: defect_enum(defect.remove("found_stage")).ok_or_else(invalid)?,
+                description: parse_description(defect.remove("description"), index)?,
             };
             if let Some(key) = defect.keys().next() {
                 return Err(DeliveryError::UnexpectedField {
@@ -278,6 +284,19 @@ fn parse_defects(value: Option<Value>) -> Result<Vec<NewDefect>, DeliveryError> 
             Ok(result)
         })
         .collect()
+}
+
+/// Absent, or one nonblank string no longer than a written output.
+fn parse_description(value: Option<Value>, index: usize) -> Result<Option<String>, DeliveryError> {
+    match value {
+        None => Ok(None),
+        Some(Value::String(text))
+            if !text.trim().is_empty() && text.chars().count() <= MAX_OUTPUT_CHARS =>
+        {
+            Ok(Some(text))
+        }
+        Some(_) => Err(DeliveryError::InvalidDefect { index }),
+    }
 }
 
 fn parse_fields(value: Option<Value>) -> Result<DeliveryFields, DeliveryError> {

@@ -225,7 +225,8 @@ pub struct DeliveryRecord {
     /// None until published, or after a successful execution produced no result file.
     pub draft: Option<Delivery>,
     missing_result: bool,
-    /// Metadata of the frozen attachments the published draft references.
+    /// Metadata of the frozen attachments the published draft references. It outlives
+    /// their local copy, which an accepted submission gives up.
     pub attachments: Vec<ReviewAttachment>,
     /// The revision whose proposed defects the user confirmed as one batch.
     pub confirmed_revision: Option<u64>,
@@ -292,13 +293,20 @@ impl RawRecord {
             self.missing_result,
         )?;
         // A confirmed absence carries no draft or attachments.
-        if self.missing_result && (self.result.is_some() || self.snapshot_id.is_some()) {
+        if self.missing_result
+            && (self.result.is_some() || self.snapshot_id.is_some() || self.attachments.is_some())
+        {
             return Err(StoreError::Corrupt);
         }
-        // The manifest and the snapshot directory exist together or not at all.
+        // The manifest and the snapshot directory exist together or not at all, except
+        // that an accepted submission keeps the metadata after giving up the local copy.
         let manifest: Vec<files::Attachment> = match (&self.snapshot_id, self.attachments) {
             (None, None) => Vec::new(),
-            (Some(_), Some(raw)) => store::decode(&raw)?,
+            (snapshot, Some(raw))
+                if snapshot.is_some() || submission.state == SubmissionState::Accepted =>
+            {
+                store::decode(&raw)?
+            }
             _ => return Err(StoreError::Corrupt),
         };
         let attachments = manifest

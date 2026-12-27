@@ -5,6 +5,7 @@ import { ConversationSidebar } from '@/components/conversation/ConversationSideb
 import { workspaceLayoutProfileForPage, WORKSPACE_SIDEBAR_DEFAULT_WIDTH } from '@/components/workspace/workspace-layout';
 import { ConversationWorkspaceStore } from '@/components/workspace/right-workspace-context';
 import { ConversationRunPage } from '@/pages/ConversationRunPage';
+import { RemoteDeliveryNotice } from '@/components/conversation/RemoteDeliveryNotice';
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { AvatarPreferencesProvider } from '@/components/avatar/AvatarPreferencesContext';
 import { applyAppearance, applyPersonalization } from '@/theme';
@@ -213,7 +214,9 @@ function DemoConversation({ page, parameters, bootstrap, title }: { page: Extrac
     return () => { active = false; };
   }, [projectId, taskId, runId, parameters]);
   if (!run) return <div role={failed ? 'alert' : 'status'} className="p-5 text-sm text-muted-foreground">{t(failed ? 'common.operationFailed' : 'common.loading')}</div>;
-  return <ConversationRunPage run={run} taskTitle={title} appConfig={bootstrap.appConfig}
+  const conversation = <ConversationRunPage run={run} taskTitle={title} appConfig={bootstrap.appConfig}
     agentRegistry={demoAgentRegistry} onRerun={noop} onEditWorkflow={noop} onSelectSession={(leaf) => { location.hash = demoHashForPage(page, leaf); }}
     followMode="manual" initialSessionTreeExpansion={emptyExpansion} onSessionTreeExpansionChange={noop} />;
+  // A task executed for Multica shows its delivery above the conversation, as the application does.
+  return run.remoteManaged ? <RemoteDeliveryNotice run={run}>{conversation}</RemoteDeliveryNotice> : conversation;
 }

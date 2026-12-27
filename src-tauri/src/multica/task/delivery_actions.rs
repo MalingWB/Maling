@@ -4,12 +4,16 @@
 //! rechecks the claim through the injected `Gateway`. Nothing here carries authority.
 
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gold_band::app::multica_task::{Gateway, Target};
 use gold_band::multica_delivery::local::{
-    DeliveryRecord, DeliveryStore, DraftConclusion, DraftInput, PendingScope, StoreError,
-    SubmissionAuthority,
+    DeliveryRecord, DeliveryStore, DraftConclusion, DraftInput, FileError, PendingScope,
+    ReviewAttachment, StoreError, SubmissionAuthority,
 };
 use gold_band::multica_delivery::{
     BlockCategory, DefectSeverity, FieldValue, FoundStage, NewDefect, NodeRules,
@@ -27,6 +31,8 @@ use crate::{
         task::pending::LocalDeliveryDraftVm,
     },
     state::DesktopState,
+    view_models::ContentVm,
+    view_models_conversation::MAX_ATTACHMENT_PER_FILE,
 };
 
 #[derive(Clone, Deserialize)]
@@ -34,6 +40,25 @@ use crate::{
 pub(crate) struct LocalDeliveryRequest {
     pub locator: RemoteQueueLocator,
     pub revision: u64,
+}
+
+/// One frozen file of a draft, as the caller's revision shows it.
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct LocalDeliveryFileRequest {
+    pub locator: RemoteQueueLocator,
+    pub revision: u64,
+    pub field: String,
+}
+
+/// The same frozen file, copied to a path the user chose in a save dialog.
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ExportLocalDeliveryFileRequest {
+    pub locator: RemoteQueueLocator,
+    pub revision: u64,
+    pub field: String,
+    pub destination: String,
 }
 
 #[derive(Deserialize)]
@@ -71,6 +96,9 @@ pub(crate) struct DefectInput {
     title: String,
     severity: String,
     found_stage: String,
+    /// The defect's own text; a blank one is stored as none.
+    #[serde(default)]
+    description: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -205,6 +233,102 @@ impl<R: Runtime> Pinned<R> {
             .map_err(pending::delivery_action_error)?
             .ok_or_else(pending::conflict)
     }
+
+    /// The frozen file of one draft field at the revision the caller saw. Read-only:
+    /// the task need not be idle and no live claim is consulted.
+    fn open_file(
+        &self,
+        store: &DeliveryStore,
+        revision: u64,
+        field: &str,
+    ) -> CommandResult<(File, ReviewAttachment)> {
+        let record = self.load(store)?;
+        if record.revision != revision {
+            return Err(pending::conflict());
+        }
+        // Only a file the published draft names is opened; the caller never names a path.
+        let attachment = record
+            .attachments
+            .iter()
+            .find(|attachment| attachment.field == field)
+            .cloned()
+            .ok_or_else(pending::conflict)?;
+        let file = store
+            .open_attachment(&record.task.owner, &self.remote_task_id, revision, field)
+            .map_err(frozen_file_error)?;
+        Ok((file, attachment))
+    }
+}
+
+/// A frozen copy that was recycled reads as stale as a replaced revision; every other
+/// store error keeps its own code.
+fn frozen_file_error(error: StoreError) -> CommandErrorVm {
+    match error {
+        StoreError::File(FileError::Io(std::io::ErrorKind::NotFound)) => pending::conflict(),
+        error => pending::delivery_action_error(error),
+    }
+}
+
+fn check_field(field: &str) -> CommandResult<()> {
+    if field.trim().is_empty() {
+        return Err(pending::invalid_request());
+    }
+    Ok(())
+}
+
+/// At most the conversation attachment budget, whatever the delivery limit allowed to
+/// freeze; a larger file is reported by name and size, not read.
+fn read_preview(file: &mut File, bytes: u64) -> CommandResult<Option<Vec<u8>>> {
+    if bytes > MAX_ATTACHMENT_PER_FILE {
+        return Ok(None);
+    }
+    let mut buffer = Vec::with_capacity(bytes as usize);
+    file.take(MAX_ATTACHMENT_PER_FILE + 1)
+        .read_to_end(&mut buffer)
+        .map_err(|error| pending::delivery_action_error(error.into()))?;
+    Ok((buffer.len() as u64 <= MAX_ATTACHMENT_PER_FILE).then_some(buffer))
+}
+
+/// The same projection as the conversation attachment viewer: an inline image becomes a
+/// data URL, UTF-8 text without NUL is returned as is, and everything else (including a
+/// file over the budget) is reported as binary.
+fn frozen_file_vm(name: &str, size: u64, bytes: Option<&[u8]>) -> ContentVm {
+    let mime_type = gold_band::provider::file_mime_type(Path::new(name));
+    let (content, encoding) = match bytes {
+        Some(bytes) if gold_band::provider::is_inline_image_mime_type(&mime_type) => (
+            format!("data:{mime_type};base64,{}", STANDARD.encode(bytes)),
+            "data-url",
+        ),
+        Some(bytes) => match std::str::from_utf8(bytes) {
+            Ok(text) if !text.contains('\0') => (text.to_owned(), "text"),
+            _ => (String::new(), "binary"),
+        },
+        None => (String::new(), "binary"),
+    };
+    ContentVm {
+        title: name.to_owned(),
+        kind: "remote-delivery-file".to_owned(),
+        content,
+        metadata: serde_json::json!({
+            "mimeType": mime_type,
+            "isImage": encoding == "data-url",
+            "encoding": encoding,
+            "size": size,
+        }),
+    }
+}
+
+/// Stream the frozen copy into a temporary file beside the destination, then move it into
+/// place in one step: a failed export never leaves half a file at the chosen path.
+fn export_frozen(file: &mut File, destination: &Path, bytes: u64) -> CommandResult<()> {
+    gold_band::storage::atomic_write_file(destination, |output| {
+        let copied = std::io::copy(file, output)?;
+        if copied != bytes {
+            return Err(StoreError::File(FileError::Changed));
+        }
+        Ok(())
+    })
+    .map_err(pending::delivery_action_error)
 }
 
 fn check_target(remote_task_id: &str, revision: u64) -> CommandResult<()> {
@@ -343,6 +467,9 @@ fn parse_draft(input: DraftInputVm, node_rules: NodeRules) -> CommandResult<Draf
                         "production" => FoundStage::Production,
                         _ => return Err(invalid()),
                     },
+                    description: defect
+                        .description
+                        .filter(|description| !description.trim().is_empty()),
                 })
             })
             .collect::<CommandResult<Vec<_>>>()?,
@@ -639,6 +766,51 @@ pub(crate) async fn record_local_manual_check<R: Runtime>(
             remote_task_id: pinned.remote_task_id.clone(),
             revision: request.revision,
         })
+    })
+    .await
+}
+
+/// One frozen delivery file for the review panel. Reading needs neither an idle task
+/// nor a live claim: the file is published and never changes.
+#[tauri::command]
+pub(crate) async fn read_local_delivery_file<R: Runtime>(
+    app: AppHandle<R>,
+    request: LocalDeliveryFileRequest,
+) -> CommandResult<ContentVm> {
+    let pinned = pin(&app, &request.locator)?;
+    check_target(&pinned.remote_task_id, request.revision)?;
+    check_field(&request.field)?;
+    blocking(move || {
+        let store = open_store(&pinned.app)?;
+        let (mut file, attachment) = pinned.open_file(&store, request.revision, &request.field)?;
+        let bytes = read_preview(&mut file, attachment.bytes)?;
+        Ok(frozen_file_vm(
+            &attachment.name,
+            attachment.bytes,
+            bytes.as_deref(),
+        ))
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn export_local_delivery_file<R: Runtime>(
+    app: AppHandle<R>,
+    request: ExportLocalDeliveryFileRequest,
+) -> CommandResult<()> {
+    // Only the file the user picked in a save dialog: a relative path would land wherever
+    // the process directory points.
+    let destination = PathBuf::from(&request.destination);
+    if !destination.is_absolute() || destination.file_name().is_none() {
+        return Err(pending::invalid_request());
+    }
+    let pinned = pin(&app, &request.locator)?;
+    check_target(&pinned.remote_task_id, request.revision)?;
+    check_field(&request.field)?;
+    blocking(move || {
+        let store = open_store(&pinned.app)?;
+        let (mut file, attachment) = pinned.open_file(&store, request.revision, &request.field)?;
+        export_frozen(&mut file, &destination, attachment.bytes)
     })
     .await
 }

@@ -1,3 +1,5 @@
+use std::sync::Mutex;
+
 use super::*;
 use crate::multica_delivery::{DefectSeverity, FoundStage, NewDefect};
 
@@ -6,6 +8,7 @@ fn proposal(title: &str) -> NewDefect {
         title: title.into(),
         severity: DefectSeverity::Minor,
         found_stage: FoundStage::Regression,
+        description: None,
     }
 }
 
@@ -294,6 +297,8 @@ fn only_a_published_replacement_discards_the_previous_submission_and_created_fac
                 conclusion: DraftConclusion::Fail,
                 reason: Some("mismatch".into()),
                 note: Some("edited".into()),
+                // The note needs a node that takes a written result.
+                node_rules: written(NodeRules::default()),
                 defects: vec![proposal("one")],
                 ..DraftInput::default()
             },
@@ -476,6 +481,183 @@ fn rejected_and_invalid_defect_receipts_stop_with_the_right_code() {
         )
         .unwrap();
     assert_eq!(accepted.state, SubmissionState::Accepted);
+    assert_eq!(defect_id(&store, &task), [first, second]);
+}
+
+/// Every frozen file of the report is the evidence of each created defect, in the
+/// order the manifest lists them, with the link of whichever submission uploaded it.
+#[test]
+fn created_defects_receive_the_report_files_as_evidence_in_manifest_order() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    // The manifest follows the field keys, not the order the result lists them in.
+    let schema: &[u8] = br#"[{"key":"report","type":"file"},{"key":"logs","type":"file"}]"#;
+    let f = DirectFixture::new(&task.owner, "prompt-1", 0);
+    let turn = store
+        .begin(&task, Some(schema), f.source.clone(), 0)
+        .unwrap();
+    fs::write(turn.path().join("files/report.bin"), b"report").unwrap();
+    fs::write(turn.path().join("files/logs.txt"), b"logs").unwrap();
+    write_result(
+        &turn,
+        &serde_json::to_vec(&serde_json::json!({
+            "conclusion": "fail",
+            "reason": "mismatch",
+            "fields": {"report": {"file": "report.bin"}, "logs": {"file": "logs.txt"}},
+            "defects": [proposal("wrong total"), proposal("wrong currency")],
+        }))
+        .unwrap(),
+    );
+    let revision = store.promote(turn, &f.finish()).unwrap();
+    let saved = record(&store, &task);
+    let listed: Vec<&str> = saved
+        .attachments
+        .iter()
+        .map(|attachment| attachment.field.as_str())
+        .collect();
+    assert_eq!(listed, ["logs", "report"]);
+    let auth = authority(&task, &f, Some(schema));
+    store
+        .confirm_defects(&task, revision, || Some(auth.clone()))
+        .unwrap();
+    let report = "2a4c6e8f-1b3d-4f5a-9c7e-8d0b2f4a6c8e";
+    let logs = "7c1e2d3f-0a4b-4c5d-8e6f-9a0b1c2d3e4f";
+    let report_link = format!("/api/attachments/{report}/download");
+    let first = Uuid::parse_str(FIXED).unwrap();
+    let second = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+    type Evidence = Vec<(String, String, Option<String>)>;
+    let evidence: Mutex<Vec<(usize, Evidence)>> = Mutex::new(Vec::new());
+    let unknown = store
+        .submit(
+            &task,
+            revision,
+            || Some(auth.clone()),
+            |_| unreachable!(),
+            |request| {
+                // The server returns a stable link for the report and none for the logs.
+                match request.field {
+                    "report" => receive_upload_at(
+                        request,
+                        Uuid::parse_str(report).unwrap(),
+                        Some(report_link.as_str()),
+                    ),
+                    "logs" => receive_upload_at(request, Uuid::parse_str(logs).unwrap(), None),
+                    other => panic!("unexpected upload {other}"),
+                }
+            },
+            |request| {
+                let title = if request.ordinal == 0 {
+                    "wrong total"
+                } else {
+                    "wrong currency"
+                };
+                assert_eq!(request.defect, &proposal(title));
+                evidence.lock().unwrap().push((
+                    request.ordinal,
+                    request
+                        .evidence
+                        .iter()
+                        .map(|entry| {
+                            (
+                                entry.name.to_owned(),
+                                entry.attachment_id.to_owned(),
+                                entry.markdown_url.map(str::to_owned),
+                            )
+                        })
+                        .collect(),
+                ));
+                if request.ordinal == 0 {
+                    confirmed_defect(&request, first)
+                } else {
+                    CreateDefectReply::Unknown
+                }
+            },
+            |_| unreachable!("the creation of the second defect stopped the submission"),
+        )
+        .unwrap();
+    assert_eq!(unknown.state, SubmissionState::Unknown);
+    let expected: Evidence = vec![
+        ("logs.txt".into(), logs.into(), None),
+        (
+            "report.bin".into(),
+            report.into(),
+            Some(report_link.clone()),
+        ),
+    ];
+    // Both creations were attempted with the same evidence, in manifest order. The
+    // second one's outcome is unknown, which stops the submission.
+    assert_eq!(
+        *evidence.lock().unwrap(),
+        [(0, expected.clone()), (1, expected.clone())]
+    );
+    let saved = record(&store, &task);
+    assert_eq!(
+        saved
+            .created
+            .0
+            .iter()
+            .filter_map(|fact| match fact {
+                CreatedFact::Upload { field, url, .. } => Some((field.as_str(), url.clone())),
+                CreatedFact::Defect { .. } => None,
+            })
+            .collect::<Vec<_>>(),
+        // Uploads follow the manifest, like the evidence does.
+        [("logs", None), ("report", Some(report_link.clone()))]
+    );
+
+    // The retry uploads nothing. Both the reused files and the defect still to be
+    // created come from the stored facts, evidence included.
+    let accepted = store
+        .submit(
+            &task,
+            revision,
+            || Some(auth.clone()),
+            |request| {
+                // Both reused uploads are verified, in reference order.
+                assert_eq!(
+                    request.references.iter().copied().collect::<Vec<_>>(),
+                    vec![
+                        ResourceRef::Attachment(Uuid::parse_str(report).unwrap()),
+                        ResourceRef::Attachment(Uuid::parse_str(logs).unwrap()),
+                    ]
+                );
+                allow_all("issue-1")(request)
+            },
+            |_| panic!("uploaded files are reused"),
+            |request| {
+                assert_eq!(request.ordinal, 1);
+                evidence.lock().unwrap().push((
+                    request.ordinal,
+                    request
+                        .evidence
+                        .iter()
+                        .map(|entry| {
+                            (
+                                entry.name.to_owned(),
+                                entry.attachment_id.to_owned(),
+                                entry.markdown_url.map(str::to_owned),
+                            )
+                        })
+                        .collect(),
+                ));
+                confirmed_defect(&request, second)
+            },
+            |request| {
+                assert!(matches!(
+                    request.delivery,
+                    Delivery::Fail { defects, bug_ids, .. }
+                        if defects.is_empty() && bug_ids == &[first, second]
+                ));
+                SubmissionReply::Accepted
+            },
+        )
+        .unwrap();
+    assert_eq!(accepted.state, SubmissionState::Accepted);
+    // The retry attempts the second creation once more, with the same evidence.
+    assert_eq!(
+        *evidence.lock().unwrap(),
+        [(0, expected.clone()), (1, expected.clone()), (1, expected)]
+    );
     assert_eq!(defect_id(&store, &task), [first, second]);
 }
 

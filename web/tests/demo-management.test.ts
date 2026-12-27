@@ -193,6 +193,49 @@ describe('demo management read contracts', () => {
       await expect(api.submitLocalDelivery(foreign)).rejects.toMatchObject({ code: 'demo.resource-not-found' });
     }
   });
+  it('serves the executed task delivery from its conversation: local copies until it is accepted, then remote links only', async () => {
+    const api = createDemoApi();
+    const run = { projectId: 'default', taskId: 'demo-delivery', taskUuid: 'demo-delivery', runId: 'run-052' };
+    await expect(api.getLocalDeliveryState({ ...run, taskId: 'mock-task' })).resolves.toBeNull();
+    const locator = {
+      workspaceId: 'demo-team', bindingGeneration: 0, runtimeId: 'demo-runtime', registrationId: 'demo-registration', remoteTaskId: 'demo-delivery',
+    };
+    const request = { locator, revision: 2 };
+    expect(await api.getLocalDeliveryState(run)).toEqual({ locator, delivery: {
+      revision: 2, conclusion: 'pass', missingResult: false, confirmed: false,
+      submission: { state: 'unknown', step: 'upload', field: 'evidence', detail: { code: 'delivery.upload_unknown', field: 'evidence' } },
+    } });
+    // The uploads stopped at the chart: the report before it is on Multica already, the rest exist locally only.
+    const link = (name: string) => `https://m.example/demo-team/tasks/demo-delivery/files/${name}`;
+    expect((await api.reviewLocalDelivery(request)).attachments.map((file) => [file.field, file.markdownUrl])).toEqual([
+      ['report', link('settlement-summary.md')], ['evidence', null], ['samples', null],
+    ]);
+    const report = await api.readLocalDeliveryFile({ ...request, field: 'report' });
+    expect(report).toMatchObject({ title: 'settlement-summary.md', kind: 'remote-delivery-file', metadata: { encoding: 'text', mimeType: 'text/markdown' } });
+    expect(report.content).toMatch(/^# (门店结算汇总|Store settlement summary)/);
+    expect(await api.readLocalDeliveryFile({ ...request, field: 'evidence' })).toMatchObject({
+      title: 'refund-chart.png', kind: 'remote-delivery-file', metadata: { encoding: 'binary', mimeType: 'image/png' },
+    });
+    expect(await api.readLocalDeliveryFile({ ...request, field: 'samples' })).toMatchObject({
+      title: 'ticket-samples.zip', kind: 'remote-delivery-file', content: '', metadata: { encoding: 'binary', mimeType: 'application/zip' },
+    });
+    await expect(api.readLocalDeliveryFile({ ...request, field: 'unknown' })).rejects.toMatchObject({ code: 'demo.resource-not-found' });
+    await expect(api.readLocalDeliveryFile({ ...request, locator: { ...locator, workspaceId: 'other' }, field: 'report' }))
+      .rejects.toMatchObject({ code: 'demo.resource-not-found' });
+    expect(await api.pickSaveDestination('settlement-summary.md')).toBe('Downloads/settlement-summary.md');
+    await expect(api.exportLocalDeliveryFile({ ...request, field: 'report', destination: 'Downloads/settlement-summary.md' })).resolves.toBeUndefined();
+
+    // Submitting recycles the local copies: the sheet rereads the replaced draft and finds it accepted.
+    await expect(api.submitLocalDelivery(request)).rejects.toEqual({ code: 'delivery.conflict', params: {} });
+    const accepted = await api.reviewLocalDelivery(request);
+    expect(accepted.submission.state).toBe('accepted');
+    expect(accepted.attachments.map((file) => file.markdownUrl)).toEqual([link('settlement-summary.md'), link('refund-chart.png'), link('ticket-samples.zip')]);
+    await expect(api.readLocalDeliveryFile({ ...request, field: 'report' })).rejects.toMatchObject({ code: 'delivery.not_found' });
+    await expect(api.exportLocalDeliveryFile({ ...request, field: 'report', destination: 'D:/out/report.md' })).rejects.toMatchObject({ code: 'delivery.not_found' });
+    expect((await api.getLocalDeliveryState(run))!.delivery.submission.state).toBe('accepted');
+    // A fresh demo starts over.
+    expect((await createDemoApi().reviewLocalDelivery(request)).submission.state).toBe('unknown');
+  });
   it('keeps browser local pending and delivery reads explicitly unavailable', async () => {
     const unavailable = { code: 'multica.node-delivery-unavailable', params: {} };
     const request = {
@@ -208,6 +251,9 @@ describe('demo management read contracts', () => {
     await expect(browserApi.confirmLocalDeliveryDefects(request)).rejects.toEqual(unavailable);
     await expect(browserApi.revokeLocalDeliveryDefects(request)).rejects.toEqual(unavailable);
     await expect(browserApi.submitLocalDelivery(request)).rejects.toEqual(unavailable);
+    await expect(browserApi.readLocalDeliveryFile({ ...request, field: 'report' })).rejects.toEqual(unavailable);
+    await expect(browserApi.exportLocalDeliveryFile({ ...request, field: 'report', destination: 'D:/out/report.md' })).rejects.toEqual(unavailable);
+    await expect(browserApi.pickSaveDestination('report.md')).resolves.toBeNull();
     await expect(browserApi.startRemoteQueuedTask({
       locator: { workspaceId: 'ws', bindingGeneration: 0, runtimeId: 'rt', registrationId: 'reg', remoteTaskId: 'task' },
       sourceContent: 'prompt', input: { projectId: 'project', runMode: 'direct', content: 'revised prompt' },

@@ -94,7 +94,11 @@ fn bind(app: App, run: &RunState, claim: DeliveryTask) -> App {
         run,
         claim.clone(),
         None,
-        crate::multica_delivery::NodeRules::default(),
+        // The fixtures write a note, so their node requires a written result.
+        crate::multica_delivery::NodeRules {
+            require_output: true,
+            ..Default::default()
+        },
         0,
         move |live| (live.uuid.as_ref() == Some(&claim.owner.run_uuid)).then(|| claim.clone()),
     )
@@ -359,7 +363,10 @@ fn workflow_claim_revoked_before_acp_session_lock_prevents_publication() {
                 parent,
                 claim,
                 None,
-                crate::multica_delivery::NodeRules::default(),
+                crate::multica_delivery::NodeRules {
+                    require_output: true,
+                    ..Default::default()
+                },
                 0,
                 move |_| live.lock().unwrap().clone(),
             )

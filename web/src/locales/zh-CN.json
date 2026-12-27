@@ -3734,7 +3734,10 @@
       "fieldFilePlaceholder": "HTTP(S) 链接或已有附件 UUID",
       "fieldDatePlaceholder": "YYYY-MM-DD",
       "noReferences": "无",
-      "staleResult": "交付稿已变更，请刷新后查看最新状态。"
+      "staleResult": "交付稿已变更，请刷新后查看最新状态。",
+      "saveFileAs": "另存",
+      "savingFile": "正在另存…",
+      "viewInMultica": "在 Multica 查看"
     },
     "pending": {
       "tab": {

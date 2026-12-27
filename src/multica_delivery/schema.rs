@@ -101,6 +101,10 @@ pub enum SchemaError {
     MissingNote,
     #[error("output_too_long")]
     OutputTooLong,
+    /// The node has neither field definitions nor a required written result, so the
+    /// server answers 400 to a conclusion that carries any `fields` or `note`.
+    #[error("output_not_accepted")]
+    OutputNotAccepted,
 }
 
 /// Checks a draft against what the server lets the claimed node conclude, so that a
@@ -135,6 +139,28 @@ impl NodeRules {
         }
         Ok(())
     }
+
+    /// `validate`, plus the one rule that also needs the node's field definitions: a
+    /// node without output takes `pass` and `fail` with neither `note` nor `fields`.
+    pub fn validate_with_schema(
+        &self,
+        schema: &OutputSchema,
+        delivery: &Delivery,
+    ) -> Result<(), SchemaError> {
+        self.validate(delivery)?;
+        match delivery {
+            Delivery::Pass { fields, note } | Delivery::Fail { fields, note, .. } => {
+                // Parsing and saving drop a blank note, so none here means none at all.
+                let bare = fields.is_empty() && note.is_none();
+                if bare || schema.accepts_output(self) {
+                    return Ok(());
+                }
+                Err(SchemaError::OutputNotAccepted)
+            }
+            // A block carries no completion output.
+            Delivery::Blocked { .. } => Ok(()),
+        }
+    }
 }
 
 impl TryFrom<Vec<Definition>> for OutputSchema {
@@ -163,6 +189,12 @@ pub(super) enum AttachmentRef {
 }
 
 impl OutputSchema {
+    /// Whether the server takes any completion output from the node: fields it
+    /// defines, or a written result it requires. Any other node takes a bare conclusion.
+    pub fn accepts_output(&self, rules: &NodeRules) -> bool {
+        !self.0.is_empty() || rules.require_output
+    }
+
     /// Checks shape only; the Runtime still resolves filenames and verifies ownership.
     pub fn validate(&self, delivery: &Delivery) -> Result<(), SchemaError> {
         self.validate_with_attachments(delivery, |_| {})
@@ -315,6 +347,95 @@ mod tests {
         ] {
             assert!(serde_json::from_value::<Flow>(json!({"output_schema":bad})).is_err());
         }
+    }
+
+    /// The server refuses any `fields` or `note` from a node that has neither field
+    /// definitions nor a required written result (intranet reply F1/F7).
+    #[test]
+    fn a_node_without_definitions_or_a_written_result_takes_only_a_bare_conclusion() {
+        let empty: OutputSchema = serde_json::from_str("[]").unwrap();
+        let free = NodeRules::default();
+        let conclude = |rules: &NodeRules, schema: &OutputSchema, data: Value| {
+            let draft = parse_delivery_v1(&serde_json::to_vec(&data).unwrap()).unwrap();
+            rules.validate_with_schema(schema, &draft)
+        };
+        let output_not_accepted = Err(SchemaError::OutputNotAccepted);
+        assert!(!empty.accepts_output(&free));
+        for bare in [
+            json!({"conclusion":"pass"}),
+            json!({"conclusion":"pass","fields":{}}),
+            // A blank note is parsed as no note at all.
+            json!({"conclusion":"pass","note":" "}),
+            json!({"conclusion":"fail","reason":"missed"}),
+            json!({"conclusion":"fail","reason":"missed","fields":{}}),
+            // A block carries no completion output on any node.
+            json!({"conclusion":"blocked","category":"upstream","reason":"waiting"}),
+        ] {
+            assert_eq!(conclude(&free, &empty, bare.clone()), Ok(()), "{bare}");
+        }
+        for refused in [
+            json!({"conclusion":"pass","note":"done"}),
+            json!({"conclusion":"pass","fields":{"summary":"done"}}),
+            json!({"conclusion":"fail","reason":"missed","note":"why"}),
+            json!({"conclusion":"fail","reason":"missed","fields":{"summary":"done"}}),
+        ] {
+            assert_eq!(
+                conclude(&free, &empty, refused.clone()),
+                output_not_accepted,
+                "{refused}"
+            );
+        }
+
+        // A written result the node requires is output, and then a note is mandatory.
+        let written = NodeRules {
+            require_output: true,
+            ..NodeRules::default()
+        };
+        assert!(empty.accepts_output(&written));
+        let noted = json!({"conclusion":"pass","note":"done"});
+        assert_eq!(conclude(&free, &empty, noted.clone()), output_not_accepted);
+        conclude(&written, &empty, noted).unwrap();
+        assert_eq!(
+            conclude(&written, &empty, json!({"conclusion":"pass"})),
+            Err(SchemaError::MissingNote)
+        );
+
+        // Field definitions are output too, with every other rule unchanged.
+        let fields: OutputSchema =
+            serde_json::from_str(r#"[{"key":"summary","type":"text"}]"#).unwrap();
+        assert!(fields.accepts_output(&free));
+        conclude(&free, &fields, json!({"conclusion":"pass","note":"done"})).unwrap();
+        conclude(
+            &free,
+            &fields,
+            json!({"conclusion":"pass","fields":{"summary":"done"}}),
+        )
+        .unwrap();
+        // An undefined field is the schema's own refusal, separate from the node rules.
+        let unknown = parse_delivery_v1(br#"{"conclusion":"pass","fields":{"other":1}}"#).unwrap();
+        assert_eq!(
+            fields.validate(&unknown),
+            Err(SchemaError::UnexpectedField {
+                key: "other".into()
+            })
+        );
+        let too_long = "字".repeat(crate::multica_delivery::MAX_OUTPUT_CHARS + 1);
+        assert_eq!(
+            conclude(&free, &fields, json!({"conclusion":"pass","note":too_long})),
+            Err(SchemaError::OutputTooLong)
+        );
+        let single_round = NodeRules {
+            can_fail: false,
+            ..NodeRules::default()
+        };
+        assert_eq!(
+            conclude(
+                &single_round,
+                &empty,
+                json!({"conclusion":"fail","reason":"missed"})
+            ),
+            Err(SchemaError::NodeCannotFail)
+        );
     }
 
     #[test]

@@ -18,7 +18,7 @@ import {
   workspaceTabRootForLocation,
   type WorkspaceTabRoot,
 } from '@/lib/workspace-root';
-import type { SessionWorkLocationVm, WorkspaceRootRef } from '@/types';
+import type { RemoteQueueLocator, SessionWorkLocationVm, WorkspaceRootRef } from '@/types';
 
 export interface AgentTranscriptLocator {
   projectId: string;
@@ -135,13 +135,25 @@ export type SourceControlWorkspaceResource = RightWorkspaceResourceBase & Worksp
   kind: 'source-control';
 };
 
+/** The kinds read from the session's attempt directory. */
+export type ConversationAssetKind = 'artifact' | 'message-attachment' | 'input-attachment';
+
+/** A file a remote task's delivery produced, addressed like the delivery draft that lists it. */
+export interface RemoteDeliveryFileLocator {
+  locator: RemoteQueueLocator;
+  revision: number;
+  field: string;
+}
+
+/** A conversation asset: read from the attempt directory, or the local copy of a delivery file. */
 export type ConversationAssetWorkspaceResource = RightWorkspaceResourceBase & {
   kind: 'conversation-asset';
-  locator: AcpAttemptWorkspaceLocator;
-  assetKind: 'artifact' | 'message-attachment' | 'input-attachment';
   name: string;
   path?: string | null;
-};
+} & (
+  | { assetKind: ConversationAssetKind; locator: AcpAttemptWorkspaceLocator }
+  | { assetKind: 'remote-delivery-file'; delivery: RemoteDeliveryFileLocator }
+);
 
 export type DraftAttachmentWorkspaceResource = RightWorkspaceResourceBase & {
   kind: 'draft-attachment';
@@ -1167,8 +1179,14 @@ function canonicalTaskInputPath(path: string | null | undefined, name: string) {
   return normalized.startsWith('task-inputs/') ? normalized : taskInputAttachmentPath(name);
 }
 
+/** One tab per delivery file. A new revision of the same file replaces the tab instead of adding one. */
+export function remoteDeliveryFileWorkspaceResourceKey(delivery: RemoteDeliveryFileLocator) {
+  const { workspaceId, bindingGeneration, runtimeId, registrationId, remoteTaskId } = delivery.locator;
+  return ['conversation-asset', 'remote-delivery-file', workspaceId, bindingGeneration, runtimeId, registrationId, remoteTaskId, delivery.field].join(':');
+}
+
 export function conversationAssetWorkspaceResourceKey(
-  assetKind: ConversationAssetWorkspaceResource['assetKind'],
+  assetKind: ConversationAssetKind,
   locator: AcpAttemptWorkspaceLocator,
   name: string,
   path?: string | null,

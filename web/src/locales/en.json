@@ -3734,7 +3734,10 @@
       "fieldFilePlaceholder": "HTTP(S) link or existing attachment UUID",
       "fieldDatePlaceholder": "YYYY-MM-DD",
       "noReferences": "None",
-      "staleResult": "The delivery draft has changed. Refresh to see the latest state."
+      "staleResult": "The delivery draft has changed. Refresh to see the latest state.",
+      "saveFileAs": "Save as",
+      "savingFile": "Saving…",
+      "viewInMultica": "View in Multica"
     },
     "pending": {
       "tab": {

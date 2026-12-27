@@ -3734,7 +3734,10 @@
       "fieldFilePlaceholder": "Enlace HTTP(S) o UUID de adjunto existente",
       "fieldDatePlaceholder": "YYYY-MM-DD",
       "noReferences": "Ninguno",
-      "staleResult": "El borrador de entrega ha cambiado. Actualiza para ver el estado más reciente."
+      "staleResult": "El borrador de entrega ha cambiado. Actualiza para ver el estado más reciente.",
+      "saveFileAs": "Guardar como",
+      "savingFile": "Guardando…",
+      "viewInMultica": "Ver en Multica"
     },
     "pending": {
       "tab": {

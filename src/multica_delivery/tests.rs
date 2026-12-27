@@ -60,11 +60,72 @@ fn fail_separates_proposals_existing_ids_and_local_references() {
                 title: "退款差异".into(),
                 severity: DefectSeverity::Major,
                 found_stage: FoundStage::Test,
+                description: None,
             }],
             bug_ids: vec![Uuid::parse_str(ID).unwrap()],
         }
     );
     assert!(parse(json!({"conclusion":"fail","reason":"未通过"})).is_ok());
+}
+
+/// A proposal may say what the report established about the problem. The text is
+/// kept verbatim; anything but one nonblank, bounded string is not a description.
+#[test]
+fn defect_description_is_an_optional_nonblank_bounded_string() {
+    let with = |description: Option<Value>| {
+        let mut input = json!({"conclusion":"fail", "reason":"x", "defects":[{
+            "title":"wrong total", "severity":"major", "found_stage":"test"
+        }]});
+        if let Some(description) = description {
+            input["defects"][0]["description"] = description;
+        }
+        input
+    };
+    let description = |input: Value| match parse(input).unwrap() {
+        Delivery::Fail { defects, .. } => defects.into_iter().next().unwrap().description,
+        other => panic!("unexpected {other:?}"),
+    };
+    let text = "  步骤：打开订单页；预期 100，实际 90。\n";
+    assert_eq!(description(with(None)), None);
+    assert_eq!(description(with(Some(json!(text)))), Some(text.to_owned()));
+    assert_eq!(
+        description(with(Some(json!("字".repeat(MAX_OUTPUT_CHARS)))))
+            .map(|text| text.chars().count()),
+        Some(MAX_OUTPUT_CHARS)
+    );
+    let valid = json!({"title":"x", "severity":"major", "found_stage":"test"});
+    for invalid in [
+        Value::Null,
+        json!(""),
+        json!(" \n\t"),
+        json!(17),
+        json!(["step"]),
+        json!("字".repeat(MAX_OUTPUT_CHARS + 1)),
+    ] {
+        assert_eq!(
+            parse(with(Some(invalid.clone()))),
+            Err(DeliveryError::InvalidDefect { index: 0 }),
+            "{invalid:?}"
+        );
+        // The index names the member that carried it.
+        let mut bad = valid.clone();
+        bad["description"] = invalid.clone();
+        let defects = json!([valid.clone(), bad]);
+        assert_eq!(
+            parse(json!({"conclusion":"fail", "reason":"x", "defects":defects})),
+            Err(DeliveryError::InvalidDefect { index: 1 }),
+            "{invalid:?}"
+        );
+    }
+    // A description does not open the member to any other key.
+    let mut input = with(Some(json!("steps")));
+    input["defects"][0]["parent_id"] = json!(ID);
+    assert_eq!(
+        parse(input),
+        Err(DeliveryError::UnexpectedField {
+            pointer: "/defects/0/parent_id".into()
+        })
+    );
 }
 
 #[test]

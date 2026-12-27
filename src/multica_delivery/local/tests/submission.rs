@@ -37,6 +37,15 @@ pub(super) fn allow_all(
 }
 
 pub(super) fn receive_upload(request: UploadRequest<'_>, id: Uuid) -> UploadReply {
+    receive_upload_at(request, id, None)
+}
+
+/// Drain the request and confirm it, with the link the server would return.
+pub(super) fn receive_upload_at(
+    request: UploadRequest<'_>,
+    id: Uuid,
+    markdown_url: Option<&str>,
+) -> UploadReply {
     let mut bytes = Vec::new();
     request
         .reader
@@ -48,6 +57,7 @@ pub(super) fn receive_upload(request: UploadRequest<'_>, id: Uuid) -> UploadRepl
         operation_id: request.operation_id,
         field: request.field.to_owned(),
         attachment_id: id,
+        markdown_url: markdown_url.map(str::to_owned),
     })
 }
 

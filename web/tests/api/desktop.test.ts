@@ -452,6 +452,27 @@ describe('desktopApi', () => {
     expect(invokeCommand).not.toHaveBeenCalled();
   });
 
+  it('reads and exports a delivery file by its delivery locator, after the save dialog names the destination', async () => {
+    const request = {
+      locator: { workspaceId: 'ws', bindingGeneration: 2, runtimeId: 'rt', registrationId: 'reg', remoteTaskId: 'remote' },
+      revision: 4, field: 'report',
+    };
+    await desktopApi.readLocalDeliveryFile(request);
+    await desktopApi.exportLocalDeliveryFile({ ...request, destination: 'D:/exports/report.md' });
+    expect(vi.mocked(invokeCommand).mock.calls).toStrictEqual([
+      ['read_local_delivery_file', { request }],
+      ['export_local_delivery_file', { request: { ...request, destination: 'D:/exports/report.md' } }],
+    ]);
+
+    dialogMocks.save.mockResolvedValueOnce('D:/exports/evidence.png');
+    await expect(desktopApi.pickSaveDestination('evidence.png')).resolves.toBe('D:/exports/evidence.png');
+    expect(dialogMocks.save).toHaveBeenCalledWith({ defaultPath: 'evidence.png' });
+    // A cancelled dialog names no destination and invokes nothing.
+    vi.mocked(invokeCommand).mockClear();
+    await expect(desktopApi.pickSaveDestination('evidence.png')).resolves.toBeNull();
+    expect(invokeCommand).not.toHaveBeenCalled();
+  });
+
   it('acknowledges the exact Direct terminal event through a scoped command input', async () => {
     await desktopApi.acknowledgeConversationTerminalResult('project-1', 'task-1', 'event-1');
 

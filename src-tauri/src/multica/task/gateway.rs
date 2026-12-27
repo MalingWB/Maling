@@ -25,7 +25,7 @@ use gold_band::{
         BlockCategory, DefectSeverity, Delivery, DeliveryFields, FieldValue, FoundStage, NewDefect,
         NodeRules,
         local::{
-            CreateDefectReply, CreateDefectRequest, DefectConfirmation, DeliveryTask,
+            CreateDefectReply, CreateDefectRequest, DefectConfirmation, DeliveryTask, EvidenceRef,
             ResourceBinding, ResourceRef, SubmissionReply, SubmissionRequest, UploadConfirmation,
             UploadReply, UploadRequest, VerificationError, VerificationEvidence,
             VerificationRequest,
@@ -650,17 +650,155 @@ pub(super) fn found_stage_wire(stage: FoundStage) -> &'static str {
 
 /// Contract reply 一.4: bug fields are top-level, parent is the task issue
 /// UUID, and same-name defects stay independent entries via `allow_duplicate`.
-pub(super) fn create_bug_body(issue_id: &str, defect: &NewDefect) -> CreateBugBody {
+///
+/// F6: `description` carries the defect's own text followed by its evidence. The
+/// server does not check the references, and the attachments stay bound to the task
+/// issue, so `attachment_ids` is not sent.
+pub(super) fn create_bug_body(
+    issue_id: &str,
+    defect: &NewDefect,
+    evidence: &[EvidenceRef<'_>],
+) -> CreateBugBody {
     CreateBugBody {
         kind: "bug".to_owned(),
         title: defect.title.clone(),
-        description: None,
+        description: defect_description(defect, evidence),
         severity: severity_wire(defect.severity).to_owned(),
         found_stage: found_stage_wire(defect.found_stage).to_owned(),
         parent_issue_id: issue_id.to_owned(),
         attachment_ids: Vec::new(),
         allow_duplicate: true,
     }
+}
+
+/// The defect's own description, a blank line, then `证据：` and one line per
+/// evidence file: `` - `文件名`（附件 `<id>`） ``, followed by its link when the
+/// server gave one. Nothing is sent when there is neither.
+fn defect_description(defect: &NewDefect, evidence: &[EvidenceRef<'_>]) -> Option<String> {
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(description) = defect
+        .description
+        .as_deref()
+        .filter(|description| !description.trim().is_empty())
+    {
+        lines.push(description.to_owned());
+    }
+    if !evidence.is_empty() {
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.push("证据：".to_owned());
+        lines.extend(evidence.iter().map(|evidence| {
+            let mut line = format!("- `{}`（附件 `{}`）", evidence.name, evidence.attachment_id);
+            // A space keeps the link recognisable to Markdown autolinking.
+            if let Some(url) = evidence.markdown_url {
+                line.push(' ');
+                line.push_str(url);
+            }
+            line
+        }));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// Which conclusion a submission sent; a blocked round is not checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Conclusion {
+    Pass,
+    Fail,
+}
+
+impl Conclusion {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+        }
+    }
+}
+
+/// What the issue snapshot answered to an accepted conclusion shows (F5). It is
+/// recorded for diagnosis only and never changes the reply or the stored draft.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ConclusionCheck {
+    /// The claimed node and its task are in the state the server documents for acceptance.
+    Consistent,
+    /// The snapshot shows something else.
+    Mismatch(&'static str),
+    /// Nothing could be compared.
+    Unverified(&'static str),
+}
+
+impl ConclusionCheck {
+    pub(super) fn is_consistent(&self) -> bool {
+        matches!(self, Self::Consistent)
+    }
+
+    pub(super) fn reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Consistent => None,
+            Self::Mismatch(reason) | Self::Unverified(reason) => Some(reason),
+        }
+    }
+}
+
+/// Compare the snapshot a conclusion was accepted with against the claimed node
+/// and round (F5). The claimed `flow_node_id` is the node's `id` or its `key`.
+///
+/// A pass needs `state == "done"` at the claimed round; a fail needs the node to
+/// have moved past the claimed round or to carry `conclusion == "failed"`. Both need
+/// the node's task `completed`. The snapshot lists each node's latest round only, so
+/// the result is a point-in-time observation, not a proof of history.
+pub(super) fn check_conclusion(
+    snapshot: Option<&[u8]>,
+    flow_node_id: &str,
+    round: u32,
+    conclusion: Conclusion,
+) -> ConclusionCheck {
+    let Some(snapshot) = snapshot else {
+        return ConclusionCheck::Unverified("no_snapshot");
+    };
+    let Ok(snapshot) = serde_json::from_slice::<serde_json::Value>(snapshot) else {
+        return ConclusionCheck::Unverified("unreadable_snapshot");
+    };
+    let Some(nodes) = snapshot
+        .pointer("/flow/nodes")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return ConclusionCheck::Unverified("no_nodes");
+    };
+    fn text<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+        value.get(key).and_then(serde_json::Value::as_str)
+    }
+    let Some(node) = nodes.iter().find(|node| {
+        ["id", "key"]
+            .iter()
+            .any(|key| text(node, key) == Some(flow_node_id))
+    }) else {
+        return ConclusionCheck::Unverified("node_not_found");
+    };
+    let node_round = node.get("round").and_then(serde_json::Value::as_u64);
+    let node_matches = match conclusion {
+        Conclusion::Pass => text(node, "state") == Some("done"),
+        Conclusion::Fail => {
+            node_round.is_some_and(|node_round| node_round > u64::from(round))
+                || text(node, "conclusion") == Some("failed")
+        }
+    };
+    if !node_matches {
+        return ConclusionCheck::Mismatch("node_state");
+    }
+    if conclusion == Conclusion::Pass && node_round != Some(u64::from(round)) {
+        return ConclusionCheck::Mismatch("round_changed");
+    }
+    if node
+        .pointer("/task/status")
+        .and_then(|status| status.as_str())
+        != Some("completed")
+    {
+        return ConclusionCheck::Mismatch("task_not_completed");
+    }
+    ConclusionCheck::Consistent
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -670,10 +808,13 @@ pub(super) enum ResourceReply<T> {
     Unknown,
 }
 
-pub(super) fn parse_upload_reply(outcome: UploadFileOutcome) -> ResourceReply<Uuid> {
+/// The attachment id with the persistent link the server answered, if any.
+pub(super) type UploadReceipt = (Uuid, Option<String>);
+
+pub(super) fn parse_upload_reply(outcome: UploadFileOutcome) -> ResourceReply<UploadReceipt> {
     match outcome {
-        UploadFileOutcome::Confirmed(id) => match Uuid::parse_str(&id) {
-            Ok(attachment_id) => ResourceReply::Confirmed(attachment_id),
+        UploadFileOutcome::Confirmed(uploaded) => match Uuid::parse_str(&uploaded.id) {
+            Ok(attachment_id) => ResourceReply::Confirmed((attachment_id, uploaded.markdown_url)),
             // Success was reported but the id cannot be registered: outcome unknown.
             Err(_) => ResourceReply::Unknown,
         },
@@ -1233,8 +1374,8 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
         let task_client = client.with_token(token);
         let workspace_id = &request.task.owner.workspace_id;
         let mut retries = 0;
-        let outcome = loop {
-            let outcome = match &body {
+        let written = loop {
+            let written = match &body {
                 SubmissionBody::Complete(body) => tauri::async_runtime::block_on(
                     task_client.flow_complete(workspace_id, &issue_id, body),
                 ),
@@ -1243,16 +1384,48 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
                 ),
                 SubmissionBody::Blocked(body) => tauri::async_runtime::block_on(
                     task_client.update_issue_blocked(workspace_id, &issue_id, body),
-                ),
+                )
+                .into(),
             };
-            if outcome != DaemonWriteOutcome::LockTimeout || retries >= LOCK_TIMEOUT_MAX_RETRIES {
-                break outcome;
+            if written.outcome != DaemonWriteOutcome::LockTimeout
+                || retries >= LOCK_TIMEOUT_MAX_RETRIES
+            {
+                break written;
             }
             std::thread::sleep(Duration::from_millis(
                 LOCK_TIMEOUT_RETRY_BASE_MS * (1u64 << retries),
             ));
             retries += 1;
         };
+        let outcome = written.outcome;
+        // F5: an accepted pass or fail is compared with the issue snapshot the server
+        // answered with. Only recorded: it changes neither the reply nor a stored row.
+        if outcome == DaemonWriteOutcome::Accepted {
+            let conclusion = match &body {
+                SubmissionBody::Complete(_) => Some(Conclusion::Pass),
+                SubmissionBody::RoundFail(_) => Some(Conclusion::Fail),
+                // A blocked round stays with its executor; there is nothing to compare.
+                SubmissionBody::Blocked(_) => None,
+            };
+            if let Some(conclusion) = conclusion {
+                let check = check_conclusion(
+                    written.body.as_deref(),
+                    &request.task.flow_node_id,
+                    request.task.flow_round,
+                    conclusion,
+                );
+                tracing::info!(
+                    code = "multica.conclusion_accepted",
+                    task = %target.remote_task_id,
+                    node = %request.task.flow_node_id,
+                    round = request.task.flow_round,
+                    conclusion = conclusion.as_str(),
+                    consistent = check.is_consistent(),
+                    reason = check.reason(),
+                    "multica conclusion accepted",
+                );
+            }
+        }
         if outcome == DaemonWriteOutcome::AnchorMismatch {
             // T was replaced by a new task; the old task token is no longer a
             // viable same-process authority for manual follow-up.
@@ -1435,14 +1608,30 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
             cancelled.store(true, Ordering::SeqCst);
             outcome
         });
+        // F4: what the server answered for the filed attachment. The download link is
+        // logged here only; an undeclared server answers with a short-lived signed URL.
+        if let UploadFileOutcome::Confirmed(uploaded) = &outcome {
+            tracing::debug!(
+                code = "multica.upload_confirmed",
+                task = %target.remote_task_id,
+                field = %field,
+                attachment = %uploaded.id,
+                markdown_url = ?uploaded.markdown_url,
+                download_url = ?uploaded.download_url,
+                "multica attachment uploaded",
+            );
+        }
         match parse_upload_reply(outcome) {
-            ResourceReply::Confirmed(attachment_id) => UploadReply::Confirmed(UploadConfirmation {
-                task: response_task,
-                revision,
-                operation_id,
-                field,
-                attachment_id,
-            }),
+            ResourceReply::Confirmed((attachment_id, markdown_url)) => {
+                UploadReply::Confirmed(UploadConfirmation {
+                    task: response_task,
+                    revision,
+                    operation_id,
+                    field,
+                    attachment_id,
+                    markdown_url,
+                })
+            }
             ResourceReply::Rejected => UploadReply::Rejected,
             ResourceReply::Unknown => UploadReply::Unknown,
         }
@@ -1464,7 +1653,7 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
         if task_issue_id != issue_id.as_str() {
             return CreateDefectReply::Rejected;
         }
-        let body = create_bug_body(&issue_id, request.defect);
+        let body = create_bug_body(&issue_id, request.defect, request.evidence);
         let outcome = tauri::async_runtime::block_on(
             task_client.create_issue_bug(&target.scope.workspace_id, &body),
         );

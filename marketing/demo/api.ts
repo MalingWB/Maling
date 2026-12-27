@@ -211,6 +211,12 @@ export function createDemoApi(storage?: Pick<Storage, 'getItem' | 'setItem'>): R
     },
     workspaceFilePreviewUrl: (...args) => args[0].startsWith('demo-history/') ? history.api.workspaceFilePreviewUrl(...args) : previewApi.workspaceFilePreviewUrl(...args),
     async getSystemFonts() { return ['Arial', 'Georgia', 'Consolas', 'Courier New']; },
+    // The browser has no save dialog: the download that follows names the file.
+    async pickSaveDestination(defaultName) { return `Downloads/${defaultName}`; },
+    openExternalUrl(url) {
+      window.open(url, '_blank', 'noopener,noreferrer');
+      return Promise.resolve();
+    },
   };
   function skill(): SkillContentVm {
     const en = state.getPreferences().language === 'en';

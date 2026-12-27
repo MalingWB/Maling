@@ -176,6 +176,8 @@ struct DraftAttachmentVm {
     field: String,
     name: String,
     bytes: u64,
+    /// The persistent link of this field's uploaded copy (F4); null until it has one.
+    markdown_url: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -185,6 +187,9 @@ struct DraftDefectVm {
     title: String,
     severity: DefectSeverity,
     found_stage: FoundStage,
+    /// The defect's own text, sent back unchanged with a save and on to the defect (F6).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
 }
 
 /// Something an earlier submission already created remotely.
@@ -298,6 +303,7 @@ pub(crate) fn draft_vm(
                     title: defect.title.clone(),
                     severity: defect.severity,
                     found_stage: defect.found_stage,
+                    description: defect.description.clone(),
                 })
                 .collect(),
             bug_ids.iter().map(ToString::to_string).collect(),
@@ -334,6 +340,16 @@ pub(crate) fn draft_vm(
                 field: attachment.field.clone(),
                 name: attachment.name.clone(),
                 bytes: attachment.bytes,
+                // A save never changes a frozen file, so the latest upload of the
+                // field is the one this attachment became.
+                markdown_url: record.created.0.iter().rev().find_map(|fact| match fact {
+                    CreatedFact::Upload {
+                        field,
+                        url: Some(url),
+                        ..
+                    } if field == &attachment.field => Some(url.clone()),
+                    _ => None,
+                }),
             })
             .collect(),
         defects,

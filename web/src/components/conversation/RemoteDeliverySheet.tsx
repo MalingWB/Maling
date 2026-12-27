@@ -6,16 +6,19 @@ import { RefreshSingleFlight } from '@/lib/refresh-single-flight';
 import { cn } from '@/lib/utils';
 import {
   confirmLocalDeliveryDefects, revokeLocalDeliveryDefects, reviewLocalDelivery, saveLocalDelivery, submitLocalDelivery,
+  exportLocalDeliveryFile, pickSaveDestination,
 } from '@/api';
 import { displayAppError } from '@/i18n';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
+import { remoteDeliveryFileWorkspaceResourceKey, useOptionalRightWorkspaceCommands } from '@/components/workspace/right-workspace-context';
 import type {
   DraftInput, LocalDeliveryDraftVm, RemoteBoardTaskVm, RemoteDeliveryOutcomeVm, RemoteQueueLocator, RemoteTaskGroupVm,
 } from '@/types';
 import {
   DELIVERY_FOOTER_CLASS, DELIVERY_SCROLL_CLASS, DeliveryAttachments, DeliveryErrorLine, DeliveryRevisionForm,
+  type DeliveryAttachmentActions,
 } from './DeliveryRevisionForm';
 import {
   canEdit, canSubmit, deliveryOutcome, errorCode, mayDuplicate, stopError, willCreateDefect, type SubmissionState,
@@ -57,6 +60,8 @@ const CONFLICT = 'delivery.conflict';
 export function RemoteDeliverySheet(props: RemoteDeliverySheetProps) {
   const { stage: entry, identity } = props;
   const { t } = useTranslation();
+  // Null scope on a page without a right workspace (the board): the files can only be saved or opened remotely.
+  const workspace = useOptionalRightWorkspaceCommands();
   const handlers = useStableCallbacks({
     onClose: props.onClose, onStale: props.onStale, onSaved: props.onSaved, onSubmitted: props.onSubmitted, onAccessLost: props.onAccessLost,
   });
@@ -203,6 +208,29 @@ export function RemoteDeliverySheet(props: RemoteDeliverySheetProps) {
   // Only a draft that can be written is waiting for a confirmation.
   const confirmRequired = reviewing && canEdit(draft) && draft.defects.length > 0 && !draft.confirmed;
   const busy = action !== null;
+  // The review offers preview and save alike at every entry that opens the sheet.
+  const scopeKey = workspace?.scopeKey ?? null;
+  const attachmentActions: DeliveryAttachmentActions = {
+    ...(workspace && scopeKey && draft && {
+      preview: (attachment) => {
+        const delivery = { locator: target.locator, revision: draft.revision, field: attachment.field };
+        void workspace.openResource({
+          kind: 'conversation-asset', assetKind: 'remote-delivery-file', key: remoteDeliveryFileWorkspaceResourceKey(delivery),
+          scopeKey, title: attachment.name, attention: false, name: attachment.name, path: null, delivery,
+        });
+        // The sheet covers the right workspace: close it so the file is where the user looks.
+        handlers.onClose();
+      },
+    }),
+    saveAs: async (attachment) => {
+      if (!draft) return;
+      const destination = await pickSaveDestination(attachment.name);
+      if (destination === null) return;
+      await exportLocalDeliveryFile({ locator: target.locator, revision: draft.revision, field: attachment.field, destination });
+    },
+  };
+  // Previewing closes the sheet, which would drop what the user typed: the editor only saves.
+  const editorActions: DeliveryAttachmentActions = { saveAs: attachmentActions.saveAs };
   return (
     <Sheet open onOpenChange={open => { if (!open && actionRef.current === null) handlers.onClose(); }}>
       <SheetContent
@@ -223,14 +251,14 @@ export function RemoteDeliverySheet(props: RemoteDeliverySheetProps) {
         </SheetHeader>
         {draft && stage !== 'failed' && <SubmissionStatus submission={draft.submission} warnDuplicate
           className="shrink-0 border-b border-border/60 px-4 pb-3" />}
-        {editing && <DeliveryRevisionForm draft={draft} busy={busy} error={state.error}
+        {editing && <DeliveryRevisionForm draft={draft} busy={busy} error={state.error} attachmentActions={editorActions}
           onSave={input => void save(input)} onBack={back} onClearError={clearError} />}
         {!editing && <div ref={scrollRef} data-testid="remote-delivery-scroll" className={DELIVERY_SCROLL_CLASS}>
           {stage === 'loading' && <p role="status" className="flex items-center gap-2 text-muted-foreground">
             <Loader2 className="size-4 animate-spin" />{t('remote.delivery.loading')}
           </p>}
           {stage === 'failed' && <SheetFailure error={state.error} retry={() => load(requestedStage.current)} />}
-          {reviewing && <DraftSummary draft={draft} />}
+          {reviewing && <DraftSummary draft={draft} attachmentActions={attachmentActions} disabled={busy} />}
         </div>}
         {reviewing && <div className={DELIVERY_FOOTER_CLASS}>
           {state.error !== null && <DeliveryErrorLine error={state.error} />}
@@ -317,7 +345,9 @@ function SheetIdentity({ identity }: { identity: NonNullable<RemoteDeliverySheet
 }
 
 /** The read-only projection of the draft, for the review layer. */
-function DraftSummary({ draft }: { draft: LocalDeliveryDraftVm }) {
+function DraftSummary({ draft, attachmentActions, disabled }: {
+  draft: LocalDeliveryDraftVm; attachmentActions: DeliveryAttachmentActions; disabled: boolean;
+}) {
   const { t } = useTranslation();
   const { conclusion } = draft;
   const blocked = draft.blockCategory !== undefined || Boolean(draft.blockIssueId);
@@ -363,7 +393,7 @@ function DraftSummary({ draft }: { draft: LocalDeliveryDraftVm }) {
         </div>)}
       </dl>
     </section>}
-    <DeliveryAttachments attachments={draft.attachments} />
+    <DeliveryAttachments attachments={draft.attachments} retired={draft.submission.state === 'accepted'} disabled={disabled} actions={attachmentActions} />
 
     {draft.defects.length > 0 && <section className="space-y-2">
       <h3 className="text-xs font-medium text-muted-foreground">{t('remote.pending.defectsLabel')}</h3>
@@ -375,6 +405,8 @@ function DraftSummary({ draft }: { draft: LocalDeliveryDraftVm }) {
             {willCreateDefect(draft, defect) && <Badge variant="outline" data-testid={`remote-delivery-defect-create-${defect.ordinal}`}
               className="text-xs font-normal">{t('remote.delivery.willCreate')}</Badge>}
           </p>
+          {defect.description && <p data-testid={`remote-delivery-defect-description-${defect.ordinal}`}
+            className="whitespace-pre-wrap text-xs text-muted-foreground [overflow-wrap:anywhere]">{defect.description}</p>}
           <p className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
             <span>{t(`remote.pending.defectSeverity.${defect.severity}`)}</span>
             <span>{t(`remote.pending.foundStage.${defect.foundStage}`)}</span>

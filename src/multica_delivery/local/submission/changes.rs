@@ -47,14 +47,21 @@ fn stored_fields(record: &DeliveryRecord) -> impl Iterator<Item = (&String, &Fie
 }
 
 /// The new draft of one save; its attachments are the ones already frozen.
-pub(super) fn merge(record: &DeliveryRecord, input: DraftInput) -> Result<Delivery, StoreError> {
+pub(super) fn merge(
+    record: &DeliveryRecord,
+    input: DraftInput,
+    schema: &OutputSchema,
+) -> Result<Delivery, StoreError> {
     let invalid = || StoreError::InvalidRevision;
+    let rules = input.node_rules;
     // A turn still running has no draft to edit; its result arrives through publication.
     if record.draft.is_none() && !record.has_missing_result() {
         return Err(invalid());
     }
     let proposed = !input.bug_ids.is_empty() || !input.defects.is_empty();
     let reason = input.reason.filter(|reason| !reason.trim().is_empty());
+    // The form's cleared or blank note is no note, as in a parsed result.
+    let note = input.note.filter(|note| !note.trim().is_empty());
     let mut fields = input.fields;
     // Input values are Number or Text only; frozen references come from the stored draft.
     if fields
@@ -78,16 +85,32 @@ pub(super) fn merge(record: &DeliveryRecord, input: DraftInput) -> Result<Delive
             if proposed || record.created.has_defect() {
                 return Err(StoreError::InvalidRevision);
             }
-            Delivery::Pass {
-                fields,
-                note: input.note,
-            }
+            Delivery::Pass { fields, note }
         }
         DraftConclusion::Fail => Delivery::Fail {
             fields,
-            note: input.note,
+            note,
             reason: reason.ok_or(StoreError::InvalidRevision)?,
-            defects: input.defects,
+            defects: input
+                .defects
+                .into_iter()
+                .enumerate()
+                .map(|(ordinal, mut defect)| {
+                    // The edit form submits no description. A proposal kept at its
+                    // position under the same title keeps what the report wrote, so
+                    // editing another member of the batch drops no reproduction step.
+                    if defect.description.is_none()
+                        && let Some(Delivery::Fail {
+                            defects: stored, ..
+                        }) = &record.draft
+                        && let Some(stored) = stored.get(ordinal)
+                        && stored.title == defect.title
+                    {
+                        defect.description.clone_from(&stored.description);
+                    }
+                    defect
+                })
+                .collect(),
             bug_ids: input.bug_ids,
         },
         // A block has no completion fields, cannot keep a frozen attachment, and
@@ -102,9 +125,8 @@ pub(super) fn merge(record: &DeliveryRecord, input: DraftInput) -> Result<Delive
             }
         }
     };
-    input
-        .node_rules
-        .validate(&draft)
+    rules
+        .validate_with_schema(schema, &draft)
         .map_err(StoreError::NodeRule)?;
     if record.draft.as_ref() == Some(&draft) {
         return Err(StoreError::InvalidRevision);

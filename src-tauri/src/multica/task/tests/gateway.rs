@@ -13,9 +13,9 @@ use gold_band::{
         BlockCategory, DefectSeverity, Delivery, DeliveryFields, FieldValue, FoundStage, NewDefect,
         NodeRules,
         local::{
-            CreateDefectReply, CreateDefectRequest, DeliveryTask, PendingScope, ResourceRef,
-            SubmissionReply, SubmissionRequest, UploadReply, UploadRequest, VerificationError,
-            VerificationEvidence, VerificationRequest,
+            CreateDefectReply, CreateDefectRequest, DeliveryTask, EvidenceRef, PendingScope,
+            ResourceRef, SubmissionReply, SubmissionRequest, UploadReply, UploadRequest,
+            VerificationError, VerificationEvidence, VerificationRequest,
         },
     },
     runtime::RunState,
@@ -28,17 +28,18 @@ use crate::multica::{
     client::{
         CreateBugOutcome, DaemonIssueAttachment, DaemonIssueChild, DaemonTask, DaemonTaskFlow,
         DaemonTaskFlowNode, DaemonTaskFlowRun, DaemonWriteOutcome, RUNTIME_TASK_DELIVERY_V1,
-        UploadFileOutcome,
+        UploadFileOutcome, UploadedAttachment,
     },
     shared_state,
     state::RuntimeRegistration,
     task::gateway::{
-        CLAIM_TTL, ClaimRejection, HttpGateway, ResourceReply, StartAction, StoredClaim,
-        SubmissionBody, TokenKey, TokenTable, apply_registration, attachment_ids, create_bug_body,
-        evaluate_verification, execution_enabled, fields_to_json, found_stage_wire, map_claim,
-        map_submission, open_defect_ids, parse_defect_reply, parse_upload_reply,
-        registration_execution_enabled, retain_claim_after_send, severity_wire, start_action,
-        started_task_matches, submission_reply,
+        CLAIM_TTL, ClaimRejection, Conclusion, ConclusionCheck, HttpGateway, ResourceReply,
+        StartAction, StoredClaim, SubmissionBody, TokenKey, TokenTable, apply_registration,
+        attachment_ids, check_conclusion, create_bug_body, evaluate_verification,
+        execution_enabled, fields_to_json, found_stage_wire, map_claim, map_submission,
+        open_defect_ids, parse_defect_reply, parse_upload_reply, registration_execution_enabled,
+        retain_claim_after_send, severity_wire, start_action, started_task_matches,
+        submission_reply,
     },
 };
 
@@ -613,6 +614,7 @@ fn submission_mapping_serializes_fail_reason_bug_ids_and_refuses_defects() {
             title: "defect".into(),
             severity: DefectSeverity::Major,
             found_stage: FoundStage::Dev,
+            description: None,
         }],
         bug_ids: vec![],
     };
@@ -804,6 +806,7 @@ fn send_refuses_unknown_claim_and_unsubmitted_defects_without_network() {
             title: "defect".into(),
             severity: DefectSeverity::Major,
             found_stage: FoundStage::Dev,
+            description: None,
         }],
         bug_ids: vec![],
     };
@@ -1374,8 +1377,9 @@ fn defect_severity_and_found_stage_map_to_contract_literals() {
         title: "示例缺陷".into(),
         severity: DefectSeverity::Critical,
         found_stage: FoundStage::Regression,
+        description: None,
     };
-    let body = create_bug_body("issue-1", &defect);
+    let body = create_bug_body("issue-1", &defect, &[]);
     assert_eq!(body.kind, "bug");
     assert_eq!(body.title, "示例缺陷");
     assert_eq!(body.description, None);
@@ -1386,19 +1390,278 @@ fn defect_severity_and_found_stage_map_to_contract_literals() {
     assert!(body.allow_duplicate);
 }
 
+/// F6: the defect's own text, then one line per evidence file with its persistent link.
 #[test]
-fn upload_and_defect_reply_ids_must_be_uuids() {
-    let id = Uuid::parse_str("44444444-4444-4444-8444-444444444444").unwrap();
+fn defect_body_carries_the_description_and_its_evidence() {
+    const ID: &str = "33333333-3333-3333-3333-333333333333";
+    const OTHER: &str = "44444444-4444-4444-8444-444444444444";
+    const LINK: &str = "https://multica.example.invalid/api/attachments/33333333-3333-3333-3333-333333333333/download";
+    let defect = |description: Option<&str>| NewDefect {
+        title: "broken link".into(),
+        severity: DefectSeverity::Major,
+        found_stage: FoundStage::Test,
+        description: description.map(str::to_owned),
+    };
+    let evidence = |name: &'static str, id: &'static str, url: Option<&'static str>| EvidenceRef {
+        name,
+        attachment_id: id,
+        markdown_url: url,
+    };
+    let body = |defect: &NewDefect, evidence: &[EvidenceRef<'_>]| {
+        serde_json::to_value(create_bug_body("issue-1", defect, evidence)).unwrap()
+    };
+
+    // Neither text nor evidence: the key is not sent at all. Blank text counts as none.
+    for blank in [None, Some("  \n")] {
+        let wire = body(&defect(blank), &[]);
+        assert!(wire.get("description").is_none(), "{wire}");
+    }
+    // Only evidence: the list follows its heading; a file without a link ends at its id.
     assert_eq!(
-        parse_upload_reply(UploadFileOutcome::Confirmed(id.to_string())),
-        ResourceReply::Confirmed(id)
+        body(
+            &defect(None),
+            &[
+                evidence("report.pdf", ID, Some(LINK)),
+                evidence("shots.png", OTHER, None),
+            ]
+        )["description"],
+        json!(format!(
+            "证据：\n- `report.pdf`（附件 `{ID}`） {LINK}\n- `shots.png`（附件 `{OTHER}`）"
+        ))
+    );
+    // Both: the defect's text, a blank line, then the list.
+    let full = body(
+        &defect(Some("点击后 404")),
+        &[evidence("report.pdf", ID, Some(LINK))],
     );
     assert_eq!(
-        parse_upload_reply(UploadFileOutcome::Confirmed(String::new())),
+        full["description"],
+        json!(format!(
+            "点击后 404\n\n证据：\n- `report.pdf`（附件 `{ID}`） {LINK}"
+        ))
+    );
+    // The references are text the server does not check: the attachments stay on the
+    // task issue and are not re-bound to the defect.
+    assert_eq!(full["parent_issue_id"], "issue-1");
+    assert_eq!(full["allow_duplicate"], true);
+    assert!(full.get("attachment_ids").is_none(), "{full}");
+    assert!(
+        create_bug_body(
+            "issue-1",
+            &defect(None),
+            &[evidence("report.pdf", ID, Some(LINK))]
+        )
+        .attachment_ids
+        .is_empty()
+    );
+}
+
+/// F5: the snapshot an accepted conclusion answered with is compared with the claimed
+/// node, by id or by key, and the claimed round. The result only reports.
+#[test]
+fn conclusion_check_compares_the_snapshot_with_the_claimed_node_and_round() {
+    // One node as the issue detail lists it (2026-12-27 reply, F5 sample).
+    let node = |id: &str, key: &str, round: u64, state: &str, conclusion: &str, status: &str| {
+        json!({
+            "id": id,
+            "key": key,
+            "name": "开发",
+            "round": round,
+            "state": state,
+            "conclusion": conclusion,
+            "task": {"id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "status": status, "live": false},
+            "output": {
+                "fields": {"report": "33333333-3333-3333-3333-333333333333"},
+                "note": "...",
+                "text": "..."
+            }
+        })
+    };
+    let snapshot = |node: serde_json::Value| {
+        json!({"id": "22222222-2222-4222-8222-222222222222", "status": "in_progress", "flow": {
+            "revision": 7,
+            "run": {"id": "77777777-7777-4777-8777-777777777777", "seq": 1, "status": "running"},
+            "nodes": [
+                node,
+                {"id": "n2", "key": "test", "round": 1, "state": "dispatched",
+                 "task": {"id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "status": "queued", "live": true}}
+            ]
+        }})
+        .to_string()
+    };
+    let check = |snapshot: Option<String>, claimed: &str, round: u32, conclusion: Conclusion| {
+        check_conclusion(
+            snapshot.as_deref().map(str::as_bytes),
+            claimed,
+            round,
+            conclusion,
+        )
+    };
+
+    // A pass is consistent once the node is done at the claimed round and its task ended.
+    let passed = snapshot(node("n1", "dev", 1, "done", "passed", "completed"));
+    assert_eq!(
+        check(Some(passed.clone()), "dev", 1, Conclusion::Pass),
+        ConclusionCheck::Consistent
+    );
+    // The claimed id is the node id or its definition key.
+    assert_eq!(
+        check(Some(passed), "n1", 1, Conclusion::Pass),
+        ConclusionCheck::Consistent
+    );
+    // Anything else is a mismatch, named by the first expectation that failed.
+    for (snapshot, reason) in [
+        (
+            snapshot(node("n1", "dev", 1, "running", "", "running")),
+            "node_state",
+        ),
+        (
+            snapshot(node("n1", "dev", 1, "done", "passed", "running")),
+            "task_not_completed",
+        ),
+        (
+            snapshot(node("n1", "dev", 2, "done", "passed", "completed")),
+            "round_changed",
+        ),
+    ] {
+        assert_eq!(
+            check(Some(snapshot), "dev", 1, Conclusion::Pass),
+            ConclusionCheck::Mismatch(reason)
+        );
+    }
+    // A fail is consistent once the node moved past the claimed round, or is recorded
+    // as failed; it still needs the task to have ended.
+    assert_eq!(
+        check(
+            Some(snapshot(node(
+                "n1",
+                "dev",
+                2,
+                "pending",
+                "pending",
+                "completed"
+            ))),
+            "dev",
+            1,
+            Conclusion::Fail
+        ),
+        ConclusionCheck::Consistent
+    );
+    assert_eq!(
+        check(
+            Some(snapshot(node(
+                "n1",
+                "dev",
+                1,
+                "done",
+                "failed",
+                "completed"
+            ))),
+            "dev",
+            1,
+            Conclusion::Fail
+        ),
+        ConclusionCheck::Consistent
+    );
+    assert_eq!(
+        check(
+            Some(snapshot(node(
+                "n1",
+                "dev",
+                1,
+                "done",
+                "passed",
+                "completed"
+            ))),
+            "dev",
+            1,
+            Conclusion::Fail
+        ),
+        ConclusionCheck::Mismatch("node_state")
+    );
+    assert_eq!(
+        check(
+            Some(snapshot(node(
+                "n1", "dev", 2, "pending", "pending", "queued"
+            ))),
+            "dev",
+            1,
+            Conclusion::Fail
+        ),
+        ConclusionCheck::Mismatch("task_not_completed")
+    );
+    // A node the snapshot does not list, and a body that is missing or unreadable,
+    // leave nothing to compare.
+    assert_eq!(
+        check(
+            Some(snapshot(node(
+                "n1",
+                "dev",
+                1,
+                "done",
+                "passed",
+                "completed"
+            ))),
+            "unknown",
+            1,
+            Conclusion::Pass
+        ),
+        ConclusionCheck::Unverified("node_not_found")
+    );
+    assert_eq!(
+        check(None, "dev", 1, Conclusion::Pass),
+        ConclusionCheck::Unverified("no_snapshot")
+    );
+    assert_eq!(
+        check(Some("{}".to_owned()), "dev", 1, Conclusion::Pass),
+        ConclusionCheck::Unverified("no_nodes")
+    );
+    assert_eq!(
+        check(Some("not json".to_owned()), "dev", 1, Conclusion::Pass),
+        ConclusionCheck::Unverified("unreadable_snapshot")
+    );
+    for snapshot in [
+        snapshot(node("n1", "dev", 1, "done", "passed", "completed")),
+        "not json".to_owned(),
+    ] {
+        let checked = check(Some(snapshot), "dev", 1, Conclusion::Pass);
+        assert_eq!(
+            checked.is_consistent(),
+            checked == ConclusionCheck::Consistent
+        );
+        assert_eq!(
+            checked.reason().is_some(),
+            checked != ConclusionCheck::Consistent
+        );
+    }
+}
+
+#[test]
+fn upload_and_defect_reply_ids_must_be_uuids() {
+    const LINK: &str = "https://multica.example.invalid/api/attachments/44444444-4444-4444-8444-444444444444/download";
+    let id = Uuid::parse_str("44444444-4444-4444-8444-444444444444").unwrap();
+    let uploaded = |raw: &str, url: Option<&str>| {
+        UploadFileOutcome::Confirmed(UploadedAttachment {
+            id: raw.to_owned(),
+            markdown_url: url.map(str::to_owned),
+            download_url: None,
+        })
+    };
+    // The id must be a UUID whatever the links say; a valid link never rescues a bad id.
+    assert_eq!(
+        parse_upload_reply(uploaded(&id.to_string(), Some(LINK))),
+        ResourceReply::Confirmed((id, Some(LINK.to_owned())))
+    );
+    assert_eq!(
+        parse_upload_reply(uploaded(&id.to_string(), None)),
+        ResourceReply::Confirmed((id, None))
+    );
+    assert_eq!(
+        parse_upload_reply(uploaded("", Some(LINK))),
         ResourceReply::Unknown
     );
     assert_eq!(
-        parse_upload_reply(UploadFileOutcome::Confirmed("not-a-uuid".into())),
+        parse_upload_reply(uploaded("not-a-uuid", None)),
         ResourceReply::Unknown
     );
     assert_eq!(
@@ -1457,6 +1720,7 @@ fn registration_lock_contention_keeps_claim_and_returns_unknown_outcomes() {
         title: "bug".into(),
         severity: DefectSeverity::Minor,
         found_stage: FoundStage::Dev,
+        description: None,
     };
 
     let guard = shared.lock().unwrap();
@@ -1494,6 +1758,7 @@ fn registration_lock_contention_keeps_claim_and_returns_unknown_outcomes() {
                 operation_id: Uuid::new_v4(),
                 ordinal: 0,
                 defect: &defect,
+                evidence: &[],
             },
         ),
         CreateDefectReply::Unknown
@@ -1522,6 +1787,7 @@ fn gateway_resource_operations_fail_closed_without_registered_claim_or_pat() {
         title: "bug".into(),
         severity: DefectSeverity::Minor,
         found_stage: FoundStage::Dev,
+        description: None,
     };
 
     let assert_defaults = |label: &str, task: &DeliveryTask| {
@@ -1561,6 +1827,7 @@ fn gateway_resource_operations_fail_closed_without_registered_claim_or_pat() {
                         operation_id: Uuid::new_v4(),
                         ordinal: 0,
                         defect: &defect,
+                        evidence: &[],
                     },
                 ),
                 CreateDefectReply::Rejected

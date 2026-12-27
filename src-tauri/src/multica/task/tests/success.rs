@@ -23,6 +23,8 @@ struct AcceptedRemote {
     calls: Mutex<Vec<&'static str>>,
     registered: OnceLock<(DeliveryTask, String, String)>,
     sending: OnceLock<Submission>,
+    /// The rules of the claimed node; the workflow fixture writes a note.
+    rules: gold_band::multica_delivery::NodeRules,
 }
 
 impl AcceptedRemote {
@@ -64,7 +66,7 @@ impl Gateway for AcceptedRemote {
             flow_round: 1,
             content: self.content.clone(),
             output_schema: None,
-            node_rules: gold_band::multica_delivery::NodeRules::default(),
+            node_rules: self.rules,
         })
     }
 
@@ -154,6 +156,14 @@ async fn automatically_submitted(fixture: &str, command: CreateConversationTaskC
         calls: Mutex::new(Vec::new()),
         registered: OnceLock::new(),
         sending: OnceLock::new(),
+        rules: if fixture == "delivery-workflow" {
+            gold_band::multica_delivery::NodeRules {
+                require_output: true,
+                ..Default::default()
+            }
+        } else {
+            Default::default()
+        },
     });
 
     // MockRuntime uses the bridge's generic test entry. Hold the real terminal

@@ -125,19 +125,27 @@ pub trait Gateway: Send + Sync + 'static {
     }
     /// Reports a confirmed-start execution that ended in a technical failure. The
     /// server takes the node back; it is never a business "fail" conclusion. Sent
-    /// at most once per execution: an ambiguous reply is not replayed. True only
-    /// when the server definitively accepted the report.
+    /// at most once per execution: an ambiguous reply is not replayed. `reason` is a
+    /// server `failure_reason` that triggers no automatic retry. True only when the
+    /// server definitively accepted the report.
     fn fail(&self, _target: &Target, _task: &DeliveryTask, _error: &str, _reason: &str) -> bool {
         false
     }
 }
 
-/// The server's `failure_reason` of an execution that did not succeed. It decides
-/// whether the node is retried; a killed run is a process timeout.
-fn failure_reason(outcome: Option<RunOutcome>) -> &'static str {
+/// The server retries a failed task automatically for six `failure_reason` values
+/// only, and its own `timeout` is one of them. None of the codes below is: a killed
+/// run is an Agent timeout, anything else technical is an unknown Agent error.
+const FAIL_AGENT_TIMEOUT: &str = "agent_error.agent_timeout";
+const FAIL_UNKNOWN: &str = "agent_error.unknown";
+/// An execution that succeeded without any conclusion it could submit.
+const FAIL_NO_OUTPUT: &str = "agent_error.empty_or_unparseable_output";
+
+/// The server's `failure_reason` of an execution that did not succeed.
+pub(super) fn failure_reason(outcome: Option<RunOutcome>) -> &'static str {
     match outcome {
-        Some(RunOutcome::Killed) => "timeout",
-        _ => "agent_error",
+        Some(RunOutcome::Killed) => FAIL_AGENT_TIMEOUT,
+        _ => FAIL_UNKNOWN,
     }
 }
 
@@ -306,7 +314,7 @@ pub fn run<Guard>(
         Ok(worker) => worker,
         Err(error) => {
             accepted.fail_before_drive(app, &error);
-            report("execution could not be driven", "agent_error");
+            report("execution could not be driven", FAIL_UNKNOWN);
             return Err(error);
         }
     };
@@ -322,7 +330,7 @@ pub fn run<Guard>(
     let run = match result {
         Ok(run) => run,
         Err(error) => {
-            report("execution did not finish", "agent_error");
+            report("execution did not finish", FAIL_UNKNOWN);
             return Err(error);
         }
     };
@@ -391,6 +399,15 @@ pub fn run<Guard>(
                 }
             }
         }
+    } else if launch_mode == LaunchMode::Automatic
+        && succeeded
+        && record.as_ref().is_none_or(|row| row.draft.is_none())
+    {
+        // An automatic execution owes the server a conclusion. With nothing published
+        // there is nothing to submit and nobody is waiting to confirm a draft, so the
+        // task ends as a technical failure exactly once. The Run stays what it was: a
+        // success whose record keeps the missing or refused result.
+        report("execution produced no result", FAIL_NO_OUTPUT);
     }
     Ok(Outcome { task, run, record })
 }

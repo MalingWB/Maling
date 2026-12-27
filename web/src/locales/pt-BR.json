@@ -3734,7 +3734,10 @@
       "fieldFilePlaceholder": "Link HTTP(S) ou UUID de anexo existente",
       "fieldDatePlaceholder": "YYYY-MM-DD",
       "noReferences": "Nenhum",
-      "staleResult": "O rascunho de entrega foi alterado. Atualize para ver o estado mais recente."
+      "staleResult": "O rascunho de entrega foi alterado. Atualize para ver o estado mais recente.",
+      "saveFileAs": "Salvar como",
+      "savingFile": "Salvando…",
+      "viewInMultica": "Ver no Multica"
     },
     "pending": {
       "tab": {

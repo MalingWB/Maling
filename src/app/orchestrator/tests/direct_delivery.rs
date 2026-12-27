@@ -200,7 +200,10 @@ fn run_direct_follow_ups(app: &App, run: &RunState, claim: &DeliveryTask) -> Res
                     owner,
                     task,
                     None,
-                    crate::multica_delivery::NodeRules::default(),
+                    crate::multica_delivery::NodeRules {
+                        require_output: true,
+                        ..Default::default()
+                    },
                     revision,
                     move |_| {
                         let mut live = live.lock().unwrap();
@@ -410,7 +413,12 @@ fn run_direct_first_turn(case: Case) {
                 prepared.run(),
                 claim.clone(),
                 None,
-                crate::multica_delivery::NodeRules::default(),
+                // The retry and follow-up fixtures write a note; the others write the
+                // bare conclusion that a node without definitions accepts.
+                crate::multica_delivery::NodeRules {
+                    require_output: matches!(case, Case::AutoRetry | Case::FollowUp),
+                    ..Default::default()
+                },
                 0,
                 move |_| live.lock().unwrap().clone(),
             )

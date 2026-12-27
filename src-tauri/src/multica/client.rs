@@ -368,6 +368,25 @@ pub(crate) enum DaemonWriteOutcome {
     Unknown,
 }
 
+/// 一次结论写请求的结果，连同 2xx 时服务端的响应体（F5：通过/不通过受理后返回需求全量快照）。
+///
+/// `body` 只在受理、且响应体可读并未超出 issue 预算时有值，其余情况恒为 `None`。它只用于
+/// 受理核对记日志，不参与结果判定；对外结果仍是 [`DaemonWriteOutcome`]。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ConclusionWrite {
+    pub(crate) outcome: DaemonWriteOutcome,
+    pub(crate) body: Option<Vec<u8>>,
+}
+
+impl From<DaemonWriteOutcome> for ConclusionWrite {
+    fn from(outcome: DaemonWriteOutcome) -> Self {
+        Self {
+            outcome,
+            body: None,
+        }
+    }
+}
+
 /// `POST /api/issues/{issue_id}/flow/complete` body（FlowOutput：fields + note 全空 = 无输出提交）。
 /// 三个结论体的 `node_id` 都是领取到的节点 id；为空时服务端取调用者执行的唯一活跃节点
 /// （2026-12-25 参考 3.5）。
@@ -432,13 +451,26 @@ struct DaemonTaskStatusResponse {
 
 // ===== 云端工作流正式契约：资源写入与核验（2026-12-23 契约补充答复 一.3-一.5）=====
 
+/// 服务端已建档的附件（`POST /api/upload-file` 200）。
+///
+/// `markdown_url` 是持久可引用的链接（F4）：请求头声明
+/// [`STABLE_ATTACHMENT_URLS`] 后服务端返回，只有绝对 http(s) 链接才算有效，否则为 `None`
+/// （未配 `MULTICA_PUBLIC_URL` 时服务端给站内相对路径）。`download_url` 只供日志：声明后是
+/// 稳定路径，未声明是短时效的预签名 URL，同样只接受绝对 http(s) 链接。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UploadedAttachment {
+    pub(crate) id: String,
+    pub(crate) markdown_url: Option<String>,
+    pub(crate) download_url: Option<String>,
+}
+
 /// `POST /api/upload-file` 结果三态（答复 一.3.3 / 一.3.5）：
-/// - `Confirmed(id)`：200 且 `id` 非空，附件已建档可直接引用；
-/// - `Rejected`：明确未建档（400/401/403/404/422/503，或 200 空 `id` 的 DB 兜底）；
+/// - `Confirmed(attachment)`：200 且 `id` 非空，附件已建档可直接引用；
+/// - `Rejected`：明确未建档（400/401/403/404/413/422/503，或 200 空 `id` 的 DB 兜底）；
 /// - `Unknown`：结果不明（其它状态码、网络/发送错误、响应无法解析），需查证而非自动重放。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum UploadFileOutcome {
-    Confirmed(String),
+    Confirmed(UploadedAttachment),
     Rejected,
     Unknown,
 }
@@ -526,7 +558,15 @@ struct DaemonIssueResponse {
 struct UploadFileResponse {
     #[serde(default)]
     id: Option<String>,
+    #[serde(default)]
+    markdown_url: Option<String>,
+    #[serde(default)]
+    download_url: Option<String>,
 }
+
+/// 上传请求的逐请求能力声明（F4，答复 `file.go:154-168`）：带上后服务端在附件响应里返回
+/// 稳定 `download_url`。它不是 daemon 能力，不进注册能力声明 [`CLIENT_CAPABILITIES`]。
+const STABLE_ATTACHMENT_URLS: &str = "stable_attachment_urls";
 
 /// B2 项目选项（`GET .../projects`，不分页）。
 #[derive(Debug, Default, Deserialize)]
@@ -837,6 +877,9 @@ pub struct RuntimeAssetsUninstallResult {
 }
 
 const DAEMON_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 一份 issue 详情（含 `flow.nodes[]`）的读取上限：按需展开与结论受理快照共用同一预算。
+const MAX_ISSUE_BYTES: usize = 4 * 1024 * 1024;
 
 fn daemon_headers() -> reqwest::header::HeaderMap {
     let mut headers = reqwest::header::HeaderMap::new();
@@ -1470,13 +1513,14 @@ impl MulticaClient {
     ///
     /// 使用 `self.token` 作为 Bearer（任务令牌调用方须用 [`with_token`](Self::with_token)，
     /// 不自动回退/混用 PAT），并带 `X-Workspace-ID`（2026-12-25 参考 3.5）；单次请求，
-    /// 仅 409 解析错误体区分锁超时/锚点失配。
+    /// 仅 409 解析错误体区分锁超时/锚点失配。受理（2xx）时响应体是需求全量快照（F5），
+    /// 随 [`ConclusionWrite::body`] 返回供受理核对；结果判定只看 [`ConclusionWrite::outcome`]。
     pub(crate) async fn flow_complete(
         &self,
         workspace_id: &str,
         issue_id: &str,
         body: &FlowCompleteBody,
-    ) -> DaemonWriteOutcome {
+    ) -> ConclusionWrite {
         let path = format!("/api/issues/{issue_id}/flow/complete");
         self.member_post_json(workspace_id, &path, body).await
     }
@@ -1487,12 +1531,13 @@ impl MulticaClient {
         workspace_id: &str,
         issue_id: &str,
         body: &FlowRoundFailBody,
-    ) -> DaemonWriteOutcome {
+    ) -> ConclusionWrite {
         let path = format!("/api/issues/{issue_id}/flow/round-conclusion");
         self.member_post_json(workspace_id, &path, body).await
     }
 
     /// `PUT /api/issues/{issue_id}` —— 受阻（认证同 [`flow_complete`]；只提交状态 + block 三字段）。
+    /// 受阻不核对受理快照，只返回结果。
     pub(crate) async fn update_issue_blocked(
         &self,
         workspace_id: &str,
@@ -1529,18 +1574,20 @@ impl MulticaClient {
         path: &str,
         body: &T,
     ) -> DaemonWriteOutcome {
-        self.write_json_outcome(Method::POST, path, None, body)
+        self.write_json_outcome(Method::POST, path, None, body, false)
             .await
+            .outcome
     }
 
-    /// 成员面的单次 JSON 写请求（三类结论）：Bearer self.token + `X-Workspace-ID`。
+    /// 成员面的单次 JSON 写请求（通过/不通过结论）：Bearer self.token + `X-Workspace-ID`；
+    /// 受理时保留响应体（需求快照，F5）。
     async fn member_post_json<T: Serialize + ?Sized>(
         &self,
         workspace_id: &str,
         path: &str,
         body: &T,
-    ) -> DaemonWriteOutcome {
-        self.write_json_outcome(Method::POST, path, Some(workspace_id), body)
+    ) -> ConclusionWrite {
+        self.write_json_outcome(Method::POST, path, Some(workspace_id), body, true)
             .await
     }
 
@@ -1550,20 +1597,25 @@ impl MulticaClient {
         path: &str,
         body: &T,
     ) -> DaemonWriteOutcome {
-        self.write_json_outcome(Method::PUT, path, Some(workspace_id), body)
+        self.write_json_outcome(Method::PUT, path, Some(workspace_id), body, false)
             .await
+            .outcome
     }
 
     /// 单次 JSON 写请求：Bearer self.token；2xx/明确拒绝/Unknown 按状态码，
     /// 409 额外读取 `{"error": ...}` 尽力区分锁竞争超时与锚点失配（无机器码，
     /// 未识别文案保守归 Rejected）；错误/发送失败 → Unknown。
+    ///
+    /// `keep_body` 时 2xx 的响应体随结果返回；读取有界，读不到或超限只是 `body` 为空，
+    /// 不改变已受理的结果。
     async fn write_json_outcome<T: Serialize + ?Sized>(
         &self,
         method: Method,
         path: &str,
         workspace_id: Option<&str>,
         body: &T,
-    ) -> DaemonWriteOutcome {
+        keep_body: bool,
+    ) -> ConclusionWrite {
         let mut req = self.http.request(method, self.url(path));
         if let Some(t) = self.token.as_deref().filter(|t| !t.is_empty()) {
             req = req.bearer_auth(t);
@@ -1573,7 +1625,7 @@ impl MulticaClient {
         }
         let resp = match req.json(body).send().await {
             Ok(resp) => resp,
-            Err(_) => return DaemonWriteOutcome::Unknown,
+            Err(_) => return DaemonWriteOutcome::Unknown.into(),
         };
         let status = resp.status();
         if status.as_u16() == 409 {
@@ -1582,9 +1634,20 @@ impl MulticaClient {
                 .await
                 .ok()
                 .and_then(|value| value.get("error")?.as_str().map(str::to_owned));
-            return conflict_outcome_from_message(message.as_deref());
+            return conflict_outcome_from_message(message.as_deref()).into();
         }
-        write_outcome_from_status(status)
+        if !status.is_success() {
+            return write_outcome_from_status(status).into();
+        }
+        let body = if keep_body {
+            response_bytes(resp, MAX_ISSUE_BYTES).await
+        } else {
+            None
+        };
+        ConclusionWrite {
+            outcome: DaemonWriteOutcome::Accepted,
+            body,
+        }
     }
 
     // ===== 云端工作流正式契约：资源写入与核验（2026-12-23 契约补充答复 一.3-一.5） =====
@@ -1608,7 +1671,6 @@ impl MulticaClient {
         workspace: &str,
         issue: uuid::Uuid,
     ) -> Result<Vec<u8>, MulticaError> {
-        const MAX_ISSUE_BYTES: usize = 4 * 1024 * 1024;
         let path = format!("/api/issues/{issue}");
         let mut response = self.member_get(&path, workspace).await?;
         // A single hidden issue is not a workspace-wide denial.
@@ -1737,9 +1799,10 @@ impl MulticaClient {
     /// `POST /api/upload-file` —— 附件上传（成员面，单次请求不重试；内存字节入口，供既有调用与测试）。
     ///
     /// multipart 携带 `issue_id` 文本字段与 `file` 文件字段（不走 `task_id` 通道）；
-    /// Bearer `self.token` + `X-Workspace-ID`。200 且 `id` 非空 → Confirmed；
+    /// Bearer `self.token` + `X-Workspace-ID` + `X-Client-Capabilities: stable_attachment_urls`
+    /// （F4 逐请求头）。200 且 `id` 非空 → Confirmed（带 `markdown_url`）；
     /// 200 空/缺失 `id`（DB 兜底）→ Rejected；200 解析失败 → Unknown；
-    /// 400/401/403/404/422/503 → Rejected；其它状态码与网络/发送错误 → Unknown。
+    /// 400/401/403/404/413/422/503 → Rejected；其它状态码与网络/发送错误 → Unknown。
     pub(crate) async fn upload_attachment(
         &self,
         workspace_id: &str,
@@ -1797,6 +1860,9 @@ impl MulticaClient {
         }
         let resp = match req
             .header("X-Workspace-ID", workspace_id)
+            // One request, one declaration: it replaces the registration capability
+            // list here and must never be added to CLIENT_CAPABILITIES.
+            .header("X-Client-Capabilities", STABLE_ATTACHMENT_URLS)
             .multipart(form)
             .send()
             .await
@@ -1808,7 +1874,17 @@ impl MulticaClient {
         match status.as_u16() {
             200 => match resp.json::<UploadFileResponse>().await {
                 Ok(parsed) => match parsed.id.filter(|id| !id.trim().is_empty()) {
-                    Some(id) => UploadFileOutcome::Confirmed(id),
+                    Some(id) => UploadFileOutcome::Confirmed(UploadedAttachment {
+                        id,
+                        markdown_url: attachment_link(
+                            &self.base_url,
+                            parsed.markdown_url.as_deref(),
+                        ),
+                        download_url: attachment_link(
+                            &self.base_url,
+                            parsed.download_url.as_deref(),
+                        ),
+                    }),
                     None => UploadFileOutcome::Rejected,
                 },
                 Err(_) => UploadFileOutcome::Unknown,
@@ -2293,6 +2369,32 @@ fn write_outcome_from_status(status: StatusCode) -> DaemonWriteOutcome {
     }
 }
 
+/// 读取 2xx 响应体，最多 `limit` 字节：缺失（空体）、超限或读取中断都是 `None`。
+async fn response_bytes(response: Response, limit: usize) -> Option<Vec<u8>> {
+    let mut response = response;
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if chunk.len() > limit - bytes.len() {
+                    return None;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            // A read that stopped halfway is no body to act on.
+            Err(_) => return None,
+        }
+    }
+    (!bytes.is_empty()).then_some(bytes)
+}
+
 /// 结论入口 409 的两种已知成因没有机器可读码，只能依据服务端返回的
 /// `error` 文本区分；契约不承诺文案冻结，未命中的 409 保守按不可重试拒绝。
 const LOCK_TIMEOUT_ERROR_MARKERS: &[&str] = &["另一个操作正在处理", "另一個操作正在處理"];
@@ -2361,6 +2463,20 @@ fn non_empty_issue_id(issue: Option<DaemonIssueDetail>) -> Option<String> {
     issue
         .and_then(|detail| detail.id)
         .filter(|id| !id.trim().is_empty())
+}
+
+/// 附件响应里的链接（F4）：绝对 http(s) 地址可以使用；服务端未配置公开地址时给出
+/// 以 `/` 开头的站内路径，按本服务地址补全。其它 scheme、协议相对地址、空值或
+/// 无法解析的值都按 `None`。保存解析后的地址，原始字符串里的换行等字符不会带出去。
+fn attachment_link(base_url: &str, raw: Option<&str>) -> Option<String> {
+    let raw = raw?.trim();
+    let absolute = if raw.starts_with('/') && !raw.starts_with("//") {
+        format!("{}{}", base_url.trim_end_matches('/'), raw)
+    } else {
+        raw.to_owned()
+    };
+    let url = url::Url::parse(&absolute).ok()?;
+    matches!(url.scheme(), "http" | "https").then(|| url.to_string())
 }
 
 /// 生成 CSRF state（16 字节随机 → 32 hex，等价 cmd_auth.go:256-260）。
@@ -3621,6 +3737,13 @@ pub(crate) mod tests {
         request.split_once("\r\n\r\n").expect("request split").1
     }
 
+    fn request_header<'a>(request: &'a str, name: &str) -> Option<&'a str> {
+        request.split_once("\r\n\r\n")?.0.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    }
+
     /// `GB_PERF_BOARD_TASKS=5000` runs the board baseline: three group pages
     /// and two task pages of one large issue, decoded by the real client from
     /// a loopback server holding that many tasks. Prints the bytes and the
@@ -4632,7 +4755,7 @@ pub(crate) mod tests {
         fields.insert("summary".to_string(), json!("done"));
         let (base, handle) = mock_http_responses(vec![(200, r#"{"issue":{"id":"issue-1"}}"#)]);
         let client = test_client(base).with_token("mat_flow_token");
-        let outcome = client
+        let written = client
             .flow_complete(
                 "ws-1",
                 "issue-1",
@@ -4643,7 +4766,14 @@ pub(crate) mod tests {
                 },
             )
             .await;
-        assert_eq!(outcome, DaemonWriteOutcome::Accepted);
+        // F5：受理时原样保留服务端返回的需求快照，供调用方核对。
+        assert_eq!(
+            written,
+            ConclusionWrite {
+                outcome: DaemonWriteOutcome::Accepted,
+                body: Some(br#"{"issue":{"id":"issue-1"}}"#.to_vec()),
+            }
+        );
         let requests = handle.join().unwrap();
         assert_eq!(requests.len(), 1);
         let request = &requests[0];
@@ -4669,7 +4799,8 @@ pub(crate) mod tests {
         let client = test_client(base).with_token("mat_flow_token");
         let outcome = client
             .flow_complete("ws-1", "issue-1", &FlowCompleteBody::default())
-            .await;
+            .await
+            .outcome;
         assert_eq!(outcome, DaemonWriteOutcome::Accepted);
         let requests = handle.join().unwrap();
         assert_eq!(requests.len(), 1);
@@ -4681,13 +4812,15 @@ pub(crate) mod tests {
     async fn flow_complete_maps_write_outcomes() {
         macro_rules! check {
             ($status:expr, $expected:expr) => {{
-                // 响应体故意非 JSON：非 409 不解析响应体（受理只由状态码决定），409 回退 Rejected。
+                // 响应体故意非 JSON：受理只由状态码决定（2xx 响应体原样保留、不在此解析），
+                // 409 回退 Rejected。
                 let (base, handle) =
                     mock_http_responses(vec![($status, "not json response body")]);
                 let client = test_client(base).with_token("mat_flow_token");
                 let outcome = client
                     .flow_complete("ws-1","issue-1", &FlowCompleteBody::default())
-                    .await;
+                    .await
+                    .outcome;
                 assert_eq!(outcome, $expected, "status {}", $status);
                 let requests = handle.join().unwrap();
                 assert_eq!(requests.len(), 1, "single attempt, no retry");
@@ -4743,7 +4876,8 @@ pub(crate) mod tests {
             let client = test_client(base).with_token("mat_flow_token");
             let outcome = client
                 .flow_complete("ws-1", "issue-1", &FlowCompleteBody::default())
-                .await;
+                .await
+                .outcome;
             assert_eq!(outcome, expected, "body={body}");
             assert_eq!(handle.join().unwrap().len(), 1, "client never retries");
         }
@@ -4752,7 +4886,8 @@ pub(crate) mod tests {
         let outcome = test_client(base)
             .with_token("mat_flow_token")
             .flow_round_conclusion("ws-1", "issue-1", &FlowRoundFailBody::default())
-            .await;
+            .await
+            .outcome;
         assert_eq!(outcome, DaemonWriteOutcome::AnchorMismatch);
         assert_eq!(handle.join().unwrap().len(), 1);
         let (base, handle) = mock_http_responses(vec![(
@@ -4785,7 +4920,8 @@ pub(crate) mod tests {
                     note: "see bugs".into(),
                 },
             )
-            .await;
+            .await
+            .outcome;
         assert_eq!(outcome, DaemonWriteOutcome::Accepted);
         let requests = handle.join().unwrap();
         assert_eq!(requests.len(), 1);
@@ -4828,7 +4964,8 @@ pub(crate) mod tests {
                     note: String::new(),
                 },
             )
-            .await;
+            .await
+            .outcome;
         assert_eq!(outcome, DaemonWriteOutcome::Accepted);
         let requests = handle.join().unwrap();
         assert_eq!(requests.len(), 1);
@@ -4846,7 +4983,8 @@ pub(crate) mod tests {
                 let client = test_client(base).with_token("mat_round_token");
                 let outcome = client
                     .flow_round_conclusion("ws-1", "issue-1", &FlowRoundFailBody::default())
-                    .await;
+                    .await
+                    .outcome;
                 assert_eq!(outcome, $expected, "status {}", $status);
                 let requests = handle.join().unwrap();
                 assert_eq!(requests.len(), 1, "single attempt, no retry");
@@ -5393,6 +5531,19 @@ pub(crate) mod tests {
         }
     }
 
+    /// A filed attachment as the client reports it; both links are optional.
+    fn uploaded(
+        id: &str,
+        markdown_url: Option<&str>,
+        download_url: Option<&str>,
+    ) -> UploadFileOutcome {
+        UploadFileOutcome::Confirmed(UploadedAttachment {
+            id: id.into(),
+            markdown_url: markdown_url.map(str::to_owned),
+            download_url: download_url.map(str::to_owned),
+        })
+    }
+
     #[tokio::test]
     async fn upload_attachment_stream_posts_same_multipart_body() {
         let payload = b"<html>streamed report</html>".to_vec();
@@ -5419,7 +5570,8 @@ pub(crate) mod tests {
             .await;
         assert_eq!(
             outcome,
-            UploadFileOutcome::Confirmed("44444444-4444-4444-4444-444444444444".into())
+            // No link in the answer: the attachment is filed, without a reference.
+            uploaded("44444444-4444-4444-4444-444444444444", None, None)
         );
         let requests = handle.join().unwrap();
         assert_eq!(requests.len(), 1);
@@ -5436,6 +5588,13 @@ pub(crate) mod tests {
         );
         assert!(
             lower.contains("content-type: multipart/form-data; boundary="),
+            "{request}"
+        );
+        // F4: the stable-URL declaration travels with this request alone. It replaces
+        // the registration capability list here and never joins it.
+        assert_eq!(
+            request_header(request, "x-client-capabilities"),
+            Some("stable_attachment_urls"),
             "{request}"
         );
         let body = request_body(request);
@@ -5470,7 +5629,7 @@ pub(crate) mod tests {
             .await;
         assert_eq!(
             outcome,
-            UploadFileOutcome::Confirmed("55555555-5555-4555-8555-555555555555".into())
+            uploaded("55555555-5555-4555-8555-555555555555", None, None)
         );
         let requests = handle.join().unwrap();
         assert_eq!(requests.len(), 1);
@@ -5488,7 +5647,9 @@ pub(crate) mod tests {
             200,
             r#"{
                 "id":"33333333-3333-3333-3333-333333333333",
-                "filename":"report.html"
+                "filename":"report.html",
+                "markdown_url":"https://multica.example.invalid/api/attachments/33333333-3333-3333-3333-333333333333/download",
+                "download_url":"https://multica.example.invalid/api/attachments/33333333-3333-3333-3333-333333333333/download?signature=short-lived"
             }"#,
         )]);
         let client = test_client(base).with_token("mat_member_token");
@@ -5500,9 +5661,18 @@ pub(crate) mod tests {
                 b"<html>report</html>".to_vec(),
             )
             .await;
+        // F4: both links come back as answered; the reference is the markdown one.
         assert_eq!(
             outcome,
-            UploadFileOutcome::Confirmed("33333333-3333-3333-3333-333333333333".into())
+            uploaded(
+                "33333333-3333-3333-3333-333333333333",
+                Some(
+                    "https://multica.example.invalid/api/attachments/33333333-3333-3333-3333-333333333333/download"
+                ),
+                Some(
+                    "https://multica.example.invalid/api/attachments/33333333-3333-3333-3333-333333333333/download?signature=short-lived"
+                ),
+            )
         );
         let requests = handle.join().unwrap();
         assert_eq!(requests.len(), 1);
@@ -5515,6 +5685,11 @@ pub(crate) mod tests {
         assert!(lower.contains("x-workspace-id: ws-1"), "{request}");
         assert!(
             lower.contains("authorization: bearer mat_member_token"),
+            "{request}"
+        );
+        assert_eq!(
+            request_header(request, "x-client-capabilities"),
+            Some("stable_attachment_urls"),
             "{request}"
         );
         assert!(
@@ -5567,12 +5742,18 @@ pub(crate) mod tests {
                     "{request}"
                 );
                 assert!(!lower.contains("x-actor-source"), "{request}");
+                // The stable-URL declaration is sent whatever the server answers.
+                assert_eq!(
+                    request_header(request, "x-client-capabilities"),
+                    Some("stable_attachment_urls"),
+                    "{request}"
+                );
             }};
         }
         check!(
             200,
             r#"{"id":"33333333-3333-3333-3333-333333333333"}"#,
-            UploadFileOutcome::Confirmed("33333333-3333-3333-3333-333333333333".into())
+            uploaded("33333333-3333-3333-3333-333333333333", None, None)
         );
         check!(
             200,
@@ -5623,6 +5804,173 @@ pub(crate) mod tests {
             UploadFileOutcome::Unknown
         );
         check!(0, "", UploadFileOutcome::Unknown);
+    }
+
+    #[tokio::test]
+    async fn upload_attachment_keeps_only_absolute_http_links() {
+        // F4：绝对 http(s) 地址可以使用；其它 scheme、协议相对地址、缺失、null、
+        // 空串都按没有链接处理。附件本身照常建档。站内路径见循环后的断言。
+        const ID: &str = "33333333-3333-3333-3333-333333333333";
+        const STABLE: &str = "https://multica.example.invalid/api/attachments/33333333-3333-3333-3333-333333333333/download";
+        let cases = [
+            (
+                json!({"id": ID, "markdown_url": STABLE, "download_url": STABLE}),
+                Some(STABLE),
+                Some(STABLE),
+            ),
+            (
+                json!({"id": ID, "markdown_url": STABLE}),
+                Some(STABLE),
+                None,
+            ),
+            (
+                json!({"id": ID, "markdown_url": "ftp://multica.example.invalid/report.pdf"}),
+                None,
+                None,
+            ),
+            (
+                json!({"id": ID, "markdown_url": "//multica.example.invalid/report.pdf"}),
+                None,
+                None,
+            ),
+            (
+                json!({"id": ID, "markdown_url": "multica.example.invalid/report.pdf"}),
+                None,
+                None,
+            ),
+            (json!({"id": ID, "markdown_url": ""}), None, None),
+            (json!({"id": ID, "markdown_url": null}), None, None),
+            (json!({"id": ID}), None, None),
+        ];
+        for (response, markdown_url, download_url) in cases {
+            let (base, handle) = mock_http_responses(vec![(200, response.to_string())]);
+            let outcome = test_client(base)
+                .upload_attachment("ws-1", "issue-1111", "report.pdf", b"%PDF-1.7".to_vec())
+                .await;
+            assert_eq!(
+                outcome,
+                uploaded(ID, markdown_url, download_url),
+                "{response}"
+            );
+            assert_eq!(handle.join().unwrap().len(), 1);
+        }
+        // 服务端未配置公开地址时返回站内路径：按本服务地址补全后才能被引用。
+        let (base, handle) = mock_http_responses(vec![(
+            200,
+            json!({"id": ID, "markdown_url": "/api/attachments/33333333-3333-3333-3333-333333333333/download"})
+                .to_string(),
+        )]);
+        let expected = format!(
+            "{}/api/attachments/{ID}/download",
+            base.trim_end_matches('/')
+        );
+        let outcome = test_client(base)
+            .upload_attachment("ws-1", "issue-1111", "report.pdf", b"%PDF-1.7".to_vec())
+            .await;
+        assert_eq!(outcome, uploaded(ID, Some(expected.as_str()), None));
+        assert_eq!(handle.join().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stable_url_declaration_replaces_registration_capabilities_on_the_upload_only() {
+        // F4：逐请求头。用带默认能力头的生产 client，证明上传请求上只有这一项声明，
+        // 且不改变其它请求携带的注册能力声明。
+        let (base, handle) = mock_http_responses(vec![
+            (
+                200,
+                r#"{"id":"33333333-3333-3333-3333-333333333333"}"#.to_owned(),
+            ),
+            (200, r#"{"status":"ok"}"#.to_owned()),
+        ]);
+        let client = MulticaClient::new(base, Some("pat-test".into())).unwrap();
+        client
+            .upload_attachment(
+                "ws-1",
+                "issue-1111",
+                "report.html",
+                b"<html>report</html>".to_vec(),
+            )
+            .await;
+        client.verify_pat().await.unwrap();
+        fn capabilities(request: &str) -> Vec<&str> {
+            request
+                .split_once("\r\n\r\n")
+                .unwrap()
+                .0
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .filter(|(key, _)| key.eq_ignore_ascii_case("x-client-capabilities"))
+                .map(|(_, value)| value.trim())
+                .collect()
+        }
+        let requests = handle.join().unwrap();
+        assert!(requests[0].starts_with("POST /api/upload-file HTTP/1.1\r\n"));
+        assert!(requests[1].starts_with("GET /api/me HTTP/1.1\r\n"));
+        assert_eq!(capabilities(&requests[0]), ["stable_attachment_urls"]);
+        assert_eq!(capabilities(&requests[1]), [CLIENT_CAPABILITIES]);
+    }
+
+    #[tokio::test]
+    async fn conclusion_snapshot_body_is_bounded_and_never_read_for_rejected_writes() {
+        macro_rules! complete {
+            ($base:expr) => {
+                test_client($base)
+                    .with_token("mat_flow_token")
+                    .flow_complete("ws-1", "issue-1", &FlowCompleteBody::default())
+                    .await
+            };
+        }
+        // F5：受理时保留响应体原文；空响应体没有可核对的快照。
+        for (body, kept) in [
+            (
+                r#"{"id":"22222222-2222-4222-8222-222222222222","flow":{"revision":7,"nodes":[]}}"#,
+                true,
+            ),
+            ("", false),
+        ] {
+            let (base, handle) = mock_http_responses(vec![(200, body.to_owned())]);
+            let written = complete!(base);
+            assert_eq!(written.outcome, DaemonWriteOutcome::Accepted);
+            assert_eq!(
+                written.body.as_deref(),
+                kept.then_some(body.as_bytes()),
+                "{} bytes",
+                body.len()
+            );
+            assert_eq!(handle.join().unwrap().len(), 1);
+        }
+        // 拒绝与结果不明都没有快照可保留。
+        for (status, expected) in [
+            (400, DaemonWriteOutcome::Rejected),
+            (409, DaemonWriteOutcome::Rejected),
+            (500, DaemonWriteOutcome::Unknown),
+        ] {
+            let (base, handle) =
+                mock_http_responses(vec![(status, r#"{"flow":{"nodes":[]}}"#.to_owned())]);
+            let written = complete!(base);
+            assert_eq!(
+                written,
+                ConclusionWrite {
+                    outcome: expected,
+                    body: None,
+                },
+                "status {status}"
+            );
+            assert_eq!(handle.join().unwrap().len(), 1);
+        }
+        // 读取有界：上限直接注入，超过它的响应体整体丢弃。
+        for (limit, expected) in [(16_usize, true), (15, false)] {
+            let (base, handle) = mock_http_responses(vec![(200, "0123456789abcdef".to_owned())]);
+            let client = test_client(base.clone());
+            let response = client
+                .http
+                .get(format!("{}/probe", base))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response_bytes(response, limit).await.is_some(), expected);
+            assert_eq!(handle.join().unwrap().len(), 1);
+        }
     }
 
     // ===== 只读接口字段对齐（2026-12-23 契约补充答复 二.2 / 二.4 / 三.6） =====

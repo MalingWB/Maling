@@ -3,7 +3,7 @@ export function resolveRightWorkspaceFileTarget(source: import('./types').Prompt
 export function revealRightWorkspaceFile(source: import('./types').PromptWorkspaceFileRef) { return getRuntimeApi().revealRightWorkspaceFile(source); }
 import { AGENT_MODEL_CONFIG_UPDATED_EVENT } from './lib/agent-diagnostic-update';
 import type { RuntimeApi } from './api/client';
-import type { ConversationRunLocatorVm, CreateWorkspaceEntryInput, DetachedWindowKind, DetachedWindowVm, FeishuScanMode, LocalDeliveryReviewRequest, LocalPendingQuery, RecordLocalManualCheckRequest, RecentConnectionVm, RemoteIssueLocator, RemoteQueueLocator, RemoteSkillPullEventVm, RemoteTaskBoardQuery, RemoteTaskOptionsQuery, ResolvedColorScheme, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, SaveLocalDeliveryRequest, ServerConnectionInput, ServerConnectionVm, StartRemoteTaskRequest, TerminalEventVm, TerminalHistorySnapshotVm, TerminalSessionVm, WorkspaceRootRef } from './types';
+import type { ConversationRunLocatorVm, CreateWorkspaceEntryInput, DetachedWindowKind, DetachedWindowVm, FeishuScanMode, LocalDeliveryReviewRequest, LocalPendingQuery, RecordLocalManualCheckRequest, RecentConnectionVm, RemoteIssueLocator, RemoteQueueLocator, RemoteSkillPullEventVm, RemoteTaskBoardQuery, RemoteTaskOptionsQuery, ResolvedColorScheme, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, SaveLocalDeliveryRequest, LocalDeliveryFileRequest, LocalDeliveryFileExportRequest, ServerConnectionInput, ServerConnectionVm, StartRemoteTaskRequest, TerminalEventVm, TerminalHistorySnapshotVm, TerminalSessionVm, WorkspaceRootRef } from './types';
 
 export { isTauriRuntime } from './api/shared';
 export function readProjectMemory(projectId: string) { return getRuntimeApi().readProjectMemory(projectId); }
@@ -883,6 +883,18 @@ export function listLocalPendingSubmissions(query: LocalPendingQuery) {
 
 export function getLocalDeliveryState(run: ConversationRunLocatorVm) {
   return getRuntimeApi().getLocalDeliveryState(run);
+}
+
+export function readLocalDeliveryFile(request: LocalDeliveryFileRequest) {
+  return getRuntimeApi().readLocalDeliveryFile(request);
+}
+
+export function exportLocalDeliveryFile(request: LocalDeliveryFileExportRequest) {
+  return getRuntimeApi().exportLocalDeliveryFile(request);
+}
+
+export function pickSaveDestination(defaultName: string) {
+  return getRuntimeApi().pickSaveDestination(defaultName);
 }
 
 export function recordLocalManualCheck(request: RecordLocalManualCheckRequest) {

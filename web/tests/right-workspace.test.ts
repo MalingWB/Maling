@@ -18,6 +18,8 @@ import {
   gitFileComparisonWorkspaceResourceKey,
   hiddenPromptSectionWorkspaceResourceKey,
   projectWorkspaceTabRoots,
+  remoteDeliveryFileWorkspaceResourceKey,
+  type RemoteDeliveryFileLocator,
   fileWorkspaceResourceKey,
   rightWorkspaceReducer,
   scheduledTaskConfigWorkspaceResourceKey,
@@ -66,6 +68,27 @@ describe('right workspace resource model', () => {
     expect(state.tabs).toHaveLength(2);
     expect(state.activeTabKey).toBe(first.key);
     expect((state.tabs[1] as ConversationAssetWorkspaceResource).locator.attemptId).toBe('attempt-b');
+  });
+  it('keeps one file-surface tab per remote delivery file, whatever revision it is read at', () => {
+    const delivery = (field: string, revision = 3): RemoteDeliveryFileLocator => ({
+      locator: { workspaceId: 'ws', bindingGeneration: 2, runtimeId: 'rt', registrationId: 'reg', remoteTaskId: 'remote' }, revision, field,
+    });
+    const file = (at: RemoteDeliveryFileLocator): RightWorkspaceResource => ({
+      kind: 'conversation-asset', key: remoteDeliveryFileWorkspaceResourceKey(at), scopeKey: 'conversation:project-1:task-uuid-1:run-1',
+      title: at.field, attention: false, name: at.field, path: null, assetKind: 'remote-delivery-file', delivery: at,
+    });
+    const report = file(delivery('report'));
+    const evidence = file(delivery('evidence'));
+    expect(report.key).toBe(remoteDeliveryFileWorkspaceResourceKey(delivery('report', 9)));
+    expect(report.key).not.toBe(evidence.key);
+    expect(report.key).not.toBe(file({ ...delivery('report'), locator: { ...delivery('report').locator, remoteTaskId: 'other' } }).key);
+    let state = rightWorkspaceReducer(createInitialRightWorkspaceState(), { type: 'open', resource: report });
+    state = rightWorkspaceReducer(state, { type: 'open', resource: evidence });
+    // The same file at a newer revision takes over its tab instead of opening a second one.
+    state = rightWorkspaceReducer(state, { type: 'open', resource: file(delivery('report', 4)) });
+    expect(state.tabs.map(tab => tab.key)).toEqual([report.key, evidence.key]);
+    expect((state.tabs[0] as ConversationAssetWorkspaceResource & { delivery: RemoteDeliveryFileLocator }).delivery.revision).toBe(4);
+    expect(state.activeTabKey).toBe(report.key);
   });
   it('returns to the chosen view rather than a hidden sibling when another tool closes', () => {
     const base = { scopeKey: 'draft:default', title: 'Diagram', attention: false };

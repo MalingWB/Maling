@@ -1,11 +1,12 @@
 import type { RuntimeApi } from '@/api/client';
 import type {
-  DesktopLanguage, DraftFieldVm, LocalDeliveryDraftVm, LocalDeliveryReviewRequest, LocalManualCheckVm, LocalPendingCategory,
-  LocalPendingItemVm, RecordLocalManualCheckRequest, RemoteBoardTaskVm, RemoteOutputFieldVm, RemoteQueueLocator, RemoteQueuePreviewVm,
+  ContentVm, ConversationRunLocatorVm, DesktopLanguage, DraftFieldVm, LocalDeliveryDraftVm, LocalDeliveryFileExportRequest,
+  LocalDeliveryFileRequest, LocalDeliveryReviewRequest, LocalManualCheckVm, LocalPendingAttachmentVm, LocalPendingCategory,
+  LocalPendingItemVm, LocalRunDeliveryVm, RecordLocalManualCheckRequest, RemoteBoardTaskVm, RemoteOutputFieldVm, RemoteQueueLocator, RemoteQueuePreviewVm,
   RemoteSkillListItemVm, RemoteSkillPullItemResultVm, RemoteTaskBoardQuery, RemoteTaskGroupVm, RemoteTaskOptionsQuery,
   RemoteTaskVm, SaveLocalDeliveryRequest, ScheduledOccurrenceVm, ScheduledTaskVm,
 } from '@/types';
-import { DEMO_PROJECT_ID, DEMO_RUN_ID, demoTitle } from './fixtures';
+import { DEMO_DELIVERY_TASK_ID, DEMO_PROJECT_ID, DEMO_RUN_ID, demoTitle } from './fixtures';
 import { missing } from './history-query';
 
 const reviewTaskId = 'demo-review';
@@ -116,7 +117,8 @@ function pendingDraft(item: PendingSubmission, en: boolean): LocalDeliveryDraftV
       note: en ? 'Refunds posted after midnight were not included.' : '零点后入账的退款未计入汇总。',
       attachments: [{ field: 'report', name: 'statement-summary.html', bytes: 4096 }],
       defects: [
-        { ordinal: 0, title: created, severity: 'major', foundStage: 'test' },
+        { ordinal: 0, title: created, severity: 'major', foundStage: 'test',
+          description: en ? '1. Post a refund after local midnight.\n2. The store total does not include it.' : '1. 在当地零点后入账一笔退款。\n2. 门店汇总未计入这笔退款。' },
         { ordinal: 1, title: en ? 'Store timezone label uses UTC instead of local time' : '门店时区标签使用 UTC 而非当地时间', severity: 'minor', foundStage: 'test' },
       ],
       created: [{ kind: 'defect', ordinal: 0, title: created }],
@@ -148,7 +150,8 @@ function pendingDraft(item: PendingSubmission, en: boolean): LocalDeliveryDraftV
     reason: en ? 'Ticket samples are missing the resolution field.' : '工单样本缺少处理结果字段。',
     attachments: [{ field: 'report', name: 'classification.md', bytes: 1024 }],
     defects: [
-      { ordinal: 0, title: en ? 'Classification report omits resolved tickets' : '分类报告遗漏已解决工单', severity: 'critical', foundStage: 'dev' },
+      { ordinal: 0, title: en ? 'Classification report omits resolved tickets' : '分类报告遗漏已解决工单', severity: 'critical', foundStage: 'dev',
+        description: en ? 'Filter the sample by status "resolved" and compare the counts with the report.' : '按状态“已解决”筛选样本，与报告中的数量对比。' },
     ],
     created: [],
   };
@@ -314,6 +317,106 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
   let nextPull = 0;
   let currentPull: number | undefined;
   let cancelledPull: number | undefined;
+  // ── The delivery of the task this machine executed, reviewed from its conversation ──
+  const DELIVERY_REVISION = 2;
+  /** The uploads go in order; the submission stopped at the chart, whose outcome is unknown. */
+  const deliveryStop = { state: 'unknown' as const, step: 'upload' as const, field: 'evidence' };
+  /** Set once the user submits: the local copies are recycled and only the remote links remain. */
+  let deliverySubmitted = false;
+  const remoteFile = (name: string) => `https://m.example/demo-team/tasks/${DEMO_DELIVERY_TASK_ID}/files/${name}`;
+  function deliveryAttachments(): LocalPendingAttachmentVm[] {
+    const files: LocalPendingAttachmentVm[] = [
+      { field: 'report', name: 'settlement-summary.md', bytes: 1840 },
+      { field: 'evidence', name: 'refund-chart.png', bytes: 9640 },
+      { field: 'samples', name: 'ticket-samples.zip', bytes: 48_128 },
+    ];
+    // The files listed before the one the upload stopped at are on Multica already.
+    const stoppedAt = files.findIndex(file => file.field === deliveryStop.field);
+    return files.map((file, index) => ({ ...file,
+      markdownUrl: deliverySubmitted || index < stoppedAt ? remoteFile(file.name) : null }));
+  }
+  function deliveryDraft(en: boolean): LocalDeliveryDraftVm {
+    const files = deliveryAttachments();
+    const file = (attachment: LocalPendingAttachmentVm): DraftFieldVm =>
+      ({ key: attachment.field, kind: 'file', required: true, options: [], current: attachment.name, frozen: true });
+    return {
+      remoteTaskId: DEMO_DELIVERY_TASK_ID, revision: DELIVERY_REVISION, missingResult: false, conclusion: 'pass', requireOutput: true,
+      fields: [
+        { key: 'summary', name: en ? 'Summary' : '核对说明', kind: 'text', required: true, options: [], frozen: false,
+          current: en ? 'Totals reconciled by store and order ID' : '已按门店和订单编号核对结算汇总' },
+        { key: 'matched_store_count', name: en ? 'Matched stores' : '对账一致门店数', kind: 'number', required: true, options: [], frozen: false, current: 12 },
+        ...files.map(file),
+      ],
+      note: en ? 'Three stores still differ after local midnight; the chart shows by how much.' : '三家门店在当地零点后仍有差额，见图表。',
+      attachments: files, defects: [], bugIds: [], bugIdCount: 0, confirmed: false,
+      submission: deliverySubmitted ? { state: 'accepted' } : { ...deliveryStop, detail: { code: 'delivery.upload_unknown', field: deliveryStop.field } },
+      created: [], writable: true,
+    };
+  }
+  /** A single-series bar chart of the differences per store, drawn as the PNG the agent would have attached. */
+  function settlementChart(en: boolean): string {
+    if (typeof document === 'undefined') return '';
+    const canvas = document.createElement('canvas');
+    canvas.width = 640; canvas.height = 360;
+    const context = canvas.getContext('2d');
+    if (!context) return '';
+    const stores = en ? ['Store A', 'Store B', 'Store C', 'Other 9 stores'] : ['门店 A', '门店 B', '门店 C', '其余 9 家'];
+    const values = [3, 5, 2, 0];
+    const left = 56, bottom = 300, top = 64, step = (canvas.width - left - 24) / stores.length;
+    const barWidth = 44, max = 6;
+    context.fillStyle = '#ffffff'; context.fillRect(0, 0, canvas.width, canvas.height);
+    context.fillStyle = '#1f2937'; context.font = '600 18px sans-serif'; context.textAlign = 'left';
+    context.fillText(en ? 'Differences after local midnight, by store' : '当地零点后的差额（按门店）', left, 36);
+    context.strokeStyle = '#d1d5db'; context.lineWidth = 1;
+    context.beginPath(); context.moveTo(left, bottom + 0.5); context.lineTo(canvas.width - 24, bottom + 0.5); context.stroke();
+    context.font = '14px sans-serif';
+    stores.forEach((store, index) => {
+      const height = values[index] / max * (bottom - top);
+      const x = left + index * step + (step - barWidth) / 2;
+      if (height > 0) {
+        context.fillStyle = '#5b7cfa';
+        context.beginPath();
+        context.roundRect(x, bottom - height, barWidth, height, [4, 4, 0, 0]);
+        context.fill();
+      }
+      context.fillStyle = '#374151'; context.textAlign = 'center';
+      context.fillText(String(values[index]), x + barWidth / 2, bottom - height - 8);
+      context.fillText(store, x + barWidth / 2, bottom + 22);
+    });
+    return canvas.toDataURL('image/png');
+  }
+  /** The local copies as the desktop reads them; null once the field is unknown. */
+  function deliveryFileContent(field: string, en: boolean): ContentVm | null {
+    const report = en
+      ? '# Store settlement summary\n\nTwelve stores reconcile with the order ledger. Three report differences after local midnight.\n\n| Store | Order ID | Difference |\n| --- | --- | --- |\n| Store A | 10412 | -3 |\n| Store B | 10431 | -5 |\n| Store C | 10458 | -2 |\n\nRefunds posted after midnight were not included in the store totals.\n'
+      : '# 门店结算汇总\n\n12 家门店与订单流水一致，3 家在当地零点后存在差额。\n\n| 门店 | 订单编号 | 差额 |\n| --- | --- | --- |\n| 门店 A | 10412 | -3 |\n| 门店 B | 10431 | -5 |\n| 门店 C | 10458 | -2 |\n\n零点后入账的退款未计入门店汇总。\n';
+    if (field === 'report') return { title: 'settlement-summary.md', kind: 'remote-delivery-file', content: report,
+      metadata: { encoding: 'text', mimeType: 'text/markdown', size: new TextEncoder().encode(report).length } };
+    if (field === 'evidence') {
+      const content = settlementChart(en);
+      return { title: 'refund-chart.png', kind: 'remote-delivery-file', content: content,
+        metadata: { encoding: 'binary', mimeType: 'image/png', size: Math.floor(content.length * 3 / 4) } };
+    }
+    if (field === 'samples') return { title: 'ticket-samples.zip', kind: 'remote-delivery-file', content: '',
+      metadata: { encoding: 'binary', mimeType: 'application/zip', size: 48_128 } };
+    return null;
+  }
+  function ownDelivery(locator: RemoteQueueLocator, revision: number) {
+    // An accepted delivery recycled its local copies.
+    return locator.remoteTaskId === DEMO_DELIVERY_TASK_ID && revision === DELIVERY_REVISION && !deliverySubmitted;
+  }
+  /** The browser stands in for the desktop's file write: the same bytes leave as a download. */
+  function download(content: ContentVm) {
+    if (typeof document === 'undefined') return;
+    const mimeType = (content.metadata as { mimeType?: string } | null)?.mimeType;
+    const url = content.content.startsWith('data:')
+      ? content.content : URL.createObjectURL(new Blob([content.content], { type: mimeType ?? 'application/octet-stream' }));
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = content.title;
+    anchor.click();
+    if (!url.startsWith('data:')) URL.revokeObjectURL(url);
+  }
   return {
     async listScheduledTasks(projectId) { return tasks().filter((item) => !projectId || item.projectId === projectId); },
     async getScheduledTask(projectId, id) {
@@ -444,7 +547,12 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
     startRemoteQueuedTask() {
       return Promise.reject({ code: 'multica.node-delivery-unavailable', params: {} });
     },
-    async getLocalDeliveryState() { return null; },
+    // The conversation of the executed task resolves its delivery by the local run, as the desktop does.
+    async getLocalDeliveryState(run: ConversationRunLocatorVm): Promise<LocalRunDeliveryVm | null> {
+      if (run.projectId !== DEMO_PROJECT_ID || run.taskId !== DEMO_DELIVERY_TASK_ID || run.runId !== DEMO_RUN_ID) return null;
+      const { revision, conclusion, missingResult, confirmed, submission } = deliveryDraft(language() === 'en');
+      return { locator: { ...boardScope, remoteTaskId: DEMO_DELIVERY_TASK_ID }, delivery: { revision, conclusion, missingResult, confirmed, submission } };
+    },
     async listLocalPendingSubmissions(query) {
       if (query.workspaceId !== workspace.id || query.bindingGeneration !== bindingGeneration) missing();
       if (!pendingCategories.includes(query.category)) throw { code: 'demo.invalid-query', params: {} };
@@ -466,9 +574,25 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
     // 只读：核对作用域与版本后返回当前稿。
     async reviewLocalDelivery(request: LocalDeliveryReviewRequest): Promise<LocalDeliveryDraftVm> {
       checkScope(request.locator);
+      const en = language() === 'en';
+      if (request.locator.remoteTaskId === DEMO_DELIVERY_TASK_ID) {
+        if (request.revision !== DELIVERY_REVISION) throw { code: 'delivery.conflict', params: {} };
+        return deliveryDraft(en);
+      }
       const item = findPending(request.locator.remoteTaskId);
       if (!item || item.revision !== request.revision) throw { code: 'delivery.conflict', params: {} };
-      return pendingDraft(item, language() === 'en');
+      return pendingDraft(item, en);
+    },
+    // The local copies of the delivery files, for the conversation's right workspace.
+    async readLocalDeliveryFile(request: LocalDeliveryFileRequest): Promise<ContentVm> {
+      checkScope(request.locator);
+      if (!ownDelivery(request.locator, request.revision)) throw { code: 'delivery.not_found', params: {} };
+      return deliveryFileContent(request.field, language() === 'en') ?? missing();
+    },
+    async exportLocalDeliveryFile(request: LocalDeliveryFileExportRequest): Promise<void> {
+      checkScope(request.locator);
+      if (!ownDelivery(request.locator, request.revision)) throw { code: 'delivery.not_found', params: {} };
+      download(deliveryFileContent(request.field, language() === 'en') ?? missing());
     },
     // 演示不写入：核对作用域后一律拒绝。
     async saveLocalDelivery(request: SaveLocalDeliveryRequest): Promise<LocalDeliveryDraftVm> {
@@ -485,6 +609,12 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
     },
     async submitLocalDelivery(request: LocalDeliveryReviewRequest): Promise<LocalDeliveryDraftVm> {
       checkScope(request.locator);
+      // Submitting the conversation's delivery recycles the local copies; the sheet rereads the replaced
+      // draft and finds it accepted, with only the remote links left.
+      if (request.locator.remoteTaskId === DEMO_DELIVERY_TASK_ID) {
+        deliverySubmitted = true;
+        throw { code: 'delivery.conflict', params: {} };
+      }
       throw { code: 'delivery.authority_unavailable', params: {} };
     },
     async recordLocalManualCheck(request: RecordLocalManualCheckRequest): Promise<LocalManualCheckVm> {

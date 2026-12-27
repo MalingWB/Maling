@@ -8,6 +8,7 @@ fn proposal(title: &str) -> NewDefect {
         title: title.into(),
         severity: DefectSeverity::Minor,
         found_stage: FoundStage::Regression,
+        description: None,
     }
 }
 
@@ -111,6 +112,8 @@ fn revoke_requires_confirmation_and_save_drops_it() {
                 conclusion: DraftConclusion::Fail,
                 reason: Some("mismatch".into()),
                 note: Some("edited".into()),
+                // The note needs a node that takes a written result.
+                node_rules: written(NodeRules::default()),
                 defects: vec![proposal("one")],
                 ..DraftInput::default()
             },

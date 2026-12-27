@@ -5,15 +5,18 @@ use crate::multica::{
     task::{
         board::RemoteQueueLocator,
         delivery_actions::{
-            DraftInputVm, LocalDeliveryRequest, RecordLocalManualCheckRequest,
-            SaveLocalDeliveryRequest, confirm_local_delivery_defects as confirm,
-            get_local_delivery_state, record_local_manual_check as check,
-            review_local_delivery as review, revoke_local_delivery_defects as revoke,
-            save_local_delivery as save, submit_local_delivery as submit,
+            DraftInputVm, ExportLocalDeliveryFileRequest, LocalDeliveryFileRequest,
+            LocalDeliveryRequest, RecordLocalManualCheckRequest, SaveLocalDeliveryRequest,
+            confirm_local_delivery_defects as confirm, export_local_delivery_file as export_file,
+            get_local_delivery_state, read_local_delivery_file as read_file,
+            record_local_manual_check as check, review_local_delivery as review,
+            revoke_local_delivery_defects as revoke, save_local_delivery as save,
+            submit_local_delivery as submit,
         },
         pending::{LocalPendingQuery, list_local_pending_submissions as list_pending},
     },
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gold_band::multica_delivery::{
     Delivery, FieldValue, NodeRules,
     local::{
@@ -28,13 +31,18 @@ use tauri::test::MockRuntime;
 
 use super::pending::{
     BLOCKED, CREATE_UNKNOWN, FAIL, FIELDS, FIELDS_SCHEMA, FILE_SCHEMA, LOST, REJECTED, REPORT,
-    Seed, database, expect_error, freeze_report, seed,
+    Seed, database, delivery_root, expect_error, freeze_files, freeze_report, seed,
 };
 
 const FIXED: &str = "6b8f1d3e-4a25-4c7b-9d0e-2f3a4b5c6d7e";
 const UPLOAD: uuid::Uuid = uuid::Uuid::from_u128(0x2a4c_6e8f_1b3d_4f5a_9c7e_8d0b_2f4a_6c8e);
 const DEFECT: &str = "11111111-1111-4111-8111-111111111111";
+/// The persistent link the fixture server answers for its upload.
+const LINK: &str =
+    "https://multica.example.invalid/api/attachments/2a4c6e8f-1b3d-4f5a-9c7e-8d0b2f4a6c8e/download";
 const CREATED: &[u8] = br#"[{"kind":"defect","ordinal":0,"title":"broken link","defect_id":"11111111-1111-4111-8111-111111111111"}]"#;
+/// Definitions without a required field: a note is allowed, not demanded.
+const COUNT_SCHEMA: &[u8] = br#"[{"key":"count","name":"Count","type":"number"}]"#;
 
 type Handle = tauri::AppHandle<MockRuntime>;
 
@@ -61,6 +69,8 @@ struct FakeGateway {
     calls: Mutex<Vec<&'static str>>,
     sent: Mutex<Option<Delivery>>,
     uploaded: Mutex<Option<Vec<u8>>>,
+    /// Each defect to create with its own text and `(name, attachment id, link)` evidence.
+    defects: Mutex<Vec<(Option<String>, Vec<(String, String, Option<String>)>)>>,
     /// With `hold` set, `send` waits until the test has looked at the row.
     hold: AtomicBool,
     entered: tokio::sync::mpsc::Sender<()>,
@@ -85,6 +95,7 @@ impl FakeGateway {
             calls: Mutex::new(Vec::new()),
             sent: Mutex::new(None),
             uploaded: Mutex::new(None),
+            defects: Mutex::new(Vec::new()),
             hold: AtomicBool::new(false),
             entered,
             observed: Mutex::new(observed),
@@ -192,6 +203,20 @@ impl Gateway for FakeGateway {
 
     fn create_defect(&self, _: &Target, request: CreateDefectRequest<'_>) -> CreateDefectReply {
         self.calls.lock().unwrap().push("create_defect");
+        self.defects.lock().unwrap().push((
+            request.defect.description.clone(),
+            request
+                .evidence
+                .iter()
+                .map(|evidence| {
+                    (
+                        evidence.name.to_owned(),
+                        evidence.attachment_id.to_owned(),
+                        evidence.markdown_url.map(str::to_owned),
+                    )
+                })
+                .collect(),
+        ));
         if self.refuse_defect.load(Ordering::SeqCst) {
             return CreateDefectReply::Rejected;
         }
@@ -215,6 +240,7 @@ impl Gateway for FakeGateway {
             operation_id: request.operation_id,
             field: request.field.to_owned(),
             attachment_id: UPLOAD,
+            markdown_url: Some(LINK.into()),
         })
     }
 }
@@ -713,7 +739,8 @@ async fn review_projects_each_draft_and_needs_no_gateway() {
                  "options": ["a", "b"], "current": "a", "frozen": false}
             ],
             "note": "ship it",
-            "attachments": [{"field": "report", "name": "report.html", "bytes": 11}],
+            "attachments": [{"field": "report", "name": "report.html", "bytes": 11,
+                             "markdownUrl": null}],
             "defects": [],
             "bugIds": [],
             "bugIdCount": 0,
@@ -1116,6 +1143,12 @@ async fn submit_streams_the_frozen_attachment_once_and_keeps_the_fact() {
         rejected["created"],
         json!([{"kind": "upload", "field": "report"}])
     );
+    // F4: once uploaded, the attachment shows the link the upload was answered with.
+    assert_eq!(
+        rejected["attachments"],
+        json!([{"field": "report", "name": "report.html", "bytes": 19,
+                "markdownUrl": LINK}])
+    );
     assert_eq!(
         gateway.uploaded.lock().unwrap().as_deref(),
         Some(b"<html>report</html>".as_slice())
@@ -1123,7 +1156,7 @@ async fn submit_streams_the_frozen_attachment_once_and_keeps_the_fact() {
 
     // The conclusion was refused, so the same draft is sent again without a second upload.
     gateway.answer(SubmissionReply::Accepted);
-    let accepted = json!(submit(handle.clone(), request).await.unwrap());
+    let accepted = json!(submit(handle.clone(), request.clone()).await.unwrap());
     assert_eq!(accepted["submission"], json!({"state": "accepted"}));
     assert_eq!(gateway.calls(), ["upload", "send", "verify", "send"]);
     assert!(matches!(
@@ -1131,6 +1164,402 @@ async fn submit_streams_the_frozen_attachment_once_and_keeps_the_fact() {
         Some(Delivery::Pass { fields, .. })
             if fields["report"] == FieldValue::Text(UPLOAD.to_string())
     ));
+    // A settled row keeps the link, and a fresh projection still reads it from the fact.
+    let accepted_vm = json!(review(handle, request).await.unwrap());
+    assert_eq!(accepted_vm["attachments"][0]["markdownUrl"], json!(LINK));
+}
+
+/// F6: a created defect carries its own text, and every uploaded file of the draft
+/// is its evidence with the link the upload was answered with.
+#[tokio::test]
+async fn submit_creates_the_defect_with_its_description_and_the_uploaded_evidence() {
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let (app, _, target) = desktop(home);
+    let handle = app.handle().clone();
+    let origin = target.scope.origin.clone();
+    // A published fail draft whose proposed defect carries its own text.
+    let draft = r#"{"conclusion":"fail","reason":"mismatch","fields":{"report":{"file":"report.html"}},"defects":[{"title":"broken link","severity":"major","found_stage":"test","description":"点击后 404"}]}"#
+        .as_bytes();
+    seed(
+        &app,
+        &origin,
+        &[Seed {
+            output_schema: Some(FILE_SCHEMA),
+            result: Some(draft),
+            ..Seed::new("evidence-task", "none", None, 1)
+        }],
+    );
+    freeze_report(&app, &origin, "evidence-task", b"report body");
+    let gateway = FakeGateway::new(&target);
+    gateway.install(&app);
+    let request = for_task(&target, &registration_id(&app), "evidence-task", 1);
+    confirm(handle.clone(), request.clone()).await.unwrap();
+    // The review shows the text so that a later save can send it back unchanged.
+    assert_eq!(
+        json!(review(handle.clone(), request.clone()).await.unwrap())["defects"],
+        json!([{"ordinal": 0, "title": "broken link", "severity": "major",
+                "foundStage": "test", "description": "点击后 404"}])
+    );
+    let accepted = json!(submit(handle, request).await.unwrap());
+    assert_eq!(accepted["submission"], json!({"state": "accepted"}));
+    // Nothing existing to verify: the file is uploaded, the defect created, the
+    // conclusion sent, in that order.
+    assert_eq!(gateway.calls(), ["upload", "create_defect", "send"]);
+    assert_eq!(
+        *gateway.defects.lock().unwrap(),
+        [(
+            Some("点击后 404".into()),
+            vec![("report.html".into(), UPLOAD.to_string(), Some(LINK.into()))]
+        )]
+    );
+}
+
+/// A defect's text belongs to the draft: a save keeps it when the caller sends it
+/// back, stores a blank one as none, and keeps the stored text when it is left out.
+#[tokio::test]
+async fn save_and_review_carry_a_defect_description() {
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let (app, _, target) = desktop(home);
+    let handle = app.handle().clone();
+    seed(
+        &app,
+        &target.scope.origin,
+        &[Seed {
+            // A node with definitions takes a note; one without output takes none.
+            output_schema: Some(COUNT_SCHEMA),
+            result: Some(FAIL),
+            ..Seed::new("describe-task", "none", None, 1)
+        }],
+    );
+    let gateway = FakeGateway::new(&target);
+    gateway.install(&app);
+    let registration = registration_id(&app);
+    let at = |revision: u64| for_task(&target, &registration, "describe-task", revision);
+    let defect = |note: &str, description: Option<&str>| {
+        let mut defect = json!({"title": "broken link", "severity": "major", "foundStage": "test"});
+        if let Some(description) = description {
+            defect["description"] = json!(description);
+        }
+        draft(
+            json!({"conclusion": "fail", "reason": "mismatch", "note": note,
+                     "defects": [defect], "bugIds": [FIXED]}),
+        )
+    };
+
+    // The published draft has no text; a blank one is stored as none.
+    let saved = json!(
+        save(
+            handle.clone(),
+            save_request(&at(1), defect("first look", Some("  ")))
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(saved["revision"], 2);
+    assert_eq!(
+        saved["defects"],
+        json!([{"ordinal": 0, "title": "broken link", "severity": "major",
+                "foundStage": "test"}])
+    );
+    let saved = json!(
+        save(
+            handle.clone(),
+            save_request(&at(2), defect("second look", Some("点击后 404")))
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(saved["defects"][0]["description"], "点击后 404");
+    // Sending the projection back with another note keeps the text.
+    let saved = json!(
+        save(
+            handle.clone(),
+            save_request(&at(3), defect("third look", Some("点击后 404")))
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(
+        (
+            saved["revision"].clone(),
+            saved["defects"][0]["description"].clone()
+        ),
+        (json!(4), json!("点击后 404"))
+    );
+    let saved = json!(
+        save(
+            handle.clone(),
+            save_request(&at(4), defect("fourth look", None))
+        )
+        .await
+        .unwrap()
+    );
+    // A caller that leaves the text out keeps what the draft already holds.
+    assert_eq!(saved["defects"][0]["description"], "点击后 404");
+    assert!(gateway.calls().is_empty(), "a save never reaches transport");
+}
+
+const FILES_SCHEMA: &[u8] = br#"[
+    {"key":"report","name":"Report","type":"file","required":true},
+    {"key":"shot","name":"Shot","type":"file","required":true},
+    {"key":"blob","name":"Blob","type":"file","required":true}
+]"#;
+const FILES: &[u8] = br#"{"conclusion":"pass","fields":{"report":{"file":"report.html"},"shot":{"file":"shot.png"},"blob":{"file":"notes.txt"}}}"#;
+
+fn file_request(
+    target: &Target,
+    registration: &str,
+    revision: u64,
+    field: &str,
+) -> LocalDeliveryFileRequest {
+    LocalDeliveryFileRequest {
+        locator: for_task(target, registration, "files-task", revision).locator,
+        revision,
+        field: field.into(),
+    }
+}
+
+fn export_request(
+    request: &LocalDeliveryFileRequest,
+    destination: &str,
+) -> ExportLocalDeliveryFileRequest {
+    ExportLocalDeliveryFileRequest {
+        locator: request.locator.clone(),
+        revision: request.revision,
+        field: request.field.clone(),
+        destination: destination.into(),
+    }
+}
+
+#[test]
+fn file_requests_refuse_unknown_fields() {
+    let locator = json!({
+        "workspaceId": "ws", "bindingGeneration": 0, "runtimeId": "runtime",
+        "registrationId": "registration", "remoteTaskId": "task"
+    });
+    let read = json!({"locator": locator, "revision": 1, "field": "report"});
+    assert!(serde_json::from_value::<LocalDeliveryFileRequest>(read.clone()).is_ok());
+    let mut unknown = read.clone();
+    unknown["path"] = json!("C:\\anywhere");
+    assert!(serde_json::from_value::<LocalDeliveryFileRequest>(unknown).is_err());
+
+    let mut export = read.clone();
+    export["destination"] = json!("C:\\out\\report.html");
+    assert!(serde_json::from_value::<ExportLocalDeliveryFileRequest>(export.clone()).is_ok());
+    export["source"] = json!("C:\\store\\blob");
+    assert!(serde_json::from_value::<ExportLocalDeliveryFileRequest>(export).is_err());
+    // Without a destination it is not an export.
+    assert!(serde_json::from_value::<ExportLocalDeliveryFileRequest>(read).is_err());
+}
+
+/// The frozen files of a draft: read as the conversation attachment viewer shows them
+/// and exported byte for byte, both bound to the caller's scope and revision.
+#[tokio::test]
+async fn frozen_files_are_read_and_exported_through_scope_revision_and_recycling() {
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let (app, _, target) = desktop(home);
+    let handle = app.handle().clone();
+    let origin = target.scope.origin.clone();
+    seed(
+        &app,
+        &origin,
+        &[Seed {
+            output_schema: Some(FILES_SCHEMA),
+            result: Some(FILES),
+            ..Seed::new("files-task", "none", None, 1)
+        }],
+    );
+    let png = b"\x89PNG\r\n\x1a\nplain bytes: only the name decides".to_vec();
+    freeze_files(
+        &app,
+        &origin,
+        "files-task",
+        &[
+            ("report", "report.html", b"<html>report</html>"),
+            ("shot", "shot.png", &png),
+            ("blob", "notes.txt", b"ab\0cd"),
+        ],
+    );
+    let registration = registration_id(&app);
+    let at = |revision: u64, field: &str| file_request(&target, &registration, revision, field);
+
+    // UTF-8 text comes back as is; an inline image becomes a data URL.
+    let text = read_file(handle.clone(), at(1, "report")).await.unwrap();
+    assert_eq!(
+        (
+            text.kind.as_str(),
+            text.title.as_str(),
+            text.content.as_str()
+        ),
+        ("remote-delivery-file", "report.html", "<html>report</html>")
+    );
+    assert_eq!(
+        text.metadata,
+        json!({"mimeType": "text/html", "isImage": false, "encoding": "text", "size": 19})
+    );
+    let image = read_file(handle.clone(), at(1, "shot")).await.unwrap();
+    assert_eq!(image.title, "shot.png");
+    assert_eq!(
+        image.content,
+        format!("data:image/png;base64,{}", STANDARD.encode(&png))
+    );
+    assert_eq!(
+        image.metadata,
+        json!({"mimeType": "image/png", "isImage": true, "encoding": "data-url",
+               "size": png.len()})
+    );
+    // Anything else, here text with a NUL, is reported by name and size only.
+    let binary = read_file(handle.clone(), at(1, "blob")).await.unwrap();
+    assert_eq!(binary.content, "");
+    assert_eq!(
+        binary.metadata,
+        json!({"mimeType": "text/plain", "isImage": false, "encoding": "binary", "size": 5})
+    );
+
+    // Reading is not a write: a ready gateway lets the idle draft be written, while a
+    // running task only takes that away. The file stays readable either way.
+    let gateway = FakeGateway::new(&target);
+    gateway.install(&app);
+    let draft_request = for_task(&target, &registration, "files-task", 1);
+    macro_rules! writable {
+        () => {
+            json!(review(handle.clone(), draft_request.clone()).await.unwrap())["writable"].clone()
+        };
+    }
+    assert_eq!(writable!(), true);
+    let shared = app.state::<SharedMulticaState>().inner().clone();
+    shared.lock().unwrap().register_active_run(
+        "files-task",
+        ActiveRemoteRun {
+            transcript_delivery: Default::default(),
+            workspace_id: target.scope.workspace_id.clone(),
+            local_project_id: "project-1".into(),
+            local_task_id: "task-1".into(),
+            local_run_id: "run-1".into(),
+            issue_id: Some("issue-1".into()),
+            title: None,
+            started_at: "1Z".into(),
+            issue_kind: None,
+        },
+    );
+    assert_eq!(writable!(), false);
+    read_file(handle.clone(), at(1, "report")).await.unwrap();
+    shared.lock().unwrap().drop_active_run("files-task");
+    assert_eq!(writable!(), true);
+
+    // The revision must be the published one, and the field one of its files.
+    expect_error(
+        read_file(handle.clone(), at(2, "report")).await,
+        "delivery.conflict",
+    );
+    expect_error(
+        read_file(handle.clone(), at(1, "other")).await,
+        "delivery.conflict",
+    );
+    expect_error(
+        read_file(handle.clone(), at(1, "  ")).await,
+        "delivery.invalid_request",
+    );
+    // Another generation, registration or workspace never reaches the file.
+    let dir = tempfile::tempdir().unwrap();
+    let destination = dir.path().join("exported-report.html");
+    let destination = destination.to_str().unwrap();
+    for (locator, code) in [
+        (
+            RemoteQueueLocator {
+                binding_generation: target.generation + 1,
+                ..at(1, "report").locator
+            },
+            "multica.auth-failed",
+        ),
+        (
+            RemoteQueueLocator {
+                registration_id: "another-registration".into(),
+                ..at(1, "report").locator
+            },
+            "multica.runtime-offline",
+        ),
+        (
+            // A workspace this account cannot see is refused like a lost binding.
+            RemoteQueueLocator {
+                workspace_id: "other-ws".into(),
+                ..at(1, "report").locator
+            },
+            "multica.auth-failed",
+        ),
+    ] {
+        let scoped = LocalDeliveryFileRequest {
+            locator,
+            revision: 1,
+            field: "report".into(),
+        };
+        expect_error(read_file(handle.clone(), scoped.clone()).await, code);
+        expect_error(
+            export_file(handle.clone(), export_request(&scoped, destination)).await,
+            code,
+        );
+    }
+
+    // Export writes the same frozen bytes to the chosen absolute path.
+    let request = at(1, "report");
+    expect_error(
+        export_file(
+            handle.clone(),
+            export_request(&request, "relative/report.html"),
+        )
+        .await,
+        "delivery.invalid_request",
+    );
+    expect_error(
+        export_file(handle.clone(), export_request(&request, "")).await,
+        "delivery.invalid_request",
+    );
+    export_file(handle.clone(), export_request(&request, destination))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(destination).unwrap(), b"<html>report</html>");
+    // An existing file is replaced whole, never left half written.
+    std::fs::write(destination, b"stale").unwrap();
+    export_file(handle.clone(), export_request(&request, destination))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(destination).unwrap(), b"<html>report</html>");
+    let unwritable = dir.path().join("missing").join("report.html");
+    expect_error(
+        export_file(
+            handle.clone(),
+            export_request(&request, unwritable.to_str().unwrap()),
+        )
+        .await,
+        "delivery.io",
+    );
+    assert!(!dir.path().join("missing").exists());
+
+    // A recycled frozen copy reads as stale as a replaced revision.
+    let paths = app.state::<DesktopState>().app().unwrap().paths.clone();
+    std::fs::remove_dir_all(
+        delivery_root(&paths).join("snapshot-11111111-1111-4111-8111-111111111111"),
+    )
+    .unwrap();
+    expect_error(
+        read_file(handle.clone(), at(1, "report")).await,
+        "delivery.conflict",
+    );
+    expect_error(
+        export_file(handle, export_request(&request, destination)).await,
+        "delivery.conflict",
+    );
+    assert_eq!(std::fs::read(destination).unwrap(), b"<html>report</html>");
+    assert!(
+        gateway.calls().is_empty(),
+        "reading and exporting never reach transport"
+    );
 }
 
 #[tokio::test]
@@ -1146,7 +1575,11 @@ async fn save_publishes_a_new_revision_and_clears_the_submission() {
         &app,
         &origin,
         &[
-            Seed::new("failed-task", "failed", Some(REJECTED), 1),
+            Seed {
+                // A node with definitions takes a note; one without output takes none.
+                output_schema: Some(COUNT_SCHEMA),
+                ..Seed::new("failed-task", "failed", Some(REJECTED), 1)
+            },
             Seed {
                 output_schema: Some(FILE_SCHEMA),
                 result: Some(REPORT),
@@ -1154,6 +1587,7 @@ async fn save_publishes_a_new_revision_and_clears_the_submission() {
             },
             Seed::new("accepted-task", "accepted", None, 3),
             Seed {
+                output_schema: Some(COUNT_SCHEMA),
                 result: None,
                 revision: 2,
                 ..Seed::new("missing-task", "none", None, 4)
@@ -1246,7 +1680,8 @@ async fn save_publishes_a_new_revision_and_clears_the_submission() {
         (
             json!(2),
             json!(true),
-            json!([{"field": "report", "name": "report.html", "bytes": 13}])
+            json!([{"field": "report", "name": "report.html", "bytes": 13,
+                    "markdownUrl": null}])
         )
     );
     // An accepted conclusion is final.

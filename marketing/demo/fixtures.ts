@@ -5,13 +5,16 @@ import { demoAgentRegistry, demoProfiles } from './catalog';
 import { demoDevelopmentFiles } from './turn-files';
 import { DEMO_RUN_ID, DEMO_WORKFLOW_ROUNDS, demoWorkflowRuns } from './scenarios';
 
-export const DEMO_TASKS = ['mock-task', 'demo-diagram', 'demo-review'] as const;
+export const DEMO_TASKS = ['mock-task', 'demo-diagram', 'demo-review', 'demo-delivery'] as const;
 export { DEMO_RUN_ID } from './scenarios';
 export const DEMO_PROJECT_ID = 'default';
+/** The conversation of a task this machine executed for Multica; its delivery waits in the conversation's notice. */
+export const DEMO_DELIVERY_TASK_ID = 'demo-delivery';
 export const demoRunMode = (taskId: string) => taskId === 'demo-review' ? 'workflow' as const : 'direct' as const;
 export function demoTitle(taskId: string, language: DesktopLanguage) {
   if (taskId === 'demo-review') return language === 'en' ? 'Review project structure' : '审阅项目结构';
   if (taskId === 'demo-diagram') return language === 'en' ? 'Diagram the module flow' : '用图说明模块关系';
+  if (taskId === DEMO_DELIVERY_TASK_ID) return language === 'en' ? 'Review the store settlement report' : '核对门店结算报告';
   return language === 'en' ? 'Workspace configuration and docs' : '完善工作区配置与说明';
 }
 
@@ -23,6 +26,8 @@ export function demoRun(base: ConversationRunVm, taskId: string, language: Deskt
   run.runId = runId;
   run.runMode = demoRunMode(taskId);
   run.activeSessions = [];
+  // The remote workflow owns this run's retries, as on the desktop.
+  if (taskId === DEMO_DELIVERY_TASK_ID) run.remoteManaged = true;
   if (run.runMode === 'workflow') {
     const template = mockWorkflowTemplates.templates.find((item) => item.id === 'default-lightweight')!;
     const profiles = demoProfiles(language);
@@ -89,6 +94,13 @@ export function demoSessionForNode(run: ConversationRunVm, roundId: string, node
   if (run.taskId === 'demo-review') {
     session.events[0].content = en ? 'Review the project structure and summarize the responsibilities of each module.' : '请检查项目结构，整理各模块的职责和后续审阅重点。';
     session.events[1].content = en ? 'I will read the project notes and inspect the entry points.' : '我会先阅读项目说明，再检查各模块的入口与依赖关系。';
+  }
+  if (run.taskId === DEMO_DELIVERY_TASK_ID) {
+    session.events[0].content = en ? 'Reconcile the month-end settlement by store and write the summary report.' : '按门店核对月末结算，并产出汇总报告。';
+    session.events[1].content = en ? "I will compare each store's statement with the order ledger and list the differences." : '我会逐店比对账单与订单流水，并列出差额。';
+    session.events.at(-1)!.content = en
+      ? '## Settlement review\n\nTwelve stores reconcile; three report differences after local midnight.\n\n- The summary lists each difference by store and order ID.\n- The chart shows the differences per store.\n- Ticket samples are attached for the follow-up.'
+      : '## 结算核对结果\n\n12 家门店已对账，3 家在当地时间零点后存在差额。\n\n- 汇总报告按门店和订单编号列出每笔差额。\n- 图表展示各门店的差额。\n- 附加工单样本供后续跟进。';
   }
   if (run.taskId === 'demo-diagram') {
     session.events[0].content = en
@@ -182,7 +194,7 @@ export function demoSessionForNode(run: ConversationRunVm, roundId: string, node
       ? `A message leaves the composer, enters the timeline, and the run mode hands it to Direct, Workflow or AUTO. AUTO can enter Workflow, and a failed check can loop back through repair. Agents change files and diffs through tools, then return to source control.\n\n\`\`\`mermaid\n${diagram}\n\`\`\``
       : `消息从输入框进入时间线，运行模式再把它交给 Direct、Workflow 或 AUTO。AUTO 可以进入 Workflow，验收失败会走修正再回到流程。Agent 通过工具改文件、看 Diff，然后回到源码管理。\n\n\`\`\`mermaid\n${diagram}\n\`\`\``;
   }
-  if (run.taskId !== 'demo-diagram') {
+  if (run.taskId !== 'demo-diagram' && run.taskId !== DEMO_DELIVERY_TASK_ID) {
     session.events.at(-1)!.content = en
       ? '## Review result\n\nThe workspace keeps configuration and application logic separate.\n\n- [README.md](/default/README.md): project notes\n- [src/config.json](/default/src/config.json): configuration\n\nThe next review can focus on input validation and regression coverage.'
       : '## 审阅结果\n\n工作区将配置与应用逻辑分开管理。\n\n- [README.md](/default/README.md)：项目说明\n- [src/config.json](/default/src/config.json)：配置内容\n\n后续可以重点检查输入校验和回归测试覆盖。';

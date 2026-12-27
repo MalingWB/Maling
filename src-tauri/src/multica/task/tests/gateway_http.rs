@@ -15,7 +15,7 @@ use gold_band::{
     multica_delivery::{
         BlockCategory, DefectSeverity, Delivery, FoundStage, NewDefect,
         local::{
-            CreateDefectReply, CreateDefectRequest, ResourceRef, SubmissionReply,
+            CreateDefectReply, CreateDefectRequest, EvidenceRef, ResourceRef, SubmissionReply,
             SubmissionRequest, UploadReply, UploadRequest, VerificationRequest,
         },
     },
@@ -150,6 +150,90 @@ fn request_body(request: &str) -> &str {
         .split_once("\r\n\r\n")
         .map(|(_, body)| body)
         .unwrap_or("")
+}
+
+/// `tracing` events of the calling thread while a gateway call runs, as their field
+/// maps. The gateway sends and logs on its caller's thread.
+#[derive(Clone, Default)]
+struct Events(Arc<Mutex<Vec<serde_json::Value>>>);
+
+struct Fields<'a>(&'a mut serde_json::Map<String, serde_json::Value>);
+
+impl tracing::field::Visit for Fields<'_> {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.0.insert(field.name().to_owned(), json!(value));
+    }
+
+    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+        self.0.insert(field.name().to_owned(), json!(value));
+    }
+
+    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+        self.0.insert(field.name().to_owned(), json!(value));
+    }
+
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.0.insert(field.name().to_owned(), json!(value));
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0
+            .insert(field.name().to_owned(), json!(format!("{value:?}")));
+    }
+}
+
+impl tracing::Subscriber for Events {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut fields = serde_json::Map::new();
+        event.record(&mut Fields(&mut fields));
+        self.0
+            .lock()
+            .unwrap()
+            .push(serde_json::Value::Object(fields));
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Send a conclusion while recording what the gateway logs about its acceptance.
+fn send_recorded(
+    gateway: &HttpGateway<MockRuntime>,
+    target: &Target,
+    task: &DeliveryTask,
+    delivery: &Delivery,
+) -> (SubmissionReply, Vec<serde_json::Value>) {
+    let events = Events::default();
+    let reply = tracing::subscriber::with_default(events.clone(), || {
+        gateway.send(
+            target,
+            SubmissionRequest {
+                task,
+                revision: 2,
+                operation_id: Uuid::new_v4(),
+                delivery,
+            },
+        )
+    });
+    let recorded = events.0.lock().unwrap().clone();
+    let checks: Vec<serde_json::Value> = recorded
+        .into_iter()
+        .filter(|fields| fields["code"] == "multica.conclusion_accepted")
+        .collect();
+    (reply, checks)
 }
 
 #[test]
@@ -554,7 +638,16 @@ fn http_gateway_verifies_uploads_and_creates_defects_over_contract_http() {
             .to_string(),
         ),
         (200, json!({"id": blocking.to_string()}).to_string()),
-        (200, json!({"id": uploaded.to_string()}).to_string()),
+        (
+            200,
+            json!({
+                "id": uploaded.to_string(),
+                "filename": "report.pdf",
+                "markdown_url": format!("https://multica.example.invalid/api/attachments/{uploaded}/download"),
+                "download_url": format!("https://multica.example.invalid/api/attachments/{uploaded}/download")
+            })
+            .to_string(),
+        ),
         (
             201,
             json!({"issue": {"id": created.to_string()}}).to_string(),
@@ -629,17 +722,29 @@ fn http_gateway_verifies_uploads_and_creates_defects_over_contract_http() {
             reader: &mut reader,
         },
     );
+    let stable_url = format!("https://multica.example.invalid/api/attachments/{uploaded}/download");
+    // F4: the receipt carries the persistent link the server answered.
     assert!(matches!(
         uploaded_reply,
         UploadReply::Confirmed(confirmation)
-            if confirmation.attachment_id == uploaded && confirmation.field == "report"
+            if confirmation.attachment_id == uploaded
+                && confirmation.field == "report"
+                && confirmation.markdown_url.as_deref() == Some(stable_url.as_str())
     ));
 
     let defect = NewDefect {
         title: "Fixture bug".into(),
         severity: DefectSeverity::Major,
         found_stage: FoundStage::Test,
+        description: Some("点击报告里的链接后返回 404".into()),
     };
+    // F6: the uploaded file is the defect's evidence, with the link it got.
+    let uploaded_id = uploaded.to_string();
+    let evidence = [EvidenceRef {
+        name: "report.pdf",
+        attachment_id: &uploaded_id,
+        markdown_url: Some(stable_url.as_str()),
+    }];
     let created_reply = gateway.create_defect(
         &target,
         CreateDefectRequest {
@@ -648,6 +753,7 @@ fn http_gateway_verifies_uploads_and_creates_defects_over_contract_http() {
             operation_id: Uuid::new_v4(),
             ordinal: 0,
             defect: &defect,
+            evidence: &evidence,
         },
     );
     assert!(matches!(
@@ -699,6 +805,24 @@ fn http_gateway_verifies_uploads_and_creates_defects_over_contract_http() {
     );
     assert!(upload_body.contains("report-bytes"), "{upload_body}");
     assert!(!upload_body.contains("name=\"task_id\""), "{upload_body}");
+    // F4: the production client sends the registration capability list by default. The
+    // upload replaces it, on that request only, with the stable-URL declaration.
+    assert_eq!(
+        header(&requests[4], "x-client-capabilities"),
+        Some("stable_attachment_urls"),
+        "{}",
+        requests[4]
+    );
+    let registration =
+        "runtime-assets-skill-v1, runtime-assets-workflow-roles-v1, runtime-task-delivery-v1";
+    for index in [1, 2, 3, 5] {
+        assert_eq!(
+            header(&requests[index], "x-client-capabilities"),
+            Some(registration),
+            "{}",
+            requests[index]
+        );
+    }
     let create: serde_json::Value = serde_json::from_str(request_body(&requests[5])).unwrap();
     assert_eq!(create["type"], "bug");
     assert_eq!(create["title"], "Fixture bug");
@@ -706,6 +830,14 @@ fn http_gateway_verifies_uploads_and_creates_defects_over_contract_http() {
     assert_eq!(create["found_stage"], "test");
     assert_eq!(create["parent_issue_id"], "issue-1");
     assert_eq!(create["allow_duplicate"], true);
+    // F6: the defect's text, then the evidence with its link; the attachment is not re-bound.
+    assert_eq!(
+        create["description"],
+        format!(
+            "点击报告里的链接后返回 404\n\n证据：\n- `report.pdf`（附件 `{uploaded}`） {stable_url}"
+        )
+    );
+    assert!(create.get("attachment_ids").is_none(), "{create}");
 }
 
 #[test]
@@ -792,6 +924,100 @@ fn http_gateway_retains_claim_after_rejected_send_and_clears_after_acceptance() 
             Some("Bearer mat_http_fixture")
         );
     }
+}
+
+/// The issue detail an accepted conclusion answers with (F5 shape), for the claimed node.
+fn issue_snapshot(state: &str, task_status: &str) -> serde_json::Value {
+    json!({
+        "id": "issue-1",
+        "status": "in_progress",
+        "flow": {
+            "revision": 7,
+            "run": {"id": "flow-run-1", "seq": 1, "status": "running"},
+            "nodes": [{
+                "id": "node-1", "key": "dev", "name": "开发", "round": 1, "state": state,
+                "task": {
+                    "id": "remote-task",
+                    "status": task_status,
+                    "live": task_status != "completed"
+                },
+                "output": {"fields": {}, "note": "done", "text": "done"}
+            }]
+        }
+    })
+}
+
+/// F5: an accepted pass is logged against the snapshot the server answered with.
+#[test]
+fn http_gateway_logs_an_accepted_pass_as_consistent_with_the_answered_snapshot() {
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let (base, server) = mock_http(vec![
+        (200, claim_response("direct fixture request")),
+        (200, issue_snapshot("done", "completed").to_string()),
+    ]);
+    let (gateway, target, task, delivery) = claim_pass_gateway(home, base);
+    let (reply, checks) = send_recorded(&gateway, &target, &task, &delivery);
+    assert_eq!(reply, SubmissionReply::Accepted);
+    assert_eq!(
+        checks,
+        [json!({
+            "code": "multica.conclusion_accepted",
+            "task": "remote-task",
+            "node": "node-1",
+            "round": 1,
+            "conclusion": "pass",
+            "consistent": true,
+            "message": "multica conclusion accepted",
+        })]
+    );
+    // The observation changes nothing: the accepted conclusion still clears the claim.
+    assert!(!gateway.live(&target, &task, Some(b"[]")));
+    assert_eq!(server.join().unwrap().len(), 2);
+}
+
+/// F5: a snapshot that does not show the conclusion is logged as inconsistent. The
+/// server still accepted the write, so the reply stays Accepted.
+#[test]
+fn http_gateway_logs_an_accepted_pass_the_snapshot_does_not_show() {
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let (base, server) = mock_http(vec![
+        (200, claim_response("direct fixture request")),
+        (200, issue_snapshot("running", "running").to_string()),
+    ]);
+    let (gateway, target, task, delivery) = claim_pass_gateway(home, base);
+    let (reply, checks) = send_recorded(&gateway, &target, &task, &delivery);
+    assert_eq!(reply, SubmissionReply::Accepted);
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    assert_eq!(checks[0]["consistent"], false);
+    assert_eq!(checks[0]["reason"], json!("node_state"));
+    assert!(!gateway.live(&target, &task, Some(b"[]")));
+    assert_eq!(server.join().unwrap().len(), 2);
+}
+
+/// A blocked round is not compared: nothing is logged for it, even with a snapshot.
+#[test]
+fn http_gateway_logs_no_acceptance_check_for_an_accepted_block() {
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let (base, server) = mock_http(vec![
+        (200, claim_response("direct fixture request")),
+        (200, issue_snapshot("done", "completed").to_string()),
+        (200, "{}".to_owned()),
+    ]);
+    let (gateway, target, task, _) = claim_pass_gateway(home, base);
+    let blocked = Delivery::Blocked {
+        category: BlockCategory::Upstream,
+        reason: "waiting upstream".into(),
+    };
+    let (reply, checks) = send_recorded(&gateway, &target, &task, &blocked);
+    assert_eq!(reply, SubmissionReply::Accepted);
+    assert!(checks.is_empty(), "{checks:?}");
+    assert_eq!(server.join().unwrap().len(), 3);
 }
 
 fn claim_pass_gateway(

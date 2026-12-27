@@ -11,6 +11,7 @@ const api = vi.hoisted(() => ({
   showArtifact: vi.fn(),
   showConversationAttachment: vi.fn(),
   showConversationMessageAttachment: vi.fn(),
+  readLocalDeliveryFile: vi.fn(),
 }));
 
 vi.mock('@/api', () => api);
@@ -217,5 +218,102 @@ describe('conversation asset workspace panel', () => {
     } finally {
       await act(async () => root.unmount());
     }
+  });
+});
+
+describe('remote delivery file in the conversation asset workspace panel', () => {
+  const delivery = {
+    locator: { workspaceId: 'ws-1', bindingGeneration: 3, runtimeId: 'rt-1', registrationId: 'reg-1', remoteTaskId: 'remote-1' },
+    revision: 5, field: 'report',
+  };
+  const deliveryResource: ConversationAssetWorkspaceResource = {
+    kind: 'conversation-asset', assetKind: 'remote-delivery-file',
+    key: 'conversation-asset:remote-delivery-file:ws-1:3:rt-1:reg-1:remote-1:report',
+    scopeKey: 'conversation:project-1:task-1:run-1', title: 'report.md', attention: false, name: 'report.md', path: null, delivery,
+  };
+  const text = { title: 'report.md', kind: 'remote-delivery-file', content: '# Delivery report', metadata: { encoding: 'text', mimeType: 'text/markdown', size: 17 } };
+
+  async function mount(node: React.ReactElement) {
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    await act(async () => { root.render(node); });
+    return { container, unmount: () => act(async () => root.unmount()) };
+  }
+
+  afterEach(() => {
+    vi.clearAllMocks();
+    document.body.replaceChildren();
+  });
+
+  it('reads the local copy through its delivery locator and shows the text in the shared viewer', async () => {
+    api.readLocalDeliveryFile.mockResolvedValue(text);
+    const { container, unmount } = await mount(<ConversationAssetWorkspacePanel resource={deliveryResource} />);
+    try {
+      expect(container.querySelector('[data-conversation-asset-workspace]')?.getAttribute('data-conversation-asset-workspace')).toBe('remote-delivery-file');
+      expect(api.readLocalDeliveryFile).toHaveBeenCalledExactlyOnceWith({ locator: delivery.locator, revision: 5, field: 'report' });
+      expect(api.showArtifact).not.toHaveBeenCalled();
+      expect(api.showConversationAttachment).not.toHaveBeenCalled();
+      expect(api.showConversationMessageAttachment).not.toHaveBeenCalled();
+      const viewer = container.querySelector<HTMLElement>('[data-testid="readonly-text-workspace"]');
+      expect(viewer?.dataset.name).toBe('report.md');
+      expect(viewer?.textContent).toBe('# Delivery report');
+      expect(container.textContent).toContain('report.md');
+    } finally { await unmount(); }
+  });
+
+  it('shows a remote delivery image on the shared image surface', async () => {
+    api.readLocalDeliveryFile.mockResolvedValue({
+      title: 'evidence.png', kind: 'remote-delivery-file', content: 'data:image/png;base64,AQIDBA==',
+      metadata: { encoding: 'binary', mimeType: 'image/png', size: 3 },
+    });
+    const { container, unmount } = await mount(<ConversationAssetWorkspacePanel resource={{ ...deliveryResource, key: `${deliveryResource.key}:png`, title: 'evidence.png', name: 'evidence.png', delivery: { ...delivery, field: 'evidence' } }} />);
+    try {
+      expect(api.readLocalDeliveryFile).toHaveBeenCalledExactlyOnceWith({ locator: delivery.locator, revision: 5, field: 'evidence' });
+      const image = container.querySelector<HTMLElement>('[data-testid="workspace-image"]');
+      expect(image?.dataset.actionName).toBe('evidence.png');
+      expect(image?.dataset.actionMime).toBe('image/png');
+      expect(image?.dataset.actionPreviewUrl).toBe('data:image/png;base64,AQIDBA==');
+      expect(container.querySelector('[data-testid="readonly-text-workspace"]')).toBeNull();
+    } finally { await unmount(); }
+  });
+
+  it('shows a remote delivery file that cannot be previewed as not previewable instead of as text', async () => {
+    api.readLocalDeliveryFile.mockResolvedValue({
+      title: 'archive.zip', kind: 'remote-delivery-file', content: '',
+      metadata: { encoding: 'binary', mimeType: 'application/zip', size: 2048 },
+    });
+    const { container, unmount } = await mount(<ConversationAssetWorkspacePanel resource={{ ...deliveryResource, title: 'archive.zip', name: 'archive.zip' }} />);
+    try {
+      expect(container.querySelector('[data-testid="readonly-text-workspace"]')).toBeNull();
+      expect(container.querySelector('[data-testid="workspace-image"]')).toBeNull();
+      expect(container.textContent).toContain(i18n.t('workspace.filesPanel.attachmentPreviewUnavailable'));
+      expect(container.textContent).toContain('archive.zip');
+      expect(container.textContent).not.toContain(i18n.t('turnFiles.assetLoadFailed'));
+    } finally { await unmount(); }
+  });
+
+  it('shows a recoverable failure when the local copy cannot be read, and a retry reads the same request again', async () => {
+    api.readLocalDeliveryFile.mockRejectedValueOnce({ code: 'delivery.not_found', params: {} }).mockResolvedValueOnce(text);
+    const { container, unmount } = await mount(<ConversationAssetWorkspacePanel resource={deliveryResource} />);
+    try {
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain(i18n.t('turnFiles.assetLoadFailed'));
+      expect(container.querySelector('[data-testid="readonly-text-workspace"]')).toBeNull();
+      await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="conversation-asset-retry"]')!.click());
+      expect(api.readLocalDeliveryFile).toHaveBeenCalledTimes(2);
+      expect(api.readLocalDeliveryFile).toHaveBeenLastCalledWith({ locator: delivery.locator, revision: 5, field: 'report' });
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.querySelector('[data-testid="readonly-text-workspace"]')?.textContent).toBe('# Delivery report');
+    } finally { await unmount(); }
+  });
+
+  it('keeps the attempt directory assets on their show commands without a delivery retry', async () => {
+    api.showConversationMessageAttachment.mockRejectedValueOnce({ code: 'attachment.not-found', params: {} });
+    const { container, unmount } = await mount(<ConversationAssetWorkspacePanel resource={resource} />);
+    try {
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain(i18n.t('turnFiles.assetLoadFailed'));
+      expect(container.querySelector('[data-testid="conversation-asset-retry"]')).toBeNull();
+      expect(api.readLocalDeliveryFile).not.toHaveBeenCalled();
+    } finally { await unmount(); }
   });
 });

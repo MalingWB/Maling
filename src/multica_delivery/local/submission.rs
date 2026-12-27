@@ -14,7 +14,7 @@ mod changes;
 pub use changes::{DraftConclusion, DraftInput};
 mod confirmation;
 mod defects;
-pub use defects::{CreateDefectReply, CreateDefectRequest, DefectConfirmation};
+pub use defects::{CreateDefectReply, CreateDefectRequest, DefectConfirmation, EvidenceRef};
 mod edit;
 mod manual;
 pub(in crate::multica_delivery::local) mod pending;
@@ -255,10 +255,13 @@ pub struct ReviewAttachment {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CreatedFact {
-    /// A frozen file, by field, that is already an attachment.
+    /// A frozen file, by field, that is already an attachment. `url` is the link the
+    /// server returned for it, when its reply carried one.
     Upload {
         field: String,
         attachment_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
     },
     Defect {
         ordinal: usize,
@@ -286,9 +289,21 @@ impl CreatedFacts {
     }
 
     /// A save never changes a frozen file and a new turn drops every fact, so the field
-    /// alone identifies the upload.
-    pub(super) fn upload(&self, field: &str) -> Option<Uuid> {
-        self.last(|fact| matches!(fact, CreatedFact::Upload { field: key, .. } if key == field))
+    /// alone identifies the upload: its attachment and the link the server gave it.
+    pub(super) fn upload(&self, field: &str) -> Option<(Uuid, Option<&str>)> {
+        self.0.iter().rev().find_map(|fact| match fact {
+            CreatedFact::Upload {
+                field: key,
+                attachment_id,
+                url,
+            } if key == field => Some((
+                Uuid::try_parse(attachment_id)
+                    .ok()
+                    .filter(|id| !id.is_nil())?,
+                url.as_deref(),
+            )),
+            _ => None,
+        })
     }
 
     /// The defect already created for the proposal at this position with an unchanged title.

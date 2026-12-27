@@ -6,12 +6,22 @@ use super::super::{DeliveryRecord, DeliveryTask, StoreError};
 use super::{Halt, Stop};
 use crate::multica_delivery::{Delivery, NewDefect};
 
+/// One frozen file of the same report, already an attachment of the Issue, that a
+/// created defect cites as its evidence.
+pub struct EvidenceRef<'a> {
+    pub name: &'a str,
+    pub attachment_id: &'a str,
+    pub markdown_url: Option<&'a str>,
+}
+
 pub struct CreateDefectRequest<'a> {
     pub task: &'a DeliveryTask,
     pub revision: u64,
     pub operation_id: Uuid,
     pub ordinal: usize,
     pub defect: &'a NewDefect,
+    /// The report's files in the order its manifest lists them.
+    pub evidence: &'a [EvidenceRef<'a>],
 }
 
 pub enum CreateDefectReply {
@@ -43,14 +53,16 @@ fn existing(record: &DeliveryRecord) -> &[Uuid] {
     }
 }
 
-/// `ordinal` and `defect` are one entry of the draft's proposals; a reply counts only
-/// for exactly this task, revision, call and position.
+/// `ordinal` and `defect` are one entry of the draft's proposals and `evidence` the
+/// report's uploaded files; a reply counts only for exactly this task, revision, call
+/// and position.
 pub(super) fn create(
     record: &DeliveryRecord,
     revision: u64,
     operation_id: Uuid,
     ordinal: usize,
     defect: &NewDefect,
+    evidence: &[EvidenceRef<'_>],
     send: impl FnOnce(CreateDefectRequest<'_>) -> CreateDefectReply,
 ) -> Result<Uuid, Halt> {
     let halted = |rejected| {
@@ -67,6 +79,7 @@ pub(super) fn create(
         operation_id,
         ordinal,
         defect,
+        evidence,
     });
     match reply {
         CreateDefectReply::Rejected => Err(halted(true)),
