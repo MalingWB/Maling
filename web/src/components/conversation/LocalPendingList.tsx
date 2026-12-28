@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button';
 import { displayAppError } from '@/i18n';
 import type { RemoteTaskVm } from '@/types';
 import { stopError } from './deliveryRevisionModel';
+import { RemoteDeliveryActions, rowRun } from './RemoteDeliveryActions';
 import { CATEGORIES, type LocalPendingApi, type PendingEntry, type Registration } from './useLocalPending';
 import { readFailure, type AccessLost } from './remoteTaskReads';
 
@@ -28,7 +29,6 @@ export function PendingBadge({ tone, children }: { tone: keyof typeof PENDING_TO
   </Badge>;
 }
 
-/** Only the original conversation can submit a result. */
 export const PendingEntryView = memo(function PendingEntryView({ entry, actions, registration }: {
   entry: PendingEntry; actions: PendingActions; registration: Registration;
 }) {
@@ -55,7 +55,7 @@ export const PendingEntryView = memo(function PendingEntryView({ entry, actions,
 export function LocalPendingSection({ pending, actions, registration, displayed, runs, onSelectRun, showUnmatched = true }: {
   pending: LocalPendingApi; actions: PendingActions; registration: Registration | null;
   displayed: ReadonlyMap<string, unknown>; runs: ReadonlyMap<string, RemoteTaskVm>;
-  onSelectRun: (projectId: string, taskId: string, runId: string) => void;
+  onSelectRun: (projectId: string, taskId: string, runId: string, taskUuid?: string) => void;
   showUnmatched?: boolean;
 }) {
   const { t } = useTranslation();
@@ -77,14 +77,14 @@ export function LocalPendingSection({ pending, actions, registration, displayed,
         {rest.map(entry => {
           const id = entry.item.remoteTaskId;
           const run = runs.get(id);
-          const item = entry.item;
-          const target = item.kind === 'submission' && item.projectId && item.taskId && item.runId
-            ? { projectId: item.projectId, localTaskId: item.taskId, runId: item.runId } : run;
+          const target = rowRun(undefined, entry, run);
           return <li key={id} data-testid={`local-pending-item-${id}`} className="flex min-w-0 flex-wrap items-center gap-2 py-2">
             <span className="min-w-0 flex-[1_1_12rem] break-words">{run?.title || id}</span>
             <PendingEntryView entry={entry} registration={registration} actions={actions} />
-            {target?.projectId && target.localTaskId && target.runId && <Button type="button" variant="ghost" size="sm" data-testid={`local-pending-open-${id}`}
-              onClick={() => onSelectRun(target.projectId!, target.localTaskId!, target.runId!)}>
+            <RemoteDeliveryActions registration={registration} remoteTaskId={id} run={target}
+              pending={entry} active={run?.status === 'running'} actions={actions} />
+            {target && <Button type="button" variant="ghost" size="sm" data-testid={`local-pending-open-${id}`}
+              onClick={() => onSelectRun(...target)}>
               <MessageSquare />{t('remote.board.openRun')}
             </Button>}
           </li>;

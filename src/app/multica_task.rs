@@ -706,6 +706,19 @@ fn with_direct_completion(worker: App, run: &RunState) -> Result<App> {
         direct_conversation_agent_label(&worker, &run.task_id).ok_or(StoreError::InvalidSource)?;
     Ok(
         worker.with_prompt_turn_lifecycle(Arc::new(move |context, event| {
+            if let AcpPromptLifecycleEvent::Accepted { prompt_id, .. } = &event {
+                let dir = completion.paths.attempt_dir(
+                    &context.task_id,
+                    &context.run_id,
+                    &context.round_id,
+                    &context.node_id,
+                    &context.attempt_id,
+                );
+                if crate::acp::prompt_queue::complete_accepted_prompt(&dir, prompt_id)? {
+                    completion.emit_acp_session_update(context)?;
+                }
+                return Ok(());
+            }
             if let AcpPromptLifecycleEvent::Finished {
                 prompt_id: Some(logical_id),
                 outcome,

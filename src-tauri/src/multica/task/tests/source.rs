@@ -32,6 +32,7 @@ fn binding() -> ReadBinding {
         },
         generation: 7,
         registration_id: "registration".into(),
+        auto_negotiated: false,
     }
 }
 

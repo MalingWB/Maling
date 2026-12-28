@@ -8,7 +8,7 @@ import { DEMO_RUN_ID, DEMO_WORKFLOW_ROUNDS, demoWorkflowRuns } from './scenarios
 export const DEMO_TASKS = ['mock-task', 'demo-diagram', 'demo-review', 'demo-delivery'] as const;
 export { DEMO_RUN_ID } from './scenarios';
 export const DEMO_PROJECT_ID = 'default';
-/** The conversation of a task this machine executed for Multica; its delivery waits in the conversation's notice. */
+/** The conversation of a Multica task; its header links back to Requirements. */
 export const DEMO_DELIVERY_TASK_ID = 'demo-delivery';
 export const demoRunMode = (taskId: string) => taskId === 'demo-review' ? 'workflow' as const : 'direct' as const;
 export function demoTitle(taskId: string, language: DesktopLanguage) {

@@ -20,7 +20,10 @@ describe('task board', () => {
     const open = byId('remote-open-one');
     expect(open).toBeInstanceOf(HTMLButtonElement);
     expect(open.tabIndex).toBe(0);
-    expect(open.className).toContain('after:inset-0');
+    expect(open.className).not.toContain('after:inset-0');
+    expect(byId('remote-task-one').className).not.toContain('hover:');
+    await click(byId('remote-task-one'));
+    expect(onSelectRun).not.toHaveBeenCalled();
     expect(open.textContent).toContain(i18n.t('remote.board.openRun'));
     await click(open);
     expect(onSelectRun).toHaveBeenCalledExactlyOnceWith('project', 'original', 'accepted', 'original-uuid');

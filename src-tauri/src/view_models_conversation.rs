@@ -2842,6 +2842,15 @@ fn runtime_execution_phase_code(phase: RuntimeExecutionPhase) -> &'static str {
     }
 }
 
+/// Managed Direct still has a running worker before ACP admits its next turn.
+/// Project that launch over the previous turn's cancellation without granting
+/// Direct a workflow continue action or changing terminal follow-up semantics.
+fn root_runtime_execution(run: &RunState, is_orchestrated: bool) -> Option<&RuntimeExecutionState> {
+    (is_orchestrated
+        || (run.execution.remote_managed == Some(true) && run.status == RunStatus::Running))
+        .then_some(&run.execution)
+}
+
 pub(crate) fn runtime_execution_applies_to_attempt(
     execution: &RuntimeExecutionState,
     round_id: &str,
@@ -3546,7 +3555,7 @@ pub fn conversation_attempt_lifecycle_vm(
         node.manual_check_pending,
         is_orchestrated,
         Some(run.execution.revision),
-        is_orchestrated.then_some(&run.execution),
+        root_runtime_execution(&run, is_orchestrated),
         current
             && runtime_execution_applies_to_attempt(
                 &run.execution,
@@ -4541,7 +4550,7 @@ pub fn conversation_run_vm(
                         manual_check_pending,
                         is_orchestrated,
                         Some(run.execution.revision),
-                        is_orchestrated.then_some(&run.execution),
+                        root_runtime_execution(&run, is_orchestrated),
                         current
                             && runtime_execution_applies_to_attempt(
                                 &run.execution,

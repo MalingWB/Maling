@@ -1942,6 +1942,50 @@ enum Intervention {
     Completed,
 }
 
+#[test]
+fn managed_direct_resume_projects_active_over_previous_cancelled_turn() {
+    use crate::view_models_conversation::{conversation_attempt_lifecycle_vm, conversation_run_vm};
+    let Some(home) = isolated_home() else { return };
+    let (desktop, project, _) = desktop(home);
+    let app = desktop
+        .state::<DesktopState>()
+        .app()
+        .unwrap()
+        .with_remote_execution();
+    let (created, prepared) = app.prepare_conversation_run(&command()).unwrap();
+    let (task_id, _, _) = created.accept();
+    assert_eq!(
+        crate::view_models_conversation::conversation_run_mode(&app, &task_id),
+        Some(ConversationRunMode::Direct)
+    );
+    let run = prepared.run();
+    let (task, id) = (&run.task_id, &run.id);
+    let (round, node, attempt) = (
+        run.current_round.as_deref().unwrap(),
+        run.current_node.as_deref().unwrap(),
+        run.current_attempt.as_deref().unwrap(),
+    );
+    // The launch ACK precedes ACP admission. The prior turn is still cancelled.
+    write_json(
+        &app.paths.acp_snapshot_file(task, id, round, node, attempt),
+        &json!({"availability":"restorable", "liveTurnActivity":"idle",
+                "latestTurnStatus":"cancelled", "turnId":"previous", "revision":3}),
+    )
+    .unwrap();
+    let lifecycle =
+        conversation_attempt_lifecycle_vm(&app, task, id, round, node, attempt, None, None)
+            .unwrap();
+    let tree = conversation_run_vm(&app, &project, task, id, None).unwrap();
+    let leaf = &tree.session_tree.rounds[0].nodes[0].attempts[0];
+    for state in [&lifecycle, &leaf.lifecycle] {
+        assert_eq!(state.acp.latest_turn_status, "cancelled");
+        assert_eq!(state.runtime_display.code, "running");
+        assert!(state.runtime.active && state.composer.can_stop);
+        assert_eq!(state.composer.submit_target, "queue-prompt");
+        assert!(state.continue_kind.is_none());
+    }
+}
+
 async fn paused_worker(action: Intervention) {
     use crate::{
         multica::{

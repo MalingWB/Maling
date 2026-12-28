@@ -21,7 +21,7 @@ function mergeGroup(group: RemoteTaskGroupVm, next: RemoteTaskGroupVm) {
 // Listing every field is required: a field missing here would stop updating a row or header.
 const TASK_FIELDS = {
   remoteTaskId: true, nodeName: true, round: true, agentName: true, status: true, isNodeTask: true,
-  autoExecute: true, needsAttention: true, taskTitle: true,
+  autoExecute: true, needsAttention: true, taskTitle: true, localDeliveryRevision: true,
 } as const satisfies Record<keyof Omit<RemoteBoardTaskVm, 'localRun'>, true>;
 
 function sameRun(a: RemoteBoardTaskVm['localRun'], b: RemoteBoardTaskVm['localRun']) {

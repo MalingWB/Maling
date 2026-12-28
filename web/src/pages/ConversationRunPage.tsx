@@ -4,7 +4,8 @@ import { WorkspaceComposerFocusContext } from '@/components/workspace/workspace-
 import { useReadOnlyExperience } from '@/components/ReadOnlyExperience';
 import { useTranslation } from 'react-i18next';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
-import { TooltipProvider } from '@/components/ui/tooltip';
+import { ClipboardList } from 'lucide-react';
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { Button } from '@/components/ui/button';
 import {
   ACPChatDialog,
@@ -86,6 +87,7 @@ export function shouldShowConversationContentLoadingState(
 interface ConversationRunPageProps {
   run: ConversationRunVm;
   taskTitle: string;
+  onOpenRemoteTasks?: () => void;
   /** Residency toggle for Direct conversations whose sidebar row is known. */
   resident?: ResidentPinToggleProps;
   workspaceName?: string | null;
@@ -127,6 +129,7 @@ export function ConversationRunPage(props: ConversationRunPageProps) {
 function ConversationRunPageContent({
   run,
   taskTitle,
+  onOpenRemoteTasks,
   resident,
   workspaceName,
   appConfig,
@@ -761,6 +764,17 @@ function ConversationRunPageContent({
       }
     : undefined;
 
+  const remoteTaskAction = run.remoteManaged && onOpenRemoteTasks ? (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button type="button" variant="ghost" size="icon" className="size-5.5" aria-label={t('conversation.sidebar.remoteTaskManagement')} onClick={onOpenRemoteTasks}>
+          <ClipboardList className="size-3.5" />
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent>{t('conversation.sidebar.remoteTaskManagement')}</TooltipContent>
+    </Tooltip>
+  ) : null;
+
   return (
     <TooltipProvider>
       <div data-theme-wallpaper-slot="conversation" className="relative h-full min-h-0 bg-background">
@@ -769,6 +783,7 @@ function ConversationRunPageContent({
           {!isDirect || !selectedLeaf ? <ConversationRunHeader
             run={run}
             taskTitle={taskTitle}
+            remoteTaskAction={remoteTaskAction}
             selectedSessionLeaf={selectedLeaf}
             canViewWorkflow={canViewWorkflow}
             canEditWorkflow={!readOnly && run.runMode === 'workflow'}
@@ -902,6 +917,7 @@ function ConversationRunPageContent({
             connectionBinding={runConnectionBinding}
             directSessionHeader={isDirect ? {
               title: taskTitle,
+              remoteTaskAction,
               onTitleChange,
               resident: readOnly ? undefined : resident,
               forgePreview: run.origin === 'forge' && previewKey ? { onOpen: handleOpenForgeDecisions, pendingCount: forgePendingCount } : undefined,

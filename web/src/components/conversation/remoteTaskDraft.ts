@@ -1,6 +1,6 @@
 import type { TFunction } from 'i18next';
 import type {
-  RemoteBoardTaskVm, RemoteDeliveryOutcomeVm, RemoteQueueLocator, RemoteQueuePreviewVm, RemoteTaskGroupVm,
+  RemoteBoardTaskVm, RemoteQueueLocator, RemoteQueuePreviewVm, RemoteTaskGroupVm,
 } from '@/types';
 
 /** The board source may supply the issue key or ID in place of an absent title. */
@@ -51,11 +51,4 @@ export function remoteTaskDraftTitle(
   return [group.issueKey ?? group.issueId, task.nodeName, task.round > 0 ? formatRound(task.round) : '']
     .filter(Boolean)
     .join(' · ');
-}
-
-export function deliveryNoticeTextKey(delivery: RemoteDeliveryOutcomeVm): string {
-  const { state } = delivery.submission;
-  if (state === 'accepted' || state === 'sending') return `remote.pending.state.${state}`;
-  if (state === 'failed' || state === 'unknown') return 'remote.queue.resultUnknown';
-  return delivery.missingResult ? 'remote.queue.resultMissing' : 'remote.queue.resultDraft';
 }

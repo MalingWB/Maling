@@ -22,7 +22,10 @@ use crate::{
             with_prompt_snapshot,
         },
         permission::is_pending_permission_file_name,
-        prompt_queue::with_prompt_queue_snapshot,
+        prompt_queue::{
+            AutoClaimResult, ClaimedPrompt, claim_next_for_running_worker,
+            with_prompt_queue_snapshot,
+        },
     },
     config::{ConversationRunMode, DesktopLanguage},
     domain::{RunOutcome, RunStatus},
@@ -86,6 +89,29 @@ pub(super) struct ResumeDeliveryScope<'a>(&'a Binding);
 impl Drop for ResumeDeliveryScope<'_> {
     fn drop(&mut self) {
         if let Ok(mut candidate) = self.0.candidate.lock() {
+            candidate.resume = None;
+        }
+    }
+}
+
+pub(super) struct QueuedDirectInput<'a> {
+    binding: &'a Binding,
+    pub item: ClaimedPrompt,
+    pub dir: Utf8PathBuf,
+}
+
+impl Drop for QueuedDirectInput<'_> {
+    fn drop(&mut self) {
+        // On early exit restore the item unless a durable receipt proves acceptance.
+        if let Err(error) = self.item.settle(&self.dir) {
+            report_delivery_error("queue_settle", &error);
+        }
+        if let Ok(mut candidate) = self.binding.candidate.lock()
+            && candidate
+                .resume
+                .as_ref()
+                .is_some_and(|turn| turn.prompt_id == self.item.prompt_id)
+        {
             candidate.resume = None;
         }
     }
@@ -465,6 +491,57 @@ impl App {
             prompt_id: prompt_id.to_owned(),
         });
         Ok(ResumeDeliveryScope(binding))
+    }
+
+    /// Only the original Direct worker can continue the running attempt. No
+    /// second binding, completed-run follow-up or paused-run wake-up is involved.
+    pub(super) fn next_direct_delivery_input(
+        &self,
+        run: &RunState,
+        previous_id: &str,
+    ) -> Result<Option<(QueuedDirectInput<'_>, serde_json::Value)>> {
+        let Some(binding) = self.delivery.as_deref().filter(|binding| {
+            binding.mode == ConversationRunMode::Direct && binding.follow_up.is_none()
+        }) else {
+            return Ok(None);
+        };
+        let l = &binding.initial_locator;
+        if !matches_locator(run, l) {
+            return Ok(None);
+        }
+        let dir = binding.attempt_dir(l);
+        let AutoClaimResult::Claimed(item) = claim_next_for_running_worker(&dir)? else {
+            return Ok(None);
+        };
+        let input = QueuedDirectInput { binding, dir, item };
+        let live = binding.owned_run(l)?;
+        if live.status != RunStatus::Running || !matches_locator(&live, l) {
+            return Ok(None);
+        }
+        let reference: crate::runtime::WorkerRefState = read_json(&self.paths.worker_ref_file(
+            &l.task_id,
+            &l.run_id,
+            &l.round_id,
+            &l.node_id,
+            &l.attempt_id,
+        ))?;
+        let continue_ref = reference.continue_ref.ok_or(StoreError::InvalidSource)?;
+        let mut candidate = binding
+            .candidate
+            .lock()
+            .map_err(|_| StoreError::Unavailable)?;
+        ensure!(
+            candidate
+                .resume
+                .as_ref()
+                .is_none_or(|turn| { turn.locator == *l && turn.prompt_id == previous_id }),
+            StoreError::Conflict
+        );
+        candidate.resume = Some(ResumeTurn {
+            locator: l.clone(),
+            prompt_id: input.item.prompt_id.clone(),
+        });
+        Ok(Some((input, continue_ref)))
     }
 
     /// A resumed Direct turn must finish even if it failed before freezing a

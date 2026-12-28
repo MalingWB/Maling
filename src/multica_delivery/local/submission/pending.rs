@@ -173,6 +173,12 @@ fn bound_locator(
     .then_some(source.locator)
 }
 
+/// A conversation can exist before any result is published.
+pub struct BoardRunLink {
+    pub locator: PromptFileAttemptLocator,
+    pub delivery_revision: Option<u64>,
+}
+
 impl DeliveryStore {
     /// One primary-key read for an already bounded, de-duplicated board page.
     /// The caller pins the registration across this read. Links grant no authority.
@@ -180,7 +186,7 @@ impl DeliveryStore {
         paths: &GoldBandPaths,
         scope: &PendingScope,
         tasks: impl Iterator<Item = (&'a str, &'a str)>,
-    ) -> Result<HashMap<String, PromptFileAttemptLocator>, StoreError> {
+    ) -> Result<HashMap<String, BoardRunLink>, StoreError> {
         let mut requested = HashMap::new();
         for (remote, issue) in tasks {
             requested.insert(scope.key(remote)?, (remote, issue));
@@ -193,16 +199,36 @@ impl DeliveryStore {
             return Ok(links);
         };
         let keys = vec!["?"; requested.len()].join(",");
+        // Preserve session links even for reservations. Match pending_run_state's readable
+        // states without selecting the result body or granting submission authority.
         let mut stmt = db.prepare(&format!(
-            "SELECT task_key, task, source FROM deliveries WHERE task_key IN ({keys})"
+            "SELECT d.task_key, d.task, d.source, d.revision, s.remote_task_id
+             FROM deliveries d LEFT JOIN submissions s ON s.task_key=d.task_key
+               AND s.scope=? AND s.manually_checked_at IS NULL
+               AND s.state IN ('none','failed','unknown','accepted')
+               AND d.result IS NOT NULL AND d.missing_result=0
+             WHERE d.task_key IN ({keys})"
         ))?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(requested.keys()))?;
+        let scope_key = scope_key(&scope.origin, &scope.workspace_id, &scope.runtime_id)?;
+        let params = std::iter::once(&scope_key).chain(requested.keys());
+        let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
         while let Some(row) = rows.next()? {
             if let Ok(key) = row.get_ref(0)?.as_blob()
                 && let Some(&(remote, issue)) = requested.get(key)
                 && let Some(locator) = bound_locator(row, scope, remote, Some(issue))
             {
-                links.insert(remote.to_owned(), locator);
+                let submission_id = row.get_ref("remote_task_id")?.as_str().ok();
+                let delivery_revision = row
+                    .get::<_, u64>("revision")
+                    .ok()
+                    .filter(|_| submission_id == Some(remote));
+                links.insert(
+                    remote.to_owned(),
+                    BoardRunLink {
+                        locator,
+                        delivery_revision,
+                    },
+                );
             }
         }
         Ok(links)

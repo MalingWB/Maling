@@ -3587,7 +3587,6 @@
       "removeForgeBinding": "Desvincular generación",
       "forgeProjectMismatch": "El origen de generación pertenece a otro proyecto — vuelve a él o quita la marca de generación del campo de entrada antes de enviar",
       "forgeRequiresDirect": "Las sesiones de generación usan el modo Direct — cámbialo antes de enviar",
-      "remoteTaskSubmit": "Asumir y ejecutar",
       "removeRemoteTask": "Quitar tarea remota",
       "remoteTaskRunMode": "Las tareas remotas usan el modo Direct o Workflow — cámbialo antes de enviar"
     },
@@ -3800,6 +3799,7 @@
       "concurrency": "Máximo de tareas simultáneas en este dispositivo",
       "selectProject": "Selecciona un proyecto remoto",
       "enable": "Ejecutar automáticamente las tareas de este proyecto",
+      "notNegotiated": "El servidor aún no ha habilitado todas las funciones necesarias para la ejecución automática en este dispositivo. Puedes guardar la configuración, pero por ahora el dispositivo no aceptará tareas automáticamente.",
       "policy": "Las tareas que cumplan los requisitos se ejecutarán en modo Direct en un worktree independiente y enviarán los resultados automáticamente. Desactivar esta opción no detendrá las tareas en curso.",
       "local": "Espacio de trabajo local",
       "branch": "Rama base",
@@ -3855,8 +3855,6 @@
       "reviewFailed": "No se pudo cargar el resultado de la entrega",
       "submit": "Enviar",
       "submitting": "Enviando…",
-      "paused": "En pausa",
-      "continue": "Continuar",
       "abandon": "Abandonar la tarea",
       "abandonHint": "Se detendrá la ejecución en este dispositivo. No podrás continuar la tarea ni enviar el resultado desde esta conversación.",
       "factUploaded": "Adjunto subido: {{field}}",
@@ -3959,8 +3957,7 @@
       },
       "content": "Contenido de la tarea",
       "resultUnknown": "Comprueba el estado del nodo en Multica.",
-      "resultMissing": "Aún no hay resultado de entrega. Continúa la conversación y pide al Agent que lo genere.",
-      "resultDraft": "Resultado de entrega actual"
+      "resultMissing": "Aún no hay resultado de entrega. Continúa la conversación y pide al Agent que lo genere."
     },
     "connect": {
       "body": "A punto de conectar con:",

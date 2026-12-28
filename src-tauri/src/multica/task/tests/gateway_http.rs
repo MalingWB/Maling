@@ -2,9 +2,7 @@
 //! real ACP direct execution -> review in the original run -> explicit submission.
 
 use super::*;
-use crate::multica::client::{
-    RUNTIME_CONCLUSION_ATTACHMENTS_V1, RUNTIME_FLOW_INPUTS_V1, RUNTIME_TASK_DELIVERY_V1,
-};
+use crate::multica::client::RUNTIME_TASK_DELIVERY_V1;
 use crate::multica::task::{
     delivery_actions::{LocalDeliveryRequest, get_local_delivery_state, submit_local_delivery},
     execute::start_remote_queued_task,
@@ -346,6 +344,9 @@ fn managed_transcript_limits_tool_data_and_closes_a_paused_run() {
     );
     assert!(messages.iter().any(|m| m["type"] == "error"), "{serial}");
 }
+
+const FILE_DELIVERY_CAPABILITIES: &[&str] =
+    &["runtime-task-delivery-v1", "runtime-flow-file-delivery-v1"];
 
 fn claim_with_inputs() -> String {
     let mut claim: serde_json::Value =
@@ -838,7 +839,7 @@ fn http_gateway_verifies_uploads_and_creates_defects_over_contract_http() {
         "{}",
         requests[4]
     );
-    let registration = "runtime-assets-skill-v1, runtime-assets-workflow-roles-v1, runtime-task-delivery-v1, runtime-conclusion-attachments-v1, runtime-flow-inputs-v1, runtime-auto-execute-v1";
+    let registration = crate::multica::client::tests::EXPECTED_CLIENT_CAPABILITIES;
     for index in [1, 2, 3, 5] {
         assert_eq!(
             header(&requests[index], "x-client-capabilities"),
@@ -1170,7 +1171,7 @@ fn claimed_gateway_as(
     (gateway, target, task, paths)
 }
 
-/// E0/E2: a registration that negotiated `runtime-flow-inputs-v1` refuses a claim answered
+/// E0/E2: a registration that negotiated `runtime-flow-file-delivery-v1` refuses a claim answered
 /// without `flow.inputs` and gives the dispatched task back. An explicit list, empty or not,
 /// is accepted and carried as the claim's inputs.
 #[test]
@@ -1181,11 +1182,7 @@ fn http_gateway_requires_inputs_on_a_claim_only_once_negotiated() {
     let claim = claim_response("direct fixture request");
     // "Not loaded": refused, and the task goes back to the queue instead of staying dispatched.
     let (base, server) = mock_http(vec![(200, claim.clone()), (200, "{}".into())]);
-    let (gateway, target, _) = capable_desktop(
-        home.clone(),
-        base,
-        &[RUNTIME_TASK_DELIVERY_V1, RUNTIME_FLOW_INPUTS_V1],
-    );
+    let (gateway, target, _) = capable_desktop(home.clone(), base, FILE_DELIVERY_CAPABILITIES);
     assert!(gateway.claim_queued(&target).is_none());
     assert!(!gateway.holds_claim(&target));
     let requests = server.join().unwrap();
@@ -1219,13 +1216,10 @@ fn http_gateway_requires_inputs_on_a_claim_only_once_negotiated() {
     let mut listed: serde_json::Value = serde_json::from_str(&claim).unwrap();
     listed["task"]["flow"]["inputs"] = json!([]);
     let (base, server) = mock_http(vec![(200, listed.to_string())]);
-    let (gateway, target, _) = capable_desktop(
-        home.clone(),
-        base,
-        &[RUNTIME_TASK_DELIVERY_V1, RUNTIME_FLOW_INPUTS_V1],
-    );
+    let (gateway, target, _) = capable_desktop(home.clone(), base, FILE_DELIVERY_CAPABILITIES);
     let claimed = gateway.claim_queued(&target).expect("claim over HTTP");
     assert!(claimed.inputs_required);
+    assert!(claimed.node_rules.attachment_list);
     assert!(claimed.inputs.is_empty());
     assert_eq!(server.join().unwrap().len(), 1);
 
@@ -1236,11 +1230,7 @@ fn http_gateway_requires_inputs_on_a_claim_only_once_negotiated() {
                          "content_type": "text/markdown", "size_bytes": 45}]
     }]);
     let (base, server) = mock_http(vec![(200, listed.to_string())]);
-    let (gateway, target, _) = capable_desktop(
-        home.clone(),
-        base,
-        &[RUNTIME_TASK_DELIVERY_V1, RUNTIME_FLOW_INPUTS_V1],
-    );
+    let (gateway, target, _) = capable_desktop(home.clone(), base, FILE_DELIVERY_CAPABILITIES);
     let claimed = gateway.claim_queued(&target).expect("claim over HTTP");
     assert_eq!(claimed.inputs.len(), 1);
     assert_eq!(
@@ -1255,7 +1245,7 @@ fn http_gateway_requires_inputs_on_a_claim_only_once_negotiated() {
 }
 
 /// E1 through E0: a conclusion carries `attachment_ids` only for a registration that
-/// negotiated `runtime-conclusion-attachments-v1`, and never when the list is empty.
+/// negotiated `runtime-flow-file-delivery-v1`, and never when the list is empty.
 #[test]
 fn http_gateway_sends_attachment_ids_only_when_the_registration_negotiated_them() {
     let Some(home) = isolated_home() else {
@@ -1299,15 +1289,9 @@ fn http_gateway_sends_attachment_ids_only_when_the_registration_negotiated_them(
     // Negotiated: the list binds the files to the node and this round.
     let mut receipt = issue_snapshot("done", "completed");
     receipt["flow"]["nodes"][0]["output"]["attachments"] = json!([{"id": ids[0]}]);
-    let (base, server) = mock_http(vec![
-        (200, claim_response("direct fixture request")),
-        (200, receipt.to_string()),
-    ]);
-    let (gateway, target, task, _) = claimed_gateway_as(
-        home.clone(),
-        base,
-        &[RUNTIME_TASK_DELIVERY_V1, RUNTIME_CONCLUSION_ATTACHMENTS_V1],
-    );
+    let (base, server) = mock_http(vec![(200, claim_with_inputs()), (200, receipt.to_string())]);
+    let (gateway, target, task, _) =
+        claimed_gateway_as(home.clone(), base, FILE_DELIVERY_CAPABILITIES);
     assert_eq!(
         send(&gateway, &target, &task, ids.clone()),
         SubmissionReply::Accepted
@@ -1341,15 +1325,9 @@ fn http_gateway_sends_attachment_ids_only_when_the_registration_negotiated_them(
         let mut wrong = receipt.clone();
         wrong["attachments"] = json!([{"id": ids[0]}]);
         *wrong.pointer_mut(pointer).unwrap() = value;
-        let (base, server) = mock_http(vec![
-            (200, claim_response("direct fixture request")),
-            (200, wrong.to_string()),
-        ]);
-        let (gateway, target, task, _) = claimed_gateway_as(
-            home.clone(),
-            base,
-            &[RUNTIME_TASK_DELIVERY_V1, RUNTIME_CONCLUSION_ATTACHMENTS_V1],
-        );
+        let (base, server) = mock_http(vec![(200, claim_with_inputs()), (200, wrong.to_string())]);
+        let (gateway, target, task, _) =
+            claimed_gateway_as(home.clone(), base, FILE_DELIVERY_CAPABILITIES);
         assert_eq!(
             send(&gateway, &target, &task, ids.clone()),
             SubmissionReply::Unknown,
@@ -1360,15 +1338,9 @@ fn http_gateway_sends_attachment_ids_only_when_the_registration_negotiated_them(
     }
 
     // Negotiated, with nothing to bind: still no key.
-    let (base, server) = mock_http(vec![
-        (200, claim_response("direct fixture request")),
-        (200, "{}".into()),
-    ]);
-    let (gateway, target, task, _) = claimed_gateway_as(
-        home.clone(),
-        base,
-        &[RUNTIME_TASK_DELIVERY_V1, RUNTIME_CONCLUSION_ATTACHMENTS_V1],
-    );
+    let (base, server) = mock_http(vec![(200, claim_with_inputs()), (200, "{}".into())]);
+    let (gateway, target, task, _) =
+        claimed_gateway_as(home.clone(), base, FILE_DELIVERY_CAPABILITIES);
     assert_eq!(
         send(&gateway, &target, &task, Vec::new()),
         SubmissionReply::Accepted
@@ -1628,11 +1600,7 @@ fn http_gateway_downloads_every_input_with_the_task_token_into_the_input_directo
         (302, String::new()),
         (200, second.to_owned()),
     ]);
-    let (gateway, target, task, paths) = claimed_gateway_as(
-        home,
-        base,
-        &[RUNTIME_TASK_DELIVERY_V1, RUNTIME_FLOW_INPUTS_V1],
-    );
+    let (gateway, target, task, paths) = claimed_gateway_as(home, base, FILE_DELIVERY_CAPABILITIES);
     let store = DeliveryStore::open(&paths).unwrap();
     let dir = store.begin_inputs(&task).unwrap();
     let inputs = [
@@ -1693,11 +1661,8 @@ fn http_gateway_inputs_use_unique_ids_and_never_forward_tokens_to_external_downl
         (302, format!("{external}/blob")),
         (200, "second".into()),
     ]);
-    let (gateway, target, task, paths) = claimed_gateway_as(
-        home.clone(),
-        base,
-        &[RUNTIME_TASK_DELIVERY_V1, RUNTIME_FLOW_INPUTS_V1],
-    );
+    let (gateway, target, task, paths) =
+        claimed_gateway_as(home.clone(), base, FILE_DELIVERY_CAPABILITIES);
     let store = DeliveryStore::open(&paths).unwrap();
     let dir = store.begin_inputs(&task).unwrap();
     let a = Uuid::new_v4().to_string();
@@ -1825,11 +1790,8 @@ fn http_gateway_stops_the_inputs_with_the_reason_of_the_first_failure() {
     .enumerate()
     {
         let (base, server) = mock_http(vec![(200, claim_with_inputs()), (status, body.to_owned())]);
-        let (gateway, target, task, paths) = claimed_gateway_as(
-            home.clone(),
-            base,
-            &[RUNTIME_TASK_DELIVERY_V1, RUNTIME_FLOW_INPUTS_V1],
-        );
+        let (gateway, target, task, paths) =
+            claimed_gateway_as(home.clone(), base, FILE_DELIVERY_CAPABILITIES);
         let store = DeliveryStore::open(&paths).unwrap();
         let dir = store.begin_inputs(&task).unwrap();
         assert_eq!(

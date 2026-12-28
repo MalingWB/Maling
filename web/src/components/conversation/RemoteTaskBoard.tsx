@@ -18,6 +18,7 @@ import { LocalPendingSection, PendingBadge, PendingEntryView, type PendingAction
 import { RemoteTaskOptions, TaskSearch } from './RemoteTaskFilters';
 import { RemoteAutoExecuteSheet } from './RemoteAutoExecuteSheet';
 import { RemoteIssueProgress } from './RemoteIssueProgress';
+import { RemoteDeliveryActions, rowRun } from './RemoteDeliveryActions';
 import { RemoteTaskPreviewSheet } from './RemoteTaskPreviewSheet';
 import { remoteIssueTitle, remoteTaskName, type RemoteTaskExecuteTarget } from './remoteTaskDraft';
 import { mergeBoardPage, readBoardPage, type BoardWindow } from './remoteTaskBoardWindow';
@@ -360,7 +361,8 @@ export function RemoteTaskBoard({ workspacePicker, workspaceId, bindingGeneratio
       <TabsContent value={filters.filter} className="flex min-h-0 min-w-0 flex-col overflow-x-hidden overflow-y-auto px-5 pb-5 text-sm [overflow-wrap:anywhere] xl:px-6">
         {pendingScope && <LocalPendingSection pending={pending} actions={pendingActions} registration={identity}
           displayed={taskIndex} runs={local.runs} onSelectRun={onSelectRun} showUnmatched={!filtered} />}
-        {showLocalRuns && <LocalRuns local={local} matched={matched} onSelectRun={onSelectRun} />}
+        {showLocalRuns && <LocalRuns local={local} matched={matched} onSelectRun={onSelectRun}
+          registration={identity} actions={pendingActions} />}
         {(filters.filter === 'finished' || filters.filter === 'all') && !unavailable && <p className="pt-3 text-xs text-muted-foreground">{t('remote.board.recent')}</p>}
         {busy && !page && <p role="status" className="flex items-center justify-center gap-2 py-10 text-muted-foreground">
           <Loader2 className="size-4 animate-spin" />{t('remote.board.loading')}
@@ -400,6 +402,7 @@ export function RemoteTaskBoard({ workspacePicker, workspaceId, bindingGeneratio
     </Tabs>
     {panel?.kind === 'auto' ? <RemoteAutoExecuteSheet
       scope={scope} registrationId={panel.registration.registrationId} initialProjectId={filters.projectId}
+      autoNegotiated={page?.autoNegotiated}
       onClose={() => setPanel(null)} onSaved={() => void firstPage(true)} onAccessLost={scopedFailure} />
       : selected && panel && page && <RemoteTaskPreviewSheet
         key={JSON.stringify([panel.registration.registrationId, selected.task.remoteTaskId])}
@@ -449,14 +452,10 @@ const TaskRow = memo(function TaskRow({ task, issueTitle, registration, local, o
   const title = remoteTaskName(t, task, issueTitle);
   const status = TASK_STATES.find(item => item === task.status) ?? 'unknown';
   const queued = status === 'queued' && !!remoteTaskId.trim();
-  const item = pending?.item;
-  const run: Parameters<SelectRun> | null = localRun ? [localRun.projectId, localRun.taskId, localRun.runId, localRun.taskUuid]
-    : item?.kind === 'submission' && item.projectId && item.taskId && item.runId ? [item.projectId, item.taskId, item.runId]
-      : local && status !== 'unknown' ? [local.projectId!, local.localTaskId!, local.runId!] : null;
-  return <div data-testid={`remote-task-${remoteTaskId}`} className={cn(
-    'relative isolate col-span-full grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2 px-2 py-2.5 @2xl:grid-cols-subgrid',
-    run && 'rounded-md hover:bg-accent/50',
-  )}>
+  const run = rowRun(localRun, pending, status === 'unknown' ? undefined : local);
+  const active = localRun ? status === 'running' || status === 'dispatched' : local?.status === 'running';
+  return <div data-testid={`remote-task-${remoteTaskId}`}
+    className="col-span-full grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2 px-2 py-2.5 @2xl:grid-cols-subgrid">
     <div className="min-w-0 space-y-1">
       <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
         <h3 className="min-w-0 text-sm font-medium leading-5">{title}</h3>
@@ -475,28 +474,30 @@ const TaskRow = memo(function TaskRow({ task, issueTitle, registration, local, o
     )}>
       {t(`remote.board.status.${status}`)}
     </Badge>
-    {(queued || run) && <div className="col-span-full flex min-w-0 flex-wrap items-center justify-end gap-2 @2xl:col-span-1">
+    {(queued || run || pending) && <div className="col-span-full flex min-w-0 flex-wrap items-center justify-end gap-2 empty:hidden @2xl:col-span-1">
       {queued && <>
         <Button type="button" variant="outline" size="sm" data-testid={`remote-preview-${remoteTaskId}`} aria-haspopup="dialog"
-          className="relative z-10" onClick={() => onSelectTask(task, 'preview')}>{t('remote.board.preview')}</Button>
+          onClick={() => onSelectTask(task, 'preview')}>{t('remote.board.preview')}</Button>
         <Button type="button" size="sm" data-testid={`remote-execute-${remoteTaskId}`} disabled={executing || gate !== 'ready'}
-          className="relative z-10 disabled:pointer-events-auto" aria-busy={executing} onClick={() => onSelectTask(task, 'execute')}>
+          aria-busy={executing} onClick={() => onSelectTask(task, 'execute')}>
           {executing && <Loader2 className="animate-spin" />}{t('remote.board.execute')}</Button>
       </>}
+      <RemoteDeliveryActions registration={registration} remoteTaskId={remoteTaskId} run={run}
+        localDeliveryRevision={localRun && task.localDeliveryRevision} pending={pending} active={active} actions={pendingActions} />
       {run && <Button type="button" size="sm" variant="link" data-testid={`remote-open-${remoteTaskId}`}
-        aria-label={`${t('remote.board.openRun')} · ${title}`}
-        className="static cursor-pointer text-foreground after:absolute after:inset-0 after:rounded-md focus-visible:after:ring-2 focus-visible:after:ring-ring"
+        aria-label={`${t('remote.board.openRun')} · ${title}`} className="text-foreground"
         onClick={() => onSelectRun(...run)}><MessageSquare className="size-3.5" />{t('remote.board.openRun')}</Button>}
     </div>}
     {pending && <div data-testid={`local-pending-item-${remoteTaskId}`}
-      className="col-span-full flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 [&_button]:relative [&_button]:z-10 [&_button:disabled]:pointer-events-auto">
+      className="col-span-full flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5">
       <PendingEntryView entry={pending} registration={registration} actions={pendingActions} />
     </div>}
   </div>;
 });
 
-function LocalRuns({ local, matched, onSelectRun }: {
+function LocalRuns({ local, matched, onSelectRun, registration, actions }: {
   local: ReturnType<typeof useLocalRuns>; matched: Set<string>; onSelectRun: SelectRun;
+  registration: Registration | null; actions: PendingActions;
 }) {
   const { t } = useTranslation();
   const { live, history, expanded, runs } = local;
@@ -511,11 +512,15 @@ function LocalRuns({ local, matched, onSelectRun }: {
     </div>}
     {(other.length > 0 || (expanded && history?.status === 'ready')) && <section className="border-b border-border/60 py-3">
       <h2 className="mb-1 text-xs font-medium text-muted-foreground">{t(expanded ? 'remote.board.history' : 'remote.board.local')}</h2>
-      {other.map(row => <Button key={row.id} variant="ghost" size="sm" data-testid={`remote-local-${row.id}`}
-        className="flex h-auto w-full justify-start whitespace-normal py-2 text-left font-normal"
-        onClick={() => onSelectRun(row.projectId!, row.localTaskId!, row.runId!)}>
-        <MessageSquare className="text-muted-foreground" />{row.title}
-      </Button>)}
+      {other.map(row => <div key={row.id} className="flex min-w-0 flex-wrap items-center gap-2 py-2">
+        <span className="min-w-0 flex-[1_1_12rem] break-words">{row.title}</span>
+        {registration && liveIds.has(row.id) && <RemoteDeliveryActions registration={registration} remoteTaskId={row.id}
+          run={rowRun(undefined, undefined, row)} active actions={actions} />}
+        <Button variant="ghost" size="sm" data-testid={`remote-local-${row.id}`}
+          onClick={() => onSelectRun(row.projectId!, row.localTaskId!, row.runId!)}>
+          <MessageSquare />{t('remote.board.openRun')}
+        </Button>
+      </div>)}
       {expanded && history?.value?.length === 0 && <p className="text-xs text-muted-foreground">{t('remote.board.empty')}</p>}
     </section>}
   </>;

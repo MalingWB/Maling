@@ -885,9 +885,22 @@ pub fn claim_next_for_auto_dispatch(
     attempt_dir: &Utf8Path,
     expected_revision: u64,
 ) -> Result<AutoClaimResult> {
+    claim_auto_dispatch(attempt_dir, Some(expected_revision))
+}
+
+/// The running Direct worker has no deferred dispatch or stale selection.
+/// Choose the current head under the queue lock, preserving all other gates.
+pub(crate) fn claim_next_for_running_worker(attempt_dir: &Utf8Path) -> Result<AutoClaimResult> {
+    claim_auto_dispatch(attempt_dir, None)
+}
+
+fn claim_auto_dispatch(
+    attempt_dir: &Utf8Path,
+    expected_revision: Option<u64>,
+) -> Result<AutoClaimResult> {
     with_queue_lock(attempt_dir, |lease| {
         let mut queue = load_queue_unlocked(attempt_dir)?;
-        if queue.revision != expected_revision {
+        if expected_revision.is_some_and(|revision| queue.revision != revision) {
             return Ok(AutoClaimResult::Preempted);
         }
         if queue.auto_dispatch_suspended || auto_dispatch_is_suspended(attempt_dir) {
@@ -1961,6 +1974,25 @@ mod tests {
             AutoClaimResult::Preempted
         );
         assert_eq!(load_prompt_queue(&dir).unwrap().items.len(), 1);
+    }
+
+    #[test]
+    fn running_worker_claims_current_head_while_deferred_dispatch_stays_preempted() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = attempt_dir(&temp);
+        let first = enqueue_prompt(&dir, "first".to_owned(), vec![]).unwrap();
+        let revision = current_revision(&dir).unwrap();
+        enqueue_prompt(&dir, "second".to_owned(), vec![]).unwrap();
+        assert_eq!(
+            claim_next_for_auto_dispatch(&dir, revision).unwrap(),
+            AutoClaimResult::Preempted
+        );
+        let AutoClaimResult::Claimed(item) = claim_next_for_running_worker(&dir).unwrap() else {
+            panic!("expected the current head");
+        };
+        assert_eq!(item.id, first.id);
+        complete_accepted_prompt(&dir, &item.prompt_id).unwrap();
+        assert_eq!(load_prompt_queue(&dir).unwrap().items[0].content, "second");
     }
 
     #[test]

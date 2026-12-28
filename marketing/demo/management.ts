@@ -497,7 +497,7 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
         const tasks = demoPage(group.tasks, issueId === null ? null : cursor, ['tasks', scope, group.issueId], task => task.remoteTaskId);
         return { ...group, tasks: tasks.items, nextCursor: tasks.nextCursor };
       });
-      return { ...boardScope, groups, execution: 'gateway', nextCursor: page.nextCursor };
+      return { ...boardScope, groups, execution: 'gateway', autoNegotiated: false, nextCursor: page.nextCursor };
     },
     async getRemoteIssueProgress(locator) {
       if (locator.workspaceId !== workspace.id || locator.bindingGeneration !== bindingGeneration

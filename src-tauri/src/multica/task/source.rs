@@ -39,9 +39,8 @@ impl HttpTaskBoardSource {
             .try_state::<DesktopState>()
             .ok_or(MulticaError::NodeDeliveryUnavailable)?;
         desktop
-            .try_read_config(client_from_config)
+            .read_config(client_from_config)
             .map_err(|_| MulticaError::NodeDeliveryUnavailable)?
-            .flatten()
             .ok_or(MulticaError::NodeDeliveryUnavailable)
     }
 }
@@ -70,15 +69,13 @@ impl TaskBoardSource for HttpTaskBoardSource {
             return false;
         };
         desktop
-            .try_read_config(|config| {
+            .read_config(|config| {
                 client_from_config(config).is_some()
                     && config
                         .desktop_multica_workspaces
                         .iter()
                         .any(|workspace| workspace.id == binding.scope.workspace_id)
             })
-            .ok()
-            .flatten()
             .unwrap_or(false)
     }
 
@@ -411,6 +408,7 @@ fn map_group(issue: DaemonTaskBoardIssue) -> RemoteTaskGroupVm {
                 remote_task_id: row.task_id,
                 task_title: non_empty(row.thread_name).or_else(|| non_empty(row.title)),
                 local_run: None,
+                local_delivery_revision: None,
                 node_name: node_name.unwrap_or_default(),
                 round: row.round.unwrap_or(0),
                 agent_name: non_empty(row.agent_name)

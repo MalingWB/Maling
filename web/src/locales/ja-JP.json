@@ -3587,7 +3587,6 @@
       "removeForgeBinding": "生成のバインドを解除",
       "forgeProjectMismatch": "生成元は別のプロジェクトに属しています。そのプロジェクトに切り替えるか、入力欄の生成タグを外してから送信してください",
       "forgeRequiresDirect": "生成セッションは Direct モードで実行します。切り替えてから送信してください",
-      "remoteTaskSubmit": "引き受けて実行",
       "removeRemoteTask": "リモートタスクを解除",
       "remoteTaskRunMode": "リモートタスクは Direct または Workflow モードで実行します。切り替えてから送信してください"
     },
@@ -3800,6 +3799,7 @@
       "concurrency": "この端末で同時に実行できるタスク数の上限",
       "selectProject": "リモートプロジェクトを選択",
       "enable": "このプロジェクトのタスクを自動実行",
+      "notNegotiated": "この端末での自動実行に必要な機能の一部がサーバーで有効になっていません。設定は保存できますが、現時点ではタスクを自動で引き受けません。",
       "policy": "対象のタスクは専用の worktree で Direct モードで実行され、結果が自動送信されます。オフにしても、開始済みのタスクは続行されます。",
       "local": "ローカルワークスペース",
       "branch": "ベースブランチ",
@@ -3855,8 +3855,6 @@
       "reviewFailed": "納品結果を読み込めませんでした",
       "submit": "送信",
       "submitting": "送信中…",
-      "paused": "一時停止中",
-      "continue": "続行",
       "abandon": "タスクを放棄",
       "abandonHint": "この端末での実行を停止します。この会話からタスクを続行したり、結果を送信したりできなくなります。",
       "factUploaded": "アップロード済みの添付ファイル：{{field}}",
@@ -3959,8 +3957,7 @@
       },
       "content": "タスクの内容",
       "resultUnknown": "Multica でノードの状態を確認してください。",
-      "resultMissing": "まだ納品結果がありません。会話を続けて Agent に結果の作成を依頼してください。",
-      "resultDraft": "現在の納品結果"
+      "resultMissing": "まだ納品結果がありません。会話を続けて Agent に結果の作成を依頼してください。"
     },
     "connect": {
       "body": "接続しようとしています:",

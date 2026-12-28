@@ -112,21 +112,20 @@ pub struct RegisterRequest {
 /// 预览的 `handoff_note` 换成净化版，claim 的 skill 列表剔除 `multica-flow-nodes`。
 pub(crate) const RUNTIME_TASK_DELIVERY_V1: &str = "runtime-task-delivery-v1";
 
-/// E0 能力键（2026-12-27 扩展需求确认单，键名由码灵提出、对方尚未回复）：结论体可带
-/// `attachment_ids`，随通过或不通过受理把文件正式绑定到本任务、节点和轮次（E1）。
-/// 生效面：[`FlowCompleteBody::attachment_ids`] / [`FlowRoundFailBody::attachment_ids`]。
-pub(crate) const RUNTIME_CONCLUSION_ATTACHMENTS_V1: &str = "runtime-conclusion-attachments-v1";
+/// 同一能力同时启用结论 `attachment_ids`（E1）和领取时必需的 `flow.inputs`（E2）。
+pub(crate) const RUNTIME_FLOW_FILE_DELIVERY_V1: &str = "runtime-flow-file-delivery-v1";
 
-/// E0 能力键：claim 响应的 `flow.inputs` 给出上游最新已结束轮次的正式附件（E2）。回显后
-/// 键缺失表示未加载，领取必须失败；未回显时码灵不要求该键。
-pub(crate) const RUNTIME_FLOW_INPUTS_V1: &str = "runtime-flow-inputs-v1";
+/// 任务行快照 `auto_execute` 与自动领取（E3）。
+pub(crate) const RUNTIME_FLOW_AUTO_EXECUTE_V1: &str = "runtime-flow-auto-execute-v1";
 
-/// E0 能力键：任务行快照 `auto_execute` 与自动领取（E3）。
-pub(crate) const RUNTIME_AUTO_EXECUTE_V1: &str = "runtime-auto-execute-v1";
-
-/// 本 daemon 声明的全部能力，随每个请求发送；服务端只在注册时读取。
-/// 与上面四个常量逐项对应；新增能力时两处同步。
-const CLIENT_CAPABILITIES: &str = "runtime-assets-skill-v1, runtime-assets-workflow-roles-v1, runtime-task-delivery-v1, runtime-conclusion-attachments-v1, runtime-flow-inputs-v1, runtime-auto-execute-v1";
+/// 本 daemon 声明的全部能力；服务端只在注册时读取。
+const CLIENT_CAPABILITIES: &[&str] = &[
+    "runtime-assets-skill-v1",
+    "runtime-assets-workflow-roles-v1",
+    RUNTIME_TASK_DELIVERY_V1,
+    RUNTIME_FLOW_FILE_DELIVERY_V1,
+    RUNTIME_FLOW_AUTO_EXECUTE_V1,
+];
 
 /// 单个执行 runtime。`type` = provider 路由键（如 `claude-acp`，**服务端 runtime 行唯一键
 /// `(workspace_id, daemon_id, provider)` 的一部分，一经绑定不可变**——换值 = 服务端新建
@@ -387,7 +386,7 @@ pub struct DaemonTaskFlow {
     #[serde(default)]
     pub output_schema: Option<serde_json::Value>,
     /// E2：只在键出现时有值。`[]` 是确实没有上游文件；键缺失（或 `null`）是未加载，
-    /// 服务端回显 [`RUNTIME_FLOW_INPUTS_V1`] 后不得驱动 Agent。
+    /// 服务端回显 [`RUNTIME_FLOW_FILE_DELIVERY_V1`] 后不得驱动 Agent。
     #[serde(default)]
     pub inputs: Option<Vec<DaemonTaskFlowInput>>,
 }
@@ -486,7 +485,7 @@ pub(crate) struct FlowCompleteBody {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub note: String,
     /// E1：随结论受理一次性绑定到本任务、节点和轮次的正式附件；为空不发送该键
-    /// （未回显 [`RUNTIME_CONCLUSION_ATTACHMENTS_V1`] 的服务端会静默忽略它）。
+    /// （未回显 [`RUNTIME_FLOW_FILE_DELIVERY_V1`] 的服务端会静默忽略它）。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub attachment_ids: Vec<String>,
 }
@@ -1085,7 +1084,10 @@ fn daemon_headers() -> reqwest::header::HeaderMap {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
         "x-client-capabilities",
-        reqwest::header::HeaderValue::from_static(CLIENT_CAPABILITIES),
+        CLIENT_CAPABILITIES
+            .join(", ")
+            .parse()
+            .expect("static daemon capability names form a valid header"),
     );
     headers
 }
@@ -3461,6 +3463,9 @@ pub(crate) mod tests {
         assert!(legacy.pending_runtime_assets.is_none());
     }
 
+    // Wire contract from the server, not derived from the production declaration.
+    pub(crate) const EXPECTED_CLIENT_CAPABILITIES: &str = "runtime-assets-skill-v1, runtime-assets-workflow-roles-v1, runtime-task-delivery-v1, runtime-flow-file-delivery-v1, runtime-flow-auto-execute-v1";
+
     #[tokio::test]
     async fn register_declares_capabilities_in_the_client_capabilities_header() {
         let (base, server) = mock_http_responses(vec![(
@@ -3489,37 +3494,15 @@ pub(crate) mod tests {
             vec![RUNTIME_TASK_DELIVERY_V1.to_string()]
         );
         let call = server.join().unwrap().remove(0);
-        let (headers, body) = call.split_once("\r\n\r\n").unwrap();
+        let body = request_body(&call);
         // The server reads the declaration from this header only (2026-12-25
         // reference 3.1); a capabilities field in the JSON body is ignored.
-        let lower = headers.to_ascii_lowercase();
-        let header = lower
-            .lines()
-            .find_map(|line| line.strip_prefix("x-client-capabilities: "))
-            .unwrap_or_default();
-        assert!(
-            header
-                .split(',')
-                .map(str::trim)
-                .any(|item| item == RUNTIME_TASK_DELIVERY_V1),
-            "X-Client-Capabilities: {header}"
-        );
-        // E0：三个新能力键同样只能从这个请求头声明；服务端未回显的按不支持处理。
-        for key in [
-            RUNTIME_CONCLUSION_ATTACHMENTS_V1,
-            RUNTIME_FLOW_INPUTS_V1,
-            RUNTIME_AUTO_EXECUTE_V1,
-        ] {
-            assert!(
-                header.split(',').map(str::trim).any(|item| item == key),
-                "X-Client-Capabilities: {header} lacks {key}"
-            );
-        }
+        let header = request_header(&call, "x-client-capabilities").unwrap();
+        assert_eq!(header, EXPECTED_CLIENT_CAPABILITIES);
         assert!(!body.contains("metadata"), "register body: {body}");
-        assert!(
-            !body.contains("runtime-flow-inputs-v1"),
-            "register body: {body}"
-        );
+        for key in EXPECTED_CLIENT_CAPABILITIES.split(", ") {
+            assert!(!body.contains(key), "register body: {body}");
+        }
     }
 
     #[tokio::test]
@@ -3603,7 +3586,7 @@ pub(crate) mod tests {
                 headers
                     .lines()
                     .find_map(|s| s.strip_prefix("x-client-capabilities: ")),
-                Some(CLIENT_CAPABILITIES)
+                Some(EXPECTED_CLIENT_CAPABILITIES)
             );
             assert!(headers.contains("authorization: bearer daemon-token"));
         }
@@ -4783,11 +4766,17 @@ pub(crate) mod tests {
         let (base, handle) = mock_http_responses(vec![
             (
                 200,
-                r#"{"tasks":[{"task_id":"t1","project_id":"p","issue_id":"i","flow_node_run_id":"f","node_id":"n","run_id":"r","round":3}],"next_cursor":"a+/="}"#,
+                r#"{"runtime_id":"rt","tasks":[{"task_id":"t1","project_id":"p","issue_id":"i","flow_node_run_id":"f","node_id":"n","run_id":"r","round":3}],"total":1,"limit":1,"next_cursor":"a+/="}"#,
             ),
             (200, r#"{"tasks":[],"next_cursor":null}"#),
+            // The client always filters by project. An unassigned task cannot be a candidate.
+            (
+                200,
+                r#"{"tasks":[{"task_id":"t2","project_id":null,"issue_id":"i","flow_node_run_id":"f","node_id":"n","run_id":"r","round":3}],"next_cursor":null}"#,
+            ),
         ]);
         let client = test_client(base);
+        assert!(client.daemon_auto_pending("rt", "", None).await.is_err());
         let page = client.daemon_auto_pending("rt", "p", None).await.unwrap();
         assert_eq!(page.tasks[0].task_id, "t1");
         assert_eq!(page.tasks[0].target.round, 3);
@@ -4797,11 +4786,14 @@ pub(crate) mod tests {
             .unwrap();
         assert!(page.tasks.is_empty());
         assert!(page.next_cursor.is_none());
+        assert!(client.daemon_auto_pending("rt", "p", None).await.is_err());
         let requests = handle.join().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert!(requests[0].starts_with(
-            "GET /api/daemon/runtimes/rt/tasks/auto-pending?project_id=p&limit=1 HTTP/"
-        ));
+        assert_eq!(requests.len(), 3);
+        assert!(
+            requests.iter().all(|request| request.starts_with(
+                "GET /api/daemon/runtimes/rt/tasks/auto-pending?project_id=p&limit=1"
+            ))
+        );
         assert!(requests[1].contains("&cursor=a%2B%2F%3D"));
         assert!(requests.iter().all(|r| {
             r.to_ascii_lowercase()
@@ -6538,7 +6530,7 @@ pub(crate) mod tests {
         assert!(requests[0].starts_with("POST /api/upload-file HTTP/1.1\r\n"));
         assert!(requests[1].starts_with("GET /api/me HTTP/1.1\r\n"));
         assert_eq!(capabilities(&requests[0]), ["stable_attachment_urls"]);
-        assert_eq!(capabilities(&requests[1]), [CLIENT_CAPABILITIES]);
+        assert_eq!(capabilities(&requests[1]), [EXPECTED_CLIENT_CAPABILITIES]);
     }
 
     #[tokio::test]

@@ -8,6 +8,10 @@ import type { LocalDeliveryDraftVm } from '@/types';
 import { absent, byId, click, contains, deferred, draft, locator, reads } from './remote-task-board-fixture';
 import { RemoteDeliverySheet } from '@/components/conversation/RemoteDeliverySheet';
 
+vi.mock('@/components/workspace/files/ReadonlyTextWorkspaceViewer', () => ({
+  ReadonlyTextWorkspaceViewer: ({ value }: { value: string }) => <div>{value}</div>,
+}));
+
 const review = reads.reviewLocalDelivery;
 const submit = reads.submitLocalDelivery;
 const defect = { ordinal: 0, title: 'Retry not handled', severity: 'critical' as const, foundStage: 'test' as const };
@@ -133,14 +137,23 @@ describe('remote delivery sheet', () => {
     expect(review).toHaveBeenCalledTimes(3);
   });
 
-  it('saves a delivery file and opens its remote link without a workspace without offering a preview', async () => {
+  it('previews on demand in the same sheet without a workspace, then returns to save or open the remote link', async () => {
     review.mockResolvedValue(sheetDraft({ attachments: [file('report', 'report.md', { markdownUrl: reportLink }), file('evidence', 'evidence.png', { bytes: 2048 })] }));
     reads.pickSaveDestination.mockResolvedValue('D:/out/report.md');
     reads.exportLocalDeliveryFile.mockResolvedValue(undefined);
     await openSheet();
     contains(text(), ['report', 'report.md', formatSize(10), 'evidence.png', formatSize(2048)]);
-    expect(absent('remote-delivery-file-report-preview')).toBe(true);
-    expect(absent('remote-delivery-file-evidence-preview')).toBe(true);
+    expect(reads.readLocalDeliveryFile).not.toHaveBeenCalled();
+    reads.readLocalDeliveryFile.mockResolvedValue({ title: 'report.md', kind: 'remote-delivery-file', content: 'Report body', metadata: { encoding: 'text' } });
+    const scroll = byId('remote-delivery-scroll');
+    await click(byId('remote-delivery-file-report-preview'));
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(reads.readLocalDeliveryFile).toHaveBeenCalledExactlyOnceWith({ locator, revision: 3, field: 'report' });
+    expect(document.querySelectorAll('[role="dialog"]')).toHaveLength(1);
+    expect(text()).toContain('Report body');
+    await click(byId('remote-delivery-preview-back'));
+    expect(byId('remote-delivery-scroll')).toBe(scroll);
+    expect(review).toHaveBeenCalledTimes(1);
     await click(byId('remote-delivery-file-report-remote'));
     expect(reads.openExternalUrl).toHaveBeenCalledExactlyOnceWith(reportLink);
     expect(absent('remote-delivery-file-evidence-remote')).toBe(true);

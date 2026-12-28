@@ -29,8 +29,8 @@ use crate::multica::{
         CreateBugOutcome, DaemonIssueAttachment, DaemonIssueChild, DaemonIssueDetail,
         DaemonIssueFlow, DaemonIssueNode, DaemonIssueNodeOutput, DaemonIssueNodeTask, DaemonTask,
         DaemonTaskFlow, DaemonTaskFlowAttachment, DaemonTaskFlowInput, DaemonTaskFlowNode,
-        DaemonTaskFlowRun, DaemonWriteOutcome, RUNTIME_CONCLUSION_ATTACHMENTS_V1,
-        RUNTIME_FLOW_INPUTS_V1, RUNTIME_TASK_DELIVERY_V1, UploadFileOutcome, UploadedAttachment,
+        DaemonTaskFlowRun, DaemonWriteOutcome, RUNTIME_TASK_DELIVERY_V1, UploadFileOutcome,
+        UploadedAttachment,
     },
     shared_state,
     state::RuntimeRegistration,
@@ -463,14 +463,13 @@ fn claim_mapping_accepts_valid_claim_and_defaults_schema_to_empty_array() {
     assert_eq!(claim.project_id, None);
 }
 
-/// E0/E2: only a server that echoed `runtime-flow-inputs-v1` owes `flow.inputs`. For it a
+/// E0/E2: only a server that echoed `runtime-flow-file-delivery-v1` owes `flow.inputs`. For it a
 /// missing key refuses the claim; for any other server the key is not required.
 #[test]
 fn claim_mapping_requires_inputs_only_when_the_registration_negotiated_them() {
     let now = Instant::now();
     let negotiated = Negotiated {
-        inputs_required: true,
-        attachment_list: true,
+        file_delivery: true,
     };
     // The explicit empty list is a valid answer: there simply are no upstream files.
     let mut empty = daemon_task();
@@ -1600,27 +1599,10 @@ fn negotiated_capabilities_come_from_the_registration_instance() {
         Negotiated::of(&registration(&[RUNTIME_TASK_DELIVERY_V1])),
         Negotiated::default()
     );
-    assert_eq!(
-        Negotiated::of(&registration(&[RUNTIME_FLOW_INPUTS_V1])),
-        Negotiated {
-            inputs_required: true,
-            attachment_list: false,
-        }
-    );
-    let both = registration(&[RUNTIME_CONCLUSION_ATTACHMENTS_V1, RUNTIME_FLOW_INPUTS_V1]);
-    assert_eq!(
-        Negotiated::of(&both),
-        Negotiated {
-            inputs_required: true,
-            attachment_list: true,
-        }
-    );
-    // `has_capability` answers from the saved echo, and never for a key the server left out.
-    assert!(both.has_capability(RUNTIME_CONCLUSION_ATTACHMENTS_V1));
-    assert!(
-        !registration(&[RUNTIME_FLOW_INPUTS_V1]).has_capability(RUNTIME_CONCLUSION_ATTACHMENTS_V1)
-    );
-    assert!(!registration(&[]).has_capability(RUNTIME_FLOW_INPUTS_V1));
+    let auto = registration(&[RUNTIME_TASK_DELIVERY_V1, "runtime-flow-auto-execute-v1"]);
+    assert!(!Negotiated::of(&auto).file_delivery);
+    let files = registration(&[RUNTIME_TASK_DELIVERY_V1, "runtime-flow-file-delivery-v1"]);
+    assert!(Negotiated::of(&files).file_delivery);
 }
 
 #[test]

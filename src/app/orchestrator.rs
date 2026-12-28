@@ -18061,9 +18061,10 @@ fn drive_from_node_with_initial_session(
         // user turn does not change when that happens, so allocate its
         // identity at the orchestration boundary rather than inside an ACP
         // runtime (which is deliberately short lived).
-        let logical_prompt_id = logical_prompt_id(resume_prompt_id.clone());
+        let mut logical_prompt_id = logical_prompt_id(resume_prompt_id.clone());
         let mut auto_retry_attempts = 0;
         let mut acp_execution: Option<Arc<crate::provider::AcpScheduledExecution>> = None;
+        let mut _queued_delivery = None;
         let execution_result = loop {
             if !attempt_execution_is_still_current_running(
                 app,
@@ -18221,6 +18222,39 @@ fn drive_from_node_with_initial_session(
                         continue;
                     }
                     break Err(err);
+                }
+                Ok(done)
+                    if done.outcome == Some(NodeOutcome::Success) && app.has_direct_delivery() =>
+                {
+                    // Drain before committing the node. The next visible input owns
+                    // a new ACP turn, but the same run, worker and remote claim.
+                    let (next, reference) =
+                        match app.next_direct_delivery_input(run, &logical_prompt_id) {
+                            Ok(Some(next)) => next,
+                            Ok(None) => break Ok(done),
+                            Err(error) => break Err(error),
+                        };
+                    let input = next.item.to_conversation_prompt_input();
+                    logical_prompt_id = next.item.prompt_id.clone();
+                    session_mode = SessionMode::Continue;
+                    continue_ref = Some(reference);
+                    resume_prompt = Some(conversation_agent_prompt_text(
+                        &input,
+                        app.config.desktop_language,
+                    ));
+                    prompt_display = Some(input);
+                    resume_prompt_visibility = PromptVisibility::Visible;
+                    resume_input_attachment_paths = next
+                        .item
+                        .attachment_paths
+                        .iter()
+                        .map(|path| next.dir.join(path).to_string())
+                        .collect();
+                    user_prompt_render_mode = UserPromptRenderMode::UserMessage;
+                    runtime_control_intent = RuntimeControlIntent::ManualFollowUp;
+                    _queued_delivery = Some(next);
+                    acp_execution = None;
+                    auto_retry_attempts = 0;
                 }
                 ok => break ok,
             }

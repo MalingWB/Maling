@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Loader2 } from 'lucide-react';
 import { useStableCallbacks } from '@/hooks/use-stable-callbacks';
@@ -15,10 +15,15 @@ import {
 } from './DeliveryAttachments';
 import { canSubmit, errorCode, stopError } from './deliveryRevisionModel';
 import { readFailure, type AccessLost } from './remoteTaskReads';
+import type { DeliveryPreviewResource } from '@/components/workspace/files/ConversationAssetWorkspacePanel';
+
+const AssetPreview = lazy(() => import('@/components/workspace/files/ConversationAssetWorkspacePanel')
+  .then(module => ({ default: module.ConversationAssetWorkspacePanel })));
 
 export interface RemoteDeliverySheetProps {
   locator: RemoteQueueLocator;
   revision: number;
+  onAccepted?: () => void;
   staleAfterChange?: boolean;
   readOnly?: boolean;
   onClose: () => void;
@@ -89,8 +94,10 @@ export function RemoteDeliverySheet(props: RemoteDeliverySheetProps) {
     try {
       const next = await submitLocalDelivery(target);
       if (token !== sequence.current) return;
-      if (next.submission.state === 'accepted') handlers.onClose();
-      else setState({ stage: 'review', draft: next, error: null, submitting: false });
+      if (next.submission.state === 'accepted') {
+        props.onAccepted?.();
+        handlers.onClose();
+      } else setState({ stage: 'review', draft: next, error: null, submitting: false });
     } catch (error) {
       if (token !== sequence.current) return;
       readFailure(error, handlers.onAccessLost);
@@ -100,19 +107,17 @@ export function RemoteDeliverySheet(props: RemoteDeliverySheetProps) {
     }
   }
 
-  const scopeKey = workspace?.scopeKey ?? null;
+  const [preview, setPreview] = useState<DeliveryPreviewResource | null>(null);
   const attachmentActions: DeliveryAttachmentActions = {
-    ...(workspace && scopeKey && draft && {
-      preview: (attachment) => {
-        const delivery = { locator: target.locator, revision: draft.revision, field: attachment.field };
-        void workspace.openResource({
-          kind: 'conversation-asset', assetKind: 'remote-delivery-file', key: remoteDeliveryFileWorkspaceResourceKey(delivery),
-          scopeKey, title: attachment.name, attention: false, name: attachment.name, path: null, delivery,
-        });
-        // The sheet covers the right workspace: close it so the file is where the user looks.
-        handlers.onClose();
-      },
-    }),
+    preview: attachment => {
+      const delivery = { ...target, field: attachment.field };
+      const resource: DeliveryPreviewResource = { assetKind: 'remote-delivery-file', name: attachment.name,
+        key: remoteDeliveryFileWorkspaceResourceKey(delivery), delivery };
+      if (!workspace?.scopeKey) return setPreview(resource);
+      void workspace.openResource({ ...resource, kind: 'conversation-asset', scopeKey: workspace.scopeKey,
+        title: attachment.name, attention: false, path: null });
+      handlers.onClose();
+    },
     saveAs: async (attachment) => {
       if (!draft) return;
       const destination = await pickSaveDestination(attachment.name);
@@ -132,10 +137,15 @@ export function RemoteDeliverySheet(props: RemoteDeliverySheetProps) {
         maxSize={960}
         className="min-h-0 min-w-0 gap-0 overflow-hidden"
       >
-        <SheetHeader className="shrink-0 pr-12">
-          <SheetTitle className="[overflow-wrap:anywhere]">{t('remote.delivery.reviewTitle')}</SheetTitle>
+        <SheetHeader className="shrink-0 flex-row items-center pr-12">
+          {preview && <Button type="button" variant="ghost" size="sm" data-testid="remote-delivery-preview-back"
+            onClick={() => setPreview(null)}>{t('common.back')}</Button>}
+          <SheetTitle className="min-w-0 [overflow-wrap:anywhere]">{t('remote.delivery.reviewTitle')}</SheetTitle>
         </SheetHeader>
-        <div data-testid="remote-delivery-scroll" className={DELIVERY_SCROLL_CLASS}>
+        {preview && <Suspense fallback={<p role="status" className="p-4 text-sm text-muted-foreground">{t('turnFiles.loading')}</p>}>
+          <AssetPreview resource={preview} />
+        </Suspense>}
+        <div hidden={!!preview} data-testid="remote-delivery-scroll" className={DELIVERY_SCROLL_CLASS}>
           {state.stage === 'loading' && <p role="status" className="flex items-center gap-2 text-muted-foreground">
             <Loader2 className="size-4 animate-spin" />{t('remote.delivery.loading')}
           </p>}
@@ -145,7 +155,7 @@ export function RemoteDeliverySheet(props: RemoteDeliverySheetProps) {
             <DraftSummary draft={draft} attachmentActions={attachmentActions} disabled={busy} />
           </>}
         </div>
-        {state.stage === 'review' && draft && <div className={DELIVERY_FOOTER_CLASS}>
+        {!preview && state.stage === 'review' && draft && <div className={DELIVERY_FOOTER_CLASS}>
           {state.error !== null && <DeliveryErrorLine error={state.error} />}
           {stale && <p role="alert" className="text-sm text-destructive">{t('errors.delivery.stale_after_change')}</p>}
           {draft.submission.state === 'none' && (allowed || stale) && <div className="flex flex-wrap items-center justify-end gap-2">

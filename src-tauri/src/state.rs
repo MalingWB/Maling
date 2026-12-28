@@ -812,6 +812,16 @@ impl DesktopState {
             .clone())
     }
 
+    /// Blocking workers only. Project the needed fields without cloning the whole context.
+    /// The callback must not perform I/O or acquire other locks.
+    pub(crate) fn read_config<T>(&self, read: impl FnOnce(&RuntimeConfig) -> T) -> Result<T> {
+        let context = self
+            .context
+            .lock()
+            .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))?;
+        Ok(read(&context.config))
+    }
+
     /// A remote commit may already hold its binding/file transaction. Never wait for
     /// unrelated settings I/O or copy the entire desktop context just to check authority.
     pub(crate) fn try_read_config<T>(

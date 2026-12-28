@@ -246,13 +246,16 @@ pub(super) struct Binding {
 
 #[derive(Clone, Copy)]
 enum Access {
+    /// Execution and delivery may already own a transaction; fail closed without waiting.
     Required,
+    /// Read-only board and pending commands run on a blocking worker without other locks.
+    BoardRead,
     IssueDetail,
     BoardProbe,
 }
 
-// Fail closed on contention. Both board reads and worker live() must take a
-// coherent snapshot without waiting for a settings writer or doing I/O here.
+// Only the blocking read paths may wait for an in-memory snapshot. Lock order is
+// binding -> config (released) -> runtime. No guard escapes into HTTP or storage.
 fn with_registration<R: Runtime, T>(
     app: &AppHandle<R>,
     shared: &SharedMulticaState,
@@ -264,33 +267,51 @@ fn with_registration<R: Runtime, T>(
     let sync = app
         .try_state::<WorkspaceSync>()
         .ok_or(MulticaError::RuntimeOffline)?;
-    let binding = sync
-        .try_binding()
-        .map_err(|_| MulticaError::RuntimeOffline)?;
+    let board_read = matches!(
+        access,
+        Access::BoardRead | Access::BoardProbe | Access::IssueDetail
+    );
+    let binding = if board_read {
+        sync.binding()?
+    } else {
+        sync.try_binding()
+            .map_err(|_| MulticaError::RuntimeOffline)?
+    };
     if *binding != generation {
         return Err(MulticaError::AuthFailed(String::new()));
     }
     let desktop = app
         .try_state::<DesktopState>()
         .ok_or(MulticaError::RuntimeOffline)?;
-    let origin = desktop
-        .try_read_config(|config| {
-            config
-                .desktop_multica_pat
-                .as_deref()
-                .filter(|pat| !pat.trim().is_empty())?;
-            config
-                .desktop_multica_workspaces
-                .iter()
-                .find(|ws| ws.id == workspace)?;
-            transcript::origin(config)
-        })
-        .map_err(|_| MulticaError::RuntimeOffline)?
-        .ok_or(MulticaError::RuntimeOffline)?
-        .ok_or_else(|| MulticaError::AuthFailed(String::new()))?;
-    let mut state = shared
-        .try_lock()
-        .map_err(|_| MulticaError::RuntimeOffline)?;
+    let read_origin = |config: &gold_band::config::RuntimeConfig| {
+        config
+            .desktop_multica_pat
+            .as_deref()
+            .filter(|pat| !pat.trim().is_empty())?;
+        config
+            .desktop_multica_workspaces
+            .iter()
+            .find(|ws| ws.id == workspace)?;
+        transcript::origin(config)
+    };
+    let origin = if board_read {
+        desktop
+            .read_config(read_origin)
+            .map_err(|_| MulticaError::RuntimeOffline)?
+    } else {
+        desktop
+            .try_read_config(read_origin)
+            .map_err(|_| MulticaError::RuntimeOffline)?
+            .ok_or(MulticaError::RuntimeOffline)?
+    }
+    .ok_or_else(|| MulticaError::AuthFailed(String::new()))?;
+    let mut state = if board_read {
+        shared.lock().map_err(|_| MulticaError::RuntimeOffline)?
+    } else {
+        shared
+            .try_lock()
+            .map_err(|_| MulticaError::RuntimeOffline)?
+    };
     if state.auth_invalidated {
         return Err(MulticaError::TokenInvalid(String::new()));
     }

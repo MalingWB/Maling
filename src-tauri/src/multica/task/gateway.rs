@@ -42,8 +42,8 @@ use crate::{
         client::{
             BlockIssueBody, CreateBugBody, CreateBugOutcome, DaemonIssueAttachment,
             DaemonIssueChild, DaemonIssueDetail, DaemonIssueNode, DaemonTask, DaemonWriteOutcome,
-            FlowCompleteBody, FlowRoundFailBody, MulticaClient, RUNTIME_CONCLUSION_ATTACHMENTS_V1,
-            RUNTIME_FLOW_INPUTS_V1, RUNTIME_TASK_DELIVERY_V1, UploadFileOutcome,
+            FlowCompleteBody, FlowRoundFailBody, MulticaClient, RUNTIME_FLOW_FILE_DELIVERY_V1,
+            RUNTIME_TASK_DELIVERY_V1, UploadFileOutcome,
         },
         config::{get_pat, multica_base_url, multica_settings},
         state::RuntimeRegistration,
@@ -306,7 +306,7 @@ pub(super) enum ClaimRejection {
     MissingIssue,
     MissingToken,
     MissingFlow,
-    /// The server negotiated `runtime-flow-inputs-v1` and still answered without `flow.inputs`.
+    /// The server negotiated `runtime-flow-file-delivery-v1` and still answered without `flow.inputs`.
     MissingInputs,
     MissingFlowRun,
     MissingFlowNode,
@@ -314,22 +314,16 @@ pub(super) enum ClaimRejection {
     InvalidSchema,
 }
 
-/// What the registration instance that makes a claim negotiated with the server (E0). Both
-/// flags come from one instance, so a claim never mixes two registrations' capabilities.
+/// E1 and E2 are inseparable for a given registration, even on a claim with no inputs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Negotiated {
-    /// `runtime-flow-inputs-v1`: a claim without `flow.inputs` is refused.
-    pub(super) inputs_required: bool,
-    /// `runtime-conclusion-attachments-v1`: a conclusion carries `attachment_ids`.
-    pub(super) attachment_list: bool,
+    pub(super) file_delivery: bool,
 }
 
 impl Negotiated {
-    /// A capability the server did not echo back is not supported.
     pub(super) fn of(registration: &RuntimeRegistration) -> Self {
         Self {
-            inputs_required: registration.has_capability(RUNTIME_FLOW_INPUTS_V1),
-            attachment_list: registration.has_capability(RUNTIME_CONCLUSION_ATTACHMENTS_V1),
+            file_delivery: registration.has_capability(RUNTIME_FLOW_FILE_DELIVERY_V1),
         }
     }
 }
@@ -377,14 +371,14 @@ pub(super) fn map_claim(
     // capability and omits it has not loaded the inputs, so nothing may drive the Agent.
     let inputs = match flow.inputs {
         Some(inputs) => inputs,
-        None if negotiated.inputs_required => return Err(ClaimRejection::MissingInputs),
+        None if negotiated.file_delivery => return Err(ClaimRejection::MissingInputs),
         None => Vec::new(),
     };
     // Omission means one round. Only explicit zero means unlimited.
     let node_rules = NodeRules {
         can_fail: flow.rounds_max.unwrap_or(1) != 1,
         require_output: flow.require_output.unwrap_or(false),
-        attachment_list: negotiated.attachment_list,
+        attachment_list: negotiated.file_delivery,
     };
     let flow_run_id =
         non_empty(flow.run.and_then(|run| run.id)).ok_or(ClaimRejection::MissingFlowRun)?;
@@ -426,7 +420,7 @@ pub(super) fn map_claim(
         output_schema: schema.clone(),
         node_rules,
         inputs,
-        inputs_required: negotiated.inputs_required,
+        inputs_required: negotiated.file_delivery,
         auto_execute,
         project_id,
     };
@@ -2039,7 +2033,7 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
         let (task_client, _, registration) = self
             .task_client(target, |_| true)
             .ok_or(InputsError::Unavailable)?;
-        if !registration.has_capability(RUNTIME_FLOW_INPUTS_V1) {
+        if !Negotiated::of(&registration).file_delivery {
             return Err(InputsError::Unavailable);
         }
         // Count only distinct attachments. Reserve UUID names for fallbacks, so even a

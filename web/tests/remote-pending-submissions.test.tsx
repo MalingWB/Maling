@@ -150,7 +150,8 @@ describe('local pending submissions', () => {
     for (const [q] of pending.mock.calls) expect(q).toMatchObject({ ...scopeOf, cursor: null, registrationId: page.registrationId });
     expect(host.querySelector('[data-testid^="local-pending-tab-"]')).toBeNull();
     expect(byId('remote-task-one').textContent).toContain(i18n.t('remote.pending.tab.draft'));
-    expect(absent('local-pending-view-one')).toBe(true);
+    expect(byId('remote-task-one').contains(byId('local-pending-view-one'))).toBe(true);
+    expect(reads.getLocalDeliveryState).not.toHaveBeenCalled();
     expect(absent('local-pending-acknowledge-one')).toBe(true);
     expect(byId('remote-task-two').textContent).toContain(i18n.t('remote.queue.resultMissing'));
     expect(absent('local-pending-view-two')).toBe(true);

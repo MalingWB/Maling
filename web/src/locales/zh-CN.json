@@ -3587,7 +3587,6 @@
       "removeForgeBinding": "解除生成绑定",
       "forgeProjectMismatch": "生成来源属于其他项目，请切换回该项目，或移除输入框中的生成标记后再发送",
       "forgeRequiresDirect": "生成会话需要使用 Direct 模式，请切换后再发送",
-      "remoteTaskSubmit": "领取并执行",
       "removeRemoteTask": "移除远程任务",
       "remoteTaskRunMode": "远程任务只支持 Direct 或 Workflow 模式，请切换后再发送"
     },
@@ -3800,6 +3799,7 @@
       "concurrency": "本机同时执行的任务上限",
       "selectProject": "选择远端项目",
       "enable": "自动执行此项目的任务",
+      "notNegotiated": "服务器尚未为本机启用自动执行所需的全部功能。你可以保存设置，但当前不会自动领取任务。",
       "policy": "符合条件的任务将通过 Direct 在独立 worktree 中执行并自动提交结果。关闭后，已启动的任务仍会继续。",
       "local": "本地工作空间",
       "branch": "基线分支",
@@ -3855,8 +3855,6 @@
       "reviewFailed": "交付结果加载失败",
       "submit": "提交",
       "submitting": "正在提交…",
-      "paused": "已暂停",
-      "continue": "继续",
       "abandon": "放弃任务",
       "abandonHint": "放弃后，本机将停止执行，你将无法在此会话继续任务或提交结果。",
       "factUploaded": "已上传附件：{{field}}",
@@ -3959,8 +3957,7 @@
       },
       "content": "任务内容",
       "resultUnknown": "请在 Multica 核实节点状态。",
-      "resultMissing": "暂无交付结果，请继续对话，让 Agent 生成结果。",
-      "resultDraft": "当前交付结果"
+      "resultMissing": "暂无交付结果，请继续对话，让 Agent 生成结果。"
     },
     "taskManagement": {
       "title": "需求管理",

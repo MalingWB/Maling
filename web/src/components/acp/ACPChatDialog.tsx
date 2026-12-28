@@ -403,6 +403,7 @@ export type AcpRuntimeComposerContext = {
 
 export interface AcpDirectSessionHeaderProps {
   title: string;
+  remoteTaskAction?: ReactNode;
   onTitleChange?: (title: string) => void;
   /** Absent while the conversation's residency is unknown or not editable. */
   resident?: ResidentPinToggleProps;
@@ -8606,6 +8607,7 @@ export function ACPSessionHeader({
           ) : null}
         </div>
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
+          {directSessionHeader?.remoteTaskAction}
           {directSessionHeader?.resident ? <ResidentPinToggle {...directSessionHeader.resident} /> : null}
           {directSessionHeader?.forgePreview && <ForgeConversationAction preview count={directSessionHeader.forgePreview.pendingCount} onClick={directSessionHeader.forgePreview.onOpen} />}
           {directSessionHeader?.forgeWorkflow && <ForgeConversationAction onClick={() => directSessionHeader.forgeWorkflow?.onOpen(forgeSourceSession && forgeSourceBranch(forgeSourceSession))} />}

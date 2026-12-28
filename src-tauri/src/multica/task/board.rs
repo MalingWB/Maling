@@ -29,6 +29,7 @@ pub(crate) struct ReadBinding {
     pub scope: PendingScope,
     pub generation: u64,
     pub registration_id: String,
+    pub auto_negotiated: bool,
 }
 
 /// Installed only by the backend as `Arc<dyn TaskBoardSource>`. Authorize every
@@ -130,6 +131,8 @@ pub(crate) struct RemoteBoardTaskVm {
     pub task_title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_run: Option<ConversationRunLocatorVm>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_delivery_revision: Option<u64>,
     pub node_name: String,
     pub round: u32,
     pub agent_name: String,
@@ -166,6 +169,7 @@ pub(crate) struct BoardPage {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RemoteTaskBoardPageVm {
     execution: Execution,
+    auto_negotiated: bool,
     workspace_id: String,
     binding_generation: u64,
     runtime_id: String,
@@ -267,37 +271,37 @@ async fn read<R: Runtime, T: Send + 'static>(
         return Err(unavailable());
     };
     let source = source.inner().clone();
-    // Pin before scheduling. Even a registration with the same runtime ID is
-    // a distinct instance, both across calls and while this call is in flight.
-    let (binding, registration, sequence) = with_registration(
-        &app,
-        &shared,
-        &workspace,
-        generation,
-        access,
-        |origin, registration, state| {
-            let binding = ReadBinding {
-                scope: PendingScope {
-                    origin,
-                    workspace_id: workspace.clone(),
-                    runtime_id: registration.runtime_id.clone(),
-                },
-                generation,
-                registration_id: registration.registration_id.clone(),
-            };
-            (binding, registration, state.board_access.begin(generation))
-        },
-    )
-    .map_err(ipc_error)?;
-    if registration_id
-        .as_ref()
-        .is_some_and(|id| id != &binding.registration_id)
-        || workspace.trim().is_empty()
-        || binding.scope.runtime_id.trim().is_empty()
-    {
-        return Err(ipc_error(MulticaError::RuntimeOffline));
-    }
     tauri::async_runtime::spawn_blocking(move || {
+        // Pin on the worker before any I/O, then recheck the same instance even
+        // when a replacement registration reuses the runtime ID.
+        let (binding, registration, sequence) = with_registration(
+            &app,
+            &shared,
+            &workspace,
+            generation,
+            access,
+            |origin, registration, state| {
+                let binding = ReadBinding {
+                    scope: PendingScope {
+                        origin,
+                        workspace_id: workspace.clone(),
+                        runtime_id: registration.runtime_id.clone(),
+                    },
+                    generation,
+                    registration_id: registration.registration_id.clone(),
+                    auto_negotiated: super::auto::negotiated(&registration),
+                };
+                (binding, registration, state.board_access.begin(generation))
+            },
+        )?;
+        if registration_id
+            .as_ref()
+            .is_some_and(|id| id != &binding.registration_id)
+            || workspace.trim().is_empty()
+            || binding.scope.runtime_id.trim().is_empty()
+        {
+            return Err(MulticaError::RuntimeOffline);
+        }
         let check = |decision: Option<bool>| {
             let mut changed = false;
             let checked = with_registration(
@@ -411,15 +415,14 @@ impl BoardPage {
             return;
         };
         for task in self.groups.iter_mut().flat_map(|group| &mut group.tasks) {
-            task.local_run =
-                links
-                    .remove(&task.remote_task_id)
-                    .map(|locator| ConversationRunLocatorVm {
-                        project_id: locator.project_id,
-                        task_id: locator.task_id,
-                        task_uuid: locator.task_uuid,
-                        run_id: locator.run_id,
-                    });
+            let link = links.remove(&task.remote_task_id);
+            task.local_delivery_revision = link.as_ref().and_then(|link| link.delivery_revision);
+            task.local_run = link.map(|link| ConversationRunLocatorVm {
+                project_id: link.locator.project_id,
+                task_id: link.locator.task_id,
+                task_uuid: link.locator.task_uuid,
+                run_id: link.locator.run_id,
+            });
         }
     }
 
@@ -486,7 +489,7 @@ pub(crate) async fn get_remote_task_board<R: Runtime>(
     let access = if query.cursor.is_none() {
         Access::BoardProbe
     } else {
-        Access::Required
+        Access::BoardRead
     };
     let snapshot_app = app.clone();
     read(
@@ -525,6 +528,7 @@ pub(crate) async fn get_remote_task_board<R: Runtime>(
             }
             Ok(RemoteTaskBoardPageVm {
                 execution,
+                auto_negotiated: binding.auto_negotiated,
                 workspace_id: observed.scope.workspace_id,
                 binding_generation: observed.generation,
                 runtime_id: observed.scope.runtime_id,
@@ -553,7 +557,7 @@ pub(crate) async fn get_remote_task_options<R: Runtime>(
         query.workspace_id.clone(),
         query.binding_generation,
         query.registration_id.clone(),
-        Access::Required,
+        Access::BoardRead,
         move |source, binding, _| {
             let (observed, page) = source.options(binding, &query)?;
             if &observed != binding || page.project_id != query.project_id {
@@ -602,7 +606,7 @@ pub(crate) async fn preview_remote_queued_task<R: Runtime>(
         locator.workspace_id.clone(),
         locator.binding_generation,
         Some(locator.registration_id.clone()),
-        Access::Required,
+        Access::BoardRead,
         move |source, binding, execution| {
             if binding.scope.runtime_id != locator.runtime_id
                 || locator.remote_task_id.trim().is_empty()

@@ -3587,7 +3587,6 @@
       "removeForgeBinding": "생성 바인딩 해제",
       "forgeProjectMismatch": "생성 소스가 다른 프로젝트에 속합니다. 해당 프로젝트로 전환하거나 입력창의 생성 표시를 제거한 뒤 전송하세요",
       "forgeRequiresDirect": "생성 세션은 Direct 모드를 사용합니다. 전환한 뒤 전송하세요",
-      "remoteTaskSubmit": "작업 맡고 실행",
       "removeRemoteTask": "원격 작업 제거",
       "remoteTaskRunMode": "원격 작업은 Direct 또는 Workflow 모드를 사용합니다. 전환한 뒤 전송하세요"
     },
@@ -3800,6 +3799,7 @@
       "concurrency": "이 기기에서 동시에 실행할 수 있는 최대 작업 수",
       "selectProject": "원격 프로젝트 선택",
       "enable": "이 프로젝트의 작업 자동 실행",
+      "notNegotiated": "이 기기의 자동 실행에 필요한 기능이 서버에서 모두 활성화되지 않았습니다. 설정은 저장할 수 있지만 지금은 작업을 자동으로 수락하지 않습니다.",
       "policy": "조건에 맞는 작업은 별도의 worktree에서 Direct 모드로 실행되며 결과가 자동으로 제출됩니다. 이 설정을 꺼도 이미 시작된 작업은 계속 실행됩니다.",
       "local": "로컬 작업 공간",
       "branch": "기준 브랜치",
@@ -3855,8 +3855,6 @@
       "reviewFailed": "결과물을 불러올 수 없습니다",
       "submit": "제출",
       "submitting": "제출 중…",
-      "paused": "일시 중지됨",
-      "continue": "계속",
       "abandon": "작업 포기",
       "abandonHint": "이 기기에서 실행이 중지됩니다. 이 대화에서 작업을 계속하거나 결과물을 제출할 수 없게 됩니다.",
       "factUploaded": "업로드된 첨부 파일: {{field}}",
@@ -3959,8 +3957,7 @@
       },
       "content": "작업 내용",
       "resultUnknown": "Multica에서 노드 상태를 확인하세요.",
-      "resultMissing": "아직 결과물이 없습니다. 대화를 계속하여 Agent에게 결과물 생성을 요청하세요.",
-      "resultDraft": "현재 결과물"
+      "resultMissing": "아직 결과물이 없습니다. 대화를 계속하여 Agent에게 결과물 생성을 요청하세요."
     },
     "connect": {
       "body": "다음 주소로 연결합니다:",

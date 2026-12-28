@@ -170,6 +170,7 @@ impl TaskBoardSource for Source {
                         auto_execute: None,
                         task_title: None,
                         local_run: None,
+                        local_delivery_revision: None,
                         needs_attention: false,
                         is_node_task: Some(true),
                         remote_task_id: match (query.search.as_str(), i, j) {
@@ -314,7 +315,7 @@ fn options_query(project: Option<&str>) -> RemoteTaskOptionsQuery {
 #[tokio::test]
 async fn auto_settings_persist_and_only_a_negotiated_registration_discovers_tasks() {
     use crate::multica::{
-        client::{RUNTIME_AUTO_EXECUTE_V1, test_client, tests::mock_http_responses},
+        client::{test_client, tests::mock_http_responses},
         task::auto,
     };
     let Some(home) = isolated_home() else {
@@ -363,26 +364,36 @@ async fn auto_settings_persist_and_only_a_negotiated_registration_discovers_task
     // Simulate a previously enabled setting restored at startup. No real service or Git checkout.
     saved.desktop_multica_auto_projects.as_mut().unwrap()[0].enabled = true;
     desktop.update_settings_config(&saved).unwrap();
-    let (base, requests) = mock_http_responses(vec![(200, r#"{"tasks":[],"next_cursor":null}"#)]);
+    app.manage::<Arc<dyn TaskBoardSource>>(Source::new(target.clone()));
+    app.manage::<Arc<dyn Gateway>>(Arc::new(InstalledGateway));
+    let (base, requests) = mock_http_responses(vec![(503, "unavailable")]);
     let client = test_client(base);
+    let before = json!(board(handle.clone(), query("")).await.unwrap());
     auto::discover(handle.clone(), client.clone(), target.generation).await;
     app.state::<SharedMulticaState>()
         .lock()
         .unwrap()
         .set_runtime_id_with_capabilities(
             "ws",
-            "negotiated",
+            "runtime",
             vec![
                 RUNTIME_TASK_DELIVERY_V1.into(),
-                RUNTIME_AUTO_EXECUTE_V1.into(),
+                "runtime-flow-auto-execute-v1".into(),
             ],
         );
+    let ready = json!(board(handle.clone(), query("")).await.unwrap());
+    assert_eq!(ready["groups"][0]["autoExecutable"], true);
     auto::discover(handle.clone(), client, target.generation).await;
     let requests = requests.join().unwrap();
     assert_eq!(requests.len(), 1);
     assert!(requests[0].starts_with(
-        "GET /api/daemon/runtimes/negotiated/tasks/auto-pending?project_id=project&limit=1 HTTP/"
+        "GET /api/daemon/runtimes/runtime/tasks/auto-pending?project_id=project&limit=1 HTTP/"
     ));
+    let failed = json!(board(handle.clone(), query("")).await.unwrap());
+    assert_eq!(failed["groups"][0]["autoExecutable"], false);
+    assert_eq!(before["autoNegotiated"], false);
+    assert_eq!(ready["autoNegotiated"], true);
+    assert_eq!(failed["autoNegotiated"], true);
 }
 
 #[tokio::test]
@@ -436,12 +447,26 @@ async fn task_board_links_only_bound_local_runs_after_acceptance_without_active_
             "taskUuid":"59c66833-4ebf-46b0-8baf-2566a0649b15"
         })
     );
+    assert_eq!(page["groups"][0]["tasks"][0]["localDeliveryRevision"], 1);
     for group in page["groups"].as_array().unwrap() {
         for task in group["tasks"].as_array().unwrap() {
             if task["remoteTaskId"] != "task-1-0" {
                 assert!(task.get("localRun").is_none(), "{task}");
+                assert!(task.get("localDeliveryRevision").is_none(), "{task}");
             }
         }
+    }
+    // A conversation survives the loss of a reviewable result.
+    for change in [
+        "UPDATE submissions SET state='sending'",
+        "UPDATE submissions SET state='unknown', manually_checked_at=7",
+        "UPDATE submissions SET state='none', manually_checked_at=NULL; UPDATE deliveries SET result=NULL",
+    ] {
+        db.execute_batch(change).unwrap();
+        let refreshed = json!(read().await.unwrap());
+        let task = &refreshed["groups"][0]["tasks"][0];
+        assert_eq!(task["localRun"], page["groups"][0]["tasks"][0]["localRun"]);
+        assert!(task.get("localDeliveryRevision").is_none(), "{task}");
     }
     // A locked local database cannot fail the remote page.
     db.execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE;")
@@ -783,6 +808,33 @@ async fn issue_progress_rechecks_registration_and_never_fetches_a_stale_locator(
         STALE,
     );
     assert_eq!(source.reads.load(SeqCst), 3);
+}
+
+#[tokio::test]
+async fn task_board_waits_for_contended_registration_snapshot() {
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let (app, _, target) = desktop(home);
+    let source = Source::new(target);
+    app.manage::<Arc<dyn TaskBoardSource>>(source.clone());
+    let mut request = std::pin::pin!(board(app.handle().clone(), query("")));
+    // Hold the same binding as the parallel execution summary for exactly one poll.
+    let first = {
+        let sync = app.state::<WorkspaceSync>();
+        let _guard = sync.binding().unwrap();
+        request
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+    };
+    assert!(
+        first.is_pending(),
+        "unexpected board response: {:?}",
+        first.map(|r| r.err().map(|e| e.code))
+    );
+    let page = json!(request.await.unwrap());
+    assert_eq!(page["runtimeId"], "runtime");
+    assert_eq!(source.reads.load(SeqCst), 1);
 }
 
 #[tokio::test]

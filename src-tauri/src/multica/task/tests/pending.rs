@@ -374,6 +374,34 @@ async fn local_pending_lists_only_authorized_scope_and_category() {
 }
 
 #[tokio::test]
+async fn local_pending_waits_for_contended_registration_snapshot() {
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let (app, _, target) = desktop(home);
+    let mut request = std::pin::pin!(list_pending(
+        app.handle().clone(),
+        query("attention", target.generation, None, None),
+    ));
+    // A concurrent execution update owns the runtime lock, not a new registration.
+    let first = {
+        let shared = app.state::<SharedMulticaState>();
+        let _guard = shared.lock().unwrap();
+        request
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+    };
+    assert!(
+        first.is_pending(),
+        "unexpected pending response: {:?}",
+        first.map(|r| r.err().map(|e| e.code))
+    );
+    let page = json!(request.await.unwrap());
+    assert_eq!(page["runtimeId"], RUNTIME);
+    assert_eq!(page["category"], "attention");
+}
+
+#[tokio::test]
 async fn local_pending_rejects_invalid_binding_token_and_stale_registration() {
     let Some(home) = isolated_home() else {
         return;

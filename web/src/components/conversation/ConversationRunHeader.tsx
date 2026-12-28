@@ -13,6 +13,7 @@ import { EditableConversationTitle } from '@/components/conversation/EditableCon
 interface ConversationRunHeaderProps {
   run: ConversationRunVm;
   taskTitle: string;
+  remoteTaskAction?: ReactNode;
   onRerun: () => void;
   onEditWorkflow: () => void;
   onViewWorkflow: () => void;
@@ -37,6 +38,7 @@ interface ConversationRunHeaderProps {
 export function ConversationRunHeader({
   run,
   taskTitle,
+  remoteTaskAction,
   onRerun,
   onEditWorkflow,
   onViewWorkflow,
@@ -116,6 +118,7 @@ export function ConversationRunHeader({
 
         {/* Actions */}
         <div className="flex shrink-0 items-center gap-1">
+          {remoteTaskAction}
           {isDirect && !run.origin && onForgeWorkflow && <ForgeConversationAction disabled={readOnly} onClick={onForgeWorkflow} />}
           {run.origin === 'forge' && onOpenForgePreview && <ForgeConversationAction preview count={forgePendingCount} onClick={onOpenForgePreview} />}
 

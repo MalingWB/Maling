@@ -42,6 +42,7 @@ beforeEach(() => {
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
   vi.stubGlobal('IntersectionObserver', class { observe() {} unobserve() {} disconnect() {} });
   Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: vi.fn() });
+  Object.defineProperty(Range.prototype, 'getClientRects', { configurable: true, value: () => [] });
 });
 
 afterEach(async () => {
@@ -50,6 +51,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
+  Reflect.deleteProperty(Range.prototype, 'getClientRects');
   window.localStorage.clear();
 });
 
@@ -165,10 +167,27 @@ async function mountRemoteBoard(atlas: ConversationRunModeVm = initialModes.atla
   const config = { agentType: 'claude-acp', modelId: 'glm-5.2-hs', permissionMode: 'ask', autoAccept: true };
   await mount('/chat/remote-tasks', workspaces, { atlas, ledger: { mode: 'direct', directConfig: config } });
   const execute = () => click(element('[data-testid="remote-execute-remote-1"]'));
-  const send = () => labelledButton(i18n.t('conversation.composer.remoteTaskSubmit'), element(composer));
+  const send = () => labelledButton(i18n.t('acp.send'), element(composer));
   const text = () => (element(`${composer} textarea`) as HTMLTextAreaElement).value;
   return { locator, sourceContent, config, start, create, execute, send, text };
 }
+
+it.each(['direct', 'workflow'] as const)('links only remote %s headers to requirements without a delivery banner', async runMode => {
+  const completed = await browserApi.getConversationRun('default', 'mock-task', 'run-052');
+  vi.spyOn(browserApi, 'getConversationRun').mockImplementation(async (projectId, taskId, runId) => ({
+    ...structuredClone(completed), projectId, taskId, taskUuid: `${taskId}-uuid`, runId, runMode, remoteManaged: taskId === 'remote',
+  }));
+  await mount('/chat/projects/atlas/tasks/local/runs/run-052');
+  const shortcuts = () => host.querySelectorAll<HTMLButtonElement>(`button[aria-label="${i18n.t('conversation.sidebar.remoteTaskManagement')}"]`);
+  expect(element('h1').textContent).toBe('local');
+  expect(shortcuts()).toHaveLength(0);
+  await navigate('/chat/projects/atlas/tasks/remote/runs/run-052');
+  expect(element('h1').textContent).toBe('remote');
+  expect(shortcuts()).toHaveLength(1);
+  expect(host.querySelector('[data-testid="remote-delivery-notice"]')).toBeNull();
+  await click(shortcuts()[0]);
+  expect(location.pathname).toBe('/chat/remote-tasks');
+});
 
 it('previews into an editable home draft; only send claims the task, with the full selected project config', async () => {
   const { locator, sourceContent, config, start, create, execute, send, text } = await mountRemoteBoard();

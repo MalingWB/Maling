@@ -184,7 +184,6 @@ import {
 import { ProjectRunModeManagement } from './pages/ProjectRunModeManagement';
 import { RunModeManagementPage } from './pages/RunModeManagementPage';
 import { RemoteTaskManagementPage } from './pages/RemoteTaskManagementPage';
-import { RemoteDeliveryNotice } from './components/conversation/RemoteDeliveryNotice';
 import {
   remoteTaskDraftText, remoteTaskDraftTitle, remoteTaskLocator, type RemoteTaskExecuteTarget,
 } from './components/conversation/remoteTaskDraft';
@@ -3771,9 +3770,10 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
       const runWorkspaceName = conversationSidebar.workspaces.find(
         (workspace) => workspace.projectId === conversationRun.projectId,
       )?.name ?? null;
-      const runPage = (
+      return (
         <ConversationRunPage
           run={conversationRun}
+          onOpenRemoteTasks={() => onSelectConversation({ kind: 'remote-tasks' })}
           onAtBottomChange={handleConversationAtBottomChange}
           taskTitle={taskTitle}
           resident={sidebarTask?.runMode === 'direct' ? {
@@ -3950,9 +3950,6 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
           onTitleChange={(title) => renameTaskFromConversation(conversationPage.projectId, conversationPage.taskId, conversationRun.taskUuid, title)}
         />
       );
-      return conversationRun.remoteManaged
-        ? <RemoteDeliveryNotice run={conversationRun}>{runPage}</RemoteDeliveryNotice>
-        : runPage;
     }
     return (
       <ConversationHomePage

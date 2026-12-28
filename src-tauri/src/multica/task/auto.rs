@@ -30,7 +30,8 @@ use crate::{
     commands::{CommandErrorVm, CommandResult, command_error, resolve_command_app},
     multica::{
         client::{
-            MulticaClient, RUNTIME_AUTO_EXECUTE_V1, RUNTIME_TASK_DELIVERY_V1, daemon_id_segment,
+            MulticaClient, RUNTIME_FLOW_AUTO_EXECUTE_V1, RUNTIME_TASK_DELIVERY_V1,
+            daemon_id_segment,
         },
         config::multica_settings,
         loop_::{WorkspaceSync, observe_token_invalid},
@@ -269,9 +270,9 @@ pub(crate) async fn save_multica_auto_execute_concurrency<R: Runtime>(
     .await
 }
 
-fn negotiated(registration: &RuntimeRegistration) -> bool {
+pub(super) fn negotiated(registration: &RuntimeRegistration) -> bool {
     registration.has_capability(RUNTIME_TASK_DELIVERY_V1)
-        && registration.has_capability(RUNTIME_AUTO_EXECUTE_V1)
+        && registration.has_capability(RUNTIME_FLOW_AUTO_EXECUTE_V1)
 }
 
 // A reservation spans admission through worker exit, even before a local Run
@@ -317,7 +318,11 @@ impl ProjectProgress {
         let unavailable =
             !inputs && error.is_some_and(|e| e.code != StoreError::InvalidClaim.to_string());
         let added = inputs && !self.paused() && self.failed_inputs.insert(remote.to_owned());
-        std::mem::replace(&mut self.unavailable, unavailable) != unavailable || added
+        self.set_unavailable(unavailable) || added
+    }
+
+    fn set_unavailable(&mut self, unavailable: bool) -> bool {
+        std::mem::replace(&mut self.unavailable, unavailable) != unavailable
     }
 }
 
@@ -594,6 +599,24 @@ fn direct_input(entry: &Project, preview: &board::Preview) -> ConversationCreate
     }
 }
 
+enum DiscoveryFailure {
+    Request,
+    InvalidCandidate,
+    Preview,
+    PreviewMismatch,
+}
+
+impl DiscoveryFailure {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Request => "multica.auto-pending-failed",
+            Self::InvalidCandidate => "multica.auto-invalid-candidate",
+            Self::Preview => "multica.auto-preview-failed",
+            Self::PreviewMismatch => "multica.auto-preview-mismatch",
+        }
+    }
+}
+
 async fn check_project<R: Runtime>(
     app: AppHandle<R>,
     client: MulticaClient,
@@ -627,6 +650,26 @@ async fn check_project<R: Runtime>(
     ) else {
         return;
     };
+    // A failed probe restores the manual entrance, but must not stop discovery.
+    // Only publish transitions, after releasing the lock. A save removes the key.
+    let finish_probe = |failure: Option<DiscoveryFailure>| {
+        let changed = shared.lock().is_ok_and(|mut state| {
+            state
+                .auto
+                .progress
+                .get_mut(&key)
+                .is_some_and(|progress| progress.set_unavailable(failure.is_some()))
+        });
+        if changed {
+            if let Some(reason) = failure {
+                tracing::warn!(
+                    reason_code = reason.code(),
+                    "multica auto discovery unavailable"
+                );
+            }
+            bridge::emit_remote_tasks_updated(&app);
+        }
+    };
     let page = match client
         .daemon_auto_pending(
             &registration.runtime_id,
@@ -640,12 +683,12 @@ async fn check_project<R: Runtime>(
             observe_token_invalid(&app, generation);
             return;
         }
-        Err(_) => return,
+        Err(_) => return finish_probe(Some(DiscoveryFailure::Request)),
     };
     let Some(task) = page.tasks.into_iter().next() else {
-        return;
+        return finish_probe(None);
     };
-    {
+    let can_preview = {
         let Ok(mut state) = shared.lock() else {
             return;
         };
@@ -654,16 +697,20 @@ async fn check_project<R: Runtime>(
             return;
         };
         progress.cursor = page.next_cursor;
-        if !progress.can_preview(&task.task_id) {
-            return;
-        }
-    }
+        progress.can_preview(&task.task_id)
+    };
     if !daemon_id_segment(&task.task_id)
         || task.target.project_id != entry.remote_project_id
         || !daemon_id_segment(&task.target.issue_id)
+        || task.target.flow_node_run_id.trim().is_empty()
+        || task.target.run_id.trim().is_empty()
+        || task.target.node_id.trim().is_empty()
         || task.target.round == 0
     {
-        return;
+        return finish_probe(Some(DiscoveryFailure::InvalidCandidate));
+    }
+    if !can_preview {
+        return finish_probe(None);
     }
     let locator = RemoteQueueLocator {
         workspace_id: entry.workspace_id.clone(),
@@ -673,12 +720,12 @@ async fn check_project<R: Runtime>(
         remote_task_id: task.task_id.clone(),
     };
     let Ok(vm) = board::preview_remote_queued_task(app.clone(), locator.clone()).await else {
-        return;
+        return finish_probe(Some(DiscoveryFailure::Preview));
     };
     if !matches!(vm.execution, Execution::Ready)
         || vm.preview.auto_target.as_ref() != Some(&task.target)
     {
-        return;
+        return finish_probe(Some(DiscoveryFailure::PreviewMismatch));
     }
     let input = direct_input(&entry, &vm.preview);
     let request = StartRemoteTaskRequest {
@@ -922,6 +969,19 @@ mod tests {
     }
 
     #[test]
+    fn discovery_failure_only_refreshes_on_transition_and_does_not_pause_retries() {
+        let mut progress = ProjectProgress::default();
+        assert!(progress.set_unavailable(true));
+        assert!(!progress.set_unavailable(true));
+        assert!(progress.can_preview("next"));
+        assert!(progress.set_unavailable(false));
+        assert!(!progress.set_unavailable(false));
+        assert!(progress.set_unavailable(true));
+        assert!(progress.record("next", None));
+        assert!(!progress.unavailable);
+    }
+
+    #[test]
     fn alternating_input_failures_are_bounded_per_registered_project() {
         let mut schedule = Schedule::default();
         let key = ("reg".to_string(), "project".to_string());
@@ -973,7 +1033,7 @@ mod tests {
         assert!(!negotiated(&registration));
         registration
             .enabled_capabilities
-            .push(RUNTIME_AUTO_EXECUTE_V1.into());
+            .push(RUNTIME_FLOW_AUTO_EXECUTE_V1.into());
         assert!(!negotiated(&registration));
         registration
             .enabled_capabilities

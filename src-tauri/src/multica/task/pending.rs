@@ -443,15 +443,24 @@ pub(crate) async fn list_local_pending_submissions<R: Runtime>(
     app: AppHandle<R>,
     query: LocalPendingQuery,
 ) -> CommandResult<LocalPendingPageVm> {
+    tauri::async_runtime::spawn_blocking(move || pending_page(app, query))
+        .await
+        .map_err(|_| ipc_error(MulticaError::NodeDeliveryUnavailable))?
+}
+
+fn pending_page<R: Runtime>(
+    app: AppHandle<R>,
+    query: LocalPendingQuery,
+) -> CommandResult<LocalPendingPageVm> {
     let shared = bridge::shared_multica_state(&app)
         .ok_or_else(|| ipc_error(MulticaError::NodeDeliveryUnavailable))?;
-    // Pin the registration before scheduling, then keep it for the whole page.
+    // Pin the exact instance before any storage access.
     let (origin, registration) = with_registration(
         &app,
         &shared,
         &query.workspace_id,
         query.binding_generation,
-        Access::Required,
+        Access::BoardRead,
         |origin, registration, _| (origin, registration),
     )
     .map_err(ipc_error)?;
@@ -483,8 +492,7 @@ pub(crate) async fn list_local_pending_submissions<R: Runtime>(
     let workspace_id = scope.workspace_id.clone();
     let runtime_id = scope.runtime_id.clone();
     let registration_id = registration.registration_id.clone();
-    let pinned = registration.clone();
-    let (items, next_cursor) = tauri::async_runtime::spawn_blocking(move || {
+    let (items, next_cursor) = {
         let desktop = app
             .try_state::<DesktopState>()
             .ok_or_else(|| ipc_error(MulticaError::NodeDeliveryUnavailable))?;
@@ -493,26 +501,32 @@ pub(crate) async fn list_local_pending_submissions<R: Runtime>(
             .map_err(|_| ipc_error(MulticaError::NodeDeliveryUnavailable))?
             .paths;
         let store = DeliveryStore::open(&paths).map_err(|error| store_error(error, UNCLAIMED))?;
-        // Recheck the exact registration before and after the database read.
-        // with_registration only takes non-blocking locks and reads in-memory config.
+        // The store invokes this before and after the query, outside the DB lock.
         let current_scope = || {
             with_registration(
                 &app,
                 &shared,
                 &scope.workspace_id,
                 generation,
-                Access::Required,
-                |origin, current, _| {
-                    (origin == scope.origin && Arc::ptr_eq(&current, &pinned))
-                        .then(|| scope.clone())
-                },
-            )
-            .ok()
-            .flatten()
+                Access::BoardRead,
+                |origin, current, _| origin == scope.origin && Arc::ptr_eq(&current, &registration),
+            )?
+            .then(|| scope.clone())
+            .ok_or(MulticaError::RuntimeOffline)
         };
+        // The store accepts Option, but a real token or membership loss must
+        // still reach the caller as such, not as an offline runtime.
+        let mut lost = None;
         let page = store
-            .pending_submissions(&current_scope, category, cursor.as_ref())
-            .map_err(|error| store_error(error, UNCLAIMED))?;
+            .pending_submissions(
+                || current_scope().map_err(|error| lost = Some(error)).ok(),
+                category,
+                cursor.as_ref(),
+            )
+            .map_err(|error| {
+                lost.map(ipc_error)
+                    .unwrap_or_else(|| store_error(error, UNCLAIMED))
+            })?;
         let gateway = app.try_state::<Arc<dyn Gateway>>();
         let draft = category == PendingCategory::Draft;
         // Gateway readiness checks the registration and constructs a client, not a task.
@@ -558,13 +572,9 @@ pub(crate) async fn list_local_pending_submissions<R: Runtime>(
                 },
             });
         }
-        if current_scope().is_none() {
-            return Err(coded(UNCLAIMED));
-        }
-        Ok((items, page.next_cursor))
-    })
-    .await
-    .map_err(|_| ipc_error(MulticaError::NodeDeliveryUnavailable))??;
+        current_scope().map_err(ipc_error)?;
+        (items, page.next_cursor)
+    };
     let next_cursor = next_cursor
         .map(|cursor| {
             PendingCursor::encode(&cursor)

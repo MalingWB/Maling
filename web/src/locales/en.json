@@ -3587,7 +3587,6 @@
       "removeForgeBinding": "Remove workflow source",
       "forgeProjectMismatch": "The workflow source belongs to another project — switch back to it, or remove the source tag in the composer before sending",
       "forgeRequiresDirect": "Generation sessions use Direct mode — switch to it before sending",
-      "remoteTaskSubmit": "Claim and run",
       "removeRemoteTask": "Remove remote task",
       "remoteTaskRunMode": "Remote tasks use Direct or Workflow mode — switch to one of them before sending"
     },
@@ -3800,6 +3799,7 @@
       "concurrency": "Max concurrent tasks on this device",
       "selectProject": "Select a remote project",
       "enable": "Run tasks for this project automatically",
+      "notNegotiated": "The server hasn’t enabled all the features this device needs for auto-run. You can save your settings, but this device won’t claim tasks automatically yet.",
       "policy": "Eligible tasks run in Direct mode in a separate worktree and submit results automatically. Turning this off won’t stop tasks already running.",
       "local": "Local workspace",
       "branch": "Base branch",
@@ -3855,8 +3855,6 @@
       "reviewFailed": "Could not load the delivery result",
       "submit": "Submit",
       "submitting": "Submitting…",
-      "paused": "Paused",
-      "continue": "Continue",
       "abandon": "Abandon task",
       "abandonHint": "Execution on this device will stop. You won’t be able to continue this task or submit a result from this conversation.",
       "factUploaded": "Attachment uploaded: {{field}}",
@@ -3959,8 +3957,7 @@
       },
       "content": "Task content",
       "resultUnknown": "Check the node status in Multica.",
-      "resultMissing": "No delivery result yet. Continue the conversation and ask the Agent to generate one.",
-      "resultDraft": "Current delivery result"
+      "resultMissing": "No delivery result yet. Continue the conversation and ask the Agent to generate one."
     },
     "taskManagement": {
       "title": "Requirements",

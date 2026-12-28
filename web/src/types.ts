@@ -208,6 +208,7 @@ export interface RemoteBoardTaskVm {
   remoteTaskId: string;
   taskTitle?: string;
   localRun?: ConversationRunLocatorVm & { taskUuid: string };
+  localDeliveryRevision?: number;
   autoExecute: boolean | null;
   needsAttention?: boolean;
   isNodeTask?: boolean;
@@ -235,6 +236,7 @@ export interface RemoteTaskGroupVm {
 
 export interface RemoteTaskBoardPageVm {
   execution?: Exclude<RemoteQueueExecution, 'node'>;
+  autoNegotiated?: boolean;
   workspaceId: string;
   bindingGeneration: number;
   runtimeId: string;

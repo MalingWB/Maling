@@ -46,7 +46,7 @@ describe('remote board real fields', () => {
     expect(byId('remote-task-round-two').contains(byId('local-pending-item-round-two'))).toBe(true);
     expect(byId('remote-task-round-two').textContent?.split(round(2))).toHaveLength(2);
 
-    expect(document.querySelector('[data-testid^="local-pending-view-"]')).toBeNull();
+    expect(document.querySelectorAll('[data-testid^="local-pending-view-"]')).toHaveLength(2);
     expect(reads.reviewLocalDelivery).not.toHaveBeenCalled();
   });
 

@@ -756,6 +756,104 @@ fn stopped_direct_resumes_with_the_composer_message_and_keeps_submission_mode() 
 }
 
 #[test]
+fn managed_direct_consumes_queued_input_before_delivery() {
+    use crate::acp::prompt_queue::{enqueue_prompt, load_prompt_queue};
+    let (_temp, app, command, remote) =
+        configured_remote("direct-delivery-follow-up", direct_command(), |r| {
+            r.claim.node_rules.require_output = true;
+        });
+    let message = "Please add a regression test";
+    let queued = OnceLock::new();
+    let outcome = run(
+        &app,
+        remote.claim.target.clone(),
+        LaunchMode::Automatic,
+        &command,
+        &command.content,
+        remote.clone(),
+        |worker, initial, _, _, _| {
+            assert_eq!(initial.status, RunStatus::Running);
+            let cursor = initial.current_execution_locator().unwrap();
+            let dir = worker.paths.attempt_dir(
+                &initial.task_id,
+                &initial.id,
+                &cursor.round_id,
+                &cursor.node_id,
+                &cursor.attempt_id,
+            );
+            let item = enqueue_prompt(&dir, message.to_owned(), vec![]).unwrap();
+            queued.set((dir, item.prompt_id)).unwrap();
+            (worker, ())
+        },
+    )
+    .unwrap();
+    close_fixture(&app.paths, &outcome.run.task_id).unwrap();
+    assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
+    let (dir, prompt_id) = queued.into_inner().unwrap();
+    assert!(
+        load_prompt_queue(&dir).unwrap().items.is_empty(),
+        "queue not consumed"
+    );
+    let wire = std::fs::read_to_string(app.paths.repo_root.join("wire-prompt.json")).unwrap();
+    assert!(wire.contains(message) && wire.contains(SECTION));
+    let record = outcome.record.unwrap();
+    assert_eq!(record.source.prompt_id, prompt_id);
+    assert_eq!(record.submission.state, SubmissionState::Accepted);
+    assert!(remote.failures.lock().unwrap().is_empty());
+}
+
+#[test]
+fn managed_direct_does_not_dispatch_held_input_or_wake_a_pause() {
+    use crate::acp::prompt_queue::{
+        DispatchMode, enqueue_prompt, load_prompt_queue, set_dispatch_mode,
+    };
+    for paused in [true, false] {
+        let (_temp, app, command, remote) =
+            configured_remote("direct-delivery", direct_command(), |_| {});
+        let queued = OnceLock::new();
+        let outcome = run(
+            &app,
+            remote.claim.target.clone(),
+            LaunchMode::Manual,
+            &command,
+            &command.content,
+            remote.clone(),
+            |worker, initial, _, _, _| {
+                let cursor = initial.current_execution_locator().unwrap();
+                let dir = worker.paths.attempt_dir(
+                    &initial.task_id,
+                    &initial.id,
+                    &cursor.round_id,
+                    &cursor.node_id,
+                    &cursor.attempt_id,
+                );
+                let item = enqueue_prompt(&dir, "held message".to_string(), vec![]).unwrap();
+                if paused {
+                    worker
+                        .run_pause(
+                            &initial.task_id,
+                            &initial.id,
+                            PauseReason::ProcessInterrupted,
+                        )
+                        .unwrap();
+                } else {
+                    set_dispatch_mode(&dir, DispatchMode::Manual).unwrap();
+                }
+                queued.set((dir, item)).unwrap();
+                (worker, ())
+            },
+        )
+        .unwrap();
+        close_fixture(&app.paths, &outcome.run.task_id).unwrap();
+        let (dir, item) = queued.into_inner().unwrap();
+        assert_eq!(load_prompt_queue(&dir).unwrap().items, [item]);
+        assert_eq!(outcome.run.status == RunStatus::Paused, paused);
+        assert!(!outcome.record.is_some_and(|row| row.draft.is_some()));
+        assert!(remote.failures.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
 fn automatic_claim_requires_an_explicit_opt_in_and_remote_project() {
     for (flag, project) in [
         (None, Some("project")),

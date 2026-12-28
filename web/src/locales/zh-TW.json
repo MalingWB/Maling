@@ -3587,7 +3587,6 @@
       "removeForgeBinding": "解除產生綁定",
       "forgeProjectMismatch": "產生來源屬於其他專案，請切換回該專案，或移除輸入框中的產生標記後再傳送",
       "forgeRequiresDirect": "產生對話需要使用 Direct 模式，請切換後再傳送",
-      "remoteTaskSubmit": "認領並執行",
       "removeRemoteTask": "移除遠端任務",
       "remoteTaskRunMode": "遠端任務僅支援 Direct 或 Workflow 模式，請切換後再傳送"
     },
@@ -3800,6 +3799,7 @@
       "concurrency": "本機同時執行的任務上限",
       "selectProject": "選擇遠端專案",
       "enable": "自動執行此專案的任務",
+      "notNegotiated": "伺服器尚未為這台裝置啟用自動執行所需的全部功能。你可以儲存設定，但目前不會自動領取任務。",
       "policy": "符合條件的任務會透過 Direct 在獨立的 worktree 中執行並自動提交結果。關閉後，已啟動的任務仍會繼續執行。",
       "local": "本機工作空間",
       "branch": "基準分支",
@@ -3855,8 +3855,6 @@
       "reviewFailed": "無法載入交付結果",
       "submit": "提交",
       "submitting": "正在提交…",
-      "paused": "已暫停",
-      "continue": "繼續",
       "abandon": "放棄任務",
       "abandonHint": "放棄後，本機會停止執行，你將無法在此對話中繼續任務或提交結果。",
       "factUploaded": "已上傳附件：{{field}}",
@@ -3959,8 +3957,7 @@
       },
       "content": "任務內容",
       "resultUnknown": "請在 Multica 確認節點狀態。",
-      "resultMissing": "尚無交付結果，請繼續對話，讓 Agent 產生結果。",
-      "resultDraft": "目前的交付結果"
+      "resultMissing": "尚無交付結果，請繼續對話，讓 Agent 產生結果。"
     },
     "connect": {
       "body": "即將連線到以下網址：",

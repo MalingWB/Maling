@@ -3587,7 +3587,6 @@
       "removeForgeBinding": "Desvincular geração",
       "forgeProjectMismatch": "A origem da geração pertence a outro projeto — volte para ele ou remova a marca de geração no campo de entrada antes de enviar",
       "forgeRequiresDirect": "Sessões de geração usam o modo Direct — alterne para ele antes de enviar",
-      "remoteTaskSubmit": "Assumir e executar",
       "removeRemoteTask": "Remover tarefa remota",
       "remoteTaskRunMode": "Tarefas remotas usam o modo Direct ou Workflow — alterne para um deles antes de enviar"
     },
@@ -3800,6 +3799,7 @@
       "concurrency": "Máximo de tarefas simultâneas neste dispositivo",
       "selectProject": "Selecionar projeto remoto",
       "enable": "Executar automaticamente as tarefas deste projeto",
+      "notNegotiated": "O servidor ainda não habilitou todos os recursos necessários para a execução automática neste dispositivo. Você pode salvar as configurações, mas o dispositivo ainda não assumirá tarefas automaticamente.",
       "policy": "As tarefas elegíveis são executadas em modo Direct em um worktree separado e enviam os resultados automaticamente. Desativar esta opção não interrompe as tarefas em andamento.",
       "local": "Espaço de trabalho local",
       "branch": "Branch base",
@@ -3855,8 +3855,6 @@
       "reviewFailed": "Não foi possível carregar o resultado da entrega",
       "submit": "Enviar",
       "submitting": "Enviando…",
-      "paused": "Em pausa",
-      "continue": "Continuar",
       "abandon": "Abandonar tarefa",
       "abandonHint": "A execução neste dispositivo será interrompida. Não será possível continuar a tarefa nem enviar o resultado nesta conversa.",
       "factUploaded": "Anexo enviado: {{field}}",
@@ -3959,8 +3957,7 @@
       },
       "content": "Conteúdo da tarefa",
       "resultUnknown": "Verifique o status do nó no Multica.",
-      "resultMissing": "Ainda não há resultado. Continue a conversa e peça ao Agent para gerar um resultado.",
-      "resultDraft": "Resultado atual da entrega"
+      "resultMissing": "Ainda não há resultado. Continue a conversa e peça ao Agent para gerar um resultado."
     },
     "connect": {
       "body": "Prestes a conectar a:",

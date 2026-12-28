@@ -11,8 +11,8 @@ export const DELIVERY_SCROLL_CLASS = 'min-h-0 min-w-0 flex-1 space-y-5 overflow-
 export const DELIVERY_FOOTER_CLASS = 'shrink-0 space-y-2 border-t border-border/60 px-4 py-3';
 
 export interface DeliveryAttachmentActions {
-  /** Opens the local copy read-only in the right workspace. Absent where the page has none. */
-  preview?: (attachment: LocalPendingAttachmentVm) => void;
+  /** Opens the local copy read-only. */
+  preview: (attachment: LocalPendingAttachmentVm) => void;
   /** Writes the local copy to a path the user picks. */
   saveAs: (attachment: LocalPendingAttachmentVm) => Promise<void>;
 }
@@ -51,7 +51,7 @@ function DeliveryAttachmentRow({ attachment, retired, disabled, actions }: {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const inFlight = useRef(false);
-  // Without a local copy there is nothing to open or save; a page without a right workspace only saves.
+  // Without a local copy there is nothing to open or save.
   const preview = retired ? undefined : actions.preview;
   const url = attachment.markdownUrl;
   async function saveAs() {

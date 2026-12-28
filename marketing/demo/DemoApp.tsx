@@ -5,7 +5,6 @@ import { ConversationSidebar } from '@/components/conversation/ConversationSideb
 import { workspaceLayoutProfileForPage, WORKSPACE_SIDEBAR_DEFAULT_WIDTH } from '@/components/workspace/workspace-layout';
 import { ConversationWorkspaceStore } from '@/components/workspace/right-workspace-context';
 import { ConversationRunPage } from '@/pages/ConversationRunPage';
-import { RemoteDeliveryNotice } from '@/components/conversation/RemoteDeliveryNotice';
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { AvatarPreferencesProvider } from '@/components/avatar/AvatarPreferencesContext';
 import { applyAppearance, applyPersonalization } from '@/theme';
@@ -165,7 +164,7 @@ export function DemoApp({ bootstrap, layoutPreferences }: { bootstrap: AppBootst
             onSelectThemeWallpaper={unusedAction} onSaveWallpaperFit={unusedAction}
             onSaveUpdaterSettings={unusedAction} onCheckUpdate={unusedAction} onInstallUpdate={async () => {}}
             onViewSettings={noop} onViewAdvanced={noop}
-          /> : page.kind === 'conversation-run' ? <DemoConversation key={`${page.projectId}:${page.taskId}:${page.runId}:${preferences.language}`} page={page} parameters={linkParameters} bootstrap={bootstrap} language={preferences.language} title={page.projectId === history?.projectId ? history.title : demoTitle(page.taskId, preferences.language)} /> : null}
+          /> : page.kind === 'conversation-run' ? <DemoConversation key={`${page.projectId}:${page.taskId}:${page.runId}:${preferences.language}`} page={page} onOpenRemoteTasks={() => navigate({ kind: 'remote-tasks' })} parameters={linkParameters} bootstrap={bootstrap} language={preferences.language} title={page.projectId === history?.projectId ? history.title : demoTitle(page.taskId, preferences.language)} /> : null}
       </Suspense>
     </WorkspaceShell></ConversationComposerDraftBoundary>
     </DemoFrame>
@@ -193,7 +192,7 @@ function PerfRemoteTaskPage({ language, onSelectRun }: { language: PreferencesVm
   return probe ? <Profiler id="remote-board" onRender={perfOnRender}><PerfMountMark />{page}</Profiler> : page;
 }
 
-function DemoConversation({ page, parameters, bootstrap, title }: { page: Extract<ConversationPage, { kind: 'conversation-run' }>; parameters: URLSearchParams; bootstrap: AppBootstrapVm; language: PreferencesVm['language']; title: string }) {
+function DemoConversation({ page, parameters, bootstrap, title, onOpenRemoteTasks }: { page: Extract<ConversationPage, { kind: 'conversation-run' }>; parameters: URLSearchParams; bootstrap: AppBootstrapVm; language: PreferencesVm['language']; title: string; onOpenRemoteTasks: () => void }) {
   const { projectId, taskId, runId } = page;
   const { t } = useTranslation();
   const [run, setRun] = useState<ConversationRunVm | null>(null);
@@ -214,9 +213,7 @@ function DemoConversation({ page, parameters, bootstrap, title }: { page: Extrac
     return () => { active = false; };
   }, [projectId, taskId, runId, parameters]);
   if (!run) return <div role={failed ? 'alert' : 'status'} className="p-5 text-sm text-muted-foreground">{t(failed ? 'common.operationFailed' : 'common.loading')}</div>;
-  const conversation = <ConversationRunPage run={run} taskTitle={title} appConfig={bootstrap.appConfig}
+  return <ConversationRunPage run={run} taskTitle={title} appConfig={bootstrap.appConfig} onOpenRemoteTasks={onOpenRemoteTasks}
     agentRegistry={demoAgentRegistry} onRerun={noop} onEditWorkflow={noop} onSelectSession={(leaf) => { location.hash = demoHashForPage(page, leaf); }}
     followMode="manual" initialSessionTreeExpansion={emptyExpansion} onSessionTreeExpansionChange={noop} />;
-  // A task executed for Multica shows its delivery above the conversation, as the application does.
-  return run.remoteManaged ? <RemoteDeliveryNotice run={run}>{conversation}</RemoteDeliveryNotice> : conversation;
 }

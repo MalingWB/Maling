@@ -9,8 +9,12 @@ import type { ConversationAssetWorkspaceResource } from '../right-workspace-cont
 import { ReadonlyTextWorkspaceViewer } from './ReadonlyTextWorkspaceViewer';
 import { WorkspaceImageCanvas } from './WorkspaceImageCanvas';
 
+export type DeliveryPreviewResource = Pick<Extract<ConversationAssetWorkspaceResource, { assetKind: 'remote-delivery-file' }>,
+  'assetKind' | 'delivery' | 'name' | 'key'>;
+type AssetResource = ConversationAssetWorkspaceResource | DeliveryPreviewResource;
+
 /** An attempt directory asset reads through its show command; a delivery file through its local copy. */
-function readAsset(resource: ConversationAssetWorkspaceResource): Promise<ContentVm> {
+function readAsset(resource: AssetResource): Promise<ContentVm> {
   if (resource.assetKind === 'remote-delivery-file') return readLocalDeliveryFile(resource.delivery);
   const { locator } = resource;
   return resource.assetKind === 'artifact'
@@ -20,7 +24,7 @@ function readAsset(resource: ConversationAssetWorkspaceResource): Promise<Conten
       : showConversationMessageAttachment(locator.projectId, locator.taskId, locator.runId, locator.roundId, locator.nodeId, locator.attemptId, resource.name, resource.path ?? '', locator.outerNodeId, locator.outerAttemptId);
 }
 
-export function ConversationAssetWorkspacePanel({ resource }: { resource: ConversationAssetWorkspaceResource }) {
+export function ConversationAssetWorkspacePanel({ resource }: { resource: AssetResource }) {
   const { t } = useTranslation();
   const [content, setContent] = useState<ContentVm | null>(null);
   const [failed, setFailed] = useState(false);

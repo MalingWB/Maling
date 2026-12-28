@@ -44,6 +44,7 @@ describe('remote auto-run settings', () => {
     expect(reads.getGitBranchPickerSnapshot).toHaveBeenCalledExactlyOnceWith('local', '/local');
     expect(byId('remote-auto-enabled').getAttribute('aria-checked')).toBe('true');
     expect(byId('remote-auto-sheet').textContent).toContain('Ask');
+    expect(byId('remote-auto-sheet').textContent).not.toContain(i18n.t('remote.auto.notNegotiated'));
     expect(byId('remote-auto-sheet').querySelectorAll('[role="switch"]')).toHaveLength(1);
     expect(disabled('remote-auto-save')).toBe(true);
     const projects = await options('remote-auto-project');
@@ -53,6 +54,18 @@ describe('remote auto-run settings', () => {
     expect(absent('remote-auto-branch')).toBe(true);
     expect(disabled('remote-auto-save')).toBe(true);
     expect(reads.changeGitBranch).not.toHaveBeenCalled();
+  });
+
+  it('warns about missing server capabilities without blocking local saves', async () => {
+    reads.getRemoteTaskBoard.mockResolvedValue({ ...page, autoNegotiated: false });
+    reads.saveMulticaAutoExecuteProject.mockResolvedValue(settings);
+    await renderPage();
+    await click(byId('remote-auto-settings'));
+    expect(byId('remote-auto-sheet').textContent).toContain(i18n.t('remote.auto.notNegotiated'));
+    await select('remote-auto-project', 'Billing');
+    await select('remote-auto-branch', 'release');
+    await click(byId('remote-auto-save'));
+    expect(reads.saveMulticaAutoExecuteProject).toHaveBeenCalledExactlyOnceWith({ ...entry, baseBranch: 'release' });
   });
 
   it('bounds the local workspace menu to its trigger so long paths wrap inside the sheet', async () => {

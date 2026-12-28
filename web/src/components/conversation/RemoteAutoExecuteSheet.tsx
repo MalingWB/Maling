@@ -28,6 +28,7 @@ const optionMenu = 'w-[var(--radix-select-trigger-width)] min-w-0 max-w-[var(--r
 interface Props {
   scope: BoardScope;
   registrationId: string;
+  autoNegotiated?: boolean;
   initialProjectId: string | null;
   onAccessLost: AccessLost;
   onSaved: () => void;
@@ -39,7 +40,7 @@ async function localOptions() {
   return { workspaces, registry };
 }
 
-export function RemoteAutoExecuteSheet({ scope, registrationId, initialProjectId, onAccessLost, onSaved, onClose }: Props) {
+export function RemoteAutoExecuteSheet({ scope, registrationId, autoNegotiated, initialProjectId, onAccessLost, onSaved, onClose }: Props) {
   const { t } = useTranslation();
   const readOnly = useReadOnlyExperience();
   const { state: initial, load } = useTaskRead<MulticaAutoExecuteSettingsVm>(onAccessLost);
@@ -131,6 +132,9 @@ export function RemoteAutoExecuteSheet({ scope, registrationId, initialProjectId
       className="min-h-0 min-w-0 gap-0 overflow-hidden">
       <SheetHeader className="shrink-0 pr-12"><SheetTitle>{t('remote.auto.title')}</SheetTitle></SheetHeader>
       <div className="min-h-0 min-w-0 flex-1 space-y-5 overflow-x-hidden overflow-y-auto px-4 pb-4 text-sm [overflow-wrap:anywhere]">
+        {autoNegotiated === false && <p role="status" className="text-sm leading-relaxed">
+          {t('remote.auto.notNegotiated')}
+        </p>}
         {!settings ? (!initial || initial.status === 'loading' ? loading : retry(() => void load('auto', getMulticaAutoExecuteSettings))) : <>
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-4">
             <Label htmlFor="remote-auto-limit">{t('remote.auto.concurrency')}</Label>
