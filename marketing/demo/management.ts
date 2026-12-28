@@ -1,10 +1,10 @@
 import type { RuntimeApi } from '@/api/client';
 import type {
   ContentVm, ConversationRunLocatorVm, DesktopLanguage, DraftFieldVm, LocalDeliveryDraftVm, LocalDeliveryFileExportRequest,
-  LocalDeliveryFileRequest, LocalDeliveryReviewRequest, LocalManualCheckVm, LocalPendingAttachmentVm, LocalPendingCategory,
-  LocalPendingItemVm, LocalRunDeliveryVm, RecordLocalManualCheckRequest, RemoteBoardTaskVm, RemoteOutputFieldVm, RemoteQueueLocator, RemoteQueuePreviewVm,
+  LocalDeliveryFileRequest, LocalDeliveryReviewRequest, LocalPendingAttachmentVm, LocalPendingCategory,
+  LocalPendingItemVm, LocalRunDeliveryVm, RemoteBoardTaskVm, RemoteOutputFieldVm, RemoteQueueLocator, RemoteQueuePreviewVm,
   RemoteSkillListItemVm, RemoteSkillPullItemResultVm, RemoteTaskBoardQuery, RemoteTaskGroupVm, RemoteTaskOptionsQuery,
-  RemoteTaskVm, SaveLocalDeliveryRequest, ScheduledOccurrenceVm, ScheduledTaskVm, StartRemoteTaskRequest,
+  RemoteTaskVm, ScheduledOccurrenceVm, ScheduledTaskVm, StartRemoteTaskRequest,
 } from '@/types';
 import { DEMO_DELIVERY_TASK_ID, DEMO_PROJECT_ID, DEMO_RUN_ID, demoTitle } from './fixtures';
 import { missing } from './history-query';
@@ -23,7 +23,7 @@ const structureReviewId = 'demo-structure-review';
 const timestamp = '2026-09-09T01:00:00Z';
 const demoPageSize = 2;
 
-type DemoIssue = Omit<RemoteTaskGroupVm, 'tasks' | 'nextCursor'> & { projectId: string; planId?: string | null };
+type DemoIssue = Omit<RemoteTaskGroupVm, 'tasks' | 'nextCursor' | 'autoExecutable'> & { projectId: string; planId?: string | null };
 type DemoTask = {
   issue: DemoIssue;
   item: RemoteBoardTaskVm;
@@ -41,7 +41,7 @@ export function checkScope(scope: RemoteTaskBoardQuery | RemoteTaskOptionsQuery 
 }
 
 export const boardStatuses = {
-  queued: ['queued'],
+  queued: ['queued', 'dispatched', 'running', 'waiting_local_directory'],
   running: ['dispatched', 'running', 'waiting_local_directory'],
   finished: ['completed', 'failed', 'cancelled'],
 };
@@ -56,41 +56,23 @@ function demoPage<T>(rows: T[], cursor: string | null, scope: unknown[], id: (ro
   return { items, nextCursor: start + items.length < rows.length ? after(items[items.length - 1]) : null };
 }
 
-const pendingCategories: readonly LocalPendingCategory[] = ['draft', 'verify', 'revise'];
+const pendingCategories: readonly LocalPendingCategory[] = ['draft', 'attention'];
 const pendingPageSize = 1;
-const pendingCursorPattern = /^demo-pending-v1:(verify|revise):([1-9]\d*)$/;
-
-// 只返回摘要；不读取正文或文件，演示不产生任何写操作。
-function pendingItems(category: LocalPendingCategory): LocalPendingItemVm[] {
-  if (category === 'draft') return [];
-  if (category === 'verify') {
-    return [
-      // 停在上传且已建过一条缺陷：抽屉里同时出现“可能产生重复”和“将新建缺陷”。
-      { kind: 'submission', remoteTaskId: statementId, updatedAt: 1757379600, revision: 2, state: 'unknown', step: 'upload', field: 'report', resubmittable: false, detail: { code: 'delivery.upload_unknown', field: 'report' } },
-      // 结果不明后已释放本次执行：抽屉显示新停因的说明，不再提示可能重复。
-      { kind: 'submission', remoteTaskId: 'demo-reconciliation', updatedAt: 1757379500, revision: 2, state: 'unknown', step: 'upload', field: 'report', resubmittable: false, detail: { code: 'delivery.released' } },
-    ];
-  }
-  return [
-    { kind: 'submission', remoteTaskId: 'demo-classify', updatedAt: 1757379400, revision: 2, state: 'failed', step: 'upload', field: 'report', resubmittable: true, detail: { code: 'delivery.upload_rejected', field: 'report' } },
-  ];
-}
+const pendingCursorPattern = /^demo-pending-v1:(draft|attention):([1-9][0-9]*)$/;
 
 type PendingSubmission = Extract<LocalPendingItemVm, { kind: 'submission' }>;
 
-function findPending(remoteTaskId: string): PendingSubmission | undefined {
-  for (const category of pendingCategories) {
-    const item = pendingItems(category).find((row): row is PendingSubmission =>
-      row.kind === 'submission' && row.remoteTaskId === remoteTaskId);
-    if (item) return item;
-  }
-  return undefined;
+function attentionItems(): PendingSubmission[] {
+  return [
+    { kind: 'submission', remoteTaskId: statementId, updatedAt: 1757379600, revision: 2, state: 'unknown', step: 'upload', field: 'report',
+      staleAfterChange: false, resubmittable: false, canAcknowledge: true, detail: { code: 'delivery.upload_unknown', field: 'report' } },
+    { kind: 'submission', remoteTaskId: 'demo-classify', updatedAt: 1757379400, revision: 2, state: 'failed', step: 'upload', field: 'report',
+      staleAfterChange: false, resubmittable: false, canAcknowledge: false, detail: { code: 'delivery.upload_rejected', field: 'report' } },
+  ];
 }
 
 // 演示只读当前稿：与待处理摘要保持一致的状态和静态展示内容，不读写任何文件。
 function pendingDraft(item: PendingSubmission, en: boolean): LocalDeliveryDraftVm {
-  // 只有待修订行可写、可重提，用来在浏览器里检查表单布局；演示的所有写命令仍然拒绝。
-  const resubmittable = item.resubmittable;
   const base = {
     remoteTaskId: item.remoteTaskId,
     revision: item.revision,
@@ -98,22 +80,19 @@ function pendingDraft(item: PendingSubmission, en: boolean): LocalDeliveryDraftV
     submission: { state: item.state, step: item.step, field: item.field, detail: item.detail },
     bugIds: [],
     bugIdCount: 0,
-    confirmed: false,
-    writable: resubmittable,
-    resubmittable,
+    staleAfterChange: item.staleAfterChange,
+    resubmittable: item.resubmittable,
   };
-  const file = (key: string, current: string): DraftFieldVm =>
-    ({ key, kind: 'file', required: true, options: [], current, frozen: true });
-  const editable = (key: string, kind: 'text' | 'number', current: string | number): DraftFieldVm =>
-    ({ key, kind, required: true, options: [], current, frozen: false });
+  const file = (key: string, current: string): DraftFieldVm => ({ key, kind: 'file', current });
+  const field = (key: string, kind: 'text' | 'number', current: string | number): DraftFieldVm => ({ key, kind, current });
   if (item.remoteTaskId === statementId) {
     const created = en ? 'Post-midnight refunds missing from store totals' : '门店汇总漏计零点后入账的退款';
     return {
       ...base,
       conclusion: 'fail',
       fields: [
-        editable('summary', 'text', en ? 'Month-end settlement comparison across stores' : '跨门店月末结算核对结果'),
-        editable('discrepancy_count', 'number', 3),
+        field('summary', 'text', en ? 'Month-end settlement comparison across stores' : '跨门店月末结算核对结果'),
+        field('discrepancy_count', 'number', 3),
         file('report', 'statement-summary.html'),
       ],
       reason: en ? 'Three stores reported settlement differences after local midnight.' : '三家门店在当地零点后结算存在差额。',
@@ -127,27 +106,12 @@ function pendingDraft(item: PendingSubmission, en: boolean): LocalDeliveryDraftV
       created: [{ kind: 'defect', ordinal: 0, title: created }],
     };
   }
-  if (item.remoteTaskId === 'demo-reconciliation') {
-    return {
-      ...base,
-      conclusion: 'pass',
-      fields: [
-        editable('summary', 'text', en ? 'Settlement totals reconciled by store and order ID' : '已按门店和订单编号核对结算汇总'),
-        editable('matched_store_count', 'number', 12),
-        file('report', 'reconciliation.csv'),
-      ],
-      note: en ? 'All stores now close books at local midnight.' : '各门店已按当地零点划分账期。',
-      attachments: [{ field: 'report', name: 'reconciliation.csv', bytes: 2048, independent: false }],
-      defects: [],
-      created: [],
-    };
-  }
   return {
     ...base,
     conclusion: 'fail',
     fields: [
-      editable('summary', 'text', en ? 'Support ticket classification draft' : '客服工单分类初稿'),
-      editable('sample_count', 'number', 48),
+      field('summary', 'text', en ? 'Support ticket classification draft' : '客服工单分类初稿'),
+      field('sample_count', 'number', 48),
       file('report', 'classification.md'),
     ],
     reason: en ? 'Ticket samples are missing the resolution field.' : '工单样本缺少处理结果字段。',
@@ -218,7 +182,7 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
     return [
       {
         issue: refund,
-        item: { status: 'queued', remoteTaskId: 'demo-refund-api', round: 2,
+        item: { autoExecute: null, status: 'queued', remoteTaskId: 'demo-refund-api', round: 2,
           nodeName: en ? 'Revise refund API' : '修订退款接口', agentName: en ? 'Backend engineer' : '后端工程师' },
         preview: () => ({
           goal: en ? 'Prevent duplicate refunds when a request is retried.' : '避免重试请求导致重复退款。',
@@ -232,7 +196,7 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
       },
       {
         issue: refund,
-        item: { status: 'queued', remoteTaskId: 'demo-refund-form', round: 1,
+        item: { autoExecute: null, status: 'queued', remoteTaskId: 'demo-refund-form', round: 1,
           nodeName: en ? 'Design refund form' : '设计退款表单', agentName: en ? 'Product designer' : '产品设计师' },
         preview: () => ({
           goal: en ? 'Show the remaining refundable amount before confirmation.' : '确认退款前展示剩余可退金额。',
@@ -246,12 +210,12 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
       },
       {
         issue: refund,
-        item: { status: 'failed', remoteTaskId: 'demo-refund-check', round: 1,
+        item: { autoExecute: null, status: 'failed', remoteTaskId: 'demo-refund-check', round: 1,
           nodeName: en ? 'Check concurrent refunds' : '验证并发退款', agentName: en ? 'QA engineer' : '测试工程师' },
       },
       {
         issue: monthEnd,
-        item: { status: 'queued', remoteTaskId: 'demo-reconciliation', round: 3,
+        item: { autoExecute: null, status: 'queued', remoteTaskId: 'demo-reconciliation', round: 3,
           nodeName: en ? 'Verify settlement totals' : '复核结算汇总', agentName: en ? 'QA engineer' : '测试工程师' },
         preview: () => ({
           goal: en ? 'Check that each store closes its books at local midnight.' : '确认各门店按当地零点划分账期。',
@@ -265,20 +229,20 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
       },
       {
         issue: monthEnd,
-        item: { status: 'running', remoteTaskId: statementId, round: 1,
+        item: { autoExecute: null, status: 'running', remoteTaskId: statementId, round: 1,
           nodeName: en ? 'Compare store statements' : '比对门店账单', agentName: en ? 'Data analyst' : '数据分析师' },
       },
       {
         issue: { issueId: 'demo-project-review', issueKey: 'GB-203', issueStatus: en ? 'Done' : '已完成',
           issueTitle: demoTitle(reviewTaskId, language()), projectId: platform.id, projectName: platform.name,
           planId: platform.plan.id, planName: platform.plan.name },
-        item: { status: 'completed', remoteTaskId: structureReviewId, round: 2,
+        item: { autoExecute: null, status: 'completed', remoteTaskId: structureReviewId, round: 2,
           nodeName: en ? 'Review project structure' : '审阅项目结构', agentName: en ? 'Project reviewer' : '项目审阅员' },
       },
       {
         issue: { issueId: 'demo-service', issueKey: 'GB-204', issueStatus: inProgress,
           issueTitle: en ? 'Classify support tickets' : '整理客服工单分类', projectId: support.id, projectName: support.name },
-        item: { status: 'waiting_local_directory', remoteTaskId: 'demo-classify', round: 1,
+        item: { autoExecute: null, status: 'waiting_local_directory', remoteTaskId: 'demo-classify', round: 1,
           nodeName: en ? 'Import ticket samples' : '导入工单样本', agentName: en ? 'Support specialist' : '客服专员' },
       },
     ];
@@ -322,8 +286,11 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
   let cancelledPull: number | undefined;
   // ── The delivery of the task this machine executed, reviewed from its conversation ──
   const DELIVERY_REVISION = 2;
-  /** Set once the user submits: the local copies are recycled and only the remote links remain. */
-  let deliverySubmitted = false;
+  let deliveryState: 'draft' | 'accepted' | 'abandoned' = 'draft';
+  const attention = attentionItems();
+  const acknowledged = new Set<string>();
+  const isDeliveryRun = (run: ConversationRunLocatorVm) => run.projectId === DEMO_PROJECT_ID
+    && run.taskId === DEMO_DELIVERY_TASK_ID && run.runId === DEMO_RUN_ID;
   const remoteFile = (name: string) => `https://m.example/demo-team/tasks/${DEMO_DELIVERY_TASK_ID}/files/${name}`;
   /** The samples are listed on their own in the manifest: no field references them, so they are known by name. */
   const samples = 'ticket-samples.zip';
@@ -334,25 +301,28 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
       { field: samples, name: samples, bytes: 48_128, independent: true },
     ];
     // Nothing is on Multica before the submission is accepted.
-    return files.map(file => ({ ...file, markdownUrl: deliverySubmitted ? remoteFile(file.name) : null }));
+    return files.map(file => ({ ...file, markdownUrl: deliveryState === 'accepted' ? remoteFile(file.name) : null }));
   }
   function deliveryDraft(en: boolean): LocalDeliveryDraftVm {
     const files = deliveryAttachments();
     const file = (attachment: LocalPendingAttachmentVm): DraftFieldVm =>
-      ({ key: attachment.field, kind: 'file', required: true, options: [], current: attachment.name, frozen: true });
+      ({ key: attachment.field, kind: 'file', current: attachment.name });
     return {
-      remoteTaskId: DEMO_DELIVERY_TASK_ID, revision: DELIVERY_REVISION, missingResult: false, conclusion: 'pass', requireOutput: true,
+      remoteTaskId: DEMO_DELIVERY_TASK_ID, revision: DELIVERY_REVISION, missingResult: false, conclusion: 'fail', staleAfterChange: false,
       fields: [
-        { key: 'summary', name: en ? 'Summary' : '核对说明', kind: 'text', required: true, options: [], frozen: false,
+        { key: 'summary', name: en ? 'Summary' : '核对说明', kind: 'text',
           current: en ? 'Totals reconciled by store and order ID' : '已按门店和订单编号核对结算汇总' },
-        { key: 'matched_store_count', name: en ? 'Matched stores' : '对账一致门店数', kind: 'number', required: true, options: [], frozen: false, current: 12 },
+        { key: 'matched_store_count', name: en ? 'Matched stores' : '对账一致门店数', kind: 'number', current: 12 },
         ...files.filter(attachment => !attachment.independent).map(file),
       ],
       note: en ? 'Three stores still differ after local midnight; the chart shows by how much.' : '三家门店在当地零点后仍有差额，见图表。',
-      attachments: files, defects: [], bugIds: [], bugIdCount: 0, confirmed: false,
+      attachments: files, bugIds: [], bugIdCount: 0,
+      defects: [{ ordinal: 0, title: en ? 'Refunds missing from store totals' : '门店汇总漏计退款', severity: 'major', foundStage: 'test',
+        description: en ? 'Refunds posted after midnight are missing from the three store totals in the report.' : '报告中的三家门店汇总均未计入当地零点后入账的退款。' }],
       // The draft waits for the user to submit it; an accepted one is a record that can only be viewed.
-      submission: deliverySubmitted ? { state: 'accepted' } : { state: 'none' },
-      created: [], writable: !deliverySubmitted, resubmittable: !deliverySubmitted,
+      submission: deliveryState === 'accepted' ? { state: 'accepted' } : deliveryState === 'abandoned'
+        ? { state: 'failed', detail: { code: 'delivery.released' } } : { state: 'none' },
+      created: [], resubmittable: deliveryState === 'draft',
     };
   }
   /** A single-series bar chart of the differences per store, drawn as the PNG the agent would have attached. */
@@ -405,7 +375,7 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
   }
   function ownDelivery(locator: RemoteQueueLocator, revision: number) {
     // An accepted delivery recycled its local copies.
-    return locator.remoteTaskId === DEMO_DELIVERY_TASK_ID && revision === DELIVERY_REVISION && !deliverySubmitted;
+    return locator.remoteTaskId === DEMO_DELIVERY_TASK_ID && revision === DELIVERY_REVISION && deliveryState !== 'accepted';
   }
   /** The browser stands in for the desktop's file write: the same bytes leave as a download. */
   function download(content: ContentVm) {
@@ -479,6 +449,12 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
         connectedAccount: { name: 'Demo', email: 'demo@example.com' }, addressOverrideSet: false };
     },
     async requestMulticaWorkspaceSync() { /* Demo membership is fixed. */ },
+    async getMulticaAutoExecuteSettings() {
+      return { concurrency: 2, projects: [{
+        workspaceId: workspace.id, remoteProjectId: remoteProjects().orders.id, enabled: false,
+        projectId: DEMO_PROJECT_ID, baseBranch: 'main', direct: { agentType: 'claude-acp' },
+      }] };
+    },
     async getRemoteTaskOptions(query) {
       checkScope(query);
       const { projectId, cursor } = query;
@@ -509,8 +485,8 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
         const group = matches.get(issue.issueId);
         if (group) group.tasks.push(item);
         else {
-          const { projectId: _project, planId: _plan, ...header } = issue;
-          matches.set(issue.issueId, { ...header, tasks: [item], nextCursor: null });
+          const { planId: _plan, ...header } = issue;
+          matches.set(issue.issueId, { ...header, autoExecutable: false, tasks: [item], nextCursor: null });
         }
       }
       const scope = { filter, projectId, planId, search };
@@ -555,18 +531,32 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
     },
     // The conversation of the executed task resolves its delivery by the local run, as the desktop does.
     async getLocalDeliveryState(run: ConversationRunLocatorVm): Promise<LocalRunDeliveryVm | null> {
-      if (run.projectId !== DEMO_PROJECT_ID || run.taskId !== DEMO_DELIVERY_TASK_ID || run.runId !== DEMO_RUN_ID) return null;
-      const { revision, conclusion, missingResult, confirmed, resubmittable, submission } = deliveryDraft(language() === 'en');
-      return { locator: { ...boardScope, remoteTaskId: DEMO_DELIVERY_TASK_ID }, delivery: { revision, conclusion, missingResult, confirmed, resubmittable, submission } };
+      if (!isDeliveryRun(run)) return null;
+      const { revision, conclusion, missingResult, staleAfterChange, resubmittable, submission } = deliveryDraft(language() === 'en');
+      return { locator: { ...boardScope, remoteTaskId: DEMO_DELIVERY_TASK_ID }, paused: false, canContinue: false,
+        canAbandon: deliveryState === 'draft', staleAfterChange, delivery: { revision, conclusion, missingResult, resubmittable, submission } };
+    },
+    async continueRemoteTask(run) {
+      if (!isDeliveryRun(run)) missing();
+      throw { code: 'delivery.conflict', params: {} };
+    },
+    async abandonRemoteTask(run) {
+      if (!isDeliveryRun(run)) missing();
+      if (deliveryState !== 'draft') throw { code: 'delivery.conflict', params: {} };
+      deliveryState = 'abandoned';
     },
     async listLocalPendingSubmissions(query) {
       if (query.workspaceId !== workspace.id || query.bindingGeneration !== bindingGeneration) missing();
       if (!pendingCategories.includes(query.category)) throw { code: 'demo.invalid-query', params: {} };
       if (query.registrationId !== undefined && query.registrationId !== boardScope.registrationId) missing();
-      const rows = pendingItems(query.category);
+      const rows: PendingSubmission[] = query.category === 'attention' ? attention : deliveryState !== 'draft' ? [] : [{
+        kind: 'submission', remoteTaskId: DEMO_DELIVERY_TASK_ID, projectId: DEMO_PROJECT_ID, taskId: DEMO_DELIVERY_TASK_ID,
+        runId: DEMO_RUN_ID, updatedAt: 1757379700, revision: DELIVERY_REVISION, state: 'none', staleAfterChange: false, resubmittable: true, canAcknowledge: false,
+      }];
       const start = pendingStart(query.category, query.cursor, rows.length);
-      const items = rows.slice(start, start + pendingPageSize);
-      const next = start + items.length;
+      // Cursors refer to the original rows, even when the previous page was acknowledged.
+      const items = rows.slice(start).filter(row => !acknowledged.has(row.remoteTaskId)).slice(0, pendingPageSize);
+      const next = items.length ? rows.indexOf(items[items.length - 1]) + 1 : rows.length;
       return {
         workspaceId: query.workspaceId,
         bindingGeneration: query.bindingGeneration,
@@ -585,7 +575,7 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
         if (request.revision !== DELIVERY_REVISION) throw { code: 'delivery.conflict', params: {} };
         return deliveryDraft(en);
       }
-      const item = findPending(request.locator.remoteTaskId);
+      const item = attention.find(row => row.remoteTaskId === request.locator.remoteTaskId);
       if (!item || item.revision !== request.revision) throw { code: 'delivery.conflict', params: {} };
       return pendingDraft(item, en);
     },
@@ -600,37 +590,20 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
       if (!ownDelivery(request.locator, request.revision)) throw { code: 'delivery.not_found', params: {} };
       download(deliveryFileContent(request.field, language() === 'en') ?? missing());
     },
-    // 演示不写入：核对作用域后一律拒绝。
-    async saveLocalDelivery(request: SaveLocalDeliveryRequest): Promise<LocalDeliveryDraftVm> {
-      checkScope(request.locator);
-      throw { code: 'delivery.authority_unavailable', params: {} };
-    },
-    async confirmLocalDeliveryDefects(request: LocalDeliveryReviewRequest): Promise<LocalDeliveryDraftVm> {
-      checkScope(request.locator);
-      throw { code: 'delivery.authority_unavailable', params: {} };
-    },
-    async revokeLocalDeliveryDefects(request: LocalDeliveryReviewRequest): Promise<LocalDeliveryDraftVm> {
-      checkScope(request.locator);
-      throw { code: 'delivery.authority_unavailable', params: {} };
-    },
     async submitLocalDelivery(request: LocalDeliveryReviewRequest): Promise<LocalDeliveryDraftVm> {
       checkScope(request.locator);
-      const notResubmittable = { code: 'delivery.not_resubmittable', params: {} };
-      // Submitting the conversation's delivery recycles the local copies; the sheet rereads the replaced
-      // draft and finds it accepted, with only the remote links left.
-      if (request.locator.remoteTaskId === DEMO_DELIVERY_TASK_ID) {
-        if (deliverySubmitted) throw notResubmittable;
-        deliverySubmitted = true;
-        throw { code: 'delivery.conflict', params: {} };
+      if (request.locator.remoteTaskId !== DEMO_DELIVERY_TASK_ID || deliveryState !== 'draft') {
+        throw { code: 'delivery.not_resubmittable', params: {} };
       }
-      // A listed result the desktop would not take again is refused the way the desktop refuses it.
-      const item = findPending(request.locator.remoteTaskId);
-      if (item && !item.resubmittable) throw notResubmittable;
-      throw { code: 'delivery.authority_unavailable', params: {} };
+      if (request.revision !== DELIVERY_REVISION) throw { code: 'delivery.conflict', params: {} };
+      deliveryState = 'accepted';
+      return deliveryDraft(language() === 'en');
     },
-    async recordLocalManualCheck(request: RecordLocalManualCheckRequest): Promise<LocalManualCheckVm> {
+    async acknowledgeLocalDelivery(request) {
       checkScope(request.locator);
-      throw { code: 'delivery.authority_unavailable', params: {} };
+      const item = attention.find(row => row.remoteTaskId === request.locator.remoteTaskId && row.revision === request.revision);
+      if (!item?.canAcknowledge) throw { code: 'delivery.conflict', params: {} };
+      acknowledged.add(item.remoteTaskId);
     },
     async getRemoteExecutionSummary(workspaceId) {
       return { bindingGeneration, workspaceId, syncComplete: workspaceId === workspace.id,

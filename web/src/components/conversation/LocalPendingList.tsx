@@ -1,79 +1,55 @@
 import { memo, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check, ChevronDown, Eye, Loader2, MessageSquare, Pencil } from 'lucide-react';
-import { recordLocalManualCheck } from '@/api';
+import { ChevronDown, Loader2, MessageSquare } from 'lucide-react';
+import { acknowledgeLocalDelivery } from '@/api';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Label } from '@/components/ui/label';
-import { Textarea } from '@/components/ui/textarea';
 import { displayAppError } from '@/i18n';
 import type { RemoteTaskVm } from '@/types';
 import { stopError } from './deliveryRevisionModel';
 import { CATEGORIES, type LocalPendingApi, type PendingEntry, type Registration } from './useLocalPending';
 import { readFailure, type AccessLost } from './remoteTaskReads';
 
-const MAX_NOTE_BYTES = 4096;
-type SubmissionItem = Extract<PendingEntry['item'], { kind: 'submission' }>;
 export interface PendingActions {
-  openSheet(entry: PendingEntry, stage: 'review' | 'edit'): void;
-  toggleManualCheck(entry: PendingEntry): void;
   handled(entry: PendingEntry): void;
   onAccessLost: AccessLost;
 }
 
-/** The same controls are shown on a task row, or beside its local record when filtered out. */
-export const PendingEntryView = memo(function PendingEntryView({ entry, actions, registration, noteOpen }: {
-  entry: PendingEntry; actions: PendingActions; registration: Registration; noteOpen: boolean;
+/** Only the original conversation can submit a result. */
+export const PendingEntryView = memo(function PendingEntryView({ entry, actions, registration }: {
+  entry: PendingEntry; actions: PendingActions; registration: Registration;
 }) {
   const { t } = useTranslation();
   const { category, item } = entry;
-  const id = item.remoteTaskId;
   if (item.kind === 'corrupt') return <span className="text-xs text-muted-foreground">{t('remote.pending.corrupt')}</span>;
   const qualifier = item.step === 'upload' && item.field ? ` (${item.field})`
     : item.step === 'create_defect' && item.ordinal !== undefined ? ` #${item.ordinal + 1}` : '';
   const reason = stopError(item.detail);
   const missing = category === 'draft' && item.missingResult;
-  // The desktop says whether a submission can still be started. A result it would not take again is
-  // only viewed: no edit entry, and its review is not announced as a way to submit.
-  const { resubmittable } = item;
   return <>
-    <Badge variant={category === 'revise' ? 'destructive' : 'secondary'} className="text-xs font-normal">
+    <Badge variant={category === 'attention' ? 'destructive' : 'secondary'} className="text-xs font-normal">
       {t(`remote.pending.tab.${category}`)}
     </Badge>
     <span className="text-xs tabular-nums text-muted-foreground">{t('remote.pending.revision', { revision: item.revision })}</span>
     {missing && <span className="text-xs text-muted-foreground">{t('remote.queue.resultMissing')}</span>}
+    {item.staleAfterChange && <span className="text-xs text-muted-foreground">{t('errors.delivery.stale_after_change')}</span>}
     {item.step && <span className="min-w-0 text-xs text-muted-foreground">{t(`remote.pending.step.${item.step}`)}{qualifier}</span>}
-    {reason && <span className="min-w-0 text-xs text-muted-foreground">{displayAppError(t, reason)}</span>}
-    <div className="ml-auto flex min-w-0 flex-wrap items-center gap-2">
-      {resubmittable && category !== 'verify' && <Button type="button" variant="outline" size="sm" disabled={noteOpen}
-        data-testid={`local-pending-edit-${id}`} onClick={() => actions.openSheet(entry, 'edit')}>
-        <Pencil />{t('remote.delivery.edit')}
-      </Button>}
-      {!missing && <Button type="button" variant="outline" size="sm" disabled={noteOpen}
-        data-testid={`local-pending-view-${id}`} onClick={() => actions.openSheet(entry, 'review')}>
-        <Eye />{resubmittable && category === 'draft' ? t('remote.result.reviewAction') : t('remote.pending.view')}
-      </Button>}
-      {category !== 'draft' && <Button type="button" variant="ghost" size="sm" disabled={noteOpen}
-        data-testid={`local-pending-manual-check-${id}`} aria-expanded={noteOpen} onClick={() => actions.toggleManualCheck(entry)}>
-        <Check />{t('remote.pending.manualCheckAction')}
-      </Button>}
-    </div>
-    {noteOpen && <div className="basis-full">
-      <ManualCheckNote key={item.revision} entry={entry} item={item} actions={actions} registration={registration} />
-    </div>}
+    {reason && !item.staleAfterChange && <span className="min-w-0 text-xs text-muted-foreground">{displayAppError(t, reason)}</span>}
+    {category === 'attention' && item.canAcknowledge === true && <Acknowledge key={JSON.stringify([registration.registrationId, item.remoteTaskId, item.revision])}
+      entry={entry} registration={registration} actions={actions} />}
   </>;
 });
 
 /** No empty panel, and no duplicate of a delivery that already has a board row. */
-export function LocalPendingSection({ pending, actions, registration, displayed, runs, onSelectRun, manual }: {
+export function LocalPendingSection({ pending, actions, registration, displayed, runs, onSelectRun, showUnmatched = true }: {
   pending: LocalPendingApi; actions: PendingActions; registration: Registration | null;
   displayed: ReadonlyMap<string, unknown>; runs: ReadonlyMap<string, RemoteTaskVm>;
   onSelectRun: (projectId: string, taskId: string, runId: string) => void;
-  manual: PendingEntry | null;
+  showUnmatched?: boolean;
 }) {
   const { t } = useTranslation();
   const { pages, byTask } = pending;
-  const rest = [...byTask.values()].filter(entry => !displayed.has(entry.item.remoteTaskId))
+  const rest = [...byTask.values()].filter(entry => showUnmatched && !displayed.has(entry.item.remoteTaskId))
     .sort((a, b) => b.item.updatedAt - a.item.updatedAt);
   const failed = CATEGORIES.filter(name => pages[name].view?.failure);
   const more = CATEGORIES.filter(name => pages[name].view?.chunks.at(-1)?.nextCursor);
@@ -90,11 +66,14 @@ export function LocalPendingSection({ pending, actions, registration, displayed,
         {rest.map(entry => {
           const id = entry.item.remoteTaskId;
           const run = runs.get(id);
+          const item = entry.item;
+          const target = item.kind === 'submission' && item.projectId && item.taskId && item.runId
+            ? { projectId: item.projectId, localTaskId: item.taskId, runId: item.runId } : run;
           return <li key={id} data-testid={`local-pending-item-${id}`} className="flex min-w-0 flex-wrap items-center gap-2 py-2">
             <span className="min-w-0 flex-[1_1_12rem] break-words">{run?.title || id}</span>
-            <PendingEntryView entry={entry} registration={registration} actions={actions} noteOpen={manual === entry} />
-            {run && <Button type="button" variant="ghost" size="sm" data-testid={`local-pending-open-${id}`}
-              onClick={() => onSelectRun(run.projectId!, run.localTaskId!, run.runId!)}>
+            <PendingEntryView entry={entry} registration={registration} actions={actions} />
+            {target?.projectId && target.localTaskId && target.runId && <Button type="button" variant="ghost" size="sm" data-testid={`local-pending-open-${id}`}
+              onClick={() => onSelectRun(target.projectId!, target.localTaskId!, target.runId!)}>
               <MessageSquare />{t('remote.board.openRun')}
             </Button>}
           </li>;
@@ -130,11 +109,10 @@ export function LocalPendingSection({ pending, actions, registration, displayed,
   </section>;
 }
 
-function ManualCheckNote({ entry, item, actions, registration }: {
-  entry: PendingEntry; item: SubmissionItem; actions: PendingActions; registration: Registration;
+function Acknowledge({ entry, actions, registration }: {
+  entry: PendingEntry; actions: PendingActions; registration: Registration;
 }) {
   const { t } = useTranslation();
-  const [note, setNote] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const mounted = useRef(true);
@@ -143,45 +121,31 @@ function ManualCheckNote({ entry, item, actions, registration }: {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
-  const id = item.remoteTaskId;
-  const trimmed = note.trim();
-  const tooLong = new TextEncoder().encode(trimmed).length > MAX_NOTE_BYTES;
+  const id = entry.item.remoteTaskId;
   async function submit() {
-    if (!trimmed || tooLong || inFlight.current) return;
+    if (entry.item.kind !== 'submission' || inFlight.current) return;
     inFlight.current = true;
     setSubmitting(true);
     setError(null);
     try {
-      const reply = await recordLocalManualCheck({ locator: { ...registration, remoteTaskId: id }, revision: item.revision, note: trimmed });
-      if (!mounted.current) return;
-      if (reply.remoteTaskId !== id || reply.revision !== item.revision) throw { code: 'delivery.conflict' };
-      actions.handled(entry);
+      await acknowledgeLocalDelivery({ locator: { ...registration, remoteTaskId: id }, revision: entry.item.revision });
+      if (mounted.current) actions.handled(entry);
     } catch (failure) {
       if (!mounted.current) return;
       readFailure(failure, actions.onAccessLost);
-      inFlight.current = false;
-      setSubmitting(false);
       setError(failure);
+    } finally {
+      inFlight.current = false;
+      if (mounted.current) setSubmitting(false);
     }
   }
-  const testId = (part: string) => `local-pending-manual-${part}-${id}`;
-  return <div className="mb-2 ml-4 space-y-2 border-l-2 border-border/60 py-2 pl-4">
-    <Label htmlFor={testId('note')}>{t('remote.pending.manualLabel')}</Label>
-    <Textarea id={testId('note')} data-testid={testId('note')} value={note} rows={5} disabled={submitting}
-      placeholder={t('remote.pending.manualPlaceholder')} className="min-h-24 resize-y [overflow-wrap:anywhere]"
-      onChange={event => setNote(event.target.value)} />
-    <p className="text-xs text-muted-foreground">{t('remote.pending.manualHint')}</p>
-    {tooLong && <p role="alert" data-testid={testId('limit')} className="text-xs text-destructive">{t('remote.pending.manualTooLong')}</p>}
-    {error !== null && <p role="alert" data-testid={testId('error')} className="min-w-0 text-sm text-destructive [overflow-wrap:anywhere]">
+  return <>
+    <Button type="button" variant="outline" size="sm" data-testid={`local-pending-acknowledge-${id}`}
+      disabled={submitting} onClick={() => void submit()}>
+      {submitting && <Loader2 className="animate-spin" />}{t('remote.pending.acknowledge')}
+    </Button>
+    {error !== null && <span role="alert" className="min-w-0 text-sm text-destructive [overflow-wrap:anywhere]">
       {displayAppError(t, error)}
-    </p>}
-    <div className="flex flex-wrap items-center gap-2">
-      <Button type="button" variant="outline" size="sm" data-testid={testId('cancel')} disabled={submitting}
-        onClick={() => actions.toggleManualCheck(entry)}>{t('common.cancel')}</Button>
-      <Button type="button" size="sm" data-testid={testId('submit')} disabled={!trimmed || tooLong || submitting} onClick={() => void submit()}>
-        {submitting && <Loader2 className="animate-spin" />}
-        {submitting ? t('remote.pending.manualRecording') : t('common.confirm')}
-      </Button>
-    </div>
-  </div>;
+    </span>}
+  </>;
 }

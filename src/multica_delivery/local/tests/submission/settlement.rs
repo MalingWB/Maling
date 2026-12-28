@@ -180,11 +180,9 @@ fn snapshot_dir(store: &DeliveryStore, saved: &DeliveryRecord) -> std::path::Pat
     )
 }
 
-/// A remote write, a lost answer or a closed row ends resubmission. Submit, save
-/// and the defect confirmation all refuse such a row and leave it as it is; the
-/// acknowledgement of a pending item still works.
+/// Neither a second send nor a later turn may bypass the non-replayable slot.
 #[test]
-fn not_resubmittable_rows_refuse_submit_save_and_confirmation() {
+fn non_replayable_rows_refuse_resend_and_new_turns() {
     let proposal: &[u8] = br#"{"conclusion":"fail","reason":"mismatch","defects":[{"title":"one","severity":"minor","found_stage":"test"}]}"#;
     let report: &[u8] = br#"{"conclusion":"pass","fields":{"report":{"file":"report.bin"}}}"#;
     let defect = Uuid::parse_str(FIXED).unwrap();
@@ -245,11 +243,6 @@ fn not_resubmittable_rows_refuse_submit_save_and_confirmation() {
         write_result(&turn, result);
         let revision = store.promote(turn, &f.finish()).unwrap();
         let auth = authority(&task, &f, schema);
-        if creates {
-            store
-                .confirm_defects(&task, revision, || Some(auth.clone()))
-                .unwrap();
-        }
         let submission = store
             .submit(
                 &task,
@@ -270,7 +263,7 @@ fn not_resubmittable_rows_refuse_submit_save_and_confirmation() {
             },
             "{name}"
         );
-        if let Some(stop) = closed {
+        if let Some(stop) = &closed {
             use crate::multica_delivery::local::store;
             store
                 .connection()
@@ -279,7 +272,7 @@ fn not_resubmittable_rows_refuse_submit_save_and_confirmation() {
                     "UPDATE submissions SET detail=?2 WHERE task_key=?1",
                     [
                         store::key(&task.owner, &task.remote_task_id).unwrap(),
-                        store::encode(&stop).unwrap(),
+                        store::encode(stop).unwrap(),
                     ],
                 )
                 .unwrap();
@@ -321,55 +314,11 @@ fn not_resubmittable_rows_refuse_submit_save_and_confirmation() {
             ),
             "{name}"
         );
-        let note = DraftInput {
-            note: Some("edited".into()),
-            node_rules: written(NodeRules::default()),
-            ..DraftInput::default()
-        };
+        let next = DirectFixture::new(&task.owner, "prompt-2", 0);
+        assert!(!before.replaceable());
         assert!(
             matches!(
-                store.save(&task, revision, note, || Some(auth.clone())),
-                Err(StoreError::NotResubmittable)
-            ),
-            "{name}"
-        );
-        for (conclusion, reason) in [
-            (DraftConclusion::Pass, None),
-            (
-                DraftConclusion::Blocked(crate::multica_delivery::BlockCategory::Upstream),
-                Some("waiting".into()),
-            ),
-        ] {
-            assert!(
-                matches!(
-                    store.save(
-                        &task,
-                        revision,
-                        DraftInput {
-                            conclusion,
-                            reason,
-                            ..DraftInput::default()
-                        },
-                        || Some(auth.clone()),
-                    ),
-                    Err(StoreError::NotResubmittable)
-                ),
-                "{name}"
-            );
-        }
-        // A draft without proposals cannot be confirmed even before the slot check.
-        let confirmation = store.confirm_defects(&task, revision, || Some(auth.clone()));
-        if creates {
-            assert!(
-                matches!(confirmation, Err(StoreError::NotResubmittable)),
-                "{name}"
-            );
-        } else {
-            assert!(matches!(confirmation, Err(StoreError::Conflict)), "{name}");
-        }
-        assert!(
-            matches!(
-                store.revoke_defect_confirmation(&task, revision, || Some(auth.clone())),
+                store.begin(&task, schema, next.source, revision),
                 Err(StoreError::NotResubmittable)
             ),
             "{name}"
@@ -391,14 +340,27 @@ fn not_resubmittable_rows_refuse_submit_save_and_confirmation() {
             "{name}"
         );
         assert_eq!(record(&store, &task), before, "{name}");
-        // The acknowledgement of a pending item is unaffected.
-        store.record_manual_check(&task, revision, "seen").unwrap();
-        assert!(
-            record(&store, &task)
-                .submission
-                .manually_checked_at
-                .is_some()
-        );
+        let page = store
+            .pending_submissions(|| Some(scope(&task)), PendingCategory::Attention, None)
+            .unwrap();
+        assert_eq!(page.items.is_empty(), closed.is_some(), "{name}");
+        if closed.is_some() {
+            assert!(
+                matches!(
+                    store.acknowledge(&task, revision),
+                    Err(StoreError::Conflict)
+                ),
+                "{name}"
+            );
+        } else {
+            store.acknowledge(&task, revision).unwrap();
+            assert!(
+                record(&store, &task)
+                    .submission
+                    .manually_checked_at
+                    .is_some()
+            );
+        }
     }
 }
 
@@ -891,9 +853,6 @@ fn settle_cannot_accept_a_conclusion_never_sent_after_an_upload_or_defect_stop()
         }
         let revision = store.promote(turn, &f.finish()).unwrap();
         let live = || Some(authority(&task, &f, None));
-        if !upload {
-            store.confirm_defects(&task, revision, live).unwrap();
-        }
         let submission = store
             .submit(
                 &task,
@@ -1227,9 +1186,6 @@ fn release_summary_names_the_conclusion_what_was_created_and_where_it_stopped() 
     write_result(&turn, &result.to_string().into_bytes());
     let revision = store.promote(turn, &f.finish()).unwrap();
     let auth = authority(&task, &f, Some(REPORT_SCHEMA));
-    store
-        .confirm_defects(&task, revision, || Some(auth.clone()))
-        .unwrap();
     let unknown = store
         .submit(
             &task,

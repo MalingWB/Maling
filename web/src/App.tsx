@@ -1579,6 +1579,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     const leaf = convPage ? selectedConversationLeaf(conversationRun?.sessionTree) : null;
     void updateNotificationAttention({
       backgroundMessageTitle: t('conversation.sidebar.terminalResult.new-message'),
+      multicaAutoTitle: t('remote.auto.notificationTitle'),
       projectId: convPage?.projectId ?? null,
       taskId: convPage?.taskId ?? null,
       runId: convPage?.runId ?? null,

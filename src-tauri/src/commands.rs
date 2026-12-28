@@ -287,7 +287,7 @@ pub(crate) struct AttemptLocator {
 }
 
 impl AttemptLocator {
-    fn new(
+    pub(crate) fn new(
         task_id: String,
         run_id: String,
         round_id: String,
@@ -1362,7 +1362,8 @@ pub(crate) async fn execute_permission_intervention(
         (Some(command), _) => {
             let resume_cause = gold_band::app::observability::ResumeCause::PermissionResolved;
             app.record_metrics_resume_cause(&task_id, &run_id, resume_cause);
-            let result = InterventionCommandService::new(app).execute(command);
+            let result =
+                crate::multica::task::interventions::answer(Some(&app_handle), app, command);
             if result.is_err() {
                 app.clear_metrics_resume_cause(&task_id, &run_id, resume_cause);
             }
@@ -1503,10 +1504,11 @@ pub(crate) async fn execute_elicitation_intervention(
             outer_attempt_id.as_deref(),
         );
     };
-    execute_elicitation_intervention_boundary(state, app, command, finish).await
+    execute_elicitation_intervention_boundary(Some(&app_handle), state, app, command, finish).await
 }
 
 async fn execute_elicitation_intervention_boundary(
+    app_handle: Option<&AppHandle>,
     state: &DesktopState,
     app: &App,
     command: InterventionCommand,
@@ -1561,7 +1563,7 @@ async fn execute_elicitation_intervention_boundary(
     }
     let resume_cause = gold_band::app::observability::ResumeCause::ElicitationResolved;
     app.record_metrics_resume_cause(&task_id, &run_id, resume_cause);
-    let result = InterventionCommandService::new(app).execute(command);
+    let result = crate::multica::task::interventions::answer(app_handle, app, command);
     if let Err(error) = result {
         app.clear_metrics_resume_cause(&task_id, &run_id, resume_cause);
         finish(app);
@@ -6964,6 +6966,12 @@ pub(crate) fn acp_live_update_emitter(
                 .map(|app| app.paths.project_id.as_str())
                 .or(project_id.as_deref());
             if let Some(notification_project_id) = notification_project_id {
+                crate::multica::task::interventions::observe_follow_up(
+                    &app_handle,
+                    notification_project_id,
+                    &context,
+                    &event,
+                );
                 maybe_emit_permission_intervention(
                     lifecycle_bus,
                     notification_project_id,
@@ -7223,7 +7231,7 @@ fn maybe_record_agent_commands(
 /// 优先使用 Direct 会话 Agent identity，其次使用节点实际 provider 展示名，最后才回退 node_id。
 /// event_id 使用 permission occurrence identity：同一请求 replay 去重；provider 重启后
 /// 复用 JSON-RPC request id 的不同工具调用仍独立通知。Runtime 查找继续使用 raw requestId。
-fn maybe_emit_permission_intervention(
+pub(crate) fn maybe_emit_permission_intervention(
     lifecycle_bus: &gold_band::app::observability::RuntimeLifecycleBus,
     project_id: &str,
     app: Option<&App>,
@@ -7289,7 +7297,7 @@ fn maybe_emit_permission_intervention(
     }
 }
 
-fn maybe_emit_elicitation_intervention(
+pub(crate) fn maybe_emit_elicitation_intervention(
     lifecycle_bus: &gold_band::app::observability::RuntimeLifecycleBus,
     project_id: &str,
     app: Option<&App>,
@@ -9776,10 +9784,8 @@ async fn execute_admitted_acp_prompt_with_configured_app(
     let attempt_id_for_emit = attempt_id.clone();
     let outer_node_id_for_emit = outer_node_id.clone();
     let outer_attempt_id_for_emit = outer_attempt_id.clone();
-    let task_uuid_for_emit = app
-        .run_status(&task_id, &run_id)
-        .ok()
-        .and_then(|run| run.task_uuid);
+    let execution_run = app.run_status(&task_id, &run_id).ok();
+    let task_uuid_for_emit = execution_run.as_ref().and_then(|run| run.task_uuid.clone());
     let task_uuid_for_execution = task_uuid_for_emit.clone();
     let app_for_emit = app.clone_for_background();
     let app_handle_for_task = app_handle.clone();
@@ -9793,6 +9799,16 @@ async fn execute_admitted_acp_prompt_with_configured_app(
                 .map_err(command_error)?;
             ensure_conversation_prompt_available(&app, &locator_for_execution)?;
         }
+        let (app, _remote_turn) = crate::multica::task::follow_up::bind(
+            &app_handle_for_task,
+            app,
+            execution_run.as_ref(),
+            &claimed_owner,
+            outer_node_id.is_none()
+                && execution_run
+                    .as_ref()
+                    .is_some_and(|run| locator_for_execution.matches_run_current(run)),
+        )?;
         let ConversationPromptInput {
             display_text,
             quotes,
@@ -10397,7 +10413,7 @@ fn active_session_stop_is_idempotent_noop(
     !has_acp_stop_owner && !runtime_was_active && !dynamic_resume_was_starting
 }
 
-fn persist_active_session_stop(
+pub(crate) fn persist_active_session_stop(
     app: &gold_band::app::App,
     locator: &AttemptLocator,
     operation_id: &str,
@@ -19136,7 +19152,7 @@ mod tests {
             needs_workspace: false,
         });
         let first =
-            execute_elicitation_intervention_boundary(&state, &app, command.clone(), |_| {})
+            execute_elicitation_intervention_boundary(None, &state, &app, command.clone(), |_| {})
                 .await
                 .unwrap();
         assert_eq!(
@@ -19145,7 +19161,7 @@ mod tests {
         );
         gold_band::acp::elicitation::remove_elicitation_signal_files(&attempt_dir, "elicit-001")
             .unwrap();
-        let second = execute_elicitation_intervention_boundary(&state, &app, command, |_| {})
+        let second = execute_elicitation_intervention_boundary(None, &state, &app, command, |_| {})
             .await
             .unwrap();
         assert_eq!(

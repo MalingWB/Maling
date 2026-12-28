@@ -70,7 +70,7 @@ fn issue(issue_id: &str) -> DaemonTaskBoardIssue {
 fn board_query_maps_filters_and_limits() {
     for (filter, expected) in [
         (RemoteBoardFilter::All, None),
-        (RemoteBoardFilter::Queued, Some("queued")),
+        (RemoteBoardFilter::Queued, Some("queued,active")),
         (RemoteBoardFilter::Running, Some("active")),
         (RemoteBoardFilter::Finished, Some("done")),
     ] {
@@ -373,12 +373,16 @@ fn board_page_maps_groups_plan_states_tasks_and_cursors() {
                 title: None,
                 status: None,
                 status_category: Some("review".into()),
+                project_id: Some("p".into()),
                 project_name: Some("   ".into()),
                 release_plan_id: None,
                 release_plan_name: Some("ignored".into()),
                 tasks: vec![DaemonTaskBoardRow {
                     task_id: "task-1".into(),
                     status: "queued".into(),
+                    project_id: Some("p".into()),
+                    auto_execute: Some(true),
+                    flow_node_run_id: Some("fnr".into()),
                     node_name: Some("  ".into()),
                     node_key: Some("dev".into()),
                     agent_name: Some(" ".into()),
@@ -432,6 +436,8 @@ fn board_page_maps_groups_plan_states_tasks_and_cursors() {
     assert_eq!(first.issue_key.as_deref(), Some("GB-1"));
     assert_eq!(first.issue_title, "GB-1");
     assert_eq!(first.issue_status, "review");
+    assert_eq!(first.project_id.as_deref(), Some("p"));
+    assert_eq!(first.tasks[0].auto_execute, Some(true));
     assert_eq!(first.project_name, None);
     assert_eq!(first.plan_name, Some(None));
     assert_eq!(first.next_cursor, None);
@@ -601,6 +607,28 @@ fn preview_maps_authoritative_fields_materials_and_handoff() {
         json!([{"key":"report","name":"Report","kind":"file","required":true}])
     );
     assert_eq!(preview.handoff.as_deref(), Some("clean note"));
+}
+
+#[test]
+fn only_a_complete_opted_in_preview_provides_an_auto_target() {
+    for flag in [Some(true), Some(false), None] {
+        let mut task = preview_task();
+        task.auto_execute = flag;
+        task.project_id = Some("p".into());
+        task.issue_id = Some("i".into());
+        task.flow_node_run_id = Some("fnr".into());
+        let preview = map_preview(&binding(), REMOTE, task).unwrap();
+        assert_eq!(preview.auto_target.is_some(), flag == Some(true));
+        assert!(json!(preview).get("autoTarget").is_none());
+    }
+    let mut task = preview_task();
+    task.auto_execute = Some(true);
+    assert!(
+        map_preview(&binding(), REMOTE, task)
+            .unwrap()
+            .auto_target
+            .is_none()
+    );
 }
 
 #[test]

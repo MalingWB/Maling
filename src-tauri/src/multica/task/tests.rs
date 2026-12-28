@@ -209,6 +209,7 @@ fn command() -> CreateConversationTaskCommand {
 }
 
 struct Remote {
+    target: OnceLock<Target>,
     shared: SharedMulticaState,
     claims: AtomicUsize,
     live: std::sync::atomic::AtomicBool,
@@ -219,6 +220,22 @@ struct Remote {
 }
 
 impl Gateway for Remote {
+    fn started_claims(&self) -> Vec<Target> {
+        self.target
+            .get()
+            .filter(|t| self.holds_claim(t))
+            .cloned()
+            .into_iter()
+            .collect()
+    }
+    fn holds_claim(&self, t: &Target) -> bool {
+        self.target.get() == Some(t) && self.live.load(Ordering::SeqCst)
+    }
+    fn forget_claim(&self, t: &Target) {
+        assert!(self.target.get() == Some(t));
+        self.live.store(false, Ordering::SeqCst);
+    }
+
     fn ready(&self, _: &Target) -> bool {
         true
     }
@@ -231,6 +248,7 @@ impl Gateway for Remote {
             issue_id: "issue".into(),
             flow_run_id: "flow".into(),
             flow_node_id: "dev".into(),
+            flow_node_run_id: None,
             flow_round: 1,
             content: INPUT.into(),
             output_schema: None,
@@ -302,6 +320,7 @@ fn gated_remote(
     let (started, waiting) = tokio::sync::mpsc::channel(1);
     let (release, resume) = mpsc::channel();
     let remote = Arc::new(Remote {
+        target: OnceLock::new(),
         shared: shared.clone(),
         claims: AtomicUsize::new(0),
         live: std::sync::atomic::AtomicBool::new(true),
@@ -631,6 +650,8 @@ fn successful_delivery_releases_once_after_both_worker_and_bridge_in_either_orde
     };
     for worker_first in [true, false] {
         let binding = Arc::new(super::Binding {
+            auto_target: None,
+            control: Default::default(),
             target: Target {
                 scope: PendingScope {
                     origin: gold_band::config::RemoteTranscriptOrigin {
@@ -679,4 +700,164 @@ async fn same_runtime_id_registration_revokes_the_in_flight_worker() {
 #[tokio::test]
 async fn worker_exit_and_late_run_completed_preserve_the_replacement() {
     exercise(Case::Replacement).await;
+}
+
+#[tokio::test]
+async fn retained_manual_claim_polls_after_worker_and_preserves_in_flight_submissions() {
+    exercise_idle_cancellation(false).await;
+}
+
+#[tokio::test]
+async fn cancelled_unpublished_result_loses_the_abandonment_authority() {
+    exercise_idle_cancellation(true).await;
+}
+
+async fn exercise_idle_cancellation(unpublished: bool) {
+    use crate::multica::{bridge, task::interventions};
+    let Some(home) = isolated_home() else { return };
+    let (base, server) = gateway_http::mock_http(vec![
+        (503, "{}".into()),
+        (200, r#"{"status":"completed"}"#.into()),
+        (200, r#"{"status":"cancelled"}"#.into()),
+        (200, "{}".into()),
+    ]);
+    let adapter = offline_adapter(&home);
+    let (app, _, target) = configured_desktop(home, adapter, base);
+    let (gateway, _, _) = gated_remote(&app.state::<SharedMulticaState>());
+    assert!(gateway.target.set(target.clone()).is_ok());
+    app.manage::<Arc<dyn Gateway>>(gateway.clone());
+    let client = bridge::multica_client(&bridge::desktop_context(app.handle()).unwrap()).unwrap();
+    let poll = || interventions::poll(app.handle().clone(), client.clone(), target.generation);
+    pending::seed(
+        &app,
+        &target.scope.origin,
+        &[pending::Seed::new(REMOTE, "none", None, 1)],
+    );
+    let db = pending::database(&app);
+    poll().await;
+    assert!(gateway.holds_claim(&target));
+    db.execute(
+        "UPDATE submissions SET state='sending',step='conclusion'",
+        [],
+    )
+    .unwrap();
+    poll().await;
+    assert!(gateway.holds_claim(&target));
+    db.execute("UPDATE submissions SET state='none',step=NULL", [])
+        .unwrap();
+    if unpublished {
+        db.execute("UPDATE deliveries SET result=NULL,missing_result=0", [])
+            .unwrap();
+    }
+    poll().await;
+    assert!(!gateway.holds_claim(&target));
+    let detail: Vec<u8> = db
+        .query_row("SELECT detail FROM submissions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(detail, pending::REMOTE_ENDED);
+    assert_eq!(server.join().unwrap().len(), 4);
+}
+
+#[test]
+fn acp_attention_is_scoped_to_one_binding_and_preserved_on_answer_failure() {
+    use super::{Binding, interventions};
+    use gold_band::{
+        acp::events::{elicitation_request_event, permission_request_event},
+        app::{
+            AcpLiveEventContext,
+            intervention::{InterventionError, InterventionLocator, InterventionRequestIdentity},
+        },
+        multica_delivery::local::DeliveryStore,
+    };
+    let Some(home) = isolated_home() else { return };
+    let (app, _, target) = desktop(home);
+    let handle = app.handle();
+    let shared = app.state::<SharedMulticaState>().inner().clone();
+    let (gateway, _, _) = gated_remote(&shared);
+    assert!(gateway.target.set(target.clone()).is_ok());
+    app.manage::<Arc<dyn Gateway>>(gateway.clone());
+    pending::seed(
+        &app,
+        &target.scope.origin,
+        &[pending::Seed::new(REMOTE, "none", None, 1)],
+    );
+    let task = DeliveryStore::open(&app.state::<DesktopState>().app().unwrap().paths)
+        .unwrap()
+        .load_scoped(|| Some(target.scope.clone()), REMOTE)
+        .unwrap()
+        .unwrap()
+        .task;
+    let b = Arc::new(Binding {
+        registration: shared.lock().unwrap().runtime_ids["ws"].clone(),
+        target,
+        auto_target: None,
+        control: Default::default(),
+        run: OnceLock::new(),
+    });
+    let ctx = AcpLiveEventContext {
+        task_id: "task".into(),
+        task_uuid: Some(task.owner.task_uuid.clone()),
+        run_id: "run".into(),
+        round_id: "round".into(),
+        node_id: "dev".into(),
+        attempt_id: "a".into(),
+        outer_node_id: None,
+        outer_attempt_id: None,
+    };
+    let locator = InterventionLocator {
+        project_id: task.owner.project_id.clone(),
+        task_id: ctx.task_id.clone(),
+        run_id: ctx.run_id.clone(),
+        round_id: ctx.round_id.clone(),
+        node_id: ctx.node_id.clone(),
+        attempt_id: ctx.attempt_id.clone(),
+        outer_node_id: None,
+        outer_attempt_id: None,
+    };
+    let active = ActiveRemoteRun {
+        transcript_delivery: Default::default(),
+        workspace_id: "ws".into(),
+        local_project_id: task.owner.project_id.clone(),
+        local_task_id: ctx.task_id.clone(),
+        local_run_id: ctx.run_id.clone(),
+        issue_id: None,
+        title: None,
+        started_at: "1Z".into(),
+        issue_kind: None,
+    };
+    assert!(b.control.task.set(task).is_ok());
+    assert!(shared.lock().unwrap().register_delivery(REMOTE, active, &b));
+    let observe = interventions::observer(handle, &b, Default::default());
+    let permission = permission_request_event(1, "permission-0".into(), serde_json::json!({}));
+    let request = InterventionRequestIdentity::Permission {
+        request_id: "permission-0".into(),
+    };
+    let prompt=serde_json::from_value(serde_json::json!({"mode":"form","sessionId":"s","message":"Choose","requestedSchema":{"type":"object","properties":{}}})).unwrap();
+    let elicitation = elicitation_request_event(2, "q".into(), &prompt);
+    let question = InterventionRequestIdentity::Elicitation {
+        elicitation_id: "q".into(),
+    };
+    let mut other = ctx.clone();
+    other.task_uuid = None;
+    observe(&other, &permission);
+    assert!(!interventions::needs_attention(handle, REMOTE));
+    observe(&ctx, &permission);
+    assert!(interventions::needs_attention(handle, REMOTE));
+    assert!(interventions::with_answer(handle, &b, &locator, &question, || Ok(())).is_err());
+    let failure = || {
+        Err::<(), _>(InterventionError::from_command_error(
+            "test",
+            serde_json::json!({}),
+        ))
+    };
+    assert!(interventions::with_answer(handle, &b, &locator, &request, failure).is_err());
+    assert!(interventions::needs_attention(handle, REMOTE));
+    interventions::with_answer(handle, &b, &locator, &request, || {
+        observe(&ctx, &elicitation);
+        Ok(())
+    })
+    .unwrap();
+    assert!(interventions::needs_attention(handle, REMOTE));
+    interventions::with_answer(handle, &b, &locator, &question, || Ok(())).unwrap();
+    assert!(!interventions::needs_attention(handle, REMOTE));
 }

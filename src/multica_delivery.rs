@@ -167,17 +167,18 @@ pub enum DeliveryError {
 
 /// Parse one bounded UTF-8 object. Optional members may be absent, never `null`.
 pub fn parse_delivery_v1(bytes: &[u8]) -> Result<Delivery, DeliveryError> {
-    parse_v1(bytes, false).map(|(delivery, _)| delivery)
+    parse_v1(decode_v1(bytes)?, false).map(|manifest| manifest.delivery)
 }
 
 /// `parse_delivery_v1` for a manifest: `pass` and `fail` may also carry a top-level
 /// `files` array of `{"file":"<name>"}`, counted with the files the fields reference.
 pub fn parse_manifest_v1(bytes: &[u8]) -> Result<Manifest, DeliveryError> {
-    let (delivery, files) = parse_v1(bytes, true)?;
-    Ok(Manifest { delivery, files })
+    parse_v1(decode_v1(bytes)?, true)
 }
 
-fn parse_v1(bytes: &[u8], manifest: bool) -> Result<(Delivery, Vec<String>), DeliveryError> {
+// The managed turn can resolve explicit previous-slot references between strict
+// decoding and validation. Stored documents never carry an unresolved reference.
+fn decode_v1(bytes: &[u8]) -> Result<Map<String, Value>, DeliveryError> {
     if bytes.len() > MAX_DELIVERY_BYTES {
         return Err(DeliveryError::TooLarge);
     }
@@ -194,9 +195,13 @@ fn parse_v1(bytes: &[u8], manifest: bool) -> Result<(Delivery, Vec<String>), Del
         }
     })?;
     decoder.end().map_err(|_| DeliveryError::InvalidJson)?;
-    let Value::Object(mut root) = value else {
+    let Value::Object(root) = value else {
         return Err(DeliveryError::ExpectedObject);
     };
+    Ok(root)
+}
+
+fn parse_v1(mut root: Map<String, Value>, manifest: bool) -> Result<Manifest, DeliveryError> {
     let conclusion = root.remove("conclusion");
     let conclusion = conclusion.as_ref().and_then(Value::as_str);
     let delivery = match conclusion {
@@ -252,7 +257,7 @@ fn parse_v1(bytes: &[u8], manifest: bool) -> Result<(Delivery, Vec<String>), Del
             pointer: json_pointer([key.as_str()]),
         });
     }
-    Ok((delivery, files))
+    Ok(Manifest { delivery, files })
 }
 
 /// The standalone files share the count of the field files: one list of attachments.

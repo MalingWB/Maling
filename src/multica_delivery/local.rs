@@ -50,10 +50,6 @@ pub enum StoreError {
     NodeRule(super::SchemaError),
     #[error("delivery.invalid_source")]
     InvalidSource,
-    #[error("delivery.confirmation_required")]
-    ConfirmationRequired,
-    #[error("delivery.invalid_revision")]
-    InvalidRevision,
     #[error(transparent)]
     Verification(#[from] VerificationError),
     #[error("delivery.conflict")]
@@ -169,6 +165,7 @@ pub struct DeliveryTurn {
     output_schema: Option<Vec<u8>>,
     rules: NodeRules,
     shared_files: Option<Arc<WorkflowFiles>>,
+    previous: Option<files::Previous>,
 }
 
 impl DeliveryTurn {
@@ -198,6 +195,13 @@ impl DeliveryTurn {
         self.revision
     }
 
+    /// Only slots pinned by the preceding published result of this claim.
+    pub fn previous_attachments(&self) -> &[ReviewAttachment] {
+        self.previous
+            .as_ref()
+            .map_or(&[], |prior| prior.review.as_slice())
+    }
+
     fn schema_json(&self) -> &[u8] {
         schema_bytes(self.output_schema.as_deref())
     }
@@ -225,7 +229,7 @@ impl FrozenDelivery {
 pub struct DeliveryRecord {
     pub task: DeliveryTask,
     pub output_schema: Option<Vec<u8>>,
-    /// Names one state of the row. Every begin, publication and save advances it.
+    /// Names one state of the row. Each reservation and publication advances it.
     pub revision: u64,
     pub source: DeliverySource,
     /// None until published, or after a successful execution produced no result file.
@@ -237,8 +241,8 @@ pub struct DeliveryRecord {
     /// Metadata of the frozen attachments the published draft references. It outlives
     /// their local copy, which an accepted submission gives up.
     pub attachments: Vec<ReviewAttachment>,
-    /// The revision whose proposed defects the user confirmed as one batch.
-    pub confirmed_revision: Option<u64>,
+    /// Code changed in a later managed turn without a replacement result.
+    pub stale_after_change: bool,
     /// What earlier submissions of this task already created remotely.
     pub created: CreatedFacts,
     pub submission: Submission,
@@ -248,6 +252,15 @@ pub struct DeliveryRecord {
 }
 
 impl DeliveryRecord {
+    /// Local eligibility only. A stale result can be replaced but cannot be sent.
+    pub fn replaceable(&self) -> bool {
+        settlement::replaceable(
+            self.submission.state,
+            self.submission.detail.as_ref(),
+            !self.created.0.is_empty(),
+        )
+    }
+
     /// True only after this invocation finished successfully without a result file.
     pub fn has_missing_result(&self) -> bool {
         self.missing_result
@@ -263,7 +276,6 @@ struct RawRecord {
     result: Option<Vec<u8>>,
     snapshot_id: Option<String>,
     attachments: Option<Vec<u8>>,
-    confirmed_revision: Option<u64>,
     created: Vec<u8>,
     missing_result: bool,
 }
@@ -287,7 +299,6 @@ impl RawRecord {
             result: blob("result", MAX_DELIVERY_BYTES)?,
             snapshot_id: row.get("snapshot_id").map_err(corrupt)?,
             attachments: blob("attachments", MAX_MANIFEST_BYTES)?,
-            confirmed_revision: row.get("confirmed_revision").map_err(corrupt)?,
             created: row.get("created").map_err(corrupt)?,
             missing_result: row.get("missing_result").map_err(corrupt)?,
         })
@@ -318,14 +329,7 @@ impl RawRecord {
             }
             _ => return Err(StoreError::Corrupt),
         };
-        let attachments = manifest
-            .iter()
-            .map(|entry| ReviewAttachment {
-                field: entry.field.clone(),
-                name: entry.name.clone(),
-                bytes: entry.bytes,
-            })
-            .collect();
+        let attachments = files::review(&manifest);
         let published = self
             .result
             .as_deref()
@@ -344,7 +348,7 @@ impl RawRecord {
             files,
             missing_result: self.missing_result,
             attachments,
-            confirmed_revision: self.confirmed_revision,
+            stale_after_change: submission.stale_after_change(),
             created: store::decode(&self.created)?,
             submission,
             snapshot_id: self.snapshot_id,
@@ -354,8 +358,8 @@ impl RawRecord {
 }
 // Every column of one task. A row without its submission row reads as corrupt.
 const RECORD_SQL: &str = "SELECT task, output_schema, revision, source, result, missing_result,
-        snapshot_id, attachments, confirmed_revision, created,
-        state, step, detail, updated_at, manually_checked_at, note
+        snapshot_id, attachments, created,
+        state, step, detail, updated_at, manually_checked_at
     FROM deliveries LEFT JOIN submissions ON submissions.task_key=deliveries.task_key
     WHERE deliveries.task_key=?1";
 pub struct DeliveryStore {
@@ -506,9 +510,9 @@ impl DeliveryStore {
         let revision = store::next_revision(expected_revision)?;
         store::check_root(&self.root)?;
         let output = files::OutputDir::create(&self.root)?;
-        {
+        let previous = {
             let mut conn = self.connection()?;
-            let pending = store::PendingTurn::stage(
+            let (pending, previous) = store::PendingTurn::stage(
                 &mut conn,
                 task,
                 output_schema,
@@ -517,7 +521,8 @@ impl DeliveryStore {
                 revision,
             )?;
             admit(pending)?;
-        }
+            previous
+        };
         Ok(DeliveryTurn {
             root: self.root.clone(),
             task: task.clone(),
@@ -528,6 +533,7 @@ impl DeliveryStore {
             output_schema: output_schema.map(<[u8]>::to_vec),
             rules: NodeRules::default(),
             shared_files: None,
+            previous,
         })
     }
 

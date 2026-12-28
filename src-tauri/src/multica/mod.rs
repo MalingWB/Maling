@@ -4,6 +4,7 @@
 //! 看板按当前注册读取远端任务，独立于本地执行记录；生命周期事件用于会话绑定、消息、用量及技术失败，
 //! 不从本地成功或聊天内容推导远端业务结论。
 
+pub(crate) mod attention;
 pub mod board;
 pub mod bridge;
 pub mod client;

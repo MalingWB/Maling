@@ -122,7 +122,38 @@ fn direct_stdio_only_the_explicitly_claimed_follow_up_replaces_the_draft() {
     run_direct_first_turn(Case::FollowUp);
 }
 
-/// Every explicit follow-up of a bound Direct conversation: an unbound chat turn
+#[test]
+fn successful_workflow_final_worker_accepts_an_owned_single_agent_follow_up() {
+    let temp = tempdir().unwrap();
+    super::delivery_support::git_repository(&temp);
+    let app = fixture_app(&temp, Case::FollowUp);
+    let mut command = super::workflow_auto_delivery::single_worker_command(None);
+    command.content = REQUEST.into();
+    let (task, prepared) = app.prepare_conversation_run(&command).unwrap();
+    let claim = delivery_claim(&app.paths, prepared.run());
+    let live = claim.clone();
+    let app = app
+        .with_delivery(
+            prepared.run(),
+            claim.clone(),
+            None,
+            crate::multica_delivery::NodeRules {
+                require_output: true,
+                ..Default::default()
+            },
+            0,
+            move |_| Some(live.clone()),
+        )
+        .unwrap();
+    let (task_id, _, _) = task.accept();
+    let result = run_prepared_run_foreground(&app, &task_id, prepared.accept())
+        .and_then(|run| run_direct_follow_ups(&app, &run, &claim));
+    let cleanup = close_fixture(&app.paths, &task_id);
+    result.unwrap();
+    cleanup.unwrap();
+}
+
+/// Every explicit follow-up of a successfully completed conversation: an unbound chat turn
 /// leaves the draft alone; a bound business turn replaces it and publishes only
 /// at its own finish; a claim lost before writer admission preserves it.
 fn run_direct_follow_ups(app: &App, run: &RunState, claim: &DeliveryTask) -> Result<()> {
@@ -138,7 +169,10 @@ fn run_direct_follow_ups(app: &App, run: &RunState, claim: &DeliveryTask) -> Res
     };
     let first = load();
     assert_eq!(first.revision, 2);
-    assert_eq!(first.source.prompt_id, INITIAL_DIRECT_TURN_ID);
+    assert_eq!(
+        first.source.locator.node_id,
+        *run.current_node.as_ref().unwrap()
+    );
     assert!(first.draft.is_some());
     let l = &first.source.locator;
     let (task, id, round, node, attempt) = (
@@ -195,7 +229,7 @@ fn run_direct_follow_ups(app: &App, run: &RunState, claim: &DeliveryTask) -> Res
             let writer = writer.clone();
             app.clone_for_background()
                 .as_turn()
-                .with_direct_follow_up_delivery(
+                .with_remote_follow_up_delivery(
                     run,
                     owner,
                     task,
@@ -365,24 +399,22 @@ fn run_direct_follow_ups(app: &App, run: &RunState, claim: &DeliveryTask) -> Res
         // A bound business turn gets a directory of its own.
         let (_, directory) = wire_delivery(text);
         assert_ne!(directory, first_dir);
-        // The first turn's finish cannot settle this turn's candidate.
-        finish(INITIAL_DIRECT_TURN_ID, AcpTurnOutcome::Completed);
-        let pending = load();
-        assert_eq!(pending.revision, revision + 1);
-        assert_eq!(pending.source, before.source);
-        assert_eq!(pending.draft, before.draft);
-        assert!(
-            !pending.has_missing_result(),
-            "initial finish settled {operation}"
-        );
-        finish(operation, result.turn_outcome);
+        // The admitted reply already settled on its own clone. Neither a stale
+        // first-turn event nor the desktop queue event may publish it again.
         let record = load();
+        finish(INITIAL_DIRECT_TURN_ID, AcpTurnOutcome::Completed);
+        finish(operation, result.turn_outcome);
+        assert_eq!(load(), record);
         if operation == "no-result" {
-            assert_eq!(record, pending);
+            assert_eq!(record.revision, revision + 1);
+            assert_eq!(record.source, before.source);
+            assert_eq!(record.draft, before.draft);
+            assert!(!record.has_missing_result());
+            assert!(!record.stale_after_change);
             assert!(current.published_delivery(run).is_none());
             continue;
         }
-        assert_eq!(record.revision, pending.revision + 1);
+        assert_eq!(record.revision, revision + 2);
         assert_eq!(record.source.prompt_id, operation);
         assert_eq!(record.source.locator, *l);
         assert_eq!(
@@ -481,7 +513,14 @@ fn run_direct_first_turn(case: Case) {
     let (task_id, task_uuid, _) = task.accept();
     let result = run_prepared_run_foreground(&app, &task_id, accepted);
     if case == Case::FollowUp {
-        let follow_ups = run_direct_follow_ups(&app, &result.unwrap(), &claim);
+        let run = result.unwrap();
+        let first = DeliveryStore::open(&paths)
+            .unwrap()
+            .load(&claim.owner, &claim.remote_task_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.source.prompt_id, INITIAL_DIRECT_TURN_ID);
+        let follow_ups = run_direct_follow_ups(&app, &run, &claim);
         let cleanup = close_fixture(&paths, &task_id);
         follow_ups.unwrap();
         cleanup.unwrap();

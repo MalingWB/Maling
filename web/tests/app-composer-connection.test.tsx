@@ -30,7 +30,8 @@ it('pushes the canonical conversation route when opening local history from the 
   vi.spyOn(browserApi, 'getRemoteTaskBoard').mockResolvedValue({
     ...scope, runtimeId: 'runtime', registrationId: 'reg', nextCursor: null, groups: [{
       issueId: 'issue', issueKey: 'GB-1', issueTitle: 'Reconcile', issueStatus: 'done', projectName: null, nextCursor: null,
-      tasks: [{ remoteTaskId: 'saved', nodeName: 'Review', round: 1, agentName: 'Reviewer', status: 'completed' }],
+      projectId: null, autoExecutable: false,
+      tasks: [{ remoteTaskId: 'saved', autoExecute: null, nodeName: 'Review', round: 1, agentName: 'Reviewer', status: 'completed' }],
     }],
   });
   vi.spyOn(browserApi, 'getRemoteTaskOptions').mockResolvedValue({ ...scope, registrationId: 'reg', projectId: null, items: [], nextCursor: null });

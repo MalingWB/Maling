@@ -1,21 +1,21 @@
-import { useState, type ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { getLocalDeliveryState, subscribeRemoteSourceSettingsUpdates, subscribeRemoteTaskUpdates } from '@/api';
+import { Loader2 } from 'lucide-react';
+import {
+  abandonRemoteTask, continueRemoteTask, getLocalDeliveryState, subscribeRemoteSourceSettingsUpdates, subscribeRemoteTaskUpdates,
+} from '@/api';
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
+  AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
+} from '@/components/ui/alert-dialog';
 import { displayAppError } from '@/i18n';
 import { Button } from '@/components/ui/button';
 import { useEventDrivenRefresh } from '@/lib/use-event-driven-refresh';
 import type { ConversationRunLocatorVm, LocalRunDeliveryVm } from '@/types';
 import { RemoteDeliverySheet } from './RemoteDeliverySheet';
-import { deliveryNoticeActions, deliveryNoticeTextKey, type DeliveryNoticeAction } from './remoteTaskDraft';
-import { stopError } from './deliveryRevisionModel';
-import { useTaskRead } from './remoteTaskReads';
-
-/** How an entry opens the sheet and how it reads. Only a review that can lead to a submission says so. */
-const ENTRIES: Record<DeliveryNoticeAction, { stage: 'edit' | 'review'; label: string; variant: 'outline' | 'default' }> = {
-  edit: { stage: 'edit', label: 'remote.delivery.edit', variant: 'outline' },
-  review: { stage: 'review', label: 'remote.result.reviewAction', variant: 'default' },
-  view: { stage: 'review', label: 'remote.pending.view', variant: 'outline' },
-};
+import { deliveryNoticeTextKey } from './remoteTaskDraft';
+import { canSubmit, stopError } from './deliveryRevisionModel';
+import { readFailure, useTaskRead } from './remoteTaskReads';
 
 /** The desktop resolves ownership by local run, including on direct links and after navigation.
  * Keep the conversation mounted while refreshing its delivery, not the other way around. */
@@ -47,31 +47,88 @@ function DeliveryLine({ run }: { run: ConversationRunLocatorVm }) {
   if (!state?.value) return null;
   const { workspaceId, bindingGeneration, runtimeId, registrationId, remoteTaskId } = state.value.locator;
   return <DeliveryActions key={JSON.stringify([workspaceId, bindingGeneration, runtimeId, registrationId, remoteTaskId])}
-    value={state.value} refresh={refresh} retire={invalidate} />;
+    run={run} value={state.value} refresh={refresh} retire={invalidate} />;
 }
 
-/** A different registration retires the sheet. A normal refresh must not reset an edit. */
-function DeliveryActions({ value: { delivery, locator }, refresh, retire }: {
-  value: LocalRunDeliveryVm; refresh: () => Promise<void>; retire: () => void;
+type Intervention = 'continue' | 'abandon';
+
+function DeliveryActions({ run, value, refresh, retire }: {
+  run: ConversationRunLocatorVm; value: LocalRunDeliveryVm; refresh: () => Promise<void>; retire: () => void;
 }) {
   const { t } = useTranslation();
-  const [sheet, setSheet] = useState<{ stage: 'edit' | 'review'; revision: number } | null>(null);
-  const close = () => { setSheet(null); void refresh(); };
-  const actions = deliveryNoticeActions(delivery);
-  const reason = stopError(delivery.submission.detail);
+  const { delivery, locator, paused, canContinue, canAbandon, staleAfterChange } = value;
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState<Intervention | null>(null);
+  const [error, setError] = useState<unknown>(null);
+  const inFlight = useRef(false);
+  const mounted = useRef(true);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  async function intervene(action: Intervention) {
+    if (inFlight.current || (action === 'continue' ? !paused || !canContinue : !canAbandon)) return;
+    inFlight.current = true;
+    setBusy(action);
+    setError(null);
+    try {
+      await (action === 'continue' ? continueRemoteTask(run) : abandonRemoteTask(run));
+      if (mounted.current) await refresh();
+    } catch (failure) {
+      if (!mounted.current) return;
+      readFailure(failure, retire);
+      setError(failure);
+    } finally {
+      inFlight.current = false;
+      if (mounted.current) setBusy(null);
+    }
+  }
+
+  if (!delivery && !paused && !canAbandon) return null;
+  const reason = stopError(delivery?.submission.detail);
+  const review = delivery && !paused && !staleAfterChange && canSubmit(delivery);
+  const close = () => { setOpen(false); void refresh(); };
+  const terminal = reason?.code === 'delivery.released' || reason?.code === 'delivery.remote_ended';
   return <>
-    {actions.length > 0 && <div role="status" data-testid="remote-delivery-notice-line"
+    <div role="status" data-testid="remote-delivery-notice-line"
       className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-border/60 px-4 py-2 text-sm [overflow-wrap:anywhere]">
-      <span>{t(deliveryNoticeTextKey(delivery))}</span>
-      {reason && <span className="text-xs text-muted-foreground">{displayAppError(t, reason)}</span>}
-      <span className="ml-auto flex items-center gap-2">
-        {actions.map(action => <Button type="button" key={action} size="sm" variant={ENTRIES[action].variant}
-          data-testid={`remote-notice-${action}`} onClick={() => setSheet({ revision: delivery.revision, stage: ENTRIES[action].stage })}>
-          {t(ENTRIES[action].label)}
-        </Button>)}
+      {paused && <span>{t('remote.delivery.paused')}</span>}
+      {staleAfterChange ? <span className="text-destructive">{t('errors.delivery.stale_after_change')}</span>
+        : delivery && !terminal && <span>{t(deliveryNoticeTextKey(delivery))}</span>}
+      {reason && !staleAfterChange && <span className="text-xs text-muted-foreground">{displayAppError(t, reason)}</span>}
+      {error !== null && <span role="alert" className="text-xs text-destructive">{displayAppError(t, error)}</span>}
+      <span className="ml-auto flex flex-wrap items-center gap-2">
+        {delivery && !delivery.missingResult && <Button type="button" size="sm" variant={review ? 'default' : 'outline'}
+          disabled={!!busy} data-testid={review ? 'remote-notice-review' : 'remote-notice-view'} onClick={() => setOpen(true)}>
+          {t('remote.pending.view')}
+        </Button>}
+        {paused && canContinue && <Button type="button" size="sm" data-testid="remote-notice-continue"
+          disabled={!!busy} onClick={() => void intervene('continue')}>
+          {busy === 'continue' && <Loader2 className="animate-spin" />}{t('remote.delivery.continue')}
+        </Button>}
+        {canAbandon && <AlertDialog>
+          <AlertDialogTrigger asChild>
+            <Button type="button" size="sm" variant="ghost" disabled={!!busy} data-testid="remote-notice-abandon">
+              {busy === 'abandon' && <Loader2 className="animate-spin" />}{t('remote.delivery.abandon')}
+            </Button>
+          </AlertDialogTrigger>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>{t('remote.delivery.abandon')}</AlertDialogTitle>
+              <AlertDialogDescription>{t('remote.delivery.abandonHint')}</AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel>{t('common.cancel')}</AlertDialogCancel>
+              <AlertDialogAction variant="destructive" data-testid="remote-notice-abandon-confirm" onClick={() => void intervene('abandon')}>
+                {t('remote.delivery.abandon')}
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>}
       </span>
-    </div>}
-    {sheet && <RemoteDeliverySheet locator={locator} revision={sheet.revision} stage={sheet.stage}
+    </div>
+    {open && delivery && !delivery.missingResult && <RemoteDeliverySheet key={delivery.revision} locator={locator}
+      revision={delivery.revision} readOnly={!review} staleAfterChange={staleAfterChange}
       onClose={close} onStale={close} onAccessLost={retire} />}
   </>;
 }

@@ -14,11 +14,11 @@ use crate::config::RemoteTranscriptOrigin;
 use crate::multica_delivery::{
     BlockCategory, Delivery, NodeRules,
     local::{
-        CreateDefectReply, CreateDefectRequest, DeliveryRecord, DeliveryStore, DeliveryTask,
-        InputsError, NodeState, PendingScope, ResourceBinding, Settlement, Stop, StoreError,
-        Submission, SubmissionAuthority, SubmissionReply, SubmissionRequest, SubmissionState,
-        SubmissionStep, UploadReply, UploadRequest, VerificationError, VerificationEvidence,
-        VerificationRequest,
+        CreateDefectReply, CreateDefectRequest, DefectConfirmation, DeliveryRecord, DeliveryStore,
+        DeliveryTask, InputsError, NodeState, PendingScope, ResourceBinding, Settlement, Stop,
+        StoreError, Submission, SubmissionAuthority, SubmissionReply, SubmissionRequest,
+        SubmissionState, SubmissionStep, UploadReply, UploadRequest, VerificationError,
+        VerificationEvidence, VerificationRequest,
     },
 };
 use crate::storage::GoldBandPaths;
@@ -59,6 +59,9 @@ struct Remote {
     claim: Claim,
     calls: Mutex<Vec<&'static str>>,
     releases: Mutex<usize>,
+    automatic_claims: Mutex<usize>,
+    cancel_after: Option<&'static str>,
+    lose_on_resume: bool,
     refuse_claim: bool,
     refuse_register: bool,
     refuse_start: bool,
@@ -105,17 +108,22 @@ impl Remote {
                 issue_id: "issue-1".into(),
                 flow_run_id: "flow-1".into(),
                 flow_node_id: "dev".into(),
+                flow_node_run_id: Some("node-run-1".into()),
                 flow_round: 1,
                 content: command.content.clone(),
                 output_schema: None,
                 node_rules: NodeRules::default(),
                 inputs: Vec::new(),
                 inputs_required: false,
-                auto_execute: None,
-                project_id: None,
+                // A manual launch must not auto-submit even an opt-in task.
+                auto_execute: Some(true),
+                project_id: Some("remote-project".into()),
             },
             calls: Mutex::new(Vec::new()),
             releases: Mutex::new(0),
+            automatic_claims: Mutex::new(0),
+            cancel_after: None,
+            lose_on_resume: false,
             refuse_claim: false,
             refuse_register: false,
             refuse_start: false,
@@ -196,6 +204,12 @@ impl Remote {
                 (worker, ())
             },
         );
+        if self.trail().contains("claim") {
+            assert_eq!(
+                *self.automatic_claims.lock().unwrap(),
+                usize::from(mode == LaunchMode::Automatic)
+            );
+        }
         if let Some((task_id, ..)) = self.registered.get() {
             close_fixture(&self.paths, task_id).unwrap();
         }
@@ -224,6 +238,36 @@ impl Gateway for Remote {
             claim.target.remote_task_id = uuid::Uuid::new_v4().to_string();
         }
         Some(claim)
+    }
+
+    fn claim_queued_auto(&self, target: &Target) -> Option<Claim> {
+        *self.automatic_claims.lock().unwrap() += 1;
+        self.claim_queued(target)
+    }
+
+    fn wait_for_resume(
+        &self,
+        target: &Target,
+        task: &DeliveryTask,
+        run: &RunState,
+        mode: LaunchMode,
+    ) -> bool {
+        self.check_target(target);
+        assert_eq!(task, self.task());
+        assert_eq!(run.uuid.as_ref(), Some(&task.owner.run_uuid));
+        assert!(crate::app::is_run_continuable(run));
+        assert!(
+            mode == LaunchMode::Manual || run.pause_reason == Some(PauseReason::ProcessInterrupted)
+        );
+        self.calls.lock().unwrap().push("wait");
+        self.lose_on_resume
+    }
+
+    fn may_report(&self, target: &Target) -> bool {
+        self.check_target(target);
+        !self
+            .cancel_after
+            .is_some_and(|call| self.calls.lock().unwrap().contains(&call))
     }
 
     fn release(&self, target: &Target) -> bool {
@@ -267,6 +311,7 @@ impl Gateway for Remote {
             calls.push("live");
         }
         self.admission != Admission::LostAfterStart
+            && !(self.lose_on_resume && calls.contains(&"wait"))
     }
 
     fn upload(&self, _: &Target, _: UploadRequest<'_>) -> UploadReply {
@@ -274,9 +319,23 @@ impl Gateway for Remote {
         UploadReply::Unknown
     }
 
-    fn create_defect(&self, _: &Target, _: CreateDefectRequest<'_>) -> CreateDefectReply {
+    fn create_defect(
+        &self,
+        target: &Target,
+        request: CreateDefectRequest<'_>,
+    ) -> CreateDefectReply {
+        self.check_target(target);
+        assert_eq!(request.task, self.task());
+        assert_eq!(request.ordinal, 0);
+        assert_eq!(request.defect.title, "Fixture defect");
         self.calls.lock().unwrap().push("create");
-        CreateDefectReply::Unknown
+        CreateDefectReply::Confirmed(DefectConfirmation {
+            task: request.task.clone(),
+            revision: request.revision,
+            operation_id: request.operation_id,
+            ordinal: request.ordinal,
+            defect_id: uuid::Uuid::new_v4(),
+        })
     }
 
     fn send(&self, target: &Target, request: SubmissionRequest<'_>) -> SubmissionReply {
@@ -285,7 +344,21 @@ impl Gateway for Remote {
         let persisted = self.reopen().unwrap();
         assert_eq!(persisted.task, *request.task);
         assert_eq!(persisted.revision, request.revision);
-        assert_eq!(persisted.draft.as_ref(), Some(request.delivery));
+        let mut expected = persisted.draft.clone().unwrap();
+        if let Delivery::Fail {
+            defects, bug_ids, ..
+        } = &mut expected
+            && !defects.is_empty()
+        {
+            let [crate::multica_delivery::local::CreatedFact::Defect { defect_id, .. }] =
+                persisted.created.0.as_slice()
+            else {
+                panic!("the confirmed defect must be durable before the conclusion");
+            };
+            defects.clear();
+            bug_ids.push(uuid::Uuid::parse_str(defect_id).unwrap());
+        }
+        assert_eq!(&expected, request.delivery);
         // The conclusion is sent only while the row says so and names this step.
         let sending = persisted.submission.clone();
         assert_eq!(sending.state, SubmissionState::Sending);
@@ -420,13 +493,11 @@ fn is_invalid_claim(result: &anyhow::Result<Outcome>) -> bool {
     )
 }
 
-/// A managed run that stops short of success cannot be continued locally, so
-/// the server has to take the node back: the production entry reports it once.
 #[test]
-fn unsuccessful_execution_reports_the_task_failure() {
+fn automatic_runtime_failure_reports_once_instead_of_waiting() {
     let (_temp, app, command, remote) =
         configured_remote("direct-delivery-error", direct_command(), |_| {});
-    let result = remote.execute(&app, command, LaunchMode::Manual, None);
+    let result = remote.execute(&app, command, LaunchMode::Automatic, None);
     if let Ok(outcome) = &result {
         assert_ne!(
             (outcome.run.status, outcome.run.outcome),
@@ -448,6 +519,84 @@ fn unsuccessful_execution_reports_the_task_failure() {
         .collect();
     // A technical failure the server does not retry on its own.
     assert_eq!(reasons, ["agent_error.unknown"]);
+}
+
+#[test]
+fn recoverable_pauses_wait_and_never_fail_a_stopped_or_revoked_task() {
+    // Stop after the launch acknowledgement but before the provider starts. The
+    // canonical pause fences the initial dispatch, so no timing or sleep is needed.
+    for (mode, reason, lose_on_resume) in [
+        (LaunchMode::Manual, PauseReason::RuntimeAbnormal, false),
+        (LaunchMode::Manual, PauseReason::ProcessInterrupted, true),
+        (
+            LaunchMode::Automatic,
+            PauseReason::ProcessInterrupted,
+            false,
+        ),
+        (LaunchMode::Automatic, PauseReason::ProcessInterrupted, true),
+    ] {
+        let (_temp, app, command, remote) =
+            configured_remote("direct-delivery", direct_command(), |r| {
+                r.lose_on_resume = lose_on_resume;
+            });
+        let outcome = run(
+            &app,
+            remote.claim.target.clone(),
+            mode,
+            &command,
+            &command.content,
+            remote.clone(),
+            |worker, initial, _, _, _| {
+                worker
+                    .run_pause(&initial.task_id, &initial.id, reason)
+                    .unwrap();
+                (worker, ())
+            },
+        )
+        .unwrap();
+        close_fixture(&app.paths, &outcome.run.task_id).unwrap();
+        assert_eq!(outcome.run.status, RunStatus::Paused);
+        assert_eq!(outcome.run.pause_reason, Some(reason));
+        assert!(!app.paths.repo_root.join("wire-prompt.json").exists());
+        assert_eq!(remote.trail(), "ready claim register start live wait");
+        assert_eq!(remote.release_count(), 0);
+        assert!(remote.failures.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn automatic_claim_requires_an_explicit_opt_in_and_remote_project() {
+    for (flag, project) in [
+        (None, Some("project")),
+        (Some(false), Some("project")),
+        (Some(true), None),
+        (Some(true), Some("  ")),
+    ] {
+        let (_temp, app, command, remote) =
+            configured_remote("direct-delivery", direct_command(), |r| {
+                r.claim.auto_execute = flag;
+                r.claim.project_id = project.map(str::to_owned);
+            });
+        assert!(is_invalid_claim(&remote.execute(
+            &app,
+            command,
+            LaunchMode::Automatic,
+            None
+        )));
+        assert_eq!(remote.trail(), "ready claim");
+        assert_eq!(remote.release_count(), 1);
+        assert!(remote.registered.get().is_none());
+    }
+}
+
+#[test]
+fn cancellation_between_verification_and_send_fences_conclusion_and_failure() {
+    let (_temp, remote, outcome) =
+        execute_automatic("direct-delivery-fail", |r| r.cancel_after = Some("verify"));
+    assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
+    assert_eq!(remote.trail(), "ready claim register start live verify");
+    assert!(remote.intent.get().is_none());
+    assert!(remote.failures.lock().unwrap().is_empty());
 }
 
 /// The server retries six reasons automatically and its own `timeout` is one of them.
@@ -490,7 +639,7 @@ fn manual_runs_leave_every_conclusion_in_the_original_session_without_submission
         assert_eq!(record.source.locator.run_id, outcome.run.id);
         assert_eq!(record.revision, 2);
         assert_eq!(record.submission.state, SubmissionState::None, "{fixture}");
-        assert_eq!(record.confirmed_revision, None);
+        assert!(!record.stale_after_change);
         assert_eq!(remote.release_count(), 0);
         assert_eq!(
             remote.trail(),
@@ -893,7 +1042,7 @@ fn fail_without_proposed_defects_submits_after_verifying_references() {
 }
 
 #[test]
-fn fail_with_proposed_defects_waits_for_manual_confirmation() {
+fn automatic_fail_creates_proposed_defects_before_submitting_their_ids() {
     let (_temp, remote, outcome) = execute_automatic("direct-delivery-fail-defects", |_| {});
     assert_eq!(outcome.run.status, RunStatus::Completed);
     assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
@@ -903,9 +1052,13 @@ fn fail_with_proposed_defects_waits_for_manual_confirmation() {
         panic!("expected Fail draft, got {:?}", record.draft);
     };
     assert_eq!(defects.len(), 1);
-    assert_eq!(record.submission.state, SubmissionState::None);
-    assert_eq!(record.confirmed_revision, None);
-    assert_eq!(remote.trail(), "ready claim register start live");
+    assert_eq!(record.submission.state, SubmissionState::Accepted);
+    assert_eq!(record.created.0.len(), 1);
+    assert_eq!(record, remote.reopen().unwrap());
+    assert_eq!(
+        remote.trail(),
+        "ready claim register start live create send"
+    );
 }
 
 #[test]

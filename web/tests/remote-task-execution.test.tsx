@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import i18n from '@/i18n';
 import type { LocalPendingPageVm, RemoteQueuePreviewVm } from '@/types';
 import {
-  absent, byId, click, deferred, draft, group, locator, other, page, press, reads, readyPreview, renderPage,
+  absent, byId, click, deferred, group, locator, other, page, press, reads, readyPreview, renderPage,
   respond, scope, select, submission, unmountPage,
 } from './remote-task-board-fixture';
 
@@ -143,25 +143,21 @@ describe('queued task execution through conversation home', () => {
     expect(preview).toHaveBeenCalledTimes(2);
   });
 
-  it('does not let a late execution take over a delivery sheet', async () => {
-    const stale = deferred<RemoteQueuePreviewVm>();
-    preview.mockReturnValueOnce(stale.promise);
-    pending.mockImplementation(async query => respond(query, query.category === 'verify' ? [submission('other')] : []));
-    reads.reviewLocalDelivery.mockResolvedValue(draft('other'));
-    const { onExecuteTask } = await renderPage();
-    await execute();
-    await click(byId('local-pending-view-other'));
-    await act(async () => stale.resolve(readyPreview));
-    expect(onExecuteTask).not.toHaveBeenCalled();
-    expect(byId('remote-delivery-sheet')).toBeTruthy();
-    expect(absent('remote-queue-sheet')).toBe(true);
+  it('opens the original conversation instead of loading another delivery sheet on the board', async () => {
+    pending.mockImplementation(async query => respond(query, query.category === 'attention'
+      ? [submission('other', { projectId: 'p', taskId: 't', runId: 'r' })] : []));
+    const { onSelectRun } = await renderPage();
+    await click(byId('local-pending-open-other'));
+    expect(onSelectRun).toHaveBeenCalledExactlyOnceWith('p', 't', 'r');
+    expect(reads.reviewLocalDelivery).not.toHaveBeenCalled();
+    expect(absent('remote-delivery-sheet')).toBe(true);
   });
 
   it('keeps existing rows during a failed local refresh and retries only that category', async () => {
     const next = deferred<LocalPendingPageVm>();
     let count = 0;
     pending.mockImplementation(async query => {
-      if (query.category !== 'verify') return respond(query, []);
+      if (query.category !== 'attention') return respond(query, []);
       if (++count === 1) return respond(query, [submission('before')], { nextCursor: 'p1' });
       if (count === 2) return next.promise;
       return respond(query, [submission('after')]);
@@ -183,18 +179,18 @@ describe('queued task execution through conversation home', () => {
 
   it('coalesces a refresh burst behind a pending first read and retires stale results', async () => {
     const stale = deferred<LocalPendingPageVm>();
-    let verifyCalls = 0;
+    let attentionCalls = 0;
     pending.mockImplementation(async query => {
-      if (query.category !== 'verify') return respond(query, []);
-      if (++verifyCalls === 1) return stale.promise;
+      if (query.category !== 'attention') return respond(query, []);
+      if (++attentionCalls === 1) return stale.promise;
       return respond(query, [submission('fresh')]);
     });
     await renderPage();
     await refresh();
     await refresh();
-    expect(verifyCalls).toBe(1);
-    await act(async () => stale.resolve(respond({ ...scope, category: 'verify', cursor: null }, [submission('stale')])));
-    expect(verifyCalls).toBe(2);
+    expect(attentionCalls).toBe(1);
+    await act(async () => stale.resolve(respond({ ...scope, category: 'attention', cursor: null }, [submission('stale')])));
+    expect(attentionCalls).toBe(2);
     expect(absent('local-pending-item-stale')).toBe(true);
     expect(byId('local-pending-item-fresh')).toBeTruthy();
   });

@@ -34,6 +34,7 @@ use crate::{
             DeliveryCompletion, DeliveryControl, DeliveryFinish, DeliveryInvocation,
             DeliverySource, DeliveryStore, DeliveryTask, DeliveryTurn, DirectDeliveryTurn,
             FrozenDelivery, StoreError, WorkflowFiles, direct_event_matches, final_worker,
+            successful_final_worker,
         },
         safe_file_name,
     },
@@ -220,7 +221,7 @@ impl App {
 
     /// Backend-only intent. Bind *after* ACP execution admission, on an ordinary
     /// turn clone. This does not resume the Run or grant authority to later turns.
-    pub fn with_direct_follow_up_delivery(
+    pub fn with_remote_follow_up_delivery(
         self,
         run: &RunState,
         owner: AcpLifecycleOwner,
@@ -333,8 +334,7 @@ impl App {
         );
         if let Some(owner) = &follow_up {
             ensure!(
-                mode == ConversationRunMode::Direct
-                    && current.status == RunStatus::Completed
+                current.status == RunStatus::Completed
                     && current.outcome == Some(RunOutcome::Success)
                     && current.execution.phase == RuntimeExecutionPhase::Terminal
                     && !owner.turn_id.trim().is_empty()
@@ -342,6 +342,9 @@ impl App {
                     && !owner.operation_id.trim().is_empty(),
                 StoreError::InvalidSource
             );
+            if mode == ConversationRunMode::Workflow {
+                check_final_worker(&self.paths, &locator)?;
+            }
             let path = self.paths.acp_snapshot_file(
                 &locator.task_id,
                 &locator.run_id,
@@ -374,7 +377,7 @@ impl App {
             StoreError::InvalidClaim
         );
         let store = DeliveryStore::open(&self.paths)?;
-        let shared_files = (mode == ConversationRunMode::Workflow)
+        let shared_files = (mode == ConversationRunMode::Workflow && follow_up.is_none())
             .then(|| store.workflow_files(&task))
             .transpose()?;
         self.delivery = Some(Arc::new(Binding {
@@ -470,9 +473,15 @@ impl App {
         }
         let result = send(&prompt, owner);
         if let Some(handle) = &mut prompt.delivery {
-            handle.provider_finished(result.as_ref().is_ok_and(|run| {
+            let success = result.as_ref().is_ok_and(|run| {
                 run.turn_outcome == AcpTurnOutcome::Completed && run.terminal_failure.is_none()
-            }));
+            });
+            handle.provider_finished(success);
+            // The desktop emits its queue event on a different App clone. Finish
+            // this admitted reply here, without emitting a second lifecycle event.
+            if success && let Err(error) = handle.binding.settle_follow_up() {
+                report_delivery_error("follow_up", &error);
+            }
         }
         result
     }
@@ -482,7 +491,7 @@ impl App {
         let Some(binding) = &self.delivery else {
             return;
         };
-        if binding.mode != ConversationRunMode::Direct {
+        if binding.mode != ConversationRunMode::Direct || binding.follow_up.is_some() {
             return;
         }
         // Identity precedes outcome: only the event of the frozen author's attempt
@@ -495,7 +504,11 @@ impl App {
         let Some(frozen) = frozen else {
             return;
         };
-        if let Err(error) = binding.settle(frozen, event) {
+        if matches!(event, RuntimeLifecycleEvent::AcpTurnFinished {
+            outcome: AcpTurnOutcome::Completed, batch_progress, ..
+        } if !batch_progress.continues)
+            && let Err(error) = binding.settle(frozen, Some(event))
+        {
             report_delivery_error("publish", &error);
         }
     }
@@ -568,6 +581,7 @@ impl App {
             return;
         };
         if binding.mode == ConversationRunMode::Direct
+            || binding.follow_up.is_some()
             || run.status != RunStatus::Completed
             || run.outcome != Some(RunOutcome::Success)
         {
@@ -628,6 +642,26 @@ fn matches_locator(run: &RunState, l: &PromptFileAttemptLocator) -> bool {
         && run.current_node.as_ref() == Some(l.outer_node_id.as_ref().unwrap_or(&l.node_id))
         && run.current_attempt.as_ref()
             == Some(l.outer_attempt_id.as_ref().unwrap_or(&l.attempt_id))
+}
+
+// A completed Workflow can only be followed up at its actual terminal Worker.
+// Validate outside the delivery writer, both at admission and before publication.
+fn check_final_worker(paths: &GoldBandPaths, l: &PromptFileAttemptLocator) -> Result<()> {
+    let workflow =
+        validate_workflow_snapshot(load_workflow_projection(paths, &l.task_id, &l.run_id)?)?;
+    let node = read_json(&paths.node_file(
+        &l.task_id,
+        &l.run_id,
+        &l.round_id,
+        &l.node_id,
+        &l.attempt_id,
+    ))
+    .map_err(|_| StoreError::InvalidSource)?;
+    ensure!(
+        successful_final_worker(l, &workflow, &node),
+        StoreError::InvalidSource
+    );
+    Ok(())
 }
 
 impl Binding {
@@ -696,7 +730,12 @@ impl Binding {
         prompt: &'a AcpPromptRetryState,
     ) -> DeliveryInvocation<'a> {
         DeliveryInvocation {
-            mode: self.mode,
+            // An admitted reply is a single-Agent turn, never a new graph dispatch.
+            mode: if self.follow_up.is_some() {
+                ConversationRunMode::Direct
+            } else {
+                self.mode
+            },
             locator,
             run,
             prompt,
@@ -720,7 +759,7 @@ impl Binding {
         prompt: &AcpPromptRetryState,
     ) -> Result<DeliverySource> {
         let call = self.call(run, l, prompt);
-        let source = match self.mode {
+        let source = match call.mode {
             ConversationRunMode::Direct => DeliverySource::direct(
                 &call,
                 if self.follow_up.is_some() {
@@ -744,15 +783,25 @@ impl Binding {
             )
     }
 
-    fn settle(&self, frozen: FrozenDelivery, event: &RuntimeLifecycleEvent) -> Result<()> {
-        // A batch that continues consumes this candidate too; do not reinterpret
-        // a later ordinary reply as a second opportunity to publish it.
-        if !matches!(event, RuntimeLifecycleEvent::AcpTurnFinished {
-            outcome: AcpTurnOutcome::Completed, batch_progress, ..
-        } if !batch_progress.continues)
-        {
-            return Ok(());
+    fn settle_follow_up(&self) -> Result<()> {
+        let owner = self.follow_up.as_ref().ok_or(StoreError::InvalidSource)?;
+        let frozen = self
+            .candidate
+            .lock()
+            .map_err(|_| StoreError::Unavailable)?
+            .take_author(|source| {
+                source.locator == self.initial_locator && source.prompt_id == owner.turn_id
+            });
+        if let Some(frozen) = frozen {
+            if self.mode == ConversationRunMode::Workflow {
+                check_final_worker(&self.paths, &self.initial_locator)?;
+            }
+            self.settle(frozen, None)?;
         }
+        Ok(())
+    }
+
+    fn settle(&self, frozen: FrozenDelivery, event: Option<&RuntimeLifecycleEvent>) -> Result<()> {
         let business = frozen.source().clone();
         let locator = &business.locator;
         let attempt_dir = self.attempt_dir(locator);
@@ -766,14 +815,16 @@ impl Binding {
                 with_prompt_snapshot(&snapshot(&attempt_dir), |prompt, header| {
                     ensure_no_pending(&attempt_dir)?;
                     let run = self.owned_run(locator)?;
-                    if let Some(owner) = &self.follow_up {
-                        check_acp_owner(owner, &header, AcpLiveTurnActivity::Idle)?;
-                    }
+                    let completion = match (&self.follow_up, event) {
+                        (Some(owner), None) => DeliveryCompletion::FollowUp { owner, queue },
+                        (None, Some(event)) => DeliveryCompletion::Direct { event, queue },
+                        _ => return Err(StoreError::InvalidSource.into()),
+                    };
                     let finish = DeliveryFinish {
                         current: self.call(&run, locator, &prompt),
                         lifecycle: &header,
                         pending_interaction: None,
-                        completion: DeliveryCompletion::Direct { event, queue },
+                        completion,
                     };
                     Ok(Some(pending.commit_direct(&finish)?))
                 })
@@ -931,7 +982,7 @@ impl DeliveryHandle {
             attempt_dir == binding.attempt_dir(locator),
             StoreError::InvalidSource
         );
-        if binding.mode == ConversationRunMode::Direct {
+        if binding.mode == ConversationRunMode::Direct || binding.follow_up.is_some() {
             let turn = binding
                 .follow_up
                 .as_ref()
@@ -1002,6 +1053,8 @@ impl DeliveryHandle {
                 Ok(revision) => self.access = DeliveryAccess::Control { revision },
                 Err(error) => report_delivery_error("freeze", &error),
             }
+        } else if let Err(error) = self.binding.store.observe_changes(&turn) {
+            report_delivery_error("observe_changes", &error.into());
         }
     }
 

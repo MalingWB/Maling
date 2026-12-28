@@ -943,6 +943,11 @@ pub fn create_intervention_notification_subscriber(
             node_id: &notification.node_id,
             attempt_id: &notification.attempt_id,
         };
+        if !matches!(event, RuntimeLifecycleEvent::InterventionRequested { .. })
+            && crate::multica::attention::automatic_run(&app_handle, &target)
+        {
+            return;
+        }
         let presence = crate::window_chrome::main_window_presence(&app_handle);
         if !state.should_send_notification(&target, true, presence) {
             tracing::debug!(

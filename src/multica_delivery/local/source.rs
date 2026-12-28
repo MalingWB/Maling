@@ -5,7 +5,8 @@ use crate::{
     acp::{
         branches::ROOT_BRANCH_ID,
         events::{
-            AcpLatestTurnStatus, AcpLifecycleHeader, AcpLiveTurnActivity, AcpPromptRetryState,
+            AcpLatestTurnStatus, AcpLifecycleHeader, AcpLifecycleOwner, AcpLiveTurnActivity,
+            AcpPromptRetryState,
         },
         interaction::AcpPromptInteractionIdentity,
         prompt_queue::PromptQueue,
@@ -74,6 +75,11 @@ pub struct DeliveryFinish<'a> {
 pub enum DeliveryCompletion<'a> {
     Direct {
         event: &'a RuntimeLifecycleEvent,
+        queue: &'a PromptQueue,
+    },
+    /// A successful single-Agent reply, settled before the desktop drains its queue.
+    FollowUp {
+        owner: &'a AcpLifecycleOwner,
         queue: &'a PromptQueue,
     },
     Workflow {
@@ -222,6 +228,12 @@ impl DeliverySource {
         finish: &DeliveryFinish<'_>,
         control: Option<&DeliveryControl<'_>>,
     ) -> bool {
+        if let DeliveryCompletion::FollowUp { owner, .. } = &finish.completion
+            && (finish.lifecycle.operation_id.as_ref() != Some(&owner.operation_id)
+                || owner.revision.checked_add(1) != Some(finish.lifecycle.revision))
+        {
+            return false;
+        }
         self.accepts_live(
             &finish.current,
             finish.lifecycle,
@@ -270,6 +282,14 @@ impl DeliverySource {
     fn accepts_completion(&self, completion: &DeliveryCompletion<'_>) -> bool {
         let l = &self.locator;
         match (&self.producer, completion) {
+            (
+                Producer::Direct(DirectDeliveryTurn::ContinueRemoteWork),
+                DeliveryCompletion::FollowUp { owner, queue },
+            ) => {
+                queue.items.is_empty()
+                    && owner.turn_id == self.prompt_id
+                    && valid_key(&owner.operation_id)
+            }
             (Producer::Direct(turn), DeliveryCompletion::Direct { event, queue }) => {
                 // Runtime uses a fixed identity for the first turn; the prompt identity was checked above.
                 let expected = match turn {
@@ -284,17 +304,7 @@ impl DeliverySource {
                     } if !batch_progress.continues)
             }
             (Producer::Workflow, DeliveryCompletion::Workflow { workflow, node }) => {
-                // A successful sink ends the path; only the terminal Run cursor can be that sink.
-                validate_node_state(node).is_ok()
-                    && node.run_id == l.run_id
-                    && node.round_id == l.round_id
-                    && node.node_id == l.node_id
-                    && node.attempt_id == l.attempt_id
-                    && node.node_type == NodeType::Worker
-                    && !node.manual_check_pending
-                    && node.status == RunStatus::Completed
-                    && node.outcome == Some(NodeOutcome::Success)
-                    && final_worker(workflow, &node.node_id)
+                successful_final_worker(l, workflow, node)
             }
             _ => false,
         }
@@ -360,6 +370,25 @@ fn successful(run: &RunState) -> bool {
     run.status == RunStatus::Completed
         && run.outcome == Some(RunOutcome::Success)
         && run.execution.phase == RuntimeExecutionPhase::Terminal
+}
+
+/// Initial publication and a later single-Agent follow-up require the same terminal Worker.
+pub(crate) fn successful_final_worker(
+    l: &PromptFileAttemptLocator,
+    workflow: &ValidatedWorkflow,
+    node: &NodeState,
+) -> bool {
+    // A successful sink ends the path; only the terminal Run cursor can be that sink.
+    validate_node_state(node).is_ok()
+        && node.run_id == l.run_id
+        && node.round_id == l.round_id
+        && node.node_id == l.node_id
+        && node.attempt_id == l.attempt_id
+        && node.node_type == NodeType::Worker
+        && !node.manual_check_pending
+        && node.status == RunStatus::Completed
+        && node.outcome == Some(NodeOutcome::Success)
+        && final_worker(workflow, &node.node_id)
 }
 
 /// Only a static Worker whose success ends the path can author a draft.

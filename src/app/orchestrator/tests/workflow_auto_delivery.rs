@@ -205,7 +205,7 @@ fn assert_missing_result(
     assert!(record.draft.is_none());
     assert_eq!(record.submission.state, SubmissionState::None);
     assert_eq!(record.submission.step, None);
-    assert_eq!(record.confirmed_revision, None);
+    assert!(!record.stale_after_change);
     assert!(record.created.0.is_empty());
     assert!(record.attachments.is_empty());
     record

@@ -8,9 +8,7 @@ use super::*;
 pub(super) const EXISTING: &str = "153154f9-aa5f-49ea-b808-bb495d4614d7";
 pub(super) const FIXED: &str = "6b8f1d3e-4a25-4c7b-9d0e-2f3a4b5c6d7e";
 
-mod confirmation;
 mod creation;
-mod edit;
 mod pending;
 mod references;
 mod settlement;
@@ -129,12 +127,6 @@ fn pass_submission_without_references_reaches_accepted_without_transport() {
             |_| unreachable!(),
             |_| SubmissionReply::Accepted,
         ),
-        Err(StoreError::Conflict)
-    ));
-    assert!(matches!(
-        store.save(&task, revision, DraftInput::default(), || Some(
-            auth.clone()
-        )),
         Err(StoreError::Conflict)
     ));
 }
@@ -432,7 +424,7 @@ fn concurrent_submit_allows_only_one_sending() {
 }
 
 #[test]
-fn accepted_submission_survives_reopen_and_blocks_edit_and_resubmit() {
+fn accepted_submission_survives_reopen_and_blocks_replacement() {
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
     let f = DirectFixture::new(&task.owner, "prompt-1", 0);
@@ -452,16 +444,13 @@ fn accepted_submission_survives_reopen_and_blocks_edit_and_resubmit() {
     drop(store);
     let reopened = DeliveryStore::open(&paths).unwrap();
     assert_eq!(record(&reopened, &task).submission, accepted);
+    let next = DirectFixture::new(&task.owner, "prompt-2", 0);
     assert!(matches!(
-        reopened.save(
-            &task,
-            revision,
-            DraftInput {
-                note: Some("late".into()),
-                ..DraftInput::default()
-            },
-            || Some(auth.clone()),
-        ),
+        reopened.begin(&task, None, next.source, revision),
+        Err(StoreError::Conflict)
+    ));
+    assert!(matches!(
+        reopened.acknowledge(&task, revision),
         Err(StoreError::Conflict)
     ));
 }
@@ -469,6 +458,7 @@ fn accepted_submission_survives_reopen_and_blocks_edit_and_resubmit() {
 #[test]
 fn stop_codes_serde_and_unknown_classification() {
     let cases = [
+        (Stop::StaleAfterChange, "delivery.stale_after_change", false),
         (Stop::Interrupted, "delivery.interrupted", true),
         (
             Stop::VerificationUnavailable,
@@ -536,4 +526,60 @@ fn stop_codes_serde_and_unknown_classification() {
         .unwrap(),
         serde_json::json!({"code": "delivery.upload_rejected", "field": "report"})
     );
+}
+
+#[test]
+fn a_draft_that_is_sending_or_accepted_cannot_be_replaced_by_a_new_turn() {
+    for state in ["sending", "accepted"] {
+        let (_tmp, paths, task) = setup();
+        let store = DeliveryStore::open(&paths).unwrap();
+        let f = DirectFixture::new(&task.owner, "prompt-1", 0);
+        let revision = publish(&store, &task, &f, None, 0, PASS);
+        store
+            .connection()
+            .unwrap()
+            .execute("UPDATE submissions SET state=?1", [state])
+            .unwrap();
+        let retry = DirectFixture::new(&task.owner, "prompt-2", 0);
+        assert!(
+            matches!(
+                store.begin(&task, None, retry.source, revision),
+                Err(StoreError::Conflict)
+            ),
+            "{state}"
+        );
+        let saved = record(&store, &task);
+        assert_eq!(
+            (saved.revision, saved.submission.state.as_str()),
+            (revision, state)
+        );
+    }
+}
+
+#[test]
+fn a_running_turn_cannot_authorize_submitting_the_retained_draft() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let f = DirectFixture::new(&task.owner, "prompt-1", 0);
+    let published = publish(&store, &task, &f, None, 0, PASS);
+    let next = DirectFixture::new(&task.owner, "prompt-2", 0);
+    let auth = authority(&task, &next, None);
+    let turn = store.begin(&task, None, next.source, published).unwrap();
+    let revision = turn.revision();
+    assert!(matches!(
+        store.submit(
+            &task,
+            revision,
+            || Some(auth.clone()),
+            |_| unreachable!(),
+            |_| unreachable!(),
+            |_| unreachable!(),
+            |_| unreachable!(),
+        ),
+        Err(StoreError::InvalidClaim)
+    ));
+    let saved = record(&store, &task);
+    assert_eq!(saved.revision, revision);
+    assert_eq!(saved.source, f.source);
+    assert_eq!(saved.submission.state, SubmissionState::None);
 }

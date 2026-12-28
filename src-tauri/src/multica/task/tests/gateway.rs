@@ -128,6 +128,7 @@ fn daemon_task() -> DaemonTask {
         auth_token: Some("mat_secret_token".into()),
         project_id: Some("project-1".into()),
         auto_execute: Some(false),
+        flow_node_run_id: Some("fnr".into()),
         flow: Some(DaemonTaskFlow {
             run: Some(DaemonTaskFlowRun {
                 id: Some("flow-run".into()),
@@ -436,6 +437,7 @@ fn claim_mapping_accepts_valid_claim_and_defaults_schema_to_empty_array() {
     assert_eq!(claim.inputs[0].name, "设计说明.md");
     assert_eq!(claim.inputs[0].bytes, Some(1234));
     assert!(!claim.inputs_required);
+    assert_eq!(claim.flow_node_run_id.as_deref(), Some("fnr"));
     assert_eq!(claim.auto_execute, Some(false));
     assert_eq!(claim.project_id.as_deref(), Some("project-1"));
 
@@ -1099,6 +1101,15 @@ fn run_notice_is_scoped_to_the_registered_uuids_and_registration() {
         .lock()
         .unwrap()
         .insert(TokenKey::from_target(&target), stored, now);
+    // Registered is not necessarily started: cancellation polling begins only
+    // once the prepare lease has ended on a confirmed start.
+    assert!(gateway.started_claims().is_empty());
+    gateway
+        .claims
+        .lock()
+        .unwrap()
+        .stop_lease(&TokenKey::from_target(&target));
+    assert!(gateway.started_claims() == [target.clone()]);
     let lookup = |project, task, run| gateway.registered_task(project, task, run);
     assert!(lookup(&owner.project_id, &owner.task_uuid, &owner.run_uuid).as_ref() == Some(&target));
     assert!(lookup("different", &owner.task_uuid, &owner.run_uuid).is_none());
@@ -1112,6 +1123,43 @@ fn run_notice_is_scoped_to_the_registered_uuids_and_registration() {
     );
     assert!(lookup(&owner.project_id, &owner.task_uuid, &owner.run_uuid).is_none());
     assert!(!gateway.holds_claim(&target));
+    assert!(gateway.started_claims().is_empty());
+}
+
+#[test]
+fn started_claims_excludes_expired_and_forgotten_targets() {
+    let app = tauri::test::mock_app();
+    let (_shared, registration_id) = manage_shared(&app);
+    let gateway = HttpGateway::new(app.handle().clone());
+    let target = target();
+    let now = Instant::now();
+    for expired in [true, false] {
+        let (_, mut stored) = map_claim(
+            &target,
+            daemon_task(),
+            now,
+            CLAIM_TTL,
+            Negotiated::default(),
+        )
+        .unwrap();
+        stored.registration_id = registration_id.clone();
+        assert!(apply_registration(
+            &mut stored,
+            &target,
+            &delivery_task(&target)
+        ));
+        if expired {
+            stored.expires_at = now;
+        }
+        let key = TokenKey::from_target(&target);
+        let mut table = gateway.claims.lock().unwrap();
+        table.insert(key.clone(), stored, now);
+        table.stop_lease(&key);
+        drop(table);
+        assert_eq!(gateway.started_claims().is_empty(), expired);
+        gateway.forget_claim(&target);
+        assert!(gateway.started_claims().is_empty());
+    }
 }
 
 #[test]
@@ -2166,6 +2214,65 @@ fn upload_and_defect_reply_ids_must_be_uuids() {
         parse_defect_reply(CreateBugOutcome::Unknown),
         ResourceReply::Unknown
     );
+}
+
+#[test]
+fn send_aborts_lock_timeout_retry_when_the_original_claim_is_forgotten() {
+    use crate::multica::client::tests::mock_http_responses;
+    use std::sync::OnceLock;
+    let Some(home) = super::isolated_home() else {
+        return;
+    };
+    // The fixture constructs the body after receiving the first POST. Revoke
+    // synchronously, before returning the 409, without a timing-based race.
+    type ClaimOwner = (Arc<HttpGateway<tauri::test::MockRuntime>>, Target);
+    struct CancelBeforeReply(Arc<OnceLock<ClaimOwner>>);
+    impl AsRef<str> for CancelBeforeReply {
+        fn as_ref(&self) -> &str {
+            let (gateway, target) = self.0.get().unwrap();
+            gateway.forget_claim(target);
+            r#"{"error":"另一个操作正在处理这张任务的流程,请稍后重试"}"#
+        }
+    }
+    let owner = Arc::new(OnceLock::new());
+    let (base, server) = mock_http_responses(vec![(409, CancelBeforeReply(owner.clone()))]);
+    let adapter = super::offline_adapter(&home);
+    let (app, _, target) = super::configured_desktop(home, adapter, base);
+    let gateway = Arc::new(HttpGateway::new(app.handle().clone()));
+    assert!(owner.set((gateway.clone(), target.clone())).is_ok());
+    let task = delivery_task(&target);
+    let now = Instant::now();
+    let (_, mut stored) = map_claim(
+        &target,
+        daemon_task(),
+        now,
+        CLAIM_TTL,
+        Negotiated::default(),
+    )
+    .unwrap();
+    stored.registration_id = app
+        .state::<super::SharedMulticaState>()
+        .lock()
+        .unwrap()
+        .runtime_ids["ws"]
+        .registration_id
+        .clone();
+    assert!(apply_registration(&mut stored, &target, &task));
+    gateway
+        .claims
+        .lock()
+        .unwrap()
+        .insert(TokenKey::from_target(&target), stored, now);
+    let pass = Delivery::Pass {
+        fields: DeliveryFields::new(),
+        note: None,
+    };
+    assert_eq!(
+        gateway.send(&target, request_with(&task, &pass)),
+        SubmissionReply::Rejected
+    );
+    assert_eq!(server.join().unwrap().len(), 1);
+    assert!(!gateway.holds_claim(&target));
 }
 
 #[test]

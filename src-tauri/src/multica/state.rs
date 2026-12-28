@@ -88,6 +88,7 @@ impl RuntimeRegistration {
 #[derive(Default)]
 pub struct MulticaRuntimeState {
     pub(crate) board_access: super::board::BoardAccess,
+    pub(super) auto: super::task::auto::Schedule,
     /// A fresh allocation per successful registration, even for the same server ID.
     pub(super) runtime_ids: HashMap<String, Arc<RuntimeRegistration>>,
     /// remote_task_id → 本地 task/run 映射（claim/start 后填充；bridge 归属用）。
@@ -170,6 +171,10 @@ pub fn shared_state() -> SharedMulticaState {
 }
 
 impl MulticaRuntimeState {
+    pub(crate) fn is_automatic(&self, remote: &str) -> bool {
+        self.auto.contains(remote)
+    }
+
     /// 共享态锁的统一获取策略（#9）：中毒 = 某临界区内 panic 过——不二次 panic
     /// （订阅器回调在 runtime 热路径，`expect` 会把整个应用炸掉），不折叠
     /// `NetworkFailed`（非网络域，前端文案误导），也不静默 `.ok()`（无观测）。
@@ -413,6 +418,7 @@ impl MulticaRuntimeState {
 
     /// 移除 remote task 映射（终态/取消后调用），返回被移除项供副作用使用。
     pub fn drop_active_run(&mut self, remote_task_id: &str) -> Option<ActiveRemoteRun> {
+        self.auto.finished(remote_task_id);
         self.handlers.remove(remote_task_id);
         self.active_runs.remove(remote_task_id)
     }

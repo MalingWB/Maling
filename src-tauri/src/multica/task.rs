@@ -32,10 +32,14 @@ use crate::{
     view_models_conversation::{ConversationRunLocatorVm, emit_conversation_run_started},
 };
 
+pub(super) use super::attention::notify_auto_attention;
+pub(crate) mod auto;
 pub(crate) mod board;
 pub(crate) mod delivery_actions;
 pub(crate) mod execute;
+pub(crate) mod follow_up;
 pub(crate) mod gateway;
+pub(crate) mod interventions;
 pub(crate) mod pending;
 pub(crate) mod source;
 #[cfg(test)]
@@ -67,6 +71,7 @@ async fn run<R: Runtime>(
         command,
         Launch {
             mode: LaunchMode::Manual,
+            auto_target: None,
             registration,
             source_content,
             started,
@@ -80,6 +85,7 @@ async fn run<R: Runtime>(
 /// never to whichever registration happens to be current after the queue wait.
 struct Launch {
     mode: LaunchMode,
+    auto_target: Option<auto::AutoTarget>,
     registration: Arc<RuntimeRegistration>,
     source_content: String,
     started: tokio::sync::oneshot::Sender<ConversationRunLocatorVm>,
@@ -96,11 +102,23 @@ async fn run_pinned<R: Runtime>(
     let shared = bridge::shared_multica_state(&app).ok_or(MulticaError::RuntimeOffline)?;
     let Launch {
         mode,
+        auto_target,
         registration,
         source_content,
         started,
     } = launch;
+    ensure!(
+        match mode {
+            LaunchMode::Manual => auto_target.is_none(),
+            LaunchMode::Automatic =>
+                auto_target.is_some()
+                    && command.run_mode == gold_band::config::ConversationRunMode::Direct,
+        },
+        StoreError::InvalidSource
+    );
     let binding = Arc::new(Binding {
+        auto_target,
+        control: Default::default(),
         target: target.clone(),
         registration,
         run: OnceLock::new(),
@@ -147,6 +165,7 @@ async fn run_pinned<R: Runtime>(
             &source_content,
             gateway.clone(),
             |worker, run, task, content, schema| {
+                let _ = gateway.binding.control.task.set(task.clone());
                 let locator = ConversationRunLocatorVm {
                     project_id: project_id.clone(),
                     task_id: run.task_id.clone(),
@@ -165,8 +184,20 @@ async fn run_pinned<R: Runtime>(
                 bridge::emit_remote_tasks_updated(&app);
                 // Pin daemon credentials now, never resolve them from the active
                 // account at flush time. Admission failure only suppresses reporting.
+                let observe =
+                    interventions::observer(&app, &gateway.binding, worker.lifecycle_bus.clone());
+                let without_report = |worker: gold_band::app::App| {
+                    let observe = observe.clone();
+                    (
+                        worker.with_acp_live_update(Arc::new(move |context, event, _| {
+                            observe(&context, &event);
+                            Ok(())
+                        })),
+                        None,
+                    )
+                };
                 let Some(registry) = app.try_state::<transcript::TranscriptRegistry>() else {
-                    return (worker, None);
+                    return without_report(worker);
                 };
                 let Some(client) = bridge::desktop_context(&app)
                     .filter(|ctx| {
@@ -174,7 +205,7 @@ async fn run_pinned<R: Runtime>(
                     })
                     .and_then(|ctx| bridge::multica_client(&ctx))
                 else {
-                    return (worker, None);
+                    return without_report(worker);
                 };
                 let target = &gateway.binding.target;
                 let active = Arc::downgrade(&gateway);
@@ -193,8 +224,8 @@ async fn run_pinned<R: Runtime>(
                     content,
                     worker.paths.run_dir(&run.task_id, &run.id),
                 ) {
-                    Some(report) => report.attach(worker, run),
-                    None => (worker, None),
+                    Some(report) => report.attach(worker, run, observe.clone()),
+                    None => without_report(worker),
                 }
             },
         )?;
@@ -206,6 +237,8 @@ async fn run_pinned<R: Runtime>(
 
 /// No PAT or task credential is stored in the desktop mapping.
 pub(super) struct Binding {
+    auto_target: Option<auto::AutoTarget>,
+    control: interventions::Control,
     target: Target,
     registration: Arc<RuntimeRegistration>,
     pub(super) run: OnceLock<ActiveRemoteRun>,
@@ -301,14 +334,15 @@ impl Binding {
         app: &AppHandle<R>,
         shared: &SharedMulticaState,
     ) -> bool {
-        self.with_current(app, shared, |state| {
-            let remote = &self.target.remote_task_id;
-            state
-                .active_runs
-                .get(remote)
-                .and_then(|run| state.delivery_binding(remote, run))
-                .is_some_and(|binding| Arc::ptr_eq(binding, self))
-        })
+        !self.control.stopped()
+            && self.with_current(app, shared, |state| {
+                let remote = &self.target.remote_task_id;
+                state
+                    .active_runs
+                    .get(remote)
+                    .and_then(|run| state.delivery_binding(remote, run))
+                    .is_some_and(|binding| Arc::ptr_eq(binding, self))
+            })
     }
 }
 
@@ -346,11 +380,59 @@ impl<R: Runtime> Gateway for DesktopGateway<R> {
     }
 
     fn claim_queued(&self, target: &Target) -> Option<Claim> {
-        if !self.available(target) {
+        if self.binding.auto_target.is_some() || !self.available(target) {
             return None;
         }
         let claim = self.gateway.claim_queued(target)?;
         self.available(target).then_some(claim)
+    }
+
+    fn claim_queued_auto(&self, target: &Target) -> Option<Claim> {
+        let preview = self.binding.auto_target.as_ref()?;
+        if !self.available(target)
+            || ![
+                &preview.project_id,
+                &preview.issue_id,
+                &preview.flow_node_run_id,
+                &preview.run_id,
+                &preview.node_id,
+            ]
+            .iter()
+            .all(|id| !id.trim().is_empty())
+            || preview.round == 0
+        {
+            return None;
+        }
+        let claim = self.gateway.claim_queued_auto(target)?;
+        if self.available(target)
+            && claim.target == *target
+            && claim.auto_execute == Some(true)
+            && claim.project_id.as_ref() == Some(&preview.project_id)
+            && claim.issue_id == preview.issue_id
+            && claim.flow_node_run_id.as_ref() == Some(&preview.flow_node_run_id)
+            && claim.flow_run_id == preview.run_id
+            && claim.flow_node_id == preview.node_id
+            && claim.flow_round == preview.round
+        {
+            Some(claim)
+        } else {
+            self.release(target);
+            None
+        }
+    }
+
+    fn may_report(&self, target: &Target) -> bool {
+        self.binding.target == *target && !self.binding.control.stopped()
+    }
+
+    fn wait_for_resume(
+        &self,
+        target: &Target,
+        task: &DeliveryTask,
+        run: &RunState,
+        mode: LaunchMode,
+    ) -> bool {
+        interventions::wait(self, target, task, run, mode)
     }
 
     fn release(&self, target: &Target) -> bool {
@@ -363,7 +445,9 @@ impl<R: Runtime> Gateway for DesktopGateway<R> {
     /// The settlement's release (T4) is pinned the same way: this binding's registration must
     /// still be the current one, whether or not the run is still active.
     fn release_with_output(&self, target: &Target, output: &str) -> bool {
-        self.pinned(target) && self.gateway.release_with_output(target, output)
+        self.may_report(target)
+            && self.pinned(target)
+            && self.gateway.release_with_output(target, output)
     }
 
     fn prepare_inputs(

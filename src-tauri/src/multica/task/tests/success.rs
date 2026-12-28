@@ -63,6 +63,7 @@ impl Gateway for AcceptedRemote {
             issue_id: "issue".into(),
             flow_run_id: "flow".into(),
             flow_node_id: "dev".into(),
+            flow_node_run_id: None,
             flow_round: 1,
             content: self.content.clone(),
             output_schema: None,
@@ -72,6 +73,14 @@ impl Gateway for AcceptedRemote {
             auto_execute: None,
             project_id: None,
         })
+    }
+
+    fn claim_queued_auto(&self, target: &Target) -> Option<Claim> {
+        let mut claim = self.claim_queued(target)?;
+        claim.auto_execute = Some(true);
+        claim.project_id = Some("remote-project".into());
+        claim.flow_node_run_id = Some("node-run".into());
+        Some(claim)
     }
 
     fn register(&self, target: &Target, task: &DeliveryTask, run: &RunState) -> bool {
@@ -116,7 +125,7 @@ impl Gateway for AcceptedRemote {
     }
 }
 
-async fn automatically_submitted(fixture: &str, command: CreateConversationTaskCommand) {
+async fn run_fixture(fixture: &str, command: CreateConversationTaskCommand) {
     let exe = std::env::var("GB_TEST_CORE_ACP_EXE")
         .expect("set GB_TEST_CORE_ACP_EXE to the core libtest executable");
     let path = std::path::Path::new(&exe);
@@ -185,8 +194,21 @@ async fn automatically_submitted(fixture: &str, command: CreateConversationTaskC
             }
         }));
     let (started, _) = tokio::sync::oneshot::channel();
+    let automatic = command.run_mode == ConversationRunMode::Direct;
     let launch = Launch {
-        mode: LaunchMode::Automatic,
+        mode: if automatic {
+            LaunchMode::Automatic
+        } else {
+            LaunchMode::Manual
+        },
+        auto_target: automatic.then(|| crate::multica::task::auto::AutoTarget {
+            project_id: "remote-project".into(),
+            issue_id: "issue".into(),
+            flow_node_run_id: "node-run".into(),
+            run_id: "flow".into(),
+            node_id: "dev".into(),
+            round: 1,
+        }),
         registration: shared.lock().unwrap().runtime_ids["ws"].clone(),
         source_content: command.content.clone(),
         started,
@@ -213,7 +235,11 @@ async fn automatically_submitted(fixture: &str, command: CreateConversationTaskC
     assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
     assert_eq!(
         *remote.calls.lock().unwrap(),
-        ["claim", "register", "start", "send"]
+        if automatic {
+            vec!["claim", "register", "start", "send"]
+        } else {
+            vec!["claim", "register", "start"]
+        }
     );
     let row = outcome.record.unwrap();
     assert_eq!(row.task, outcome.task);
@@ -234,7 +260,15 @@ async fn automatically_submitted(fixture: &str, command: CreateConversationTaskC
             row.submission.step,
             row.submission.detail
         ),
-        (SubmissionState::Accepted, None, None)
+        (
+            if automatic {
+                SubmissionState::Accepted
+            } else {
+                SubmissionState::None
+            },
+            None,
+            None
+        )
     );
     remote.check_active(&outcome.task);
     for event in events.try_iter() {
@@ -248,12 +282,12 @@ async fn automatically_submitted(fixture: &str, command: CreateConversationTaskC
 async fn direct_submits_the_stdio_delivery_and_releases_the_desktop_mapping() {
     let mut direct = command();
     direct.content = "direct fixture request".into();
-    automatically_submitted("direct-delivery", direct).await;
+    run_fixture("direct-delivery", direct).await;
 }
 
 #[tokio::test]
 #[ignore = "requires GB_TEST_CORE_ACP_EXE pointing to the gold-band libtest executable"]
-async fn workflow_submits_the_final_worker_delivery_and_releases_the_desktop_mapping() {
+async fn manual_workflow_retains_the_final_worker_delivery_and_releases_the_desktop_mapping() {
     let mut workflow = CreateConversationTaskCommand::new(
         CONVERSATION_SOURCE_DESKTOP,
         "workflow fixture request".into(),
@@ -269,5 +303,5 @@ async fn workflow_submits_the_final_worker_delivery_and_releases_the_desktop_map
         })).unwrap(),
         model_bindings: Default::default(),
     });
-    automatically_submitted("delivery-workflow", workflow).await;
+    run_fixture("delivery-workflow", workflow).await;
 }

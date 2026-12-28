@@ -173,6 +173,20 @@ export interface MulticaSettingsVm {
   addressOverrideSet: boolean;
 }
 
+export interface MulticaAutoProjectConfigVm {
+  workspaceId: string;
+  remoteProjectId: string;
+  enabled: boolean;
+  projectId: string;
+  baseBranch: string;
+  direct: ConversationDirectConfigVm;
+}
+
+export interface MulticaAutoExecuteSettingsVm {
+  concurrency: number;
+  projects: MulticaAutoProjectConfigVm[];
+}
+
 export type RemoteBoardFilter = 'all' | 'queued' | 'running' | 'finished';
 
 export interface RemoteTaskBoardQuery {
@@ -192,6 +206,8 @@ export interface RemoteTaskBoardQuery {
 
 export interface RemoteBoardTaskVm {
   remoteTaskId: string;
+  autoExecute: boolean | null;
+  needsAttention?: boolean;
   isNodeTask?: boolean;
   nodeName: string;
   round: number;
@@ -200,6 +216,8 @@ export interface RemoteBoardTaskVm {
 }
 
 export interface RemoteTaskGroupVm {
+  projectId: string | null;
+  autoExecutable: boolean;
   issueId: string;
   issueKey: string | null;
   issueTitle: string;
@@ -242,8 +260,8 @@ export interface RemoteTaskOptionsPageVm {
   nextCursor: string | null;
 }
 
-/// 本机交付分类：待核实、待修订、待提交。
-export type LocalPendingCategory = 'verify' | 'revise' | 'draft';
+/// 本机交付分类：待提交、需人工介入。
+export type LocalPendingCategory = 'draft' | 'attention';
 
 export interface LocalPendingQuery {
   workspaceId: string;
@@ -267,9 +285,14 @@ export type LocalPendingItemVm =
       updatedAt: number;
       revision: number;
       state: 'unknown' | 'failed' | 'none';
-      /// 与草稿投影同口径：当前可以发起提交，为 false 时这一行只能查看。
+      /// 当前可提交与能否标记为已在 Multica 处理是两项独立权限。
       resubmittable: boolean;
+      canAcknowledge: boolean;
       missingResult?: boolean;
+      staleAfterChange: boolean;
+      projectId?: string;
+      taskId?: string;
+      runId?: string;
       step?: LocalPendingStep;
       field?: string;
       ordinal?: number;
@@ -322,7 +345,7 @@ export interface LocalPendingDefectVm {
   title: string;
   severity: LocalPendingDefectSeverity;
   foundStage: LocalPendingFoundStage;
-  /** The defect's own text, written by the Agent; a save sends it back unchanged. */
+  /** Evidence supplied by the Agent. */
   description?: string;
 }
 
@@ -334,17 +357,6 @@ export interface RemoteQueueLocator {
   runtimeId: string;
   registrationId: string;
   remoteTaskId: string;
-}
-
-export interface RecordLocalManualCheckRequest {
-  locator: RemoteQueueLocator;
-  revision: number;
-  note: string;
-}
-
-export interface LocalManualCheckVm {
-  remoteTaskId: string;
-  revision: number;
 }
 
 /** 领取节点要求的产出字段。 */
@@ -394,7 +406,11 @@ export interface StartRemoteTaskRequest {
 
 export interface LocalRunDeliveryVm {
   locator: RemoteQueueLocator;
-  delivery: RemoteDeliveryOutcomeVm;
+  delivery: RemoteDeliveryOutcomeVm | null;
+  paused: boolean;
+  canContinue: boolean;
+  canAbandon: boolean;
+  staleAfterChange: boolean;
 }
 
 export interface RemoteSubmissionOutcomeVm {
@@ -410,7 +426,6 @@ export interface RemoteDeliveryOutcomeVm {
   revision: number;
   conclusion: LocalPendingConclusion | null;
   missingResult: boolean;
-  confirmed: boolean;
   /// 与草稿投影同口径：当前可以发起提交，为 false 时只能查看。
   resubmittable: boolean;
   submission: RemoteSubmissionOutcomeVm;
@@ -420,11 +435,7 @@ export interface DraftFieldVm {
   key: string;
   name?: string;
   kind: 'number' | 'text' | 'long' | 'enum' | 'date' | 'link' | 'file';
-  required: boolean;
-  options: string[];
   current?: string | number;
-  /// 值是已冻结的本机附件引用，保存时原样回传。
-  frozen: boolean;
 }
 
 /// 较早一次提交已在远端创建的东西。
@@ -432,8 +443,7 @@ export type DeliveryCreatedFact = { kind: 'upload'; field: string } | { kind: 'd
 
 export interface LocalDeliveryDraftVm {
   remoteTaskId: string;
-  canFail?: boolean;
-  requireOutput?: boolean;
+  staleAfterChange: boolean;
   revision: number;
   missingResult: boolean;
   conclusion: LocalPendingConclusion | null;
@@ -446,45 +456,16 @@ export interface LocalDeliveryDraftVm {
   defects: LocalPendingDefectVm[];
   bugIds: string[];
   bugIdCount: number;
-  confirmed: boolean;
   submission: RemoteSubmissionOutcomeVm;
   created: DeliveryCreatedFact[];
-  /// 当前可以保存、确认和提交。
-  writable: boolean;
   /// 当前可以发起提交。已受理、发送中、结果不明、已有远端写入或执行已结束时为 false，这份稿只能查看。
   resubmittable: boolean;
 }
 
-/// 核对、确认、撤销、提交共用的请求。
+/// 查看、提交或标记已在 Multica 处理时必须指定当前版本。
 export interface LocalDeliveryReviewRequest {
   locator: RemoteQueueLocator;
   revision: number;
-}
-
-export interface DefectInput {
-  title: string;
-  severity: LocalPendingDefectSeverity;
-  foundStage: LocalPendingFoundStage;
-  /** The stored description, passed through so an edit does not drop it. */
-  description?: string;
-}
-
-/// 整份交付稿；保存是整稿替换。
-export interface DraftInput {
-  conclusion: LocalPendingConclusion;
-  fields?: Record<string, string | number>;
-  reason?: string;
-  note?: string;
-  bugIds?: string[];
-  defects?: DefectInput[];
-  blockCategory?: LocalPendingBlockCategory;
-  blockIssueId?: string;
-}
-
-export interface SaveLocalDeliveryRequest {
-  locator: RemoteQueueLocator;
-  revision: number;
-  draft: DraftInput;
 }
 
 /** 启动成功：本地运行已登记。执行、交付和失败上报在桌面端继续，结果回到看板的任务行。 */
@@ -2814,6 +2795,7 @@ export interface ImScanAuthorizationVm {
 
 export interface NotificationAttentionInput {
   backgroundMessageTitle?: string;
+  multicaAutoTitle?: string;
   projectId?: string | null;
   taskId?: string | null;
   runId?: string | null;

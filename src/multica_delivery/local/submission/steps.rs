@@ -39,6 +39,11 @@ impl DeliveryStore {
         if record.submission.state.is_locked() {
             return Err(StoreError::Conflict);
         }
+        // Avoid opening up to 100 MiB of attachments for an already stale result.
+        // Recheck under the writer as a marker can arrive during preparation.
+        if record.stale_after_change {
+            return Err(StoreError::NotResubmittable);
+        }
         let mut delivery = record.draft.clone().ok_or(StoreError::NotFound)?;
         let (local, required) = references::checked_draft(&record)?;
         let files = match &record.snapshot_id {
@@ -65,10 +70,12 @@ impl DeliveryStore {
             let mut db = self.connection()?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             SubmissionAuthority::authorize(&record, live())?;
-            settlement::check_slot(&tx, &drive.key)?;
+            if settlement::check_slot(&tx, &drive.key)? == Some(Stop::StaleAfterChange) {
+                return Err(StoreError::NotResubmittable);
+            }
             if tx.execute(
                 "UPDATE submissions SET state='sending',step='verify',detail=NULL,
-                        manually_checked_at=NULL,note=NULL,updated_at=?2
+                        manually_checked_at=NULL,updated_at=?2
                  WHERE task_key=?1 AND state IN ('none','failed')
                    AND (SELECT revision FROM deliveries WHERE task_key=?1)=?3",
                 params![
@@ -79,17 +86,6 @@ impl DeliveryStore {
             )? != 1
             {
                 return Err(StoreError::Conflict);
-            }
-            // Proposals are created only after the user confirmed this very revision;
-            // a refusal here rolls the claim back.
-            if !defects::proposals(&record).is_empty()
-                && tx.query_row(
-                    "SELECT confirmed_revision FROM deliveries WHERE task_key=?1 AND revision=?2",
-                    params![drive.key, expected_revision],
-                    |row| row.get::<_, Option<u64>>(0),
-                )? != Some(expected_revision)
-            {
-                return Err(StoreError::ConfirmationRequired);
             }
             tx.commit()?;
         }
@@ -179,7 +175,6 @@ impl Drive<'_> {
             detail,
             updated_at,
             manually_checked_at: None,
-            note: None,
         })
     }
 

@@ -310,7 +310,7 @@ async fn local_pending_lists_only_authorized_scope_and_category() {
         .unwrap();
     connection
         .execute(
-            "UPDATE submissions SET manually_checked_at=1, note='seen'
+            "UPDATE submissions SET manually_checked_at=1
              WHERE remote_task_id='checked-task'",
             [],
         )
@@ -331,63 +331,31 @@ async fn local_pending_lists_only_authorized_scope_and_category() {
         )
         .unwrap();
 
-    let revise = json!(
+    let page = json!(
         list_pending(
             handle.clone(),
-            query("revise", target.generation, None, None)
+            query("attention", target.generation, None, None)
         )
         .await
         .unwrap()
     );
     assert_eq!(
-        revise,
+        page,
         json!({
-            "workspaceId": "ws",
-            "bindingGeneration": target.generation,
-            "runtimeId": "runtime",
-            "registrationId": revise["registrationId"],
-            "category": "revise",
-            "items": [{
-                "kind": "submission",
-                "remoteTaskId": "revise-task",
-                "updatedAt": 300,
-                "revision": 1,
-                "state": "failed",
-                "step": "conclusion",
-                "detail": {"code": "delivery.send_rejected"},
-                "resubmittable": false
-            }],
-            "nextCursor": null
+            "workspaceId":"ws", "bindingGeneration":target.generation,"runtimeId":"runtime",
+            "registrationId":page["registrationId"], "category":"attention", "nextCursor":null,
+            "items":[
+                {"kind":"submission", "remoteTaskId":"revise-task", "updatedAt":300, "revision":1, "state":"failed", "step":"conclusion",
+                "detail":{"code":"delivery.send_rejected"},"resubmittable":false,"canAcknowledge":false,
+                "projectId":"project-1","taskId":"task-1","runId":"run-1", "staleAfterChange":false},
+                {"kind": "corrupt", "remoteTaskId": "verify-task", "updatedAt": 200},
+                {"kind":"submission","remoteTaskId":"upload-task","updatedAt":110,"revision":1,"state":"unknown","step":"upload","field":"report",
+                "detail":{"code":"delivery.upload_unknown","field":"report"},"resubmittable":false,"canAcknowledge":true,
+                "projectId":"project-1","taskId":"task-1","runId":"run-1", "staleAfterChange":false}
+            ]
         })
     );
-    assert!(uuid::Uuid::parse_str(revise["registrationId"].as_str().unwrap()).is_ok());
-
-    let verify = json!(
-        list_pending(
-            handle.clone(),
-            query("verify", target.generation, None, None)
-        )
-        .await
-        .unwrap()
-    );
-    assert_eq!(verify["registrationId"], revise["registrationId"]);
-    assert_eq!(
-        verify["items"],
-        json!([
-            {"kind": "corrupt", "remoteTaskId": "verify-task", "updatedAt": 200},
-            {
-                "kind": "submission",
-                "remoteTaskId": "upload-task",
-                "updatedAt": 110,
-                "revision": 1,
-                "state": "unknown",
-                "step": "upload",
-                "field": "report",
-                "detail": {"code": "delivery.upload_unknown", "field": "report"},
-                "resubmittable": false
-            }
-        ])
-    );
+    assert!(uuid::Uuid::parse_str(page["registrationId"].as_str().unwrap()).is_ok());
 
     // A saved draft without a live claim must not appear as actionable after a restart.
     let drafts = list_pending(
@@ -397,10 +365,12 @@ async fn local_pending_lists_only_authorized_scope_and_category() {
     .await
     .unwrap();
     assert_eq!(json!(drafts)["items"], json!([]));
-    expect_error(
-        list_pending(handle, query("continue", target.generation, None, None)).await,
-        "delivery.conflict",
-    );
+    for old in ["revise", "verify", "continue"] {
+        expect_error(
+            list_pending(handle.clone(), query(old, target.generation, None, None)).await,
+            "delivery.conflict",
+        );
+    }
 }
 
 #[tokio::test]
@@ -414,7 +384,7 @@ async fn local_pending_rejects_invalid_binding_token_and_stale_registration() {
     expect_error(
         list_pending(
             handle.clone(),
-            query("verify", target.generation + 1, None, None),
+            query("attention", target.generation + 1, None, None),
         )
         .await,
         "multica.auth-failed",
@@ -423,7 +393,7 @@ async fn local_pending_rejects_invalid_binding_token_and_stale_registration() {
     expect_error(
         list_pending(
             handle.clone(),
-            query("verify", target.generation, None, None),
+            query("attention", target.generation, None, None),
         )
         .await,
         "multica.token-invalid",
@@ -432,7 +402,7 @@ async fn local_pending_rejects_invalid_binding_token_and_stale_registration() {
     let page = json!(
         list_pending(
             handle.clone(),
-            query("verify", target.generation, None, None)
+            query("attention", target.generation, None, None)
         )
         .await
         .unwrap()
@@ -443,13 +413,13 @@ async fn local_pending_rejects_invalid_binding_token_and_stale_registration() {
     expect_error(
         list_pending(
             handle.clone(),
-            query("verify", target.generation, None, Some(&old_id)),
+            query("attention", target.generation, None, Some(&old_id)),
         )
         .await,
         "multica.runtime-offline",
     );
     let replacement = json!(
-        list_pending(handle, query("verify", target.generation, None, None))
+        list_pending(handle, query("attention", target.generation, None, None))
             .await
             .unwrap()
     );
@@ -483,7 +453,7 @@ async fn local_pending_pages_with_corrupt_isolation_and_bound_cursor() {
     let first = json!(
         list_pending(
             handle.clone(),
-            query("verify", target.generation, None, None)
+            query("attention", target.generation, None, None)
         )
         .await
         .unwrap()
@@ -499,7 +469,7 @@ async fn local_pending_pages_with_corrupt_isolation_and_bound_cursor() {
     let second = json!(
         list_pending(
             handle.clone(),
-            query("verify", target.generation, Some(&cursor), None)
+            query("attention", target.generation, Some(&cursor), None)
         )
         .await
         .unwrap()
@@ -510,8 +480,9 @@ async fn local_pending_pages_with_corrupt_isolation_and_bound_cursor() {
         second["items"],
         json!([
             {"kind": "submission", "remoteTaskId": "verify-task-00", "updatedAt": 1000,
-             "revision": 1, "state": "unknown", "step": "conclusion",
-             "detail": {"code": "delivery.send_unknown"}, "resubmittable": false},
+             "revision": 1, "state": "unknown", "step": "conclusion", "staleAfterChange":false,
+             "projectId":"project-1","taskId":"task-1","runId":"run-1",
+             "detail": {"code": "delivery.send_unknown"}, "resubmittable": false, "canAcknowledge":true},
             {"kind": "corrupt", "remoteTaskId": "corrupt-task", "updatedAt": 1}
         ])
     );
@@ -525,9 +496,9 @@ async fn local_pending_pages_with_corrupt_isolation_and_bound_cursor() {
 
     // The cursor is bound to its listing and must be a cursor at all.
     for (category, cursor) in [
-        ("revise", cursor.as_str()),
-        ("verify", "not-base64"),
-        ("verify", STANDARD.encode(b"not-a-cursor").as_str()),
+        ("draft", cursor.as_str()),
+        ("attention", "not-base64"),
+        ("attention", STANDARD.encode(b"not-a-cursor").as_str()),
     ] {
         expect_error(
             list_pending(

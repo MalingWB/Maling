@@ -188,20 +188,21 @@ fn missing_result_publication_rollback_leaves_no_terminal_fact_after_restart() {
 }
 
 #[test]
-fn save_completes_a_confirmed_missing_result_with_a_draft() {
+fn follow_up_completes_a_confirmed_missing_result_with_a_draft() {
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
     let f = DirectFixture::new(&task.owner, "prompt-1", 0);
     let turn = store.begin(&task, None, f.source.clone(), 0).unwrap();
     assert_eq!(store.promote(turn, &f.finish()).unwrap(), 2);
-    let live = || Some(authority(&task, &f, None));
-    let saved = store.save(&task, 2, DraftInput::default(), live).unwrap();
-    assert_eq!(saved, 3);
+    let next = DirectFixture::new(&task.owner, "prompt-2", 0);
+    let turn = store.begin(&task, None, next.source.clone(), 2).unwrap();
+    write_result(&turn, PASS);
+    assert_eq!(store.promote(turn, &next.finish()).unwrap(), 4);
     drop(store);
 
     let store = DeliveryStore::open(&paths).unwrap();
     let record = record(&store, &task);
-    assert_eq!(record.revision, 3);
+    assert_eq!(record.revision, 4);
     assert!(!record.has_missing_result());
     assert!(matches!(
         &record.draft,
@@ -211,7 +212,7 @@ fn save_completes_a_confirmed_missing_result_with_a_draft() {
 }
 
 #[test]
-fn save_completing_a_missing_result_still_enforces_the_claim_schema() {
+fn follow_up_completing_a_missing_result_still_enforces_the_claim_schema() {
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
     let f = DirectFixture::new(&task.owner, "prompt-1", 0);
@@ -219,14 +220,17 @@ fn save_completing_a_missing_result_still_enforces_the_claim_schema() {
         .begin(&task, Some(REPORT_SCHEMA), f.source.clone(), 0)
         .unwrap();
     assert_eq!(store.promote(turn, &f.finish()).unwrap(), 2);
-    let live = || Some(authority(&task, &f, Some(REPORT_SCHEMA)));
+    let next = DirectFixture::new(&task.owner, "prompt-2", 0);
+    let turn = store
+        .begin(&task, Some(REPORT_SCHEMA), next.source.clone(), 2)
+        .unwrap();
+    write_result(&turn, PASS);
     assert!(matches!(
-        store.save(&task, 2, DraftInput::default(), live),
-        Err(StoreError::InvalidRevision)
+        store.promote(turn, &next.finish()),
+        Err(StoreError::File(FileError::Schema(_)))
     ));
     let current = record(&store, &task);
-    assert_eq!(current.revision, 2);
-    assert!(current.has_missing_result());
+    assert_eq!(current.revision, 3);
     assert!(current.draft.is_none());
 }
 

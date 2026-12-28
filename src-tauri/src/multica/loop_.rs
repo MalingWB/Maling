@@ -359,9 +359,13 @@ async fn run_startup_registration<R: Runtime>(app: &AppHandle<R>) {
 /// 2. 心跳：遍历 `(workspace_id, runtime_id)`，runtime 行失效 404 -> 清缓存触发自愈重注册。
 async fn run_heartbeat_loop<R: Runtime>(app: AppHandle<R>) {
     let sync = app.state::<WorkspaceSync>();
-    // At most one owned task, no queued ticks. Dropping the parent aborts its child.
-    let mut maintenance = tokio::task::JoinSet::new();
-    let mut maintenance_session = None;
+    // Each flight owns its HTTP work. A slow discovery cannot delay cancellations
+    // or heartbeats, and a missed tick never queues another batch.
+    let mut maintenance = tokio::task::JoinSet::<()>::new();
+    let mut discovery = tokio::task::JoinSet::new();
+    let mut statuses = tokio::task::JoinSet::new();
+    let mut next_status_check = Instant::now();
+    let mut active_session = None;
     loop {
         // tick 耗时埋点：量化退化网络下单 tick 耗时，观测是否威胁常驻心跳的 runtime 在线判定（S2 验证依据）。
         let tick_start = Instant::now();
@@ -369,16 +373,18 @@ async fn run_heartbeat_loop<R: Runtime>(app: AppHandle<R>) {
             .binding()
             .ok()
             .and_then(|binding| build_client(&app).map(|client| (*binding, client)));
-        if let Some(Err(error)) = maintenance.try_join_next() {
-            if !error.is_cancelled() {
-                tracing::warn!(%error, "multica workspace maintenance task failed");
+        let session = connection.as_ref().map(|(session, _)| *session);
+        let reset = active_session != session || is_auth_invalidated(&app);
+        active_session = session;
+        for flight in [&mut maintenance, &mut discovery, &mut statuses] {
+            if let Some(Err(error)) = flight.try_join_next()
+                && !error.is_cancelled()
+            {
+                tracing::warn!(%error, "multica background task failed");
             }
-        }
-        if !maintenance.is_empty()
-            && (maintenance_session != connection.as_ref().map(|(session, _)| *session)
-                || is_auth_invalidated(&app))
-        {
-            maintenance.abort_all(); // release the old flight without waiting out its HTTP deadline
+            if reset {
+                flight.abort_all();
+            }
         }
         if let Some((session, client)) = connection {
             // ⓪ PAT 续期 + 失效门控（M5-dg）：90d 滚动顺延；401 观察转重登录态并停摆 server 调用。
@@ -388,8 +394,22 @@ async fn run_heartbeat_loop<R: Runtime>(app: AppHandle<R>) {
 
             if !is_auth_invalidated(&app) {
                 if maintenance.is_empty() {
-                    maintenance_session = Some(session);
                     maintenance.spawn(maintain_workspaces(app.clone(), client.clone(), session));
+                }
+                if statuses.is_empty() && (reset || tick_start >= next_status_check) {
+                    next_status_check = tick_start + Duration::from_secs(5);
+                    statuses.spawn(super::task::interventions::poll(
+                        app.clone(),
+                        client.clone(),
+                        session,
+                    ));
+                }
+                if discovery.is_empty() {
+                    discovery.spawn(super::task::auto::discover(
+                        app.clone(),
+                        client.clone(),
+                        session,
+                    ));
                 }
 
                 // ② 心跳：遍历 (workspace_id, runtime_id)。runtime 行失效 404 -> 清缓存，下 tick 自愈重注册。
@@ -617,7 +637,10 @@ fn apply_workspace_memberships<R: Runtime>(
     if changed && (active_dangling || settings.desktop_multica_active_workspace_id.is_none()) {
         settings.desktop_multica_active_workspace_id = current.first().map(|w| w.id.clone());
     }
-    if changed && let Err(error) = context.app().save_settings(&settings) {
+    let pruned = super::config::retain_multica_auto_projects(&mut settings);
+    if (changed || pruned)
+        && let Err(error) = context.app().save_settings(&settings)
+    {
         tracing::warn!(%error, "multica workspace sync: save settings failed (will retry)");
         return false;
     }

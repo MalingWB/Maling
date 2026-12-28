@@ -8,8 +8,8 @@ use serde::{Serialize, de::DeserializeOwned};
 use super::{
     AcpLifecycleHeader, AcpPromptInteractionIdentity, DeliveryCompletion, DeliveryControl,
     DeliveryFinish, DeliveryInvocation, DeliverySource, DeliveryStore, DeliveryTask, DeliveryTurn,
-    FrozenDelivery, MAX_COMMITTED_BYTES, RemoteRetryOwner, StoreError, VerifiedRunEnd, files,
-    submission,
+    FrozenDelivery, MAX_COMMITTED_BYTES, RemoteRetryOwner, Stop, StoreError, VerifiedRunEnd, files,
+    settlement, submission,
 };
 
 const DB_NAME: &str = "delivery.db";
@@ -102,6 +102,7 @@ pub(super) fn open(root: &Path) -> Result<Connection, StoreError> {
             tracing::warn!(code = "delivery.store_reset");
         }
     }
+    submission::pending::index_run_owner(&conn)?;
     Ok(conn)
 }
 
@@ -212,7 +213,7 @@ impl<'a> PendingTurn<'a> {
         next: &DeliverySource,
         expected: u64,
         revision: u64,
-    ) -> Result<Self, StoreError> {
+    ) -> Result<(Self, Option<files::Previous>), StoreError> {
         let key = key(&task.owner, &task.remote_task_id)?;
         let binding = encode(task)?;
         let scope = submission::operation_scope(&task.owner)?;
@@ -227,6 +228,7 @@ impl<'a> PendingTurn<'a> {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
+        let mut previous = None;
         match current {
             None if expected == 0 => {
                 tx.execute(
@@ -254,13 +256,28 @@ impl<'a> PendingTurn<'a> {
                 {
                     return Err(StoreError::Conflict);
                 }
-                // Revision fences the new turn. The retained draft still belongs to its
-                // author and keeps its remote facts, but confirmation is revision-bound.
+                // Pin only this claim's preceding snapshot, never a name from the workspace.
+                settlement::check_slot(&tx, &key)?;
+                if let Some((id, manifest)) = tx
+                    .query_row(
+                        "SELECT snapshot_id, attachments FROM deliveries WHERE task_key=?1
+                         AND result IS NOT NULL AND snapshot_id IS NOT NULL
+                         AND length(attachments)<=?2",
+                        params![key, super::MAX_MANIFEST_BYTES],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
+                    )
+                    .optional()?
+                {
+                    if !prior.validate(&task.owner) {
+                        return Err(StoreError::InvalidSource);
+                    }
+                    previous = Some(files::Previous::new(id, decode(&manifest)?)?);
+                }
+                // The retained draft still belongs to its author and keeps its remote facts.
                 if tx.execute(
-                    "UPDATE deliveries SET revision=?2,missing_result=0,confirmed_revision=NULL,
+                    "UPDATE deliveries SET revision=?2,missing_result=0,
                             source=CASE WHEN result IS NULL THEN ?3 ELSE source END
-                     WHERE task_key=?1 AND revision=?4
-                       AND (SELECT state FROM submissions WHERE task_key=?1) NOT IN ('sending','accepted')",
+                     WHERE task_key=?1 AND revision=?4",
                     params![key, revision, source, expected],
                 )? != 1
                 {
@@ -268,7 +285,7 @@ impl<'a> PendingTurn<'a> {
                 }
             }
         }
-        Ok(Self { tx })
+        Ok((Self { tx }, previous))
     }
 
     pub(crate) fn commit(self) -> Result<(), StoreError> {
@@ -278,6 +295,34 @@ impl<'a> PendingTurn<'a> {
 }
 
 impl DeliveryStore {
+    /// Record an explicit change before validating the new result, even on an aborted
+    /// turn. Only publication can clear this block; no result means no new author.
+    pub fn observe_changes(&self, turn: &DeliveryTurn) -> Result<(), StoreError> {
+        if turn.root != self.root {
+            return Err(StoreError::InvalidSource);
+        }
+        if turn.revision == 1 || !turn.output.changes_pending(&self.root)? {
+            return Ok(());
+        }
+        let key = key(&turn.task.owner, &turn.task.remote_task_id)?;
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        settlement::check_slot(&tx, &key)?;
+        tx.execute(
+            "UPDATE submissions SET state='none',step=NULL,detail=?2,updated_at=?3
+             WHERE task_key=?1 AND EXISTS (SELECT 1 FROM deliveries
+                 WHERE task_key=?1 AND revision=?4 AND result IS NOT NULL)",
+            params![
+                key,
+                encode(&Stop::StaleAfterChange)?,
+                chrono::Utc::now().timestamp_millis(),
+                turn.revision
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(super) fn freeze_candidate(
         &self,
         turn: DeliveryTurn,
@@ -293,11 +338,13 @@ impl DeliveryStore {
             return Err(StoreError::Conflict);
         }
         check_root(&self.root)?;
+        self.observe_changes(&turn)?;
         let files = turn.output.freeze(
             &self.root,
             &turn.schema,
             &turn.rules,
             turn.shared_files.as_ref().map(|shared| &shared.output),
+            turn.previous.as_ref(),
         )?;
         Ok(FrozenDelivery {
             root: self.root.clone(),
@@ -367,8 +414,10 @@ pub(crate) struct PendingPublication<'a> {
 impl PendingPublication<'_> {
     pub(crate) fn commit_direct(self, finish: &DeliveryFinish<'_>) -> Result<u64, StoreError> {
         let candidate = &self.candidate;
-        if !matches!(&finish.completion, DeliveryCompletion::Direct { .. })
-            || !candidate.source.accepts(finish)
+        if !matches!(
+            &finish.completion,
+            DeliveryCompletion::Direct { .. } | DeliveryCompletion::FollowUp { .. }
+        ) || !candidate.source.accepts(finish)
         {
             return Err(StoreError::InvalidSource);
         }
@@ -401,11 +450,11 @@ impl PendingPublication<'_> {
         let prev = candidate.revision;
         // The submission slot can change independently of revision. Check both under
         // the writer before touching the old snapshot or its quota.
+        settlement::check_slot(&tx, key)?;
         let (has_draft, retired, prior_bytes): (bool, Option<String>, u64) = tx
             .query_row(
                 "SELECT result IS NOT NULL, snapshot_id, attachment_bytes
-                 FROM deliveries JOIN submissions USING(task_key)
-                 WHERE task_key=?1 AND revision=?2 AND state NOT IN ('sending','accepted')",
+                 FROM deliveries WHERE task_key=?1 AND revision=?2",
                 params![key, prev],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
@@ -427,8 +476,7 @@ impl PendingPublication<'_> {
         };
         if tx.execute(
             "UPDATE deliveries SET revision=?3,result=?4,snapshot_id=?5,attachments=?6,
-                    attachment_bytes=?7,missing_result=?4 IS NULL,source=?8,
-                    confirmed_revision=NULL,created=X'5B5D'
+                    attachment_bytes=?7,missing_result=?4 IS NULL,source=?8
              WHERE task_key=?1 AND revision=?2",
             params![
                 key,
@@ -447,7 +495,7 @@ impl PendingPublication<'_> {
         if has_draft {
             tx.execute(
                 "UPDATE submissions SET state='none',step=NULL,detail=NULL,
-                        manually_checked_at=NULL,note=NULL,updated_at=?2 WHERE task_key=?1",
+                        manually_checked_at=NULL,updated_at=?2 WHERE task_key=?1",
                 params![key, chrono::Utc::now().timestamp_millis()],
             )?;
         }

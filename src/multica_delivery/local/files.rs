@@ -1,5 +1,5 @@
 //! Blocking I/O outside the draft transaction. Treat all Agent-writable directories as untrusted.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -9,10 +9,10 @@ use cap_primitives::fs as cap;
 use serde::{Deserialize, Serialize};
 use uuid::{Uuid, Variant};
 
-use super::StoreError;
+use super::{ReviewAttachment, StoreError};
 use crate::multica_delivery::{
-    DeliveryError, FieldValue, MAX_DELIVERY_BYTES, Manifest, NodeRules, OutputSchema, SchemaError,
-    parse_manifest_v1,
+    DeliveryError, FieldValue, MAX_DELIVERY_BYTES, MAX_LOCAL_ATTACHMENTS, Manifest, NodeRules,
+    OutputSchema, SchemaError, decode_v1, parse_v1,
 };
 
 #[cfg(test)]
@@ -21,6 +21,7 @@ mod tests;
 pub(super) const MAX_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
 pub(super) const BUFFER_BYTES: usize = 64 * 1024;
 const RESULT: &str = "result.json";
+const CHANGES_PENDING: &str = "changes-pending";
 const FILES: &str = "files";
 
 /// The managed directories of the private root, each named for its kind and a
@@ -148,27 +149,122 @@ impl Frozen {
     }
 }
 
+pub(super) fn review(attachments: &[Attachment]) -> Vec<ReviewAttachment> {
+    attachments
+        .iter()
+        .map(|entry| ReviewAttachment {
+            field: entry.field.clone(),
+            name: entry.name.clone(),
+            bytes: entry.bytes,
+        })
+        .collect()
+}
+
+/// Metadata pinned at admission; the previous directory remains private to the store.
+pub(super) struct Previous {
+    id: String,
+    attachments: Vec<Attachment>,
+    pub(super) review: Vec<ReviewAttachment>,
+}
+
+type Reused<'a> = BTreeMap<String, (&'a str, &'a Attachment)>;
+
+impl Previous {
+    pub(super) fn new(id: String, attachments: Vec<Attachment>) -> Result<Self, StoreError> {
+        if attachments.len() > MAX_LOCAL_ATTACHMENTS {
+            return Err(StoreError::Corrupt);
+        }
+        Ok(Self {
+            id,
+            review: review(&attachments),
+            attachments,
+        })
+    }
+
+    /// Resolve only an exact slot, never a path or a guessed filename. A file name
+    /// cannot denote both a turn-local input and a preceding blob in the same result.
+    fn resolve<'a>(
+        &'a self,
+        root: &mut serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Reused<'a>, FileError> {
+        let mut reused = BTreeMap::new();
+        let mut local = BTreeSet::new();
+        let mut count = 0;
+        let mut resolve = |item: &mut serde_json::Value| -> Result<(), FileError> {
+            let Some(entry) = item.as_object_mut() else {
+                return Ok(());
+            };
+            count += 1;
+            if count > MAX_LOCAL_ATTACHMENTS {
+                return Err(FileError::Delivery(DeliveryError::TooManyLocalAttachments));
+            }
+            if let Some(slot) = entry.get("previous") {
+                let previous = self
+                    .attachments
+                    .iter()
+                    .find(|attachment| Some(attachment.field.as_str()) == slot.as_str())
+                    .filter(|_| entry.len() == 1)
+                    .ok_or(FileError::InvalidSnapshot)?;
+                reused.insert(previous.name.clone(), (self.id.as_str(), previous));
+                entry.clear();
+                entry.insert("file".into(), previous.name.clone().into());
+            } else if let Some(name) = entry.get("file").and_then(|name| name.as_str()) {
+                local.insert(name.to_owned());
+            }
+            Ok(())
+        };
+        if let Some(serde_json::Value::Object(fields)) = root.get_mut("fields") {
+            for item in fields.values_mut() {
+                resolve(item)?;
+            }
+        }
+        if let Some(serde_json::Value::Array(files)) = root.get_mut("files") {
+            for item in files {
+                resolve(item)?;
+            }
+        }
+        if local.iter().any(|name| reused.contains_key(name)) {
+            return Err(FileError::InvalidSnapshot);
+        }
+        Ok(reused)
+    }
+}
+
 struct Input {
     field: String,
     name: String,
     source: Source,
+    expected_digest: Option<[u8; 32]>,
 }
 
 /// The files a manifest delivers, in attachment order: the field files by field
 /// name, then its standalone files in its order. A standalone file is keyed by its
 /// name and frozen once, never beside a field that already names it.
-fn select(manifest: &Manifest, files: &File) -> Result<Vec<Input>, FileError> {
+fn select(
+    manifest: &Manifest,
+    root: &Path,
+    files: &File,
+    reused: &Reused<'_>,
+) -> Result<Vec<Input>, FileError> {
+    let open = |field: String, name: &str| -> Result<Input, FileError> {
+        let (source, expected_digest) = match reused.get(name) {
+            Some((id, prior)) => (snapshot_source(root, id, prior)?, Some(prior.digest)),
+            None => (Source::open(files, name)?, None),
+        };
+        Ok(Input {
+            field,
+            name: name.to_owned(),
+            source,
+            expected_digest,
+        })
+    };
     let mut sources = Vec::new();
     let mut named = BTreeSet::new();
     for (field, value) in manifest.delivery.fields().into_iter().flatten() {
         if let FieldValue::File(name) = value
             && named.insert(name.clone())
         {
-            sources.push(Input {
-                field: field.clone(),
-                name: name.clone(),
-                source: Source::open(files, name)?,
-            });
+            sources.push(open(field.clone(), name)?);
         }
     }
     for name in &manifest.files {
@@ -179,11 +275,7 @@ fn select(manifest: &Manifest, files: &File) -> Result<Vec<Input>, FileError> {
             while sources.iter().any(|entry| entry.field == slot) {
                 slot.insert(0, '_');
             }
-            sources.push(Input {
-                field: slot,
-                name: name.clone(),
-                source: Source::open(files, name)?,
-            });
+            sources.push(open(slot, name)?);
         }
     }
     Ok(sources)
@@ -230,12 +322,26 @@ impl OutputDir {
         Ok(())
     }
 
+    pub(super) fn changes_pending(&self, root: &Path) -> Result<bool, FileError> {
+        self.check_anchors(root)?;
+        match cap::stat(
+            &self.turn,
+            CHANGES_PENDING.as_ref(),
+            cap::FollowSymlinks::No,
+        ) {
+            Ok(meta) => Ok(meta.is_file()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub(super) fn freeze(
         &self,
         root: &Path,
         schema: &OutputSchema,
         rules: &NodeRules,
         shared: Option<&OutputDir>,
+        previous: Option<&Previous>,
     ) -> Result<Option<Frozen>, StoreError> {
         // Result authority is always turn-local. Resolve every listed file in
         // exactly one pinned directory, never by falling back to a second path.
@@ -256,7 +362,19 @@ impl OutputDir {
         let mut result = Vec::with_capacity(candidate.stamp.bytes as usize);
         let mut buffer = vec![0; BUFFER_BYTES];
         let result_digest = candidate.stream(&mut result, &mut buffer)?;
-        let manifest = parse_manifest_v1(&result).map_err(FileError::Delivery)?;
+        let mut document = decode_v1(&result).map_err(FileError::Delivery)?;
+        let reused = match previous {
+            Some(prior) => prior.resolve(&mut document)?,
+            None => BTreeMap::new(),
+        };
+        if !reused.is_empty() {
+            // Persist the ordinary v1 representation, independent of the retired snapshot.
+            result = super::store::encode(&document)?;
+            if result.len() > MAX_DELIVERY_BYTES {
+                return Err(FileError::Delivery(DeliveryError::TooLarge).into());
+            }
+        }
+        let manifest = parse_v1(document, true).map_err(FileError::Delivery)?;
         schema
             .validate(&manifest.delivery)
             .map_err(FileError::from)?;
@@ -267,12 +385,14 @@ impl OutputDir {
             shared.check_anchors(root)?;
         }
         let files = &shared.unwrap_or(self).files;
-        let mut sources = select(&manifest, files)?;
+        let mut sources = select(&manifest, root, files, &reused)?;
         let frozen = Frozen::from_inputs(root, result, &mut sources, &mut buffer)?;
         for (input, attachment) in sources.iter_mut().zip(&frozen.attachments) {
-            input
-                .source
-                .verify(files, &input.name, attachment.digest, &mut buffer)?;
+            if input.expected_digest.is_none() {
+                input
+                    .source
+                    .verify(files, &input.name, attachment.digest, &mut buffer)?;
+            }
         }
         candidate.verify(&self.turn, RESULT, result_digest, &mut buffer)?;
         self.check_anchors(root)?;
@@ -308,6 +428,12 @@ impl Frozen {
             for input in sources {
                 let mut dest = File::create_new(dir.path.join(blob_name(&input.field)))?;
                 let digest = input.source.stream(&mut dest, buffer)?;
+                if input
+                    .expected_digest
+                    .is_some_and(|expected| expected != digest)
+                {
+                    return Err(FileError::InvalidSnapshot.into());
+                }
                 dest.sync_all()?;
                 if dest.metadata()?.len() != input.source.stamp.bytes {
                     return Err(FileError::Changed.into());

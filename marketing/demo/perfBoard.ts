@@ -2,7 +2,7 @@
 // Pure: no DOM, no timers. The demo hands it to the production board through
 // the RuntimeApi wrapper in perfProbe.tsx, so paging follows the daemon contract.
 import type {
-  DesktopLanguage, LocalPendingCategory, LocalPendingItemVm, LocalPendingPageVm, LocalPendingQuery, LocalPendingStep,
+  DesktopLanguage, LocalPendingCategory, LocalPendingItemVm, LocalPendingPageVm, LocalPendingQuery,
   RemoteBoardFilter, RemoteBoardTaskVm, RemoteExecutionSummaryVm, RemoteQueueLocator, RemoteQueuePreviewVm,
   RemoteTaskBoardPageVm, RemoteTaskBoardQuery, RemoteTaskGroupVm, RemoteTaskOptionsPageVm, RemoteTaskOptionsQuery, RemoteTaskVm,
 } from '@/types';
@@ -16,8 +16,7 @@ export const PERF_SCALE = {
   // The real summary projects in-flight runs only and the history is bounded
   // to 50 records, so the first screen never carries the local run history.
   summaryRows: 12, historyRows: 50,
-  // The demo never holds an unsubmitted draft, so that list stays empty.
-  pending: { draft: 0, verify: 120, revise: 80 } as Record<LocalPendingCategory, number>,
+  pending: { draft: 80, attention: 120 } as Record<LocalPendingCategory, number>,
 } as const;
 
 export interface PerfConfig { tasks: number; latencyMs: number; coldMs: number }
@@ -39,8 +38,8 @@ export function perfConfigFromHash(hash: string): PerfConfig | null {
 // read that precedes every manual refresh.
 export const PERF_METHODS = [
   'getMulticaSettings', 'getRemoteTaskBoard', 'getRemoteTaskOptions', 'previewRemoteQueuedTask', 'startRemoteQueuedTask',
-  'listLocalPendingSubmissions', 'recordLocalManualCheck', 'reviewLocalDelivery', 'saveLocalDelivery',
-  'confirmLocalDeliveryDefects', 'revokeLocalDeliveryDefects', 'submitLocalDelivery', 'getRemoteExecutionSummary',
+  'listLocalPendingSubmissions', 'acknowledgeLocalDelivery', 'reviewLocalDelivery', 'submitLocalDelivery',
+  'continueRemoteTask', 'abandonRemoteTask', 'getRemoteExecutionSummary',
   'getRemoteExecutionHistory', 'removeRemoteCompletedTask',
 ] as const satisfies readonly (keyof import('@/api/client').RuntimeApi)[];
 export type PerfMethod = typeof PERF_METHODS[number];
@@ -48,11 +47,7 @@ export type PerfMethod = typeof PERF_METHODS[number];
 const TASK_STATUSES = ['queued', 'dispatched', 'running', 'waiting_local_directory', 'deferred', 'completed', 'failed', 'cancelled'];
 const STATUS_CYCLE = [...TASK_STATUSES, 'queued', 'running', 'completed', 'completed'];
 const ISSUE_STATES = ['backlog', 'todo', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled'];
-const PENDING_CATEGORIES: readonly LocalPendingCategory[] = ['draft', 'verify', 'revise'];
-/** verify holds the unknown outcomes, revise the failed ones; both stop inside their first upload. */
-const PENDING_STATES: Record<Exclude<LocalPendingCategory, 'draft'>, ['unknown' | 'failed', LocalPendingStep, string]> = {
-  verify: ['unknown', 'upload', 'delivery.upload_unknown'], revise: ['failed', 'upload', 'delivery.upload_rejected'],
-};
+const PENDING_CATEGORIES: readonly LocalPendingCategory[] = ['draft', 'attention'];
 const STAMP = '2026-09-09T01:00:00Z';
 const CURSOR_PREFIX = 'perf-c1:';
 const LOCAL_PROJECT_ID = 'default';
@@ -211,14 +206,14 @@ export function createPerfDataset(tasks: number, language: () => DesktopLanguage
     const text = bank();
     const remoteTaskId = `perf-task-${g + 1}`;
     return {
-      remoteTaskId, nodeName: text.nodes[(g * 5) % text.nodes.length], round: (g % 4) + 1,
+      remoteTaskId, autoExecute: null, nodeName: text.nodes[(g * 5) % text.nodes.length], round: (g % 4) + 1,
       agentName: text.agents[(g * 3 + j) % text.agents.length], status: statusOverrides.get(remoteTaskId) ?? statusOf(issue, j),
     };
   }
   function group(issue: PerfIssue, tasks: RemoteBoardTaskVm[], nextCursor: string | null): RemoteTaskGroupVm {
     return {
       issueId: issue.issueId, issueKey: issue.key, issueTitle: title(issue.n), issueStatus: issue.status,
-      projectName: projectName(issue.projectId),
+      projectId: issue.projectId, autoExecutable: false, projectName: projectName(issue.projectId),
       // An omitted plan name means plan information is unavailable; null means unscheduled.
       ...(issue.planKnown && { planName: planName(issue) }),
       tasks, nextCursor,
@@ -305,18 +300,16 @@ export function createPerfDataset(tasks: number, language: () => DesktopLanguage
 
   // Every third row points at a task on the first board page.
   function pendingRows(category: LocalPendingCategory): LocalPendingItemVm[] {
-    if (category === 'draft') return [];
-    const [state, step, code] = PENDING_STATES[category];
     return Array.from({ length: PERF_SCALE.pending[category] }, (_, index): LocalPendingItemVm => {
-      const remoteTaskId = index % 3 === 0 ? `perf-task-${Math.floor(index / 3) + (category === 'verify' ? 1 : 51)}` : `perf-pending-${category}-${index}`;
-      if (index % 25 === 24) return { kind: 'corrupt', remoteTaskId, updatedAt: 1757379600 - index * 60 };
+      const remoteTaskId = index % 3 === 0 ? `perf-task-${Math.floor(index / 3) + (category === 'attention' ? 1 : 51)}` : `perf-pending-${category}-${index}`;
+      const updatedAt = 1757379600 - index * 60;
+      if (index % 25 === 24) return { kind: 'corrupt', remoteTaskId, updatedAt };
+      const base = { kind: 'submission' as const, remoteTaskId, updatedAt, revision: (index % 4) + 1, staleAfterChange: false };
+      if (category === 'draft') return { ...base, state: 'none', resubmittable: true, canAcknowledge: false };
+      const failed = index % 2 !== 0;
       return {
-        kind: 'submission', remoteTaskId,
-        updatedAt: 1757379600 - index * 60, revision: (index % 4) + 1, state, step,
-        // Only a rejected result with nothing written remotely is taken again.
-        resubmittable: state === 'failed',
-        ...(step === 'upload' ? { field: 'report' } : step === 'create_defect' ? { ordinal: index % 3 } : {}),
-        detail: { code, ...(step === 'upload' ? { field: 'report' } : step === 'create_defect' ? { ordinal: index % 3 } : {}) },
+        ...base, state: failed ? 'failed' : 'unknown', step: 'upload', field: 'report', resubmittable: false, canAcknowledge: !failed,
+        detail: { code: failed ? 'delivery.upload_rejected' : 'delivery.upload_unknown', field: 'report' },
       };
     });
   }

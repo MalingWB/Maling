@@ -57,28 +57,25 @@ pub trait RemoteState: Send {
     fn release(&mut self, output: &str) -> bool;
 }
 
-/// A row can be submitted again only while no answer of it was lost, nothing of it
-/// reached the remote and it was not closed yet. A definite refusal with no remote
-/// write is the one case that may be revised and sent again.
-pub(in crate::multica_delivery::local) fn resubmittable(
+/// Admission and publication may replace a stale draft, never a row that wrote
+/// remotely, lost an answer or has already been closed.
+pub(super) fn replaceable(
     state: SubmissionState,
     detail: Option<&Stop>,
-    created: &CreatedFacts,
+    has_created: bool,
 ) -> bool {
-    state != SubmissionState::Unknown && created.0.is_empty() && !settled(detail)
+    matches!(state, SubmissionState::None | SubmissionState::Failed)
+        && !has_created
+        && !detail.is_some_and(Stop::settled)
 }
 
-fn settled(detail: Option<&Stop>) -> bool {
-    matches!(detail, Some(Stop::Released | Stop::RemoteEnded))
-}
-
-/// Under the writer, before a submit, save or confirmation touches the row:
+/// Under the writer, before a reservation, publication or submit touches the row.
 /// `Conflict` while it is sending or accepted, `NotResubmittable` once it may not
 /// be submitted again.
 pub(in crate::multica_delivery::local) fn check_slot(
     tx: &rusqlite::Transaction<'_>,
     key: &[u8],
-) -> Result<(), StoreError> {
+) -> Result<Option<Stop>, StoreError> {
     let (state, detail, created): (String, Option<Vec<u8>>, Vec<u8>) = tx
         .query_row(
             "SELECT s.state, s.detail, d.created FROM submissions s
@@ -93,8 +90,12 @@ pub(in crate::multica_delivery::local) fn check_slot(
     if state.is_locked() {
         return Err(StoreError::Conflict);
     }
-    if resubmittable(state, detail.as_ref(), &store::decode(&created)?) {
-        Ok(())
+    if replaceable(
+        state,
+        detail.as_ref(),
+        !store::decode::<CreatedFacts>(&created)?.0.is_empty(),
+    ) {
+        Ok(detail)
     } else {
         Err(StoreError::NotResubmittable)
     }
@@ -273,7 +274,53 @@ fn step_text(step: &SubmissionStep) -> String {
     }
 }
 
+impl DeliveryRecord {
+    fn needs_attention(&self) -> bool {
+        matches!(
+            self.submission.state,
+            SubmissionState::Failed | SubmissionState::Unknown
+        ) && !self.submission.settled()
+            && !self.replaceable()
+    }
+}
+
 impl DeliveryStore {
+    /// Hide an unresolved, non-replayable stop locally. No remote operation or draft change.
+    pub fn acknowledge(
+        &self,
+        task: &DeliveryTask,
+        expected_revision: u64,
+    ) -> Result<(), StoreError> {
+        let record = self.current(task, expected_revision)?;
+        if !record.needs_attention() {
+            return Err(StoreError::Conflict);
+        }
+        let submission = &record.submission;
+        if submission.manually_checked_at.is_some() {
+            return Ok(());
+        }
+        let key = store::key(&task.owner, &task.remote_task_id)?;
+        let detail = submission.detail.as_ref().map(store::encode).transpose()?;
+        let now = chrono::Utc::now().timestamp_millis();
+        store::check_root(&self.root)?;
+        if self.connection()?.execute(
+            "UPDATE submissions SET manually_checked_at=?2, updated_at=?2
+             WHERE task_key=?1 AND state=?3 AND detail IS ?4 AND manually_checked_at IS NULL
+               AND (SELECT revision FROM deliveries WHERE task_key=?1)=?5",
+            params![
+                key,
+                now,
+                submission.state.as_str(),
+                detail,
+                expected_revision
+            ],
+        )? != 1
+        {
+            return Err(StoreError::Conflict);
+        }
+        Ok(())
+    }
+
     /// Close a submission that may have written remotely and is not resubmittable.
     /// Any other row is `None`: one still resubmittable, one already closed, or one
     /// held by a running submission. The remote is read without a lock; the one
@@ -286,14 +333,7 @@ impl DeliveryStore {
     ) -> Result<Option<(Submission, Settlement)>, StoreError> {
         let record = self.current(task, expected_revision)?;
         let submission = &record.submission;
-        if submission.state.is_locked()
-            || settled(submission.detail.as_ref())
-            || resubmittable(
-                submission.state,
-                submission.detail.as_ref(),
-                &record.created,
-            )
-        {
+        if !record.needs_attention() || submission.manually_checked_at.is_some() {
             return Ok(None);
         }
         let unconfirmed = || Ok(Some((record.submission.clone(), Settlement::Unconfirmed)));
@@ -388,7 +428,7 @@ impl DeliveryStore {
             let changed = if accepted {
                 tx.execute(
                     "UPDATE submissions SET state='accepted',step=NULL,detail=NULL,
-                            manually_checked_at=NULL,note=NULL,updated_at=?2
+                            manually_checked_at=NULL,updated_at=?2
                      WHERE task_key=?1 AND state=?3 AND detail IS ?4
                        AND (SELECT revision FROM deliveries WHERE task_key=?1)=?5",
                     params![
@@ -428,7 +468,6 @@ impl DeliveryStore {
                 detail: None,
                 updated_at: now,
                 manually_checked_at: None,
-                note: None,
             }
         } else {
             Submission {
@@ -437,7 +476,6 @@ impl DeliveryStore {
                 detail: detail.cloned(),
                 updated_at: now,
                 manually_checked_at: submission.manually_checked_at,
-                note: submission.note.clone(),
             }
         })
     }

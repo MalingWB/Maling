@@ -490,6 +490,221 @@ fn missing_or_invalid_replacement_preserves_the_draft_files_and_quota() {
 }
 
 #[test]
+fn changes_survive_bad_results_and_questions_until_valid_replacement() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let first = DirectFixture::new(&task.owner, "prompt-1", 0);
+    let turn = report_turn(&store, &task, &first, 0, b"original");
+    let mut revision = store.promote(turn, &first.finish()).unwrap();
+    for (index, result) in [Some(b"{".as_slice()), None, None].into_iter().enumerate() {
+        let next = DirectFixture::new(&task.owner, &format!("follow-{index}"), 0);
+        let turn = store
+            .begin(&task, Some(REPORT_SCHEMA), next.source.clone(), revision)
+            .unwrap();
+        revision = turn.revision();
+        if index != 2 {
+            fs::write(turn.path().join("changes-pending"), b"").unwrap();
+        }
+        if let Some(result) = result {
+            write_result(&turn, result);
+            assert!(matches!(
+                store.promote(turn, &next.finish()),
+                Err(StoreError::File(_))
+            ));
+        } else {
+            assert_eq!(store.promote(turn, &next.finish()).unwrap(), revision);
+        }
+        let peer = DeliveryStore::open(&paths).unwrap();
+        let current = || Some(scope(&task));
+        let saved = record(&peer, &task);
+        assert_eq!(saved.source, first.source);
+        assert!(saved.stale_after_change && saved.replaceable());
+        assert!(!saved.submission.resubmittable(false));
+        assert_eq!(read_report(&peer, &task, revision), "original");
+        let run = peer
+            .pending_run_state(current, &task.remote_task_id)
+            .unwrap()
+            .unwrap();
+        assert!(run.stale_after_change && !run.resubmittable);
+        let page = peer
+            .pending_submissions(current, PendingCategory::Draft, None)
+            .unwrap();
+        assert!(page.items[0].stale_after_change && !page.items[0].resubmittable);
+        assert!(matches!(
+            peer.acknowledge(&task, revision),
+            Err(StoreError::Conflict)
+        ));
+        assert!(matches!(
+            peer.submit(
+                &task,
+                revision,
+                || Some(authority(&task, &first, Some(REPORT_SCHEMA))),
+                |_| unreachable!(),
+                |_| unreachable!(),
+                |_| unreachable!(),
+                |_| unreachable!()
+            ),
+            Err(StoreError::NotResubmittable)
+        ));
+    }
+    let fresh = DirectFixture::new(&task.owner, "replacement", 0);
+    let turn = report_turn(&store, &task, &fresh, revision, b"new");
+    fs::write(turn.path().join("changes-pending"), b"").unwrap();
+    let revision = store.promote(turn, &fresh.finish()).unwrap();
+    let saved = record(&store, &task);
+    assert!(!saved.stale_after_change);
+    assert!(saved.submission.resubmittable(false));
+    assert_eq!(read_report(&store, &task, revision), "new");
+}
+
+#[test]
+fn aborted_turn_blocks_only_its_own_reserved_draft() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let first = DirectFixture::new(&task.owner, "first", 0);
+    let turn = store.begin(&task, None, first.source.clone(), 0).unwrap();
+    write_result(&turn, PASS);
+    let revision = store.promote(turn, &first.finish()).unwrap();
+    let late = DirectFixture::new(&task.owner, "late", 0);
+    let old = store.begin(&task, None, late.source, revision).unwrap();
+    fs::write(old.path().join("changes-pending"), b"").unwrap();
+    let next = DirectFixture::new(&task.owner, "next", 0);
+    let current = store
+        .begin(&task, None, next.source, old.revision())
+        .unwrap();
+    store.observe_changes(&old).unwrap();
+    assert!(!record(&store, &task).stale_after_change);
+    fs::write(current.path().join("changes-pending"), b"").unwrap();
+    store.observe_changes(&current).unwrap();
+    drop(current);
+    assert!(record(&store, &task).stale_after_change);
+}
+
+#[test]
+fn explicit_previous_slots_refreeze_only_selected_blobs_and_reject_ambiguous_sources() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let first = DirectFixture::new(&task.owner, "first", 0);
+    let rules = NodeRules {
+        attachment_list: true,
+        ..NodeRules::default()
+    };
+    let turn = report_turn(&store, &task, &first, 0, b"original").with_rules(rules);
+    assert!(turn.previous_attachments().is_empty());
+    fs::write(turn.path().join("files/log.txt"), b"log").unwrap();
+    write_result(&turn, br#"{"conclusion":"pass","fields":{"report":{"file":"report.html"}},"files":[{"file":"log.txt"}]}"#);
+    let revision = store.promote(turn, &first.finish()).unwrap();
+    let original = record(&store, &task);
+    let next = DirectFixture::new(&task.owner, "next", 0);
+    let turn = store
+        .begin(&task, Some(REPORT_SCHEMA), next.source.clone(), revision)
+        .unwrap()
+        .with_rules(rules);
+    assert_eq!(turn.previous_attachments(), original.attachments.as_slice());
+    fs::write(turn.path().join("files/report.html"), b"not selected").unwrap();
+    fs::write(turn.path().join("files/new.txt"), b"new").unwrap();
+    write_result(&turn, br#"{"conclusion":"pass","fields":{"report":{"previous":"report"}},"files":[{"previous":"log.txt"},{"previous":"report"},{"file":"new.txt"}]}"#);
+    let mut revision = store.promote(turn, &next.finish()).unwrap();
+    drop(store);
+    let store = DeliveryStore::open(&paths).unwrap();
+    let retained = record(&store, &task);
+    assert_ne!(retained.snapshot_id, original.snapshot_id);
+    assert_eq!(retained.files, ["log.txt", "report.html", "new.txt"]);
+    assert_eq!(retained.attachments.len(), 3);
+    assert_eq!(read_report(&store, &task, revision), "original");
+    assert_eq!(
+        std::io::read_to_string(
+            store
+                .open_attachment(&task.owner, &task.remote_task_id, revision, "log.txt")
+                .unwrap()
+        )
+        .unwrap(),
+        "log"
+    );
+    assert_eq!(used_quota(&store), 14);
+    for (index, bad) in [
+        r#"{"conclusion":"pass","fields":{"report":{"previous":"report.html"}}}"#,
+        r#"{"conclusion":"pass","fields":{"report":{"previous":"report","file":"report.html"}}}"#,
+        r#"{"conclusion":"pass","fields":{"report":{"previous":"report"}},"files":[{"file":"report.html"}]}"#,
+        r#"{"conclusion":"pass","fields":{"report":{"previous":"report","previous":"log.txt"}}}"#,
+    ].into_iter().enumerate() {
+        let bad_turn = DirectFixture::new(&task.owner, &format!("bad-{index}"), 0);
+        let turn = store.begin(&task, Some(REPORT_SCHEMA), bad_turn.source.clone(), revision).unwrap().with_rules(rules);
+        revision = turn.revision();
+        fs::write(turn.path().join("files/report.html"), b"local").unwrap();
+        write_result(&turn, bad.as_bytes());
+        assert!(matches!(store.promote(turn, &bad_turn.finish()), Err(StoreError::File(_))));
+        assert_eq!(read_report(&store, &task, revision), "original");
+    }
+    let mut other = task.clone();
+    other.remote_task_id = "another-remote-task".into();
+    let turn = store
+        .begin(&other, Some(REPORT_SCHEMA), first.source.clone(), 0)
+        .unwrap();
+    assert!(turn.previous_attachments().is_empty());
+    write_result(
+        &turn,
+        br#"{"conclusion":"pass","fields":{"report":{"previous":"report"}}}"#,
+    );
+    assert!(matches!(
+        store.promote(turn, &first.finish()),
+        Err(StoreError::File(_))
+    ));
+    let last = DirectFixture::new(&task.owner, "last", 0);
+    let turn = report_turn(&store, &task, &last, revision, b"replaced");
+    let revision = store.promote(turn, &last.finish()).unwrap();
+    let older = DirectFixture::new(&task.owner, "older", 0);
+    let turn = store
+        .begin(&task, Some(REPORT_SCHEMA), older.source.clone(), revision)
+        .unwrap();
+    assert_eq!(turn.previous_attachments().len(), 1);
+    write_result(
+        &turn,
+        br#"{"conclusion":"pass","fields":{"report":{"previous":"log.txt"}}}"#,
+    );
+    assert!(matches!(
+        store.promote(turn, &older.finish()),
+        Err(StoreError::File(FileError::InvalidSnapshot))
+    ));
+}
+
+#[test]
+fn previous_slot_digest_is_checked_before_a_copied_blob_can_be_published() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let first = DirectFixture::new(&task.owner, "first", 0);
+    let turn = report_turn(&store, &task, &first, 0, b"old");
+    let revision = store.promote(turn, &first.finish()).unwrap();
+    let previous = record(&store, &task);
+    let next = DirectFixture::new(&task.owner, "next", 0);
+    let turn = store
+        .begin(&task, Some(REPORT_SCHEMA), next.source.clone(), revision)
+        .unwrap();
+    let snapshot = files::managed_name(
+        previous.snapshot_id.as_deref().unwrap(),
+        files::Managed::Snapshot,
+    )
+    .unwrap();
+    let blob = fs::read_dir(store.root.join(snapshot))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::write(blob, b"bad").unwrap();
+    write_result(
+        &turn,
+        br#"{"conclusion":"pass","fields":{"report":{"previous":"report"}}}"#,
+    );
+    assert!(matches!(
+        store.promote(turn, &next.finish()),
+        Err(StoreError::File(FileError::InvalidSnapshot))
+    ));
+    assert_eq!(record(&store, &task).snapshot_id, previous.snapshot_id);
+    assert_eq!(used_quota(&store), 3);
+}
+
+#[test]
 fn replacement_charges_only_the_delta_and_retires_the_snapshot_after_commit() {
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
@@ -609,7 +824,7 @@ fn test_failure_recovers_defects_and_opens_only_the_frozen_report_at_its_version
 
 #[test]
 fn replacement_rechecks_the_submission_slot_at_publication() {
-    for state in ["sending", "accepted"] {
+    for state in ["sending", "accepted", "unknown"] {
         let (_tmp, paths, task) = setup();
         let store = DeliveryStore::open(&paths).unwrap();
         let first = DirectFixture::new(&task.owner, "prompt-1", 0);
@@ -632,10 +847,12 @@ fn replacement_rechecks_the_submission_slot_at_publication() {
             .unwrap()
             .execute("UPDATE submissions SET state=?1", [state])
             .unwrap();
-        assert!(matches!(
-            store.publish(candidate, &finish, None),
-            Err(StoreError::Conflict)
-        ));
+        let published = store.publish(candidate, &finish, None);
+        if state == "unknown" {
+            assert!(matches!(published, Err(StoreError::NotResubmittable)));
+        } else {
+            assert!(matches!(published, Err(StoreError::Conflict)));
+        }
         let saved = record(&store, &task);
         assert_eq!(saved.submission.state.as_str(), state);
         assert_eq!(saved.source, first.source);
@@ -779,9 +996,8 @@ fn schema_is_strict_before_reservation_and_enforced_at_freeze() {
 }
 
 /// The server answers 400 to a conclusion with output from a node that has neither
-/// field definitions nor a required written result. Publication and a manual save
-/// refuse it first; a bare conclusion publishes, and so does a note on a node that
-/// requires one.
+/// field definitions nor a required written result. Publication refuses it first;
+/// a bare conclusion publishes, and so does a note on a node that requires one.
 #[test]
 fn node_without_output_publishes_only_a_bare_conclusion() {
     let (_tmp, paths, task) = setup();
@@ -848,29 +1064,6 @@ fn node_without_output_publishes_only_a_bare_conclusion() {
     assert_eq!(noted, current + 2);
     assert!(
         matches!(record(&store, &task).draft, Some(Delivery::Pass { note: Some(note), .. }) if note == "done")
-    );
-
-    let auth = authority(&task, &f, None);
-    let edit = |rules: NodeRules| DraftInput {
-        note: Some("edited".into()),
-        node_rules: rules,
-        ..DraftInput::default()
-    };
-    assert!(matches!(
-        store.save(&task, noted, edit(NodeRules::default()), || Some(
-            auth.clone()
-        )),
-        Err(StoreError::NodeRule(SchemaError::OutputNotAccepted))
-    ));
-    assert_eq!(record(&store, &task).revision, noted);
-    let next = store
-        .save(&task, noted, edit(written(NodeRules::default())), || {
-            Some(auth.clone())
-        })
-        .unwrap();
-    assert_eq!(next, noted + 1);
-    assert!(
-        matches!(record(&store, &task).draft, Some(Delivery::Pass { note: Some(note), .. }) if note == "edited")
     );
 }
 

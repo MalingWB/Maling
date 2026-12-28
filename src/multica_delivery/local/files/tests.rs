@@ -53,19 +53,19 @@ fn turns_are_isolated_and_only_committed_snapshots_survive() {
     assert_ne!(output.path(), retry.path());
     assert!(
         retry
-            .freeze(root, &schema(), &NodeRules::default(), None)
+            .freeze(root, &schema(), &NodeRules::default(), None, None)
             .unwrap()
             .is_none()
     );
     assert!(matches!(
-        output.freeze(root, &schema(), &NodeRules::default(), None),
+        output.freeze(root, &schema(), &NodeRules::default(), None, None),
         Err(StoreError::File(FileError::Io(io::ErrorKind::NotFound)))
     ));
     let source = output.path().join(FILES).join("a");
     fs::write(&source, b"one").unwrap();
     fs::create_dir(output.path().join(FILES).join("ignored")).unwrap();
     let rollback = output
-        .freeze(root, &schema(), &NodeRules::default(), None)
+        .freeze(root, &schema(), &NodeRules::default(), None, None)
         .unwrap()
         .expect("result");
     let path = rollback.dir.as_ref().unwrap().path.clone();
@@ -74,7 +74,7 @@ fn turns_are_isolated_and_only_committed_snapshots_survive() {
     assert!(!path.exists());
 
     let frozen = output
-        .freeze(root, &schema(), &NodeRules::default(), None)
+        .freeze(root, &schema(), &NodeRules::default(), None, None)
         .unwrap()
         .expect("result");
     assert_eq!(frozen.result, REPORT.as_bytes());
@@ -156,7 +156,7 @@ fn standalone_filename_cannot_overwrite_a_field_slot() {
     fs::write(output.files_path().join("report"), b"separate").unwrap();
     fs::write(output.path().join(RESULT), br#"{"conclusion":"pass","fields":{"report":{"file":"field.pdf"}},"files":[{"file":"report"}]}"#).unwrap();
     let frozen = output
-        .freeze(root.path(), &schema(), &takes_files(), None)
+        .freeze(root.path(), &schema(), &takes_files(), None, None)
         .unwrap()
         .unwrap();
     assert_eq!(frozen.attachments.len(), 2);
@@ -183,7 +183,7 @@ fn standalone_files_follow_the_field_files_once_within_the_same_limits() {
     let root = temp.path();
     let (output, _) = standalone_turn(root);
     let frozen = output
-        .freeze(root, &schema(), &takes_files(), None)
+        .freeze(root, &schema(), &takes_files(), None, None)
         .unwrap()
         .expect("result");
     let attachments = frozen.attachments.clone();
@@ -242,7 +242,7 @@ fn standalone_files_follow_the_field_files_once_within_the_same_limits() {
     ] {
         let (output, _) = standalone_turn(root);
         fs::write(output.path().join(RESULT), result).unwrap();
-        let frozen = output.freeze(root, &schema(), &rules, None);
+        let frozen = output.freeze(root, &schema(), &rules, None, None);
         match expected {
             Ok(count) => assert_eq!(
                 frozen.unwrap().unwrap().attachments.len(),
@@ -265,7 +265,7 @@ fn standalone_files_follow_the_field_files_once_within_the_same_limits() {
             .unwrap();
     }
     assert!(matches!(
-        output.freeze(root, &schema(), &takes_files(), None),
+        output.freeze(root, &schema(), &takes_files(), None, None),
         Err(StoreError::File(FileError::AttachmentLimit { field })) if field == "report.pdf"
     ));
 }
@@ -274,7 +274,7 @@ fn standalone_files_follow_the_field_files_once_within_the_same_limits() {
 fn bounded_result_uses_strict_json_and_the_claimed_schema() {
     let (root, output) = turn();
     let path = output.path().join(RESULT);
-    let freeze = || output.freeze(root.path(), &schema(), &NodeRules::default(), None);
+    let freeze = || output.freeze(root.path(), &schema(), &NodeRules::default(), None, None);
     fs::write(&path, br#"{"conclusion":"pass","conclusion":"pass"}"#).unwrap();
     assert!(matches!(
         freeze(),
@@ -313,7 +313,15 @@ fn shared_files_do_not_share_result_authority_or_fall_back_to_turn_files() {
     let old = output_dir(root.path());
     fs::write(old.path().join(RESULT), REPORT).unwrap();
     let current = output_dir(root.path());
-    let freeze = || current.freeze(root.path(), &schema(), &NodeRules::default(), Some(&shared));
+    let freeze = || {
+        current.freeze(
+            root.path(),
+            &schema(),
+            &NodeRules::default(),
+            Some(&shared),
+            None,
+        )
+    };
     fs::write(current.files_path().join("a"), b"wrong root").unwrap();
     assert!(freeze().unwrap().is_none());
     fs::write(current.path().join(RESULT), REPORT).unwrap();
@@ -343,7 +351,15 @@ fn shared_workspace_rejects_linked_files_and_replaced_directories() {
     let outside = root.path().join("outside");
     fs::write(&outside, b"outside").unwrap();
     fs::hard_link(&outside, &selected).unwrap();
-    let freeze = || current.freeze(root.path(), &schema(), &NodeRules::default(), Some(&shared));
+    let freeze = || {
+        current.freeze(
+            root.path(),
+            &schema(),
+            &NodeRules::default(),
+            Some(&shared),
+            None,
+        )
+    };
     assert!(matches!(
         freeze(),
         Err(StoreError::File(FileError::UnsafeFile))
@@ -371,7 +387,7 @@ fn rejects_non_regular_files_links_and_directory_substitution() {
     let path = files.join("a");
     let outside = root.path().join("other");
     fs::write(&outside, b"external").unwrap();
-    let freeze = || output.freeze(root.path(), &schema(), &NodeRules::default(), None);
+    let freeze = || output.freeze(root.path(), &schema(), &NodeRules::default(), None, None);
     let result_link = root.path().join("result-link");
     fs::hard_link(output.path().join(RESULT), &result_link).unwrap();
     assert!(matches!(
@@ -470,7 +486,7 @@ fn hundred_mib_boundary_is_streamed_and_overflows_fail_before_copy() {
         .unwrap()
         .set_len(MAX_ATTACHMENT_BYTES + 1)
         .unwrap();
-    let freeze = || output.freeze(root.path(), &schema(), &NodeRules::default(), None);
+    let freeze = || output.freeze(root.path(), &schema(), &NodeRules::default(), None, None);
     assert!(matches!(
         freeze(),
         Err(StoreError::File(FileError::AttachmentLimit { .. }))

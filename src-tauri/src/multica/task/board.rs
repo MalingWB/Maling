@@ -115,6 +115,8 @@ pub(crate) struct RemoteQueueLocator {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RemoteBoardTaskVm {
+    pub auto_execute: Option<bool>,
+    pub needs_attention: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_node_task: Option<bool>,
     pub remote_task_id: String,
@@ -127,6 +129,8 @@ pub(crate) struct RemoteBoardTaskVm {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RemoteTaskGroupVm {
+    pub project_id: Option<String>,
+    pub auto_executable: bool,
     pub issue_id: String,
     pub issue_key: Option<String>,
     pub issue_title: String,
@@ -207,6 +211,8 @@ pub(crate) struct OutputField {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Preview {
+    #[serde(skip)]
+    pub auto_target: Option<super::auto::AutoTarget>,
     pub goal: String,
     pub content: String,
     pub materials: Vec<String>,
@@ -222,8 +228,8 @@ pub(crate) struct RemoteQueuePreviewVm {
     #[serde(flatten)]
     locator: RemoteQueueLocator,
     #[serde(flatten)]
-    preview: Preview,
-    execution: Execution,
+    pub(super) preview: Preview,
+    pub(super) execution: Execution,
 }
 
 fn ipc_error(error: MulticaError) -> CommandErrorVm {
@@ -431,6 +437,7 @@ pub(crate) async fn get_remote_task_board<R: Runtime>(
     } else {
         Access::Required
     };
+    let snapshot_app = app.clone();
     read(
         app,
         query.workspace_id.clone(),
@@ -446,6 +453,24 @@ pub(crate) async fn get_remote_task_board<R: Runtime>(
                 return Err(MulticaError::NetworkFailed(String::new()));
             }
             page.retain_identifiable_tasks();
+            let enabled = if matches!(execution, Execution::Ready) {
+                super::auto::board_projects(&snapshot_app, binding)
+            } else {
+                Default::default()
+            };
+            for group in &mut page.groups {
+                let project = group.project_id.as_ref().and_then(|id| enabled.get(id));
+                group.auto_executable = project.is_some();
+                for task in &mut group.tasks {
+                    task.needs_attention = task.status == "queued"
+                        && project.is_some_and(|failed| failed.contains(&task.remote_task_id))
+                        || matches!(task.status.as_str(), "running" | "dispatched")
+                            && super::interventions::needs_attention(
+                                &snapshot_app,
+                                &task.remote_task_id,
+                            );
+                }
+            }
             Ok(RemoteTaskBoardPageVm {
                 execution,
                 workspace_id: observed.scope.workspace_id,

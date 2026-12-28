@@ -1,26 +1,28 @@
-//! Explicit local delivery: review, save, defect confirmation, submission and manual check.
+//! Explicit local review, submission and acknowledgement.
 //!
 //! Every write is a compare-and-set on the draft revision inside the core store, which
 //! rechecks the claim through the injected `Gateway`. Nothing here carries authority.
 
-use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::view_models_conversation::ConversationRunLocatorVm;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gold_band::app::multica_task::{Gateway, Target};
+use gold_band::multica_delivery::NodeRules;
 use gold_band::multica_delivery::local::{
-    DeliveryRecord, DeliveryStore, DraftConclusion, DraftInput, FileError, PendingScope,
-    ReviewAttachment, StoreError, SubmissionAuthority,
+    DeliveryRecord, DeliveryStore, FileError, PendingScope, ReviewAttachment, StoreError,
+    SubmissionAuthority,
 };
-use gold_band::multica_delivery::{
-    BlockCategory, DefectSeverity, FieldValue, FoundStage, NewDefect, NodeRules,
+use gold_band::{
+    app::App,
+    domain::{RunOutcome, RunStatus},
+    runtime::RunState,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime};
-use uuid::Uuid;
 
 use super::{Access, MulticaError, board::RemoteQueueLocator, bridge, pending, with_registration};
 use crate::{
@@ -61,72 +63,17 @@ pub(crate) struct ExportLocalDeliveryFileRequest {
     pub destination: String,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct SaveLocalDeliveryRequest {
-    pub locator: RemoteQueueLocator,
-    pub revision: u64,
-    pub draft: DraftInputVm,
-}
-
-/// What the user chose. A frozen attachment is named by its stored reference.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct DraftInputVm {
-    conclusion: String,
-    #[serde(default)]
-    fields: BTreeMap<String, serde_json::Value>,
-    #[serde(default)]
-    reason: Option<String>,
-    #[serde(default)]
-    note: Option<String>,
-    #[serde(default)]
-    bug_ids: Vec<String>,
-    #[serde(default)]
-    defects: Vec<DefectInput>,
-    #[serde(default)]
-    block_category: Option<String>,
-    #[serde(default)]
-    block_issue_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct DefectInput {
-    title: String,
-    severity: String,
-    found_stage: String,
-    /// The defect's own text; a blank one is stored as none.
-    #[serde(default)]
-    description: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct RecordLocalManualCheckRequest {
-    pub locator: RemoteQueueLocator,
-    pub revision: u64,
-    pub note: String,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct LocalManualCheckVm {
-    remote_task_id: String,
-    revision: u64,
-}
-
 /// The registration, scope and task one command was issued for, pinned on the IPC thread.
-struct Pinned<R: Runtime> {
+pub(super) struct Pinned<R: Runtime> {
     app: AppHandle<R>,
-    shared: SharedMulticaState,
-    registration: Arc<RuntimeRegistration>,
+    pub shared: SharedMulticaState,
+    pub registration: Arc<RuntimeRegistration>,
     scope: PendingScope,
     generation: u64,
     remote_task_id: String,
 }
 
-fn unavailable() -> CommandErrorVm {
+pub(super) fn unavailable() -> CommandErrorVm {
     pending::ipc_error(MulticaError::NodeDeliveryUnavailable)
 }
 
@@ -162,7 +109,7 @@ fn pin<R: Runtime>(app: &AppHandle<R>, locator: &RemoteQueueLocator) -> CommandR
 }
 
 impl<R: Runtime> Pinned<R> {
-    fn target(&self) -> Target {
+    pub fn target(&self) -> Target {
         Target {
             scope: self.scope.clone(),
             generation: self.generation,
@@ -192,7 +139,7 @@ impl<R: Runtime> Pinned<R> {
 
     /// A new turn keeps the previous result readable, not writable. Use the existing
     /// remote execution registration rather than treating the presence of a draft as idle.
-    fn ensure_idle(&self) -> CommandResult<()> {
+    pub fn ensure_idle(&self) -> CommandResult<()> {
         pending::task_idle(&self.shared, &self.scope.workspace_id, &self.remote_task_id)
             .then_some(())
             .ok_or_else(pending::conflict)
@@ -349,7 +296,7 @@ fn ready_gateway<R: Runtime>(pinned: &Pinned<R>) -> CommandResult<Arc<dyn Gatewa
     Ok(gateway)
 }
 
-/// The editor and both write paths must use the current claim's rules, never IPC values.
+/// Submission uses the current claim rules, never IPC values.
 fn writable_rules(
     gateway: &Arc<dyn Gateway>,
     target: &Target,
@@ -365,7 +312,7 @@ fn writable_rules(
 
 /// The store opens on a blocking worker. A panicked worker surfaces as unavailable;
 /// a row it left `sending` is recovered at the next start.
-async fn blocking<T: Send + 'static>(
+pub(super) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> CommandResult<T> + Send + 'static,
 ) -> CommandResult<T> {
     tauri::async_runtime::spawn_blocking(work)
@@ -379,222 +326,358 @@ fn open_store<R: Runtime>(app: &AppHandle<R>) -> CommandResult<DeliveryStore> {
     DeliveryStore::open(&paths).map_err(pending::delivery_action_error)
 }
 
-fn non_nil_uuid(raw: &str) -> Option<Uuid> {
-    Uuid::try_parse(raw).ok().filter(|id| !id.is_nil())
-}
-
-fn unique_ids(raw: Vec<String>) -> CommandResult<Vec<Uuid>> {
-    let mut ids = Vec::new();
-    for raw in raw {
-        let id = non_nil_uuid(&raw).ok_or_else(pending::invalid_request)?;
-        if ids.contains(&id) {
-            return Err(pending::invalid_request());
-        }
-        ids.push(id);
-    }
-    Ok(ids)
-}
-
-/// Step 4 of a save: shape only. Content rules belong to the store.
-fn parse_draft(input: DraftInputVm, node_rules: NodeRules) -> CommandResult<DraftInput> {
-    let invalid = || pending::invalid_request();
-    let DraftInputVm {
-        conclusion,
-        fields,
-        reason,
-        note,
-        bug_ids,
-        defects,
-        block_category,
-        block_issue_id,
-    } = input;
-    let fields = fields
-        .into_iter()
-        .map(|(key, value)| {
-            Ok((
-                key,
-                match value {
-                    serde_json::Value::Number(number) => FieldValue::Number(number),
-                    serde_json::Value::String(text) => FieldValue::Text(text),
-                    _ => return Err(invalid()),
-                },
-            ))
-        })
-        .collect::<CommandResult<BTreeMap<_, _>>>()?;
-    let conclusion = match (conclusion.as_str(), block_category, block_issue_id) {
-        ("pass", None, None) => DraftConclusion::Pass,
-        ("fail", None, None) => DraftConclusion::Fail,
-        ("blocked", Some(category), issue) => match (category.as_str(), issue) {
-            ("upstream", None) => DraftConclusion::Blocked(BlockCategory::Upstream),
-            ("other", None) => DraftConclusion::Blocked(BlockCategory::Other),
-            ("issue", Some(raw)) => DraftConclusion::Blocked(BlockCategory::Issue(
-                non_nil_uuid(&raw).ok_or_else(invalid)?,
-            )),
-            _ => return Err(invalid()),
-        },
-        _ => return Err(invalid()),
-    };
-    Ok(DraftInput {
-        node_rules,
-        conclusion,
-        fields,
-        reason,
-        note,
-        bug_ids: unique_ids(bug_ids)?,
-        defects: defects
-            .into_iter()
-            .map(|defect| {
-                Ok(NewDefect {
-                    title: defect.title,
-                    severity: match defect.severity.as_str() {
-                        "blocker" => DefectSeverity::Blocker,
-                        "critical" => DefectSeverity::Critical,
-                        "major" => DefectSeverity::Major,
-                        "minor" => DefectSeverity::Minor,
-                        "trivial" => DefectSeverity::Trivial,
-                        _ => return Err(invalid()),
-                    },
-                    found_stage: match defect.found_stage.as_str() {
-                        "dev" => FoundStage::Dev,
-                        "test" => FoundStage::Test,
-                        "regression" => FoundStage::Regression,
-                        "production" => FoundStage::Production,
-                        _ => return Err(invalid()),
-                    },
-                    description: defect
-                        .description
-                        .filter(|description| !description.trim().is_empty()),
-                })
-            })
-            .collect::<CommandResult<Vec<_>>>()?,
-    })
-}
-
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct LocalRunDeliveryVm {
     locator: RemoteQueueLocator,
-    delivery: pending::DeliveryVm,
+    delivery: Option<pending::DeliveryVm>,
+    paused: bool,
+    can_continue: bool,
+    can_abandon: bool,
+    stale_after_change: bool,
 }
 
-/// Resolve a run of a registered local project, then ask the live gateway for its
-/// remote task. A display id alone never identifies a task or grants access.
-#[tauri::command]
-pub(crate) async fn get_local_delivery_state<R: Runtime>(
-    app: AppHandle<R>,
-    run: crate::view_models_conversation::ConversationRunLocatorVm,
-) -> CommandResult<Option<LocalRunDeliveryVm>> {
+/// Only the persisted managed run and its live claim may identify a remote task.
+pub(super) struct ManagedRun<R: Runtime> {
+    pub local: App,
+    pub snapshot: RunState,
+    pub pinned: Pinned<R>,
+    pub gateway: Arc<dyn Gateway>,
+}
+
+impl<R: Runtime> ManagedRun<R> {
+    pub fn active(&self) -> Option<Arc<super::Binding>> {
+        let pinned = &self.pinned;
+        let binding = super::interventions::binding(&pinned.shared, &pinned.remote_task_id)?;
+        let task = binding.control.task.get()?;
+        let active = binding.run.get()?;
+        (binding.target == pinned.target()
+            && Arc::ptr_eq(&binding.registration, &pinned.registration)
+            && active.local_project_id == self.local.paths.project_id
+            && active.local_task_id == self.snapshot.task_id
+            && active.local_run_id == self.snapshot.id
+            && self.snapshot.task_uuid.as_ref() == Some(&task.owner.task_uuid)
+            && self.snapshot.uuid.as_ref() == Some(&task.owner.run_uuid)
+            && binding.active(&pinned.app, &pinned.shared))
+        .then_some(binding)
+    }
+
+    pub fn current_record(&self) -> CommandResult<DeliveryRecord> {
+        let store =
+            DeliveryStore::open(&self.local.paths).map_err(pending::delivery_action_error)?;
+        self.current_record_in(&store)
+    }
+
+    fn current_record_in(&self, store: &DeliveryStore) -> CommandResult<DeliveryRecord> {
+        let record = self.pinned.load(store)?;
+        let owner = &record.task.owner;
+        if owner.project_id != self.local.paths.project_id
+            || self.snapshot.task_uuid.as_ref() != Some(&owner.task_uuid)
+            || self.snapshot.uuid.as_ref() != Some(&owner.run_uuid)
+            || record.source.locator.task_id != self.snapshot.task_id
+            || record.source.locator.run_id != self.snapshot.id
+            || !record.replaceable()
+            || !self.gateway.live(
+                &self.pinned.target(),
+                &record.task,
+                record.output_schema.as_deref(),
+            )
+        {
+            return Err(unavailable());
+        }
+        Ok(record)
+    }
+}
+
+pub(super) fn resolve_run<R: Runtime>(
+    app: &AppHandle<R>,
+    run: &ConversationRunLocatorVm,
+) -> CommandResult<Option<ManagedRun<R>>> {
+    let Some((local, snapshot)) = local_run(app, run)? else {
+        return Ok(None);
+    };
+    let Some((pinned, gateway)) = current_claim(app, run, &snapshot)? else {
+        return Ok(None);
+    };
+    Ok(Some(ManagedRun {
+        local,
+        snapshot,
+        pinned,
+        gateway,
+    }))
+}
+
+/// Verify the on-disk managed identity before doing any delivery lookup. A local
+/// conversation never opens the delivery store or consults the remote history.
+fn local_run<R: Runtime>(
+    app: &AppHandle<R>,
+    run: &ConversationRunLocatorVm,
+) -> CommandResult<Option<(App, RunState)>> {
     use crate::multica::transcript::safe_component;
-    use gold_band::domain::{RunOutcome, RunStatus};
-    use gold_band::runtime::RunState;
     if !safe_component(&run.task_id) || !safe_component(&run.run_id) {
         return Ok(None);
     }
-    let Some(task_uuid) = run.task_uuid.filter(|id| !id.trim().is_empty()) else {
+    let Some(task_uuid) = run.task_uuid.clone().filter(|id| !id.trim().is_empty()) else {
         return Ok(None);
     };
+    let desktop = app.try_state::<DesktopState>().ok_or_else(unavailable)?;
+    let Ok(local) = crate::commands::resolve_command_app(&desktop, Some(&run.project_id)) else {
+        return Ok(None);
+    };
+    if local.paths.project_id != run.project_id
+        || local.paths.validate_project_manifest().is_err()
+        || crate::conversation_workspace::validate_runtime_workspace_access(
+            &run.project_id,
+            local.paths.repo_root.as_str(),
+        )
+        .is_err()
+    {
+        return Ok(None);
+    }
+    let Ok(task) = local.task_show(&run.task_id) else {
+        return Ok(None);
+    };
+    if task.id != run.task_id || task.uuid.as_ref() != Some(&task_uuid) {
+        return Ok(None);
+    }
+    // Do not use run_status: this is a read, not a legacy state migration.
+    let Ok(snapshot) =
+        gold_band::storage::read_json::<RunState>(&local.paths.run_file(&run.task_id, &run.run_id))
+    else {
+        return Ok(None);
+    };
+    if snapshot.id != run.run_id
+        || snapshot.task_id != run.task_id
+        || snapshot.task_uuid != task.uuid
+        || snapshot.execution.remote_managed != Some(true)
+    {
+        return Ok(None);
+    }
+    Ok(Some((local, snapshot)))
+}
+
+fn current_claim<R: Runtime>(
+    app: &AppHandle<R>,
+    run: &ConversationRunLocatorVm,
+    snapshot: &RunState,
+) -> CommandResult<Option<(Pinned<R>, Arc<dyn Gateway>)>> {
     let Some(gateway) = app
         .try_state::<Arc<dyn Gateway>>()
         .map(|g| g.inner().clone())
     else {
         return Ok(None);
     };
-    blocking(move || {
-        let desktop = app.try_state::<DesktopState>().ok_or_else(unavailable)?;
-        let Ok(local) = crate::commands::resolve_command_app(&desktop, Some(&run.project_id))
-        else {
-            return Ok(None);
-        };
-        if local.paths.project_id != run.project_id
-            || local.paths.validate_project_manifest().is_err()
-            || crate::conversation_workspace::validate_runtime_workspace_access(
-                &run.project_id,
-                local.paths.repo_root.as_str(),
+    let (Some(task_uuid), Some(run_uuid)) = (&snapshot.task_uuid, &snapshot.uuid) else {
+        return Ok(None);
+    };
+    let Some(target) = gateway.registered_task(&run.project_id, task_uuid, run_uuid) else {
+        return Ok(None);
+    };
+    let shared = bridge::shared_multica_state(app).ok_or_else(unavailable)?;
+    let (origin, registration) = with_registration(
+        app,
+        &shared,
+        &target.scope.workspace_id,
+        target.generation,
+        Access::Required,
+        |origin, registration, _| (origin, registration),
+    )
+    .map_err(pending::ipc_error)?;
+    if target.scope.origin != origin
+        || target.scope.runtime_id != registration.runtime_id
+        || !registration.has_capability(RUNTIME_TASK_DELIVERY_V1)
+        || !gateway.holds_claim(&target)
+    {
+        return Ok(None);
+    }
+    let pinned = Pinned {
+        app: app.clone(),
+        shared,
+        registration,
+        scope: target.scope.clone(),
+        generation: target.generation,
+        remote_task_id: target.remote_task_id.clone(),
+    };
+
+    Ok(Some((pinned, gateway)))
+}
+
+/// No claim survives a restart. Resolve only a read locator under the currently
+/// authorized registration; never manufacture a ManagedRun from a stored row.
+fn archived_delivery<R: Runtime>(
+    app: &AppHandle<R>,
+    local: &App,
+    snapshot: &RunState,
+) -> CommandResult<Option<LocalRunDeliveryVm>> {
+    let (Some(task_uuid), Some(run_uuid)) = (&snapshot.task_uuid, &snapshot.uuid) else {
+        return Ok(None);
+    };
+    let Some(shared) = bridge::shared_multica_state(app) else {
+        return Ok(None);
+    };
+    let Some(sync) = app.try_state::<super::WorkspaceSync>() else {
+        return Ok(None);
+    };
+    let generation = *sync.try_binding().map_err(|_| unavailable())?;
+    let mut registration = None;
+    let store = DeliveryStore::open(&local.paths).map_err(pending::delivery_action_error)?;
+    let state = store
+        .archived_run_state(&local.paths.project_id, task_uuid, run_uuid, |workspace| {
+            with_registration(
+                app,
+                &shared,
+                workspace,
+                generation,
+                Access::Required,
+                |origin, current, _| {
+                    if registration
+                        .as_ref()
+                        .is_some_and(|prior| !Arc::ptr_eq(prior, &current))
+                    {
+                        return None;
+                    }
+                    let runtime_id = current.runtime_id.clone();
+                    registration = Some(current);
+                    Some(PendingScope {
+                        origin,
+                        workspace_id: workspace.to_owned(),
+                        runtime_id,
+                    })
+                },
             )
-            .is_err()
-        {
-            return Ok(None);
-        }
-        let Ok(task) = local.task_show(&run.task_id) else {
-            return Ok(None);
-        };
-        if task.id != run.task_id || task.uuid.as_ref() != Some(&task_uuid) {
-            return Ok(None);
-        }
-        // Do not use run_status: this is a read, not a legacy state migration.
-        let Ok(snapshot) = gold_band::storage::read_json::<RunState>(
-            &local.paths.run_file(&run.task_id, &run.run_id),
-        ) else {
-            return Ok(None);
-        };
-        if snapshot.id != run.run_id
-            || snapshot.task_id != run.task_id
-            || snapshot.task_uuid != task.uuid
-            || snapshot.execution.remote_managed != Some(true)
-            || snapshot.status != RunStatus::Completed
-            || snapshot.outcome != Some(RunOutcome::Success)
-        {
-            return Ok(None);
-        }
-        let Some(run_uuid) = snapshot.uuid else {
-            return Ok(None);
-        };
-        let Some(target) = gateway.registered_task(&run.project_id, &task_uuid, &run_uuid) else {
-            return Ok(None);
-        };
-        let shared = bridge::shared_multica_state(&app).ok_or_else(unavailable)?;
-        let (origin, registration) = with_registration(
-            &app,
-            &shared,
-            &target.scope.workspace_id,
-            target.generation,
-            Access::Required,
-            |origin, registration, _| (origin, registration),
-        )
-        .map_err(pending::ipc_error)?;
-        if target.scope.origin != origin
-            || target.scope.runtime_id != registration.runtime_id
-            || !registration.has_capability(RUNTIME_TASK_DELIVERY_V1)
-            || !gateway.holds_claim(&target)
-        {
-            return Ok(None);
-        }
-        let locator = RemoteQueueLocator {
-            workspace_id: target.scope.workspace_id.clone(),
-            binding_generation: target.generation,
-            runtime_id: target.scope.runtime_id.clone(),
+            .ok()
+            .flatten()
+        })
+        .map_err(pending::delivery_action_error)?;
+    let (Some(state), Some(registration)) = (state, registration) else {
+        return Ok(None);
+    };
+    if state.source.locator.task_id != snapshot.task_id
+        || state.source.locator.run_id != snapshot.id
+    {
+        return Ok(None);
+    }
+    Ok(Some(LocalRunDeliveryVm {
+        delivery: Some(pending::delivery_vm(&state, false)),
+        locator: RemoteQueueLocator {
+            workspace_id: state.task.owner.workspace_id,
+            binding_generation: generation,
+            runtime_id: state.task.owner.runtime_id,
             registration_id: registration.registration_id.clone(),
-            remote_task_id: target.remote_task_id.clone(),
-        };
-        let pinned = Pinned {
-            app: app.clone(),
-            shared,
-            registration,
-            scope: target.scope.clone(),
-            generation: target.generation,
-            remote_task_id: target.remote_task_id.clone(),
-        };
-        let store = DeliveryStore::open(&local.paths).map_err(pending::delivery_action_error)?;
-        let Some(state) = store
-            .pending_run_state(pinned.current(), &target.remote_task_id)
-            .map_err(pending::delivery_action_error)?
-        else {
+            remote_task_id: state.task.remote_task_id,
+        },
+        paused: false,
+        can_continue: false,
+        can_abandon: false,
+        stale_after_change: state.stale_after_change,
+    }))
+}
+
+#[tauri::command]
+pub(crate) async fn get_local_delivery_state<R: Runtime>(
+    app: AppHandle<R>,
+    run: ConversationRunLocatorVm,
+) -> CommandResult<Option<LocalRunDeliveryVm>> {
+    blocking(move || {
+        let Some((local, snapshot)) = local_run(&app, &run)? else {
             return Ok(None);
         };
-        let owner = &state.task.owner;
-        if owner.project_id != run.project_id
-            || owner.task_uuid != task_uuid
-            || owner.run_uuid != run_uuid
-            || state.source.locator.task_id != run.task_id
-            || state.source.locator.run_id != run.run_id
-            || !gateway.holds_claim(&target)
-        {
+        let Some((pinned, gateway)) = current_claim(&app, &run, &snapshot)? else {
+            return archived_delivery(&app, &local, &snapshot);
+        };
+        let managed = ManagedRun {
+            local,
+            snapshot,
+            pinned,
+            gateway,
+        };
+        let pinned = &managed.pinned;
+        let target = pinned.target();
+        let snapshot = &managed.snapshot;
+        let active = managed.active();
+        let finished = snapshot.status == RunStatus::Completed
+            && snapshot.outcome == Some(RunOutcome::Success);
+        if active.is_none() && !finished {
             return Ok(None);
         }
-        let resubmittable =
-            state.resubmittable && gateway.ready(&target) && pinned.ensure_idle().is_ok();
+        let paused = snapshot.status == RunStatus::Paused;
+        let can_continue = gold_band::app::is_run_continuable(snapshot)
+            && active.as_ref().is_some_and(|b| b.control.waiting());
+        let mut unpublished = None;
+        let state = if finished {
+            let store = DeliveryStore::open(&managed.local.paths)
+                .map_err(pending::delivery_action_error)?;
+            let state = store
+                .pending_run_state(pinned.current(), &target.remote_task_id)
+                .map_err(pending::delivery_action_error)?;
+            // A refused manifest leaves only the reservation. Reuse abandonment's
+            // exact owner and live checks without publishing a missing-result row.
+            if state.is_none()
+                && active.is_none()
+                && let Ok(record) = managed.current_record_in(&store)
+                && record.draft.is_none()
+                && !record.has_missing_result()
+                && record.submission.state
+                    == gold_band::multica_delivery::local::SubmissionState::None
+                && record.submission.manually_checked_at.is_none()
+            {
+                let mut notice = pending::outcome_vm(&record);
+                notice.missing_result = true;
+                notice.resubmittable = false;
+                unpublished = Some(notice);
+            }
+            state
+        } else {
+            None
+        };
+        if let Some(state) = &state {
+            let owner = &state.task.owner;
+            if owner.project_id != run.project_id
+                || Some(&owner.task_uuid) != snapshot.task_uuid.as_ref()
+                || Some(&owner.run_uuid) != snapshot.uuid.as_ref()
+                || state.source.locator.task_id != run.task_id
+                || state.source.locator.run_id != run.run_id
+            {
+                return Ok(None);
+            }
+        } else if active.is_none() && unpublished.is_none() {
+            return Ok(None);
+        }
+        if pinned.current()().is_none() {
+            return Ok(None);
+        }
+        if !managed.gateway.holds_claim(&target) {
+            return archived_delivery(&app, &managed.local, snapshot);
+        }
+        let idle = pinned.ensure_idle().is_ok() && managed.gateway.ready(&target);
+        if unpublished.is_some() && !idle {
+            return Ok(None);
+        }
+        let stale_after_change = state.as_ref().is_some_and(|s| s.stale_after_change);
+        let can_abandon = unpublished.is_some()
+            || active
+                .as_ref()
+                .is_some_and(|b| !finished || b.control.follow_up)
+            || idle
+                && state
+                    .as_ref()
+                    .is_some_and(|s| s.resubmittable || s.stale_after_change);
         Ok(Some(LocalRunDeliveryVm {
-            locator,
-            delivery: pending::delivery_vm(&state, resubmittable),
+            locator: RemoteQueueLocator {
+                workspace_id: target.scope.workspace_id,
+                binding_generation: target.generation,
+                runtime_id: target.scope.runtime_id,
+                registration_id: pinned.registration.registration_id.clone(),
+                remote_task_id: target.remote_task_id,
+            },
+            delivery: state
+                .as_ref()
+                .map(|state| pending::delivery_vm(state, state.resubmittable && idle))
+                .or(unpublished),
+            paused,
+            can_continue,
+            can_abandon,
+            stale_after_change,
         }))
     })
     .await
@@ -623,80 +706,6 @@ pub(crate) async fn review_local_delivery<R: Runtime>(
         )?)
     })
     .await
-}
-
-#[tauri::command]
-pub(crate) async fn save_local_delivery<R: Runtime>(
-    app: AppHandle<R>,
-    request: SaveLocalDeliveryRequest,
-) -> CommandResult<LocalDeliveryDraftVm> {
-    let pinned = pin(&app, &request.locator)?;
-    check_target(&pinned.remote_task_id, request.revision)?;
-    let gateway = ready_gateway(&pinned)?;
-    blocking(move || {
-        let store = open_store(&pinned.app)?;
-        let record = pinned.load(&store)?;
-        let rules = writable_rules(&gateway, &pinned.target(), &record)
-            .ok_or_else(|| pending::delivery_action_error(StoreError::InvalidClaim))?;
-        let draft = parse_draft(request.draft, rules)?;
-        store
-            .save(
-                &record.task,
-                request.revision,
-                draft,
-                pinned.live(&gateway, &record),
-            )
-            .map_err(pending::delivery_action_error)?;
-        let saved = pinned.load(&store)?;
-        Ok(pending::draft_vm(
-            &saved,
-            writable_rules(&gateway, &pinned.target(), &saved),
-        )?)
-    })
-    .await
-}
-
-async fn change_defects<R: Runtime>(
-    app: AppHandle<R>,
-    request: LocalDeliveryRequest,
-    confirm: bool,
-) -> CommandResult<LocalDeliveryDraftVm> {
-    let pinned = pin(&app, &request.locator)?;
-    check_target(&pinned.remote_task_id, request.revision)?;
-    let gateway = ready_gateway(&pinned)?;
-    blocking(move || {
-        let store = open_store(&pinned.app)?;
-        let record = pinned.load(&store)?;
-        let live = pinned.live(&gateway, &record);
-        let changed = if confirm {
-            store.confirm_defects(&record.task, request.revision, live)
-        } else {
-            store.revoke_defect_confirmation(&record.task, request.revision, live)
-        };
-        changed.map_err(pending::delivery_action_error)?;
-        let saved = pinned.load(&store)?;
-        Ok(pending::draft_vm(
-            &saved,
-            writable_rules(&gateway, &pinned.target(), &saved),
-        )?)
-    })
-    .await
-}
-
-#[tauri::command]
-pub(crate) async fn confirm_local_delivery_defects<R: Runtime>(
-    app: AppHandle<R>,
-    request: LocalDeliveryRequest,
-) -> CommandResult<LocalDeliveryDraftVm> {
-    change_defects(app, request, true).await
-}
-
-#[tauri::command]
-pub(crate) async fn revoke_local_delivery_defects<R: Runtime>(
-    app: AppHandle<R>,
-    request: LocalDeliveryRequest,
-) -> CommandResult<LocalDeliveryDraftVm> {
-    change_defects(app, request, false).await
 }
 
 #[tauri::command]
@@ -758,24 +767,23 @@ pub(crate) async fn submit_local_delivery<R: Runtime>(
 }
 
 #[tauri::command]
-pub(crate) async fn record_local_manual_check<R: Runtime>(
+pub(crate) async fn acknowledge_local_delivery<R: Runtime>(
     app: AppHandle<R>,
-    request: RecordLocalManualCheckRequest,
-) -> CommandResult<LocalManualCheckVm> {
+    request: LocalDeliveryRequest,
+) -> CommandResult<()> {
     let pinned = pin(&app, &request.locator)?;
     check_target(&pinned.remote_task_id, request.revision)?;
     blocking(move || {
         let store = open_store(&pinned.app)?;
         let record = pinned.load(&store)?;
+        pinned.ensure_idle()?;
         store
-            .record_manual_check(&record.task, request.revision, &request.note)
-            .map_err(pending::delivery_action_error)?;
-        Ok(LocalManualCheckVm {
-            remote_task_id: pinned.remote_task_id.clone(),
-            revision: request.revision,
-        })
+            .acknowledge(&record.task, request.revision)
+            .map_err(pending::delivery_action_error)
     })
-    .await
+    .await?;
+    bridge::emit_remote_tasks_updated(&app);
+    Ok(())
 }
 
 /// One frozen delivery file for the review panel. Reading needs neither an idle task

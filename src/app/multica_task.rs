@@ -2,21 +2,23 @@
 //! The trusted adapter owns registration, credentials and remote exclusivity.
 //! This module neither advertises a capability nor implements a wire protocol.
 
+mod auto_worktree;
+
 use std::sync::Arc;
 
 use anyhow::{Result, ensure};
 
 use super::{
-    AcpPromptLifecycleEvent, AcpTurnBatchProgress, App, CreateConversationTaskCommand,
-    INITIAL_DIRECT_TURN_ID, direct_conversation_agent_label,
-    orchestrator::run_prepared_run_foreground,
+    AcpPromptLifecycleEvent, AcpTurnBatchProgress, App, ConversationWorkLocation,
+    CreateConversationTaskCommand, INITIAL_DIRECT_TURN_ID, direct_conversation_agent_label,
+    is_run_continuable, orchestrator::run_prepared_run_foreground,
 };
 use crate::{
     acp::prompt_queue::with_prompt_queue_snapshot,
     config::{ConversationRunMode, RemoteRetryOwner},
-    domain::{RunOutcome, RunStatus},
+    domain::{PauseReason, RunOutcome, RunStatus},
     multica_delivery::{
-        Delivery, NodeRules,
+        NodeRules,
         local::{
             CreateDefectReply, CreateDefectRequest, DeliveryRecord, DeliveryStore, DeliveryTask,
             InputDir, InputsError, NodeState, PendingScope, RemoteState, Settlement, Stop,
@@ -59,6 +61,7 @@ pub struct Claim {
     pub issue_id: String,
     pub flow_run_id: String,
     pub flow_node_id: String,
+    pub flow_node_run_id: Option<String>,
     pub flow_round: u32,
     pub content: String,
     pub output_schema: Option<Vec<u8>>,
@@ -88,6 +91,35 @@ pub trait Gateway: Send + Sync + 'static {
     /// Requires both write protection and capability negotiation on this generation.
     fn ready(&self, target: &Target) -> bool;
     fn claim_queued(&self, target: &Target) -> Option<Claim>;
+    /// An automatic claim requires a separate server-side eligibility check.
+    fn claim_queued_auto(&self, _target: &Target) -> Option<Claim> {
+        None
+    }
+    /// In-memory identities only, including tasks awaiting a manual submission.
+    fn started_claims(&self) -> Vec<Target> {
+        Vec::new()
+    }
+    /// Positive evidence that a started claim is gone. Unlike `!holds_claim`,
+    /// a transient registration or credential lookup failure is not evidence.
+    fn claim_lost(&self, _target: &Target) -> bool {
+        false
+    }
+    /// Drop the local authority of a task that has ended remotely.
+    fn forget_claim(&self, _target: &Target) {}
+    /// Only the owning blocking worker waits. False means stop, not failure.
+    fn wait_for_resume(
+        &self,
+        _target: &Target,
+        _task: &DeliveryTask,
+        _run: &RunState,
+        _mode: LaunchMode,
+    ) -> bool {
+        false
+    }
+    /// Local stop fence for cancellation and abandonment, independent of token lifetime.
+    fn may_report(&self, _target: &Target) -> bool {
+        true
+    }
     /// Local-only lookups of the active registration. None of these grants write authority.
     fn registered_task(
         &self,
@@ -261,7 +293,8 @@ impl RemoteState for RemoteProbe<'_> {
     }
 
     fn release(&mut self, output: &str) -> bool {
-        self.gateway.release_with_output(self.target, output)
+        self.gateway.may_report(self.target)
+            && self.gateway.release_with_output(self.target, output)
     }
 }
 
@@ -278,6 +311,9 @@ pub fn close_unfinished(
     revision: u64,
     automatic: bool,
 ) -> Result<Option<(Submission, Settlement)>, StoreError> {
+    // The heartbeat can observe completion before a lost submission reply is
+    // reconciled. Member reads remain valid; release and fail each check the
+    // write fence at the actual transport boundary.
     let mut probe = RemoteProbe {
         gateway,
         target,
@@ -300,7 +336,8 @@ pub fn close_unfinished(
     }
     // The report goes out only while this execution still holds the claim. An
     // unconfirmed report is not replayed.
-    if !gateway.live(target, task, row.output_schema.as_deref())
+    if !gateway.may_report(target)
+        || !gateway.live(target, task, row.output_schema.as_deref())
         || !gateway.fail(target, task, "conclusion rejected", FAIL_UNKNOWN)
     {
         return Ok(None);
@@ -334,9 +371,11 @@ pub fn run<Guard>(
     let store = DeliveryStore::open(&app.paths)?;
     let _admission = store.reserve_queued(&target.scope, &target.remote_task_id)?;
     ensure!(gateway.ready(&target), StoreError::InvalidClaim);
-    let claim = gateway
-        .claim_queued(&target)
-        .ok_or(StoreError::InvalidClaim)?;
+    let claim = match launch_mode {
+        LaunchMode::Manual => gateway.claim_queued(&target),
+        LaunchMode::Automatic => gateway.claim_queued_auto(&target),
+    }
+    .ok_or(StoreError::InvalidClaim)?;
     // Every failure between this claim and the confirmed start returns the
     // task to the remote queue instead of leaving it dispatched but unstarted.
     let mut release_guard = ReleaseGuard::new(Arc::clone(&gateway), target.clone());
@@ -344,9 +383,25 @@ pub fn run<Guard>(
         claim.target == target && claim.content == source_content,
         StoreError::InvalidClaim
     );
+    if launch_mode == LaunchMode::Automatic {
+        ensure!(
+            claim.auto_execute == Some(true)
+                && claim
+                    .project_id
+                    .as_deref()
+                    .is_some_and(|id| !id.trim().is_empty()),
+            StoreError::InvalidClaim
+        );
+    }
     checked_schema(claim.output_schema.as_deref())?;
     let worker = app.clone_for_background().with_remote_execution();
-    let (local, prepared) = worker.prepare_conversation_run(command)?;
+    let (local, prepared) = if launch_mode == LaunchMode::Automatic
+        && command.work_location == ConversationWorkLocation::Worktree
+    {
+        auto_worktree::prepare(&worker, command)?
+    } else {
+        worker.prepare_conversation_run(command)?
+    };
     let initial = prepared.run();
     ensure!(
         initial.task_id == local.task_id() && initial.task_uuid.as_deref() == local.task_uuid(),
@@ -398,13 +453,16 @@ pub fn run<Guard>(
         let schema = claim.output_schema.clone();
         let gateway = Arc::clone(&gateway);
         move |run: &RunState| {
-            (run.task_uuid.as_ref() == Some(&task.owner.task_uuid)
+            run.task_uuid.as_ref() == Some(&task.owner.task_uuid)
                 && run.uuid.as_ref() == Some(&task.owner.run_uuid)
-                && gateway.live(&target, &task, schema.as_deref()))
-            .then(|| task.clone())
+                && gateway.may_report(&target)
+                && gateway.live(&target, &task, schema.as_deref())
         }
     };
+    // The same gate protects both resume admission and every delivery operation.
+    let registered = task.clone();
     let bound = worker
+        .with_live_remote_execution(live)
         .with_delivery(
             initial,
             task.clone(),
@@ -412,7 +470,7 @@ pub fn run<Guard>(
             claim.node_rules,
             // No turn of this run has begun yet.
             0,
-            live,
+            move |_| Some(registered.clone()),
         )
         .and_then(|worker| {
             // The prompts name the input directory while the Agent runs.
@@ -428,14 +486,11 @@ pub fn run<Guard>(
                 Ok(worker)
             }
         });
-    // A managed run cannot be continued locally. Once the start is confirmed, an
-    // execution that does not end in success is final for this execution, a
-    // pause included: the server has to take the node back. The report goes out
-    // only while this execution still holds its claim; the gateway repeats that
-    // check under its own lock right before the request.
+    let still_live = || {
+        gateway.may_report(&target) && gateway.live(&target, &task, claim.output_schema.as_deref())
+    };
     let report = |stopped: &str, reason: &str| {
-        let schema = claim.output_schema.as_deref();
-        if gateway.live(&target, &task, schema) {
+        if still_live() {
             gateway.fail(&target, &task, stopped, reason);
         }
     };
@@ -454,26 +509,51 @@ pub fn run<Guard>(
         &command.content,
         claim.output_schema.as_deref(),
     );
-    let result = run_prepared_run_foreground(&worker, &task_id, accepted);
-    drop(observer);
-    let run = match result {
-        Ok(run) => run,
-        Err(error) => {
-            report("execution did not finish", FAIL_UNKNOWN);
-            return Err(error);
+    let mut result = run_prepared_run_foreground(&worker, &task_id, accepted);
+    let run = loop {
+        let current = match result {
+            Ok(run) => run,
+            Err(error) => {
+                report("execution did not finish", FAIL_UNKNOWN);
+                return Err(error);
+            }
+        };
+        // Explicit interruptions always wait; only a manual launch can ask the
+        // user to recover a runtime error. Never recover a still-running Run.
+        if !is_run_continuable(&current)
+            || (launch_mode == LaunchMode::Automatic
+                && current.pause_reason == Some(PauseReason::RuntimeAbnormal))
+        {
+            break current;
         }
+        if !still_live()
+            || !gateway.wait_for_resume(&target, &task, &current, launch_mode)
+            || !still_live()
+        {
+            return Ok(Outcome {
+                task,
+                run: current,
+                record: None,
+            });
+        }
+        result = worker.run_continue_foreground(&task_id, &current.id, false);
     };
+    drop(observer);
     let succeeded = run.status == RunStatus::Completed && run.outcome == Some(RunOutcome::Success);
     if !succeeded {
         report(&stopped_text(&run), failure_reason(run.outcome));
     }
-    let mut record = store.load(&task.owner, &task.remote_task_id)?;
-    if let Some(row) = &record {
-        ensure!(
-            row.task == task && row.output_schema == claim.output_schema,
-            StoreError::InvalidClaim
-        );
-    }
+    let load_record = || -> Result<Option<DeliveryRecord>> {
+        let record = store.load(&task.owner, &task.remote_task_id)?;
+        if let Some(row) = &record {
+            ensure!(
+                row.task == task && row.output_schema == claim.output_schema,
+                StoreError::InvalidClaim
+            );
+        }
+        Ok(record)
+    };
+    let mut record = load_record()?;
     // Manual launches leave every published conclusion for the original session.
     // Even verification belongs to submission, not to draft publication.
     let published = if launch_mode == LaunchMode::Automatic && succeeded {
@@ -486,7 +566,8 @@ pub fn run<Guard>(
             row.source == *source
                 && row.revision == *revision
                 && row.submission.state == SubmissionState::None
-                && auto_submittable(row)
+                && row.draft.is_some()
+                && !row.stale_after_change
         })
     });
     // The claim is checked by `submit` itself, under the writer, right before transport.
@@ -495,48 +576,48 @@ pub fn run<Guard>(
             &task,
             revision,
             || {
-                gateway
-                    .live(&target, &task, claim.output_schema.as_deref())
-                    .then(|| SubmissionAuthority {
-                        task: task.clone(),
-                        source: source.clone(),
-                        output_schema: claim.output_schema.clone(),
-                        start_confirmed: true,
-                    })
+                still_live().then(|| SubmissionAuthority {
+                    task: task.clone(),
+                    source: source.clone(),
+                    output_schema: claim.output_schema.clone(),
+                    start_confirmed: true,
+                })
             },
-            |request| gateway.verify(&target, request),
-            |request| gateway.upload(&target, request),
-            |request| gateway.create_defect(&target, request),
-            |request| gateway.send(&target, request),
+            |request| {
+                if still_live() {
+                    gateway.verify(&target, request)
+                } else {
+                    Err(VerificationError::Unavailable)
+                }
+            },
+            |request| {
+                if still_live() {
+                    gateway.upload(&target, request)
+                } else {
+                    UploadReply::Rejected
+                }
+            },
+            |request| {
+                if still_live() {
+                    gateway.create_defect(&target, request)
+                } else {
+                    CreateDefectReply::Rejected
+                }
+            },
+            |request| {
+                if still_live() {
+                    gateway.send(&target, request)
+                } else {
+                    SubmissionReply::Rejected
+                }
+            },
         );
-        match submitted {
-            Ok(submission) => {
-                if let Some(row) = &mut record {
-                    row.submission = submission;
-                }
-            }
-            // Automatic submission is a follow-up to an already successful
-            // execution. Its refusal must not turn that success into Err; reload
-            // the canonical record and leave any local draft for the user.
-            Err(_) => {
-                record = store.load(&task.owner, &task.remote_task_id)?;
-                if let Some(row) = &record {
-                    ensure!(
-                        row.task == task && row.output_schema == claim.output_schema,
-                        StoreError::InvalidClaim
-                    );
-                }
-            }
+        // Settle a lost reply or explicit refusal only once. The resulting record
+        // includes any confirmed uploads and new defect IDs, not just a status.
+        if !submitted.is_ok_and(|submission| submission.state == SubmissionState::Accepted) {
+            close_unfinished(&store, &gateway, &target, &task, revision, true)?;
         }
-        // What did not end in acceptance is closed here: settled against the remote
-        // when something may have reached it, reported once when the server refused it.
-        if launch_mode == LaunchMode::Automatic
-            && let Some(closed) =
-                close_unfinished(&store, &gateway, &target, &task, revision, true)?
-            && let Some(row) = &mut record
-        {
-            row.submission = closed.0;
-        }
+        record = load_record()?;
     } else if launch_mode == LaunchMode::Automatic
         && succeeded
         && record.as_ref().is_none_or(|row| row.draft.is_none())
@@ -548,19 +629,6 @@ pub fn run<Guard>(
         report("execution produced no result", FAIL_NO_OUTPUT);
     }
     Ok(Outcome { task, run, record })
-}
-
-fn auto_submittable(record: &DeliveryRecord) -> bool {
-    auto_submittable_draft(record.draft.as_ref())
-}
-
-fn auto_submittable_draft(draft: Option<&Delivery>) -> bool {
-    match draft {
-        Some(Delivery::Pass { .. }) => true,
-        Some(Delivery::Fail { defects, .. }) => defects.is_empty(),
-        Some(Delivery::Blocked { .. }) => true,
-        _ => false,
-    }
 }
 
 fn with_direct_completion(worker: App, run: &RunState) -> Result<App> {

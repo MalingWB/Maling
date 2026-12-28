@@ -1,4 +1,4 @@
-//! One creation per confirmed proposal position; only created IDs are facts.
+//! One creation per submitted proposal position; only created IDs are facts.
 
 use uuid::Uuid;
 

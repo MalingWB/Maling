@@ -235,6 +235,28 @@ fn persist_startup_daemon_id(
 pub fn clear_multica_workspace_bindings(settings: &mut SettingsConfig) {
     settings.desktop_multica_workspaces = None;
     settings.desktop_multica_active_workspace_id = None;
+    settings.desktop_multica_auto_projects = None;
+    settings.desktop_multica_auto_origin = None;
+}
+
+/// Only a successful membership refresh may remove an automatic execution binding.
+/// The concurrency limit belongs to the machine, not to an account.
+pub(crate) fn retain_multica_auto_projects(settings: &mut SettingsConfig) -> bool {
+    let Some(projects) = settings.desktop_multica_auto_projects.as_mut() else {
+        return false;
+    };
+    let workspaces = settings
+        .desktop_multica_workspaces
+        .as_deref()
+        .unwrap_or_default();
+    let before = projects.len();
+    projects.retain(|entry| workspaces.iter().any(|ws| ws.id == entry.workspace_id));
+    let changed = projects.len() != before;
+    if projects.is_empty() {
+        settings.desktop_multica_auto_projects = None;
+        settings.desktop_multica_auto_origin = None;
+    }
+    changed
 }
 
 /// 清任务/会话本地索引（State 侧账号作用域）：`task_conversations` + `completed_tasks`。

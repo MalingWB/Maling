@@ -148,6 +148,8 @@ impl TaskBoardSource for Source {
         }
         let groups = (group_start..group_start + group_count)
             .map(|i| RemoteTaskGroupVm {
+                project_id: Some("project".into()),
+                auto_executable: false,
                 issue_id: format!("issue-{i}"),
                 issue_key: Some("GB-201".into()),
                 issue_title: "title".into(),
@@ -160,6 +162,8 @@ impl TaskBoardSource for Source {
                     .map(|plan| plan.as_ref().map(|_| "plan".into())),
                 tasks: (task_start..task_start + task_count)
                     .map(|j| RemoteBoardTaskVm {
+                        auto_execute: None,
+                        needs_attention: false,
                         is_node_task: Some(true),
                         remote_task_id: match (query.search.as_str(), i, j) {
                             (_, 0, 0) => REMOTE.into(),
@@ -250,6 +254,7 @@ impl TaskBoardSource for Source {
         Ok((
             self.target.clone(),
             Preview {
+                auto_target: None,
                 goal: "goal".into(),
                 content: "goal prompt".into(),
                 materials: vec!["ref".into()],
@@ -293,6 +298,80 @@ fn options_query(project: Option<&str>) -> RemoteTaskOptionsQuery {
         project_id: project.map(str::to_owned),
         cursor: None,
     }
+}
+
+#[tokio::test]
+async fn auto_settings_persist_and_only_a_negotiated_registration_discovers_tasks() {
+    use crate::multica::{
+        client::{RUNTIME_AUTO_EXECUTE_V1, test_client, tests::mock_http_responses},
+        task::auto,
+    };
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let (app, project, target) = desktop(home);
+    let handle = app.handle();
+    let desktop = app.state::<crate::state::DesktopState>();
+    let context = desktop.context().unwrap();
+    let local = context.app();
+    let mut saved = local.load_settings().unwrap();
+    saved.desktop_multica_account = context.config.desktop_multica_account.clone();
+    saved.desktop_multica_base_url = context.config.desktop_multica_base_url.clone();
+    saved.desktop_multica_pat = context.config.desktop_multica_pat.clone();
+    saved.desktop_multica_enabled = Some(true);
+    saved.desktop_multica_workspaces = Some(context.config.desktop_multica_workspaces.clone());
+    saved.agents = Some(context.config.agents.clone());
+    local.save_settings(&saved).unwrap();
+    let entry = serde_json::from_value(json!({
+        "workspaceId":"ws", "remoteProjectId":"project", "projectId": project,
+        "enabled": false, "baseBranch":"main", "direct":{"agentType":super::AGENT}
+    }))
+    .unwrap();
+    let first = auto::save_multica_auto_execute_project(handle.clone(), entry)
+        .await
+        .unwrap();
+    assert_eq!(json!(first)["projects"][0]["enabled"], false);
+    error(
+        auto::save_multica_auto_execute_concurrency(handle.clone(), 5).await,
+        "multica.invalid-auto-setting",
+    );
+    let updated = auto::save_multica_auto_execute_concurrency(handle.clone(), 3)
+        .await
+        .unwrap();
+    assert_eq!(json!(updated)["concurrency"], 3);
+    assert_eq!(
+        json!(auto::get_multica_auto_execute_settings(handle.clone()).unwrap()),
+        json!(updated)
+    );
+    let mut saved = local.load_settings().unwrap();
+    assert_eq!(saved.desktop_multica_auto_concurrency, Some(3));
+    assert_eq!(
+        saved.desktop_multica_auto_origin.as_ref(),
+        Some(&target.scope.origin)
+    );
+    // Simulate a previously enabled setting restored at startup. No real service or Git checkout.
+    saved.desktop_multica_auto_projects.as_mut().unwrap()[0].enabled = true;
+    desktop.update_settings_config(&saved).unwrap();
+    let (base, requests) = mock_http_responses(vec![(200, r#"{"tasks":[],"next_cursor":null}"#)]);
+    let client = test_client(base);
+    auto::discover(handle.clone(), client.clone(), target.generation).await;
+    app.state::<SharedMulticaState>()
+        .lock()
+        .unwrap()
+        .set_runtime_id_with_capabilities(
+            "ws",
+            "negotiated",
+            vec![
+                RUNTIME_TASK_DELIVERY_V1.into(),
+                RUNTIME_AUTO_EXECUTE_V1.into(),
+            ],
+        );
+    auto::discover(handle.clone(), client, target.generation).await;
+    let requests = requests.join().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].starts_with(
+        "GET /api/daemon/runtimes/negotiated/tasks/auto-pending?project_id=project&limit=1 HTTP/"
+    ));
 }
 
 #[tokio::test]
@@ -391,13 +470,15 @@ async fn task_board_one_page_per_call_with_independent_group_task_and_option_cur
         1,
         "no per-Issue or content reads"
     );
+    assert_eq!(first["groups"][0]["projectId"], "project");
+    assert_eq!(first["groups"][0]["autoExecutable"], false);
     assert_eq!(first["groups"].as_array().unwrap().len(), 20);
     assert_eq!(first["groups"][0]["tasks"].as_array().unwrap().len(), 20);
     assert_eq!(first["groups"][0]["planName"], "plan");
     assert_eq!(
         first["groups"][0]["tasks"][0],
         json!({
-            "remoteTaskId":REMOTE,"isNodeTask":true,"nodeName":"node","round":2,"agentName":"agent","status":"queued"
+            "autoExecute":null,"needsAttention":false,"remoteTaskId":REMOTE,"isNodeTask":true,"nodeName":"node","round":2,"agentName":"agent","status":"queued"
         })
     );
     assert_eq!(first["workspaceId"], "ws");

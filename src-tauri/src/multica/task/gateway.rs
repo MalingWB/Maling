@@ -140,6 +140,21 @@ pub(super) struct TokenKey {
 }
 
 impl TokenKey {
+    fn target(&self) -> Target {
+        Target {
+            scope: gold_band::multica_delivery::local::PendingScope {
+                origin: gold_band::config::RemoteTranscriptOrigin {
+                    server: self.server.clone(),
+                    account: self.account.clone(),
+                },
+                workspace_id: self.workspace_id.clone(),
+                runtime_id: self.runtime_id.clone(),
+            },
+            generation: self.generation,
+            remote_task_id: self.remote_task_id.clone(),
+        }
+    }
+
     pub(super) fn from_target(target: &Target) -> Self {
         let scope = &target.scope;
         Self {
@@ -180,6 +195,11 @@ pub(super) struct StoredClaim {
 }
 
 impl StoredClaim {
+    // While still in the table, only a confirmed /start ends the prepare lease.
+    fn started(&self) -> bool {
+        self.registered.is_some() && self.lease_stop.load(Ordering::SeqCst)
+    }
+
     fn stop_lease(&self) {
         self.lease_stop.store(true, Ordering::SeqCst);
     }
@@ -338,6 +358,7 @@ pub(super) fn map_claim(
         auth_token,
         flow,
         flow_round,
+        flow_node_run_id,
         project_id,
         auto_execute,
         ..
@@ -400,6 +421,7 @@ pub(super) fn map_claim(
         flow_run_id: flow_run_id.clone(),
         flow_node_id: flow_node_id.clone(),
         flow_round: round,
+        flow_node_run_id,
         content: issue_description.unwrap_or_default(),
         output_schema: schema.clone(),
         node_rules,
@@ -1051,6 +1073,93 @@ pub(crate) struct HttpGateway<R: Runtime> {
 }
 
 impl<R: Runtime> HttpGateway<R> {
+    fn claim(&self, target: &Target, automatic: bool) -> Option<Claim> {
+        if !self.ready(target) {
+            return None;
+        }
+        // Bind the claim to the registration instance that initiated the claim;
+        // a confirmed replacement during the request must not adopt the old
+        // instance's token. A transient lock contention keeps the pre-claim
+        // binding so later checks still fail closed if the instance changed.
+        let registration = match self.registration_status(target) {
+            RegistrationStatus::Active(registration) => registration,
+            RegistrationStatus::Mismatch | RegistrationStatus::Unavailable => return None,
+        };
+        let registration_id = registration.registration_id.clone();
+        let client = if automatic {
+            let client = self.member_client(target)?;
+            if !super::auto::claim_allowed(&self.app, target, &registration) {
+                return None;
+            }
+            client
+        } else {
+            self.client()?
+        };
+        let task = match tauri::async_runtime::block_on(async {
+            if automatic {
+                client
+                    .daemon_claim_task_auto(&target.scope.runtime_id, &target.remote_task_id)
+                    .await
+            } else {
+                client
+                    .daemon_claim_task(&target.scope.runtime_id, &target.remote_task_id)
+                    .await
+            }
+        }) {
+            Ok(Some(task)) => task,
+            Ok(None) | Err(_) => return None,
+        };
+        let now = Instant::now();
+        // An answer the instance's negotiated contract forbids (E2: no `flow.inputs`) is refused
+        // like any malformed one: the claimed task goes back to the queue, never to an Agent.
+        let (claim, mut stored) =
+            match map_claim(target, task, now, CLAIM_TTL, Negotiated::of(&registration)) {
+                Ok(mapped) => mapped,
+                Err(_) => {
+                    let _ = tauri::async_runtime::block_on(
+                        client
+                            .daemon_release_task(&target.scope.runtime_id, &target.remote_task_id),
+                    );
+                    return None;
+                }
+            };
+        match self.registration_status(target) {
+            RegistrationStatus::Active(current) if current.registration_id == registration_id => {}
+            RegistrationStatus::Mismatch | RegistrationStatus::Active(_) => {
+                let _ = tauri::async_runtime::block_on(
+                    client.daemon_release_task(&target.scope.runtime_id, &target.remote_task_id),
+                );
+                return None;
+            }
+            RegistrationStatus::Unavailable => {}
+        }
+        stored.registration_id = registration_id;
+        let key = TokenKey::from_target(target);
+        let lease_stop = stored.lease_stop.clone();
+        let inserted = match self.claims.lock() {
+            Ok(mut table) => {
+                table.insert(key, stored, now);
+                true
+            }
+            Err(_) => false,
+        };
+        if inserted {
+            Self::spawn_lease_renewal(
+                client.clone(),
+                target.scope.runtime_id.clone(),
+                target.remote_task_id.clone(),
+                lease_stop,
+                now + CLAIM_TTL,
+            );
+            Some(claim)
+        } else {
+            let _ = tauri::async_runtime::block_on(
+                client.daemon_release_task(&target.scope.runtime_id, &target.remote_task_id),
+            );
+            None
+        }
+    }
+
     pub(crate) fn new(app: AppHandle<R>) -> Self {
         Self {
             app,
@@ -1097,7 +1206,7 @@ impl<R: Runtime> HttpGateway<R> {
             let Some(claim) = table.get(&key, Instant::now()) else {
                 return false;
             };
-            if claim.registered.is_none() || !claim.lease_stop.load(Ordering::SeqCst) {
+            if !claim.started() {
                 return false;
             }
             (claim.registration_id.clone(), Arc::clone(&claim.lease_stop))
@@ -1277,20 +1386,42 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
             if matches.next().is_some() {
                 return None;
             }
-            Target {
-                scope: gold_band::multica_delivery::local::PendingScope {
-                    origin: gold_band::config::RemoteTranscriptOrigin {
-                        server: key.server.clone(),
-                        account: key.account.clone(),
-                    },
-                    workspace_id: key.workspace_id.clone(),
-                    runtime_id: key.runtime_id.clone(),
-                },
-                generation: key.generation,
-                remote_task_id: key.remote_task_id.clone(),
-            }
+            key.target()
         };
         self.holds_claim(&target).then_some(target)
+    }
+
+    fn claim_lost(&self, target: &Target) -> bool {
+        self.claims.lock().is_ok_and(|table| {
+            table
+                .entries
+                .get(&TokenKey::from_target(target))
+                .is_none_or(|claim| claim.expires_at <= Instant::now() || !claim.started())
+        })
+    }
+
+    fn started_claims(&self) -> Vec<Target> {
+        let candidates = {
+            let Ok(mut table) = self.claims.lock() else {
+                return Vec::new();
+            };
+            table.prune_expired(Instant::now());
+            table
+                .entries
+                .iter()
+                .filter(|(_, claim)| claim.started())
+                .map(|(key, claim)| (key.target(), claim.registration_id.clone()))
+                .collect::<Vec<_>>()
+        };
+        // Do not acquire the runtime-state lock while holding the claim table.
+        candidates
+            .into_iter()
+            .filter_map(|(target, registration)| {
+                self.registration_check(&target, &registration)
+                    .ok()
+                    .map(|_| target)
+            })
+            .collect()
     }
 
     fn node_rules(&self, target: &Target) -> Option<NodeRules> {
@@ -1329,74 +1460,15 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
     }
 
     fn claim_queued(&self, target: &Target) -> Option<Claim> {
-        if !self.ready(target) {
-            return None;
-        }
-        // Bind the claim to the registration instance that initiated the claim;
-        // a confirmed replacement during the request must not adopt the old
-        // instance's token. A transient lock contention keeps the pre-claim
-        // binding so later checks still fail closed if the instance changed.
-        let registration = match self.registration_status(target) {
-            RegistrationStatus::Active(registration) => registration,
-            RegistrationStatus::Mismatch | RegistrationStatus::Unavailable => return None,
-        };
-        let registration_id = registration.registration_id.clone();
-        let client = self.client()?;
-        let task = match tauri::async_runtime::block_on(
-            client.daemon_claim_task(&target.scope.runtime_id, &target.remote_task_id),
-        ) {
-            Ok(Some(task)) => task,
-            Ok(None) | Err(_) => return None,
-        };
-        let now = Instant::now();
-        // An answer the instance's negotiated contract forbids (E2: no `flow.inputs`) is refused
-        // like any malformed one: the claimed task goes back to the queue, never to an Agent.
-        let (claim, mut stored) =
-            match map_claim(target, task, now, CLAIM_TTL, Negotiated::of(&registration)) {
-                Ok(mapped) => mapped,
-                Err(_) => {
-                    let _ = tauri::async_runtime::block_on(
-                        client
-                            .daemon_release_task(&target.scope.runtime_id, &target.remote_task_id),
-                    );
-                    return None;
-                }
-            };
-        match self.registration_status(target) {
-            RegistrationStatus::Active(current) if current.registration_id == registration_id => {}
-            RegistrationStatus::Mismatch | RegistrationStatus::Active(_) => {
-                let _ = tauri::async_runtime::block_on(
-                    client.daemon_release_task(&target.scope.runtime_id, &target.remote_task_id),
-                );
-                return None;
-            }
-            RegistrationStatus::Unavailable => {}
-        }
-        stored.registration_id = registration_id;
-        let key = TokenKey::from_target(target);
-        let lease_stop = stored.lease_stop.clone();
-        let inserted = match self.claims.lock() {
-            Ok(mut table) => {
-                table.insert(key, stored, now);
-                true
-            }
-            Err(_) => false,
-        };
-        if inserted {
-            Self::spawn_lease_renewal(
-                client.clone(),
-                target.scope.runtime_id.clone(),
-                target.remote_task_id.clone(),
-                lease_stop,
-                now + CLAIM_TTL,
-            );
-            Some(claim)
-        } else {
-            let _ = tauri::async_runtime::block_on(
-                client.daemon_release_task(&target.scope.runtime_id, &target.remote_task_id),
-            );
-            None
-        }
+        self.claim(target, false)
+    }
+
+    fn claim_queued_auto(&self, target: &Target) -> Option<Claim> {
+        self.claim(target, true)
+    }
+
+    fn forget_claim(&self, target: &Target) {
+        self.remove_claim(target);
     }
 
     fn register(&self, target: &Target, task: &DeliveryTask, _run: &RunState) -> bool {
@@ -1542,7 +1614,7 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
 
     fn send(&self, target: &Target, request: SubmissionRequest<'_>) -> SubmissionReply {
         let key = TokenKey::from_target(target);
-        let (token, issue_id, registration_id, attachment_list) = {
+        let (token, issue_id, registration_id, attachment_list, lease) = {
             let Ok(mut table) = self.claims.lock() else {
                 return SubmissionReply::Rejected;
             };
@@ -1560,6 +1632,7 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
                 stored.issue_id.clone(),
                 stored.registration_id.clone(),
                 attachment_list,
+                Arc::clone(&stored.lease_stop),
             )
         };
         match self.registration_check(target, &registration_id) {
@@ -1591,6 +1664,17 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
         let workspace_id = &request.task.owner.workspace_id;
         let mut retries = 0;
         let written = loop {
+            // A copied task client grants no authority after cancellation. The
+            // same task key may already represent a fresh claim after backoff.
+            if self.registration_check(target, &registration_id).is_err()
+                || !self.claims.lock().is_ok_and(|mut table| {
+                    table
+                        .get(&key, Instant::now())
+                        .is_some_and(|claim| Arc::ptr_eq(&lease, &claim.lease_stop))
+                })
+            {
+                return SubmissionReply::Rejected;
+            }
             let written = match &body {
                 SubmissionBody::Complete(body) => tauri::async_runtime::block_on(
                     task_client.flow_complete(workspace_id, &issue_id, body),

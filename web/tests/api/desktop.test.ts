@@ -101,6 +101,17 @@ describe('desktopApi', () => {
       ['preview_remote_queued_task', { locator }],
     ]);
   });
+  it('sends scoped auto-run choices independently of the machine limit and launch mode', async () => {
+    const entry = { workspaceId: 'ws', remoteProjectId: 'cloud', enabled: true, projectId: 'local',
+      baseBranch: 'release', direct: { agentType: 'example', permissionMode: 'ask' } };
+    await desktopApi.getMulticaAutoExecuteSettings();
+    await desktopApi.saveMulticaAutoExecuteProject(entry);
+    await desktopApi.saveMulticaAutoExecuteConcurrency(3);
+    expect(vi.mocked(invokeCommand).mock.calls).toStrictEqual([
+      ['get_multica_auto_execute_settings'], ['save_multica_auto_execute_project', { entry }],
+      ['save_multica_auto_execute_concurrency', { value: 3 }],
+    ]);
+  });
   it('passes only a scoped issue identity for an expanded workflow', async () => {
     const locator = { workspaceId: 'ws', bindingGeneration: 7, runtimeId: 'rt', registrationId: 'reg', issueId: 'e52a3e84-7358-452e-aad0-558ed04a4109' };
     await desktopApi.getRemoteIssueProgress(locator);
@@ -122,8 +133,14 @@ describe('desktopApi', () => {
     const run = { projectId: 'p', taskId: 't', taskUuid: 'uuid', runId: 'r' };
     await desktopApi.startRemoteQueuedTask(request);
     await desktopApi.getLocalDeliveryState(run);
+    await desktopApi.continueRemoteTask(run);
+    await desktopApi.abandonRemoteTask(run);
+    const delivery = { locator, revision: 3 };
+    await desktopApi.acknowledgeLocalDelivery(delivery);
     expect(vi.mocked(invokeCommand).mock.calls).toStrictEqual([
       ['start_remote_queued_task', { request }], ['get_local_delivery_state', { run }],
+      ['continue_remote_task', { run }], ['abandon_remote_task', { run }],
+      ['acknowledge_local_delivery', { request: delivery }],
     ]);
   });
   it('reads execution and history separately and binds local removal to its original locator', async () => {

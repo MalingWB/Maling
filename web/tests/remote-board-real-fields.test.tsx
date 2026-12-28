@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { describe, expect, it } from 'vitest';
 import i18n from '@/i18n';
-import { byId, click, contains, countRenders, draft, group, options, page, press, reads, renderPage, respond, scope, select, submission, typeInto } from './remote-task-board-fixture';
+import { byId, click, contains, countRenders, group, options, page, press, reads, renderPage, respond, scope, select, submission, typeInto } from './remote-task-board-fixture';
 
 type OptionItem = { id: string; name: string };
 const round = (value: number) => i18n.t('remote.queue.round', { round: value });
@@ -17,7 +17,7 @@ function optionItems(prefix: string, start: number, count: number): OptionItem[]
 describe('remote board real fields', () => {
   it('renders a deferred task as a known status without a preview action', async () => {
     const deferredTask = {
-      remoteTaskId: 'deferred-one', nodeName: 'Retry payment', round: 0, agentName: 'Agent D', status: 'deferred',
+      remoteTaskId: 'deferred-one', autoExecute: null, nodeName: 'Retry payment', round: 0, agentName: 'Agent D', status: 'deferred',
     };
     reads.getRemoteTaskBoard.mockResolvedValue({ ...page, groups: [{ ...group, tasks: [deferredTask] }] });
     await renderPage();
@@ -28,14 +28,13 @@ describe('remote board real fields', () => {
     expect(document.querySelector('[data-testid^="remote-preview-"]')).toBeNull();
   });
 
-  it('hides round zero on task rows, pending labels and the draft identity while keeping positive rounds', async () => {
+  it('hides round zero on task rows and pending labels while keeping positive rounds', async () => {
     const tasks = [
-      { remoteTaskId: 'round-zero', nodeName: 'Zero node', round: 0, agentName: 'Agent Zero', status: 'running' },
-      { remoteTaskId: 'round-two', nodeName: 'Second node', round: 2, agentName: 'Agent Two', status: 'running' },
+      { remoteTaskId: 'round-zero', autoExecute: null, nodeName: 'Zero node', round: 0, agentName: 'Agent Zero', status: 'running' },
+      { remoteTaskId: 'round-two', autoExecute: null, nodeName: 'Second node', round: 2, agentName: 'Agent Two', status: 'running' },
     ];
     reads.getRemoteTaskBoard.mockResolvedValue({ ...page, groups: [{ ...group, tasks }] });
-    reads.listLocalPendingSubmissions.mockImplementation(async query => respond(query, query.category === 'verify' ? [submission('round-zero'), submission('round-two')] : []));
-    reads.reviewLocalDelivery.mockImplementation(async request => draft(request.locator.remoteTaskId, { writable: false }));
+    reads.listLocalPendingSubmissions.mockImplementation(async query => respond(query, query.category === 'attention' ? [submission('round-zero'), submission('round-two')] : []));
     await renderPage();
     const zeroRow = byId('remote-task-round-zero').textContent;
     expect(zeroRow).not.toContain(round(0));
@@ -47,26 +46,14 @@ describe('remote board real fields', () => {
     expect(byId('remote-task-round-two').contains(byId('local-pending-item-round-two'))).toBe(true);
     expect(byId('remote-task-round-two').textContent?.split(round(2))).toHaveLength(2);
 
-    await click(byId('local-pending-view-round-zero'));
-    await act(async () => {});
-    const sheet = byId('remote-delivery-sheet').textContent;
-    expect(sheet).not.toContain(round(0));
-    contains(sheet, [group.issueTitle, 'Zero node']);
-    await press(byId('remote-delivery-sheet'), 'Escape');
-    expect(document.querySelector('[data-testid="remote-delivery-sheet"]')).toBeNull();
-
-    await click(byId('local-pending-view-round-two'));
-    await act(async () => {});
-    // The view reads through the page instance that listed the row, at the revision the row carries.
-    expect(reads.reviewLocalDelivery).toHaveBeenLastCalledWith({ revision: 2,
-      locator: { ...scope, runtimeId: page.runtimeId, registrationId: page.registrationId, remoteTaskId: 'round-two' } });
-    contains(byId('remote-delivery-sheet').textContent, [round(2)]);
+    expect(document.querySelector('[data-testid^="local-pending-view-"]')).toBeNull();
+    expect(reads.reviewLocalDelivery).not.toHaveBeenCalled();
   });
 
   it('hides round zero in the preview sheet while keeping positive rounds', async () => {
     const tasks = [
-      { remoteTaskId: 'prep-zero', nodeName: 'Zero node', round: 0, agentName: 'Agent Zero', status: 'queued' },
-      { remoteTaskId: 'prep-two', nodeName: 'Two node', round: 2, agentName: 'Agent Two', status: 'queued' },
+      { remoteTaskId: 'prep-zero', autoExecute: null, nodeName: 'Zero node', round: 0, agentName: 'Agent Zero', status: 'queued' },
+      { remoteTaskId: 'prep-two', autoExecute: null, nodeName: 'Two node', round: 2, agentName: 'Agent Two', status: 'queued' },
     ];
     reads.getRemoteTaskBoard.mockResolvedValue({ ...page, groups: [{ ...group, tasks }] });
     reads.previewRemoteQueuedTask.mockImplementation(async locator => ({

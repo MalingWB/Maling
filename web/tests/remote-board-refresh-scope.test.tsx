@@ -13,10 +13,10 @@ import { RemoteTaskManagementPage } from '@/pages/RemoteTaskManagementPage';
 import type { RemoteBoardFilter, RemoteTaskBoardPageVm, RemoteTaskGroupVm, RemoteTaskVm } from '@/types';
 
 const task = (remoteTaskId: string, status = 'queued') => ({
-  remoteTaskId, nodeName: `Node ${remoteTaskId}`, round: 1, agentName: 'Agent', status,
+  remoteTaskId, autoExecute: null, nodeName: `Node ${remoteTaskId}`, round: 1, agentName: 'Agent', status,
 });
 const group = (issueId: string, tasks: RemoteTaskGroupVm['tasks'], nextCursor: string | null = null): RemoteTaskGroupVm => ({
-  issueId, issueKey: `GB-${issueId}`, issueTitle: `Title ${issueId}`, issueStatus: 'in_progress',
+  projectId: 'cloud:project', autoExecutable: false, issueId, issueKey: `GB-${issueId}`, issueTitle: `Title ${issueId}`, issueStatus: 'in_progress',
   projectName: 'Project', planName: null, tasks, nextCursor,
 });
 const firstPage = (): RemoteTaskBoardPageVm => ({
@@ -75,6 +75,18 @@ describe('remote board window keeps row identity across background refreshes', (
     expect(moved.groups[1]).toBe(previous.groups[1]);
   });
 
+  it('reconciles auto-run eligibility and intervention state even when server status stays unchanged', () => {
+    const previous = { ...firstPage(), continued: false };
+    const fresh = structuredClone(previous);
+    fresh.groups[0].projectId = 'new-project';
+    fresh.groups[0].autoExecutable = true;
+    fresh.groups[0].tasks[0].autoExecute = true;
+    fresh.groups[0].tasks[1].needsAttention = true;
+    const next = mergeBoardPage(query(), fresh, previous);
+    expect(next.groups[0]).toEqual(fresh.groups[0]);
+    expect(next.groups[1]).toBe(previous.groups[1]);
+  });
+
   it('follows a new order the server reports inside a group', () => {
     const previous = mergeBoardPage(query(), { ...firstPage(), continued: false });
     const reordered = firstPage();
@@ -121,7 +133,7 @@ describe('remote board window keeps row identity across background refreshes', (
 describe('remote board re-renders only the rows a task update changed', () => {
   it('renders no task row, header or pending section for an update that returns identical data', async () => {
     const renders = countRenders();
-    reads.listLocalPendingSubmissions.mockImplementation(async query => respond(query, query.category === 'verify' ? [submission('one')] : []));
+    reads.listLocalPendingSubmissions.mockImplementation(async query => respond(query, query.category === 'attention' ? [submission('one')] : []));
     reads.getRemoteTaskBoard.mockImplementation(async () => freshBoard());
     reads.getRemoteExecutionSummary.mockImplementation(summaryWith([runFor('two')]));
     await renderPage();
@@ -140,7 +152,7 @@ describe('remote board re-renders only the rows a task update changed', () => {
 
   it('renders exactly the changed row and its group header', async () => {
     const renders = countRenders();
-    reads.listLocalPendingSubmissions.mockImplementation(async query => respond(query, query.category === 'verify' ? [submission('one')] : []));
+    reads.listLocalPendingSubmissions.mockImplementation(async query => respond(query, query.category === 'attention' ? [submission('one')] : []));
     reads.getRemoteTaskBoard.mockImplementation(async () => freshBoard());
     reads.getRemoteExecutionSummary.mockImplementation(summaryWith([runFor('two')]));
     await renderPage();
@@ -162,7 +174,7 @@ describe('remote board re-renders only the rows a task update changed', () => {
 
   it('renders no task row when the application re-renders the page with new callbacks', async () => {
     const renders = countRenders();
-    reads.listLocalPendingSubmissions.mockImplementation(async query => respond(query, query.category === 'verify' ? [submission('one')] : []));
+    reads.listLocalPendingSubmissions.mockImplementation(async query => respond(query, query.category === 'attention' ? [submission('one')] : []));
     const running = freshBoard();
     running.groups[0].tasks[1].status = 'running';
     reads.getRemoteTaskBoard.mockImplementation(async () => structuredClone(running));

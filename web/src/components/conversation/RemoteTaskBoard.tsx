@@ -16,7 +16,7 @@ import type {
 } from '@/types';
 import { LocalPendingSection, PendingEntryView, type PendingActions } from './LocalPendingList';
 import { RemoteTaskOptions, TaskSearch } from './RemoteTaskFilters';
-import { RemoteDeliverySheet } from './RemoteDeliverySheet';
+import { RemoteAutoExecuteSheet } from './RemoteAutoExecuteSheet';
 import { RemoteIssueProgress } from './RemoteIssueProgress';
 import { RemoteTaskPreviewSheet } from './RemoteTaskPreviewSheet';
 import type { RemoteTaskExecuteTarget } from './remoteTaskDraft';
@@ -33,7 +33,7 @@ type SelectRun = (projectId: string, taskId: string, runId: string) => void;
 type RowAction = (task: RemoteBoardTaskVm, intent: 'preview' | 'execute') => void;
 type Panel = { registration: Registration } & (
   | { kind: 'preview' | 'execute'; task: RemoteBoardTaskVm; query: string }
-  | { kind: 'delivery'; entry: PendingEntry; revision: number; stage: 'edit' | 'review' }
+  | { kind: 'auto' }
 );
 
 function executionGate(task: RemoteBoardTaskVm, page: BoardWindow): RemoteQueueExecution {
@@ -141,10 +141,8 @@ export function RemoteTaskBoard({ workspacePicker, workspaceId, bindingGeneratio
     if (probeOnly && page) onProbeSuccess();
   }, [probeOnly, page, onProbeSuccess]);
   const [panel, setPanel] = useState<Panel | null>(null);
-  const [manual, setManual] = useState<PendingEntry | null>(null);
   const scopedFailure = useCallback<AccessLost>(reason => {
     setPanel(null);
-    setManual(null);
     if (reason === 'runtime') invalidate();
     else onAccessLost(reason);
   }, [invalidate, onAccessLost]);
@@ -190,34 +188,40 @@ export function RemoteTaskBoard({ workspacePicker, workspaceId, bindingGeneratio
     ...scope, get registration() { return pin.current; }, accept,
   } : null, [scope, active, options.epoch, accept]);
   const pending = useLocalPending(pendingScope, scopedFailure);
+  // Only the server knows whether a task matches its project, plan and search.
+  // Join filtered pages by stable task ID; never infer a match from the local workspace.
+  const filtered = filters.projectId !== null || filters.planId !== undefined || !!filters.search;
+  const showLocalRuns = !filtered && filters.filter !== 'queued';
+  const checkingPending = filters.filter === 'queued' && Object.values(pending.pages).some(({ view }) =>
+    !view || (view.reading && !view.chunks.length));
+  const visible = useMemo(() => {
+    if (!page) return [];
+    return page.groups.map(group => {
+      const tasks = filters.filter !== 'queued' ? group.tasks : group.tasks.filter(task =>
+        task.needsAttention || pending.byTask.has(task.remoteTaskId) || (task.status === 'queued'
+          && !(task.autoExecute && group.projectId && group.autoExecutable && executionGate(task, page) === 'ready')));
+      return { group, tasks };
+    }).filter(({ group, tasks }) => tasks.length || group.nextCursor);
+  }, [page, filters.filter, pending.byTask]);
   const [expandedIssue, setExpandedIssue] = useState<string | null>(null);
-  if (expandedIssue && !page?.groups.some(group => group.issueId === expandedIssue)) setExpandedIssue(null);
+  if (expandedIssue && !visible.some(({ group }) => group.issueId === expandedIssue)) setExpandedIssue(null);
   const taskIndex = useMemo(() => {
     const index = new Map<string, { group: RemoteTaskGroupVm; task: RemoteBoardTaskVm }>();
-    for (const group of page?.groups ?? []) {
-      for (const task of group.tasks) index.set(task.remoteTaskId, { group, task });
+    for (const { group, tasks } of visible) {
+      for (const task of tasks) index.set(task.remoteTaskId, { group, task });
     }
     return index;
-  }, [page]);
+  }, [visible]);
   const pendingActions = useStableCallbacks<PendingActions>({
-    openSheet(entry, stage) {
-      if (identity && entry.item.kind === 'submission' && entry === pending.byTask.get(entry.item.remoteTaskId)) {
-        setPanel({ kind: 'delivery', registration: identity, revision: entry.item.revision, stage, entry });
-      }
-    },
-    toggleManualCheck(entry) { setManual(old => old === entry ? null : entry); },
     handled(entry) {
-      if (pending.byTask.get(entry.item.remoteTaskId) !== entry) return;
-      setManual(null);
-      pending.settle(entry);
+      if (pending.byTask.get(entry.item.remoteTaskId) === entry) pending.settle(entry);
     },
     onAccessLost: scopedFailure,
   });
-  const selected = panel && panel.kind !== 'delivery' ? taskIndex.get(panel.task.remoteTaskId) : undefined;
+  const selected = panel && panel.kind !== 'auto' ? taskIndex.get(panel.task.remoteTaskId) : undefined;
   // A replaced registration, filtered-out task or non-queued row retires the pending navigation.
-  if (panel && (panel.registration !== identity || (panel.kind !== 'delivery' && (
+  if (panel && (panel.registration !== identity || (panel.kind !== 'auto' && (
     panel.query !== key || selected?.task.status !== 'queued' || selected.task !== panel.task)))) setPanel(null);
-  if (manual && pending.byTask.get(manual.item.remoteTaskId) !== manual) setManual(null);
   const { selectTask, executeFromPreview } = useStableCallbacks({
     selectTask(task: RemoteBoardTaskVm, kind: 'preview' | 'execute') {
       if (!identity || !page || task.status !== 'queued' || taskIndex.get(task.remoteTaskId)?.task !== task) return;
@@ -306,6 +310,10 @@ export function RemoteTaskBoard({ workspacePicker, workspaceId, bindingGeneratio
         <RemoteTaskOptions key={`project:${options.epoch}`} scope={scope} registrationId={page?.registrationId}
           value={filters.projectId ?? undefined} onAccessLost={scopedFailure}
           onChange={projectId => setFilters(({ filter, search }) => ({ filter, search, projectId: projectId ?? null }))} />
+        <Button variant="outline" size="sm" aria-haspopup="dialog" data-testid="remote-auto-settings"
+          disabled={!identity || !!panel} onClick={() => identity && setPanel({ kind: 'auto', registration: identity })}>
+          {t('remote.auto.title')}
+        </Button>
         <RemoteTaskOptions key={JSON.stringify([options.epoch, filters.projectId])} scope={scope} registrationId={page?.registrationId}
           projectId={filters.projectId} value={filters.planId} onAccessLost={scopedFailure}
           onChange={planId => setFilters(({ filter, search, projectId }) => ({ filter, search, projectId,
@@ -326,34 +334,33 @@ export function RemoteTaskBoard({ workspacePicker, workspaceId, bindingGeneratio
             {t(`remote.board.filter.${filter}`)}
           </TabsTrigger>)}
         </TabsList>
-        <Button type="button" variant="ghost" size="sm" data-testid="remote-local-history" aria-expanded={local.expanded}
+        {showLocalRuns && <Button type="button" variant="ghost" size="sm" data-testid="remote-local-history" aria-expanded={local.expanded}
           disabled={!local.live?.value || (!local.expanded && local.live.status === 'error')}
           onClick={local.toggle} className="max-w-full text-xs text-muted-foreground">
           <History />{t('remote.board.history')}<ChevronDown className={cn(local.expanded && 'rotate-180')} />
-        </Button>
+        </Button>}
       </div>
       <TabsContent value={filters.filter} className="flex min-h-0 min-w-0 flex-col overflow-x-hidden overflow-y-auto px-5 pb-5 text-sm [overflow-wrap:anywhere] xl:px-6">
         {pendingScope && <LocalPendingSection pending={pending} actions={pendingActions} registration={identity}
-          displayed={taskIndex} runs={local.runs} onSelectRun={onSelectRun} manual={manual} />}
-        <LocalRuns local={local} matched={matched} onSelectRun={onSelectRun} />
+          displayed={taskIndex} runs={local.runs} onSelectRun={onSelectRun} showUnmatched={!filtered} />}
+        {showLocalRuns && <LocalRuns local={local} matched={matched} onSelectRun={onSelectRun} />}
         {(filters.filter === 'finished' || filters.filter === 'all') && !unavailable && <p className="pt-3 text-xs text-muted-foreground">{t('remote.board.recent')}</p>}
         {busy && !page && <p role="status" className="flex items-center justify-center gap-2 py-10 text-muted-foreground">
           <Loader2 className="size-4 animate-spin" />{t('remote.board.loading')}
         </p>}
         {((failed && !continuation) || unavailable) && <BoardError unavailable={unavailable} retry={() => void firstPage()} />}
         {page && identity && <div key={identity.registrationId} className="divide-y divide-border/60">
-          {page.groups.map(group => <section key={group.issueId} data-testid={`remote-group-${group.issueId}`} className="min-w-0 py-4">
+          {visible.map(({ group, tasks }) => <section key={group.issueId} data-testid={`remote-group-${group.issueId}`} className="min-w-0 py-4">
             <div className="flex flex-wrap items-start justify-between gap-x-3">
               <GroupHeader group={group} />
               <RemoteIssueProgress open={expandedIssue === group.issueId} onSelect={setExpandedIssue}
                 completedRead={!continuation && board?.status === 'ready' ? board : undefined}
                 locator={{ ...identity, issueId: group.issueId }} onAccessLost={scopedFailure} />
             </div>
-            {group.tasks.map(task => <TaskRow key={task.remoteTaskId} task={task} registration={identity}
+            {tasks.map(task => <TaskRow key={task.remoteTaskId} task={task} registration={identity}
               local={local.runs.get(task.remoteTaskId)} onSelectRun={onSelectRun} gate={executionGate(task, page)}
               onSelectTask={selectTask} executing={panel?.kind === 'execute' && panel.task === task}
-              pending={pending.byTask.get(task.remoteTaskId)} noteOpen={manual?.item.remoteTaskId === task.remoteTaskId}
-              pendingActions={pendingActions} />)}
+              pending={pending.byTask.get(task.remoteTaskId)} pendingActions={pendingActions} />)}
             {group.nextCursor && (failed && groupTarget === group.issueId
               ? <BoardError issueId={group.issueId} retry={() => more(group.issueId, group.nextCursor!)} />
               : <Button variant="ghost" size="sm" disabled={busy} data-testid={`remote-more-tasks-${group.issueId}`}
@@ -361,7 +368,8 @@ export function RemoteTaskBoard({ workspacePicker, workspaceId, bindingGeneratio
                   {busy && groupTarget === group.issueId ? <Loader2 className="animate-spin" /> : <ChevronDown />}{t('remote.board.moreTasks')}
                 </Button>)}
           </section>)}
-          {!page.groups.length && !page.nextCursor && board.status === 'ready' && <p role="status" className="py-10 text-center text-muted-foreground">{t('remote.board.empty')}</p>}
+          {!visible.length && !page.nextCursor && board.status === 'ready' && !checkingPending && (filtered || !pending.byTask.size)
+            && <p role="status" className="py-10 text-center text-muted-foreground">{t('remote.board.empty')}</p>}
         </div>}
         {page?.nextCursor && (failed && continuation && !groupTarget
           ? <BoardError retry={() => more(null, page.nextCursor!)} />
@@ -371,13 +379,9 @@ export function RemoteTaskBoard({ workspacePicker, workspaceId, bindingGeneratio
             </Button>)}
       </TabsContent>
     </Tabs>
-    {panel?.kind === 'delivery' ? <RemoteDeliverySheet
-      key={JSON.stringify([panel.registration.registrationId, panel.entry.item.remoteTaskId, panel.revision])}
-      locator={{ ...panel.registration, remoteTaskId: panel.entry.item.remoteTaskId }}
-      identity={taskIndex.get(panel.entry.item.remoteTaskId)} revision={panel.revision} stage={panel.stage}
-      onClose={() => setPanel(null)} onStale={() => { setPanel(null); pending.refresh(); }}
-      onSaved={delivery => pending.settle(panel.entry, delivery)} onSubmitted={delivery => pending.settle(panel.entry, delivery)}
-      onAccessLost={scopedFailure} />
+    {panel?.kind === 'auto' ? <RemoteAutoExecuteSheet
+      scope={scope} registrationId={panel.registration.registrationId} initialProjectId={filters.projectId}
+      onClose={() => setPanel(null)} onSaved={() => void firstPage(true)} onAccessLost={scopedFailure} />
       : selected && panel && page && <RemoteTaskPreviewSheet
         key={JSON.stringify([panel.registration.registrationId, selected.task.remoteTaskId])}
         locator={{ ...panel.registration, remoteTaskId: selected.task.remoteTaskId }} group={selected.group} task={selected.task}
@@ -413,15 +417,19 @@ const GroupHeader = memo(function GroupHeader({ group }: { group: RemoteTaskGrou
 /** Rows receive only what their own render reads. A background refresh keeps
  * the objects of rows it did not change, so the memo below skips them. */
 const TaskRow = memo(function TaskRow({ task, registration, local, onSelectRun, onSelectTask, executing, gate,
-  pending, noteOpen, pendingActions }: {
+  pending, pendingActions }: {
   task: RemoteBoardTaskVm; registration: Registration; local?: RemoteTaskVm;
   onSelectRun: SelectRun; onSelectTask: RowAction; executing: boolean; gate: RemoteQueueExecution;
-  pending?: PendingEntry; noteOpen: boolean; pendingActions: PendingActions;
+  pending?: PendingEntry; pendingActions: PendingActions;
 }) {
   const { t } = useTranslation();
   const { remoteTaskId } = task;
   const status = TASK_STATES.find(item => item === task.status) ?? 'unknown';
   const queued = status === 'queued' && !!remoteTaskId.trim();
+  const item = pending?.item;
+  const run = item?.kind === 'submission' && item.projectId && item.taskId && item.runId
+    ? [item.projectId, item.taskId, item.runId] as const
+    : local && status !== 'unknown' ? [local.projectId!, local.localTaskId!, local.runId!] as const : null;
   return <div data-testid={`remote-task-${remoteTaskId}`} className="min-w-0 rounded-md px-2 py-2 hover:bg-muted/40">
     <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1.5">
       <div className="flex min-w-0 flex-[1_1_16rem] flex-wrap items-baseline gap-x-3 gap-y-1">
@@ -440,12 +448,13 @@ const TaskRow = memo(function TaskRow({ task, registration, local, onSelectRun, 
           aria-busy={executing} onClick={() => onSelectTask(task, 'execute')}>
           {executing && <Loader2 className="animate-spin" />}{t('remote.board.execute')}</Button>
       </>}
-      {status !== 'unknown' && local && <Button type="button" size="sm" variant="ghost" data-testid={`remote-open-${remoteTaskId}`}
-        onClick={() => onSelectRun(local.projectId!, local.localTaskId!, local.runId!)}><MessageSquare />{t('remote.board.openRun')}</Button>}
+      {task.needsAttention && !pending && <span className="text-xs text-muted-foreground">{t('remote.auto.attention')}</span>}
+      {run && <Button type="button" size="sm" variant="ghost" data-testid={`remote-open-${remoteTaskId}`}
+        onClick={() => onSelectRun(...run)}><MessageSquare />{t('remote.board.openRun')}</Button>}
     </div>
     {pending && <div data-testid={`local-pending-item-${remoteTaskId}`}
       className="mt-1.5 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-l-2 border-border/60 py-1 pl-3">
-      <PendingEntryView entry={pending} registration={registration} noteOpen={noteOpen} actions={pendingActions} />
+      <PendingEntryView entry={pending} registration={registration} actions={pendingActions} />
     </div>}
   </div>;
 });

@@ -1074,6 +1074,9 @@ pub struct SettingsConfig {
     pub desktop_multica_active_workspace_id: Option<String>,
     /// 已连接 multica 账号身份（connect 写、disconnect 清）；仅 UI 展示用，非凭证。
     pub desktop_multica_account: Option<MulticaAccountRef>,
+    pub desktop_multica_auto_origin: Option<RemoteTranscriptOrigin>,
+    pub desktop_multica_auto_projects: Option<Vec<MulticaAutoProjectConfig>>,
+    pub desktop_multica_auto_concurrency: Option<u8>,
     // —— 远程来源指针（远程来源解耦不变量 3：任务来源与 SKILL 来源是两个独立指针）——
     /// 当前远程任务来源（通用层路由键；当前唯一取值 "multica"，缺省回落 multica）。
     pub desktop_remote_task_source: Option<String>,
@@ -2139,6 +2142,9 @@ pub struct RuntimeConfig {
     pub desktop_multica_workspaces: Vec<RemoteWorkspaceRef>,
     pub desktop_multica_active_workspace_id: Option<String>,
     pub desktop_multica_account: Option<MulticaAccountRef>,
+    pub desktop_multica_auto_origin: Option<RemoteTranscriptOrigin>,
+    pub desktop_multica_auto_projects: Vec<MulticaAutoProjectConfig>,
+    pub desktop_multica_auto_concurrency: u8,
     // —— 远程来源指针镜像（apply_settings 灌入，缺省 multica；不变量 3：任务/SKILL 独立）——
     pub desktop_remote_task_source: String,
     pub desktop_remote_skill_source: String,
@@ -2214,6 +2220,9 @@ impl Default for RuntimeConfig {
             desktop_multica_workspaces: Vec::new(),
             desktop_multica_active_workspace_id: None,
             desktop_multica_account: None,
+            desktop_multica_auto_origin: None,
+            desktop_multica_auto_projects: Vec::new(),
+            desktop_multica_auto_concurrency: MULTICA_DEFAULT_AUTO_CONCURRENCY,
             desktop_remote_task_source: "multica".to_string(),
             desktop_remote_skill_source: "multica".to_string(),
         };
@@ -2273,6 +2282,14 @@ impl RuntimeConfig {
         self.desktop_multica_active_workspace_id =
             settings.desktop_multica_active_workspace_id.clone();
         self.desktop_multica_account = settings.desktop_multica_account.clone();
+        self.desktop_multica_auto_origin = settings.desktop_multica_auto_origin.clone();
+        self.desktop_multica_auto_projects = settings
+            .desktop_multica_auto_projects
+            .clone()
+            .unwrap_or_default();
+        self.desktop_multica_auto_concurrency = settings
+            .desktop_multica_auto_concurrency
+            .unwrap_or(MULTICA_DEFAULT_AUTO_CONCURRENCY);
         self.desktop_remote_task_source = settings
             .desktop_remote_task_source
             .clone()
@@ -4823,7 +4840,21 @@ impl ConversationRunMode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+const MULTICA_DEFAULT_AUTO_CONCURRENCY: u8 = 2;
+
+/// Project authoring choices only. The server/account binding is never provided by IPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MulticaAutoProjectConfig {
+    pub workspace_id: String,
+    pub remote_project_id: String,
+    pub enabled: bool,
+    pub project_id: String,
+    pub base_branch: String,
+    pub direct: ConversationDirectConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationDirectConfig {
     pub agent_type: String,

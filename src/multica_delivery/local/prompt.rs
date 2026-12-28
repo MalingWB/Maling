@@ -1,6 +1,8 @@
 use std::path::Path;
 
-use super::{DeliveryTurn, StoreError, WorkflowFiles, files::MAX_ATTACHMENT_BYTES};
+use super::{
+    DeliveryTurn, ReviewAttachment, StoreError, WorkflowFiles, files::MAX_ATTACHMENT_BYTES,
+};
 use crate::config::DesktopLanguage;
 use crate::multica_delivery::{
     MAX_DELIVERY_BYTES, MAX_LOCAL_ATTACHMENTS, MAX_NEW_DEFECTS, MAX_OUTPUT_CHARS, NodeRules,
@@ -55,6 +57,7 @@ impl DeliveryTurn {
             RUNTIME_REMOTE_TASK_DELIVERY.resolve(language),
             self.path(),
             self.schema_json(),
+            self.previous_attachments(),
             self.shared_files
                 .as_ref()
                 .map(|shared| shared.output.files_path())
@@ -66,10 +69,12 @@ impl DeliveryTurn {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_section(
     template: &str,
     directory: &Path,
     schema_json: &[u8],
+    previous: &[ReviewAttachment],
     shared_files: Option<&Path>,
     rules: &NodeRules,
     accepts_output: bool,
@@ -78,6 +83,20 @@ fn render_section(
     let shared_files = shared_files.map(text).transpose()?;
     let inputs_dir = inputs_dir.map(text).transpose()?;
     let delivery_dir = text(directory)?;
+    // Only the last draft's bounded metadata, never paths or file contents.
+    let previous_attachments = (!previous.is_empty()).then(|| {
+        serde_json::Value::Array(
+            previous
+                .iter()
+                .map(|file| {
+                    serde_json::json!({
+                        "field": file.field, "name": file.name, "bytes": file.bytes,
+                    })
+                })
+                .collect(),
+        )
+        .to_string()
+    });
     // The turn owns the validated JSON. Interpolate it once as data, never as template source.
     let schema_json =
         std::str::from_utf8(schema_json).map_err(|_| DeliveryPromptError::InvalidSchemaEncoding)?;
@@ -86,6 +105,7 @@ fn render_section(
         serde_json::json!({
             "delivery_dir": delivery_dir,
             "schema_json": schema_json,
+            "previous_attachments": previous_attachments,
             "shared_files": shared_files,
             "result_kib": MAX_DELIVERY_BYTES / 1024,
             "max_defects": MAX_NEW_DEFECTS,
@@ -128,6 +148,7 @@ mod tests {
                 template,
                 Path::new(dir),
                 schema.as_bytes(),
+                &[],
                 None,
                 &NodeRules::default(),
                 true,
@@ -138,6 +159,8 @@ mod tests {
             assert_eq!(section.content.matches(schema).count(), 1);
             for marker in [
                 "result.json",
+                "changes-pending",
+                "Git",
                 "files/",
                 "256 KiB",
                 "100 MiB",
@@ -162,6 +185,49 @@ mod tests {
     }
 
     #[test]
+    fn previous_slots_are_literal_data_and_offered_only_for_allowed_files() {
+        let previous = [ReviewAttachment {
+            field: "{{ delivery_dir }}".into(),
+            name: "summary.md".into(),
+            bytes: 42,
+        }];
+        for template in [
+            RUNTIME_REMOTE_TASK_DELIVERY.zh_cn,
+            RUNTIME_REMOTE_TASK_DELIVERY.en,
+        ] {
+            for (fields, files) in [(true, false), (false, true), (true, true), (false, false)] {
+                let rules = NodeRules {
+                    attachment_list: files,
+                    ..Default::default()
+                };
+                let render = |attachments: &[ReviewAttachment]| {
+                    render_section(
+                        template,
+                        Path::new("turn"),
+                        b"[]",
+                        attachments,
+                        None,
+                        &rules,
+                        fields,
+                        None,
+                    )
+                    .unwrap()
+                    .content
+                };
+                let result = render(&previous);
+                for token in [
+                    r#"{"previous":""#,
+                    r#""field":"{{ delivery_dir }}""#,
+                    "summary.md",
+                ] {
+                    assert_eq!(result.contains(token), fields || files, "{result}");
+                }
+                assert!(!render(&[]).contains(r#"{"previous":""#));
+            }
+        }
+    }
+
+    #[test]
     fn workflow_templates_distinguish_the_turn_manifest_from_the_shared_files() {
         let turn = r"C:\private\turn-1";
         let shared = r"C:\private\turn-2\files";
@@ -173,6 +239,7 @@ mod tests {
                 template,
                 Path::new(turn),
                 b"[]",
+                &[],
                 Some(Path::new(shared)),
                 // A node that requires a written result takes output without fields.
                 &NodeRules {
@@ -215,6 +282,7 @@ mod tests {
                 template,
                 Path::new("turn"),
                 b"[]",
+                &[],
                 None,
                 &single,
                 true,
@@ -228,9 +296,17 @@ mod tests {
                 assert!(section.content.contains(marker), "missing {marker}");
             }
             let open = NodeRules::default();
-            let section =
-                render_section(template, Path::new("turn"), b"[]", None, &open, true, None)
-                    .unwrap();
+            let section = render_section(
+                template,
+                Path::new("turn"),
+                b"[]",
+                &[],
+                None,
+                &open,
+                true,
+                None,
+            )
+            .unwrap();
             assert!(section.content.contains("- `fail`"), "{}", section.content);
             assert!(!section.content.contains(refusal), "{}", section.content);
             assert!(!section.content.contains(written), "{}", section.content);
@@ -261,6 +337,7 @@ mod tests {
                     template,
                     Path::new("turn"),
                     b"[]",
+                    &[],
                     shared,
                     &rules,
                     false,
@@ -283,9 +360,17 @@ mod tests {
             }
             // With output to take, the same template states the field rules and does
             // not mention withholding anything.
-            let section =
-                render_section(template, Path::new("turn"), b"[]", None, &rules, true, None)
-                    .unwrap();
+            let section = render_section(
+                template,
+                Path::new("turn"),
+                b"[]",
+                &[],
+                None,
+                &rules,
+                true,
+                None,
+            )
+            .unwrap();
             assert!(!section.content.contains(bare), "{}", section.content);
             for stated in [field_rules, definitions] {
                 assert!(section.content.contains(stated), "missing {stated}");
@@ -335,6 +420,7 @@ mod tests {
                 "{{ unknown }}",
                 dir,
                 b"[]",
+                &[],
                 None,
                 &NodeRules::default(),
                 true,
@@ -355,6 +441,7 @@ mod tests {
                 RUNTIME_REMOTE_TASK_DELIVERY.en,
                 dir,
                 &[0xff],
+                &[],
                 None,
                 &NodeRules::default(),
                 true,
@@ -399,6 +486,7 @@ mod tests {
                     template,
                     Path::new("turn"),
                     b"[]",
+                    &[],
                     shared,
                     &takes_files,
                     true,
@@ -428,6 +516,7 @@ mod tests {
                     template,
                     Path::new("turn"),
                     b"[]",
+                    &[],
                     shared,
                     &NodeRules::default(),
                     true,
@@ -448,6 +537,7 @@ mod tests {
                 template,
                 Path::new("turn"),
                 b"[]",
+                &[],
                 None,
                 &takes_files,
                 false,
@@ -490,6 +580,7 @@ mod tests {
                     template,
                     Path::new("turn"),
                     b"[]",
+                    &[],
                     None,
                     &NodeRules::default(),
                     true,

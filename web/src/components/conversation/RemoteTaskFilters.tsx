@@ -21,6 +21,8 @@ const OPTION_LIST_MAX_HEIGHT = 'max-h-72';
 type OptionPage = RemoteTaskOptionsPageVm & { clipped: boolean };
 interface OptionProps {
   scope: BoardScope;
+  allowAll?: boolean;
+  disabled?: boolean;
   registrationId?: string;
   projectId?: string | null;
   value: string | null | undefined;
@@ -47,7 +49,8 @@ const filter: ComponentProps<typeof Command>['filter'] = (value, search, keyword
 };
 
 // An omitted project requests projects; a null project disables the plan picker.
-export function RemoteTaskOptions({ scope, registrationId, projectId, value, onChange, onAccessLost }: OptionProps) {
+export function RemoteTaskOptions({ scope, registrationId, projectId, value, onChange, onAccessLost,
+  allowAll = true, disabled = false }: OptionProps) {
   const { t } = useTranslation();
   const portalContainer = usePortalContainer();
   const [open, setOpen] = useState(false);
@@ -93,7 +96,7 @@ export function RemoteTaskOptions({ scope, registrationId, projectId, value, onC
   const busy = projectId !== null && (!state || state.status === 'loading');
   const failed = state?.status === 'error' || state?.status === 'unavailable';
   const choice = value === undefined ? ALL : value === null ? UNSCHEDULED : `${ID}${value}`;
-  const selected = choice === ALL ? all : choice === UNSCHEDULED ? unscheduled
+  const selected = choice === ALL ? (allowAll ? all : t('remote.auto.selectProject')) : choice === UNSCHEDULED ? unscheduled
     : page?.items.find(item => item.id === value)?.name ?? value ?? all;
   const choose = (next: string) => {
     setOpen(false);
@@ -107,8 +110,8 @@ export function RemoteTaskOptions({ scope, registrationId, projectId, value, onC
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
         <Button type="button" variant="outline" size="sm" role="combobox"
-          data-testid={plan ? 'remote-board-plan' : 'remote-board-project'} aria-label={label}
-          aria-expanded={open} aria-busy={busy} disabled={projectId === null || busy || !page}
+          data-testid={plan ? 'remote-board-plan' : allowAll ? 'remote-board-project' : 'remote-auto-project'} aria-label={label}
+          aria-expanded={open} aria-busy={busy} disabled={disabled || projectId === null || busy || !page}
           onKeyDown={event => {
             // Opens from the keyboard, as a closed select trigger does.
             if (!open && ['Enter', ' ', 'ArrowDown'].includes(event.key)) {
@@ -128,7 +131,7 @@ export function RemoteTaskOptions({ scope, registrationId, projectId, value, onC
           <CommandList className={OPTION_LIST_MAX_HEIGHT}>
             <CommandEmpty>{t('common.noResults')}</CommandEmpty>
             <CommandGroup>
-              <CommandItem value={ALL} onSelect={choose}>{all}</CommandItem>
+              {allowAll && <CommandItem value={ALL} onSelect={choose}>{all}</CommandItem>}
               {plan && page && <CommandItem value={UNSCHEDULED} onSelect={choose}>{unscheduled}</CommandItem>}
               {page?.clipped && <CommandItem value={BACK} onSelect={choose}>{t('common.back')}</CommandItem>}
               {page?.items.map(item => <CommandItem key={item.id} value={`${ID}${item.id}`} keywords={[item.name]} onSelect={choose}>

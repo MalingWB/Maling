@@ -50,9 +50,6 @@ fn defect_proposals_create_in_order_and_conclude_with_created_ids() {
         &draft_with(&["one", "two"], &[existing]),
     );
     let auth = authority(&task, &f, None);
-    store
-        .confirm_defects(&task, revision, || Some(auth.clone()))
-        .unwrap();
     let first = Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap();
     let second = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
     let order = std::cell::RefCell::new(Vec::new());
@@ -123,9 +120,6 @@ fn a_submission_that_stops_after_creating_a_defect_is_not_retried() {
         &draft_with(&["one", "two"], &[]),
     );
     let auth = authority(&task, &f, None);
-    store
-        .confirm_defects(&task, revision, || Some(auth.clone()))
-        .unwrap();
     let first = Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap();
     let second = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
     let unknown = store
@@ -165,15 +159,12 @@ fn a_submission_that_stops_after_creating_a_defect_is_not_retried() {
 }
 
 #[test]
-fn only_a_published_replacement_discards_the_previous_submission_and_created_facts() {
+fn replacement_cannot_discard_existing_created_facts_or_a_lost_answer() {
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
     let f = DirectFixture::new(&task.owner, "prompt-1", 0);
     let revision = publish(&store, &task, &f, None, 0, &draft_with(&["one"], &[]));
     let auth = authority(&task, &f, None);
-    store
-        .confirm_defects(&task, revision, || Some(auth.clone()))
-        .unwrap();
     let first = Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap();
     let unknown = store
         .submit(
@@ -190,82 +181,14 @@ fn only_a_published_replacement_discards_the_previous_submission_and_created_fac
     assert_eq!(defect_id(&store, &task), [first]);
 
     let retry = DirectFixture::new(&task.owner, "prompt-2", 0);
-    let absent = store
-        .begin(&task, None, retry.source.clone(), revision)
-        .unwrap();
-    let retained = store.promote(absent, &retry.finish()).unwrap();
-    let saved = record(&store, &task);
-    assert_eq!(saved.submission, unknown);
-    assert_eq!(saved.source, f.source);
-    assert_eq!(saved.confirmed_revision, None);
+    let before = record(&store, &task);
+    assert!(!before.replaceable());
+    assert!(matches!(
+        store.begin(&task, None, retry.source, revision),
+        Err(StoreError::NotResubmittable)
+    ));
+    assert_eq!(record(&store, &task), before);
     assert_eq!(defect_id(&store, &task), [first]);
-    // A turn that published nothing leaves the row closed: it cannot be confirmed,
-    // withdrawn, edited or submitted.
-    let edit = DraftInput {
-        conclusion: DraftConclusion::Fail,
-        reason: Some("mismatch".into()),
-        note: Some("edited".into()),
-        // The note needs a node that takes a written result.
-        node_rules: written(NodeRules::default()),
-        defects: vec![proposal("one")],
-        ..DraftInput::default()
-    };
-    assert!(matches!(
-        store.confirm_defects(&task, retained, || Some(auth.clone())),
-        Err(StoreError::NotResubmittable)
-    ));
-    assert!(matches!(
-        store.revoke_defect_confirmation(&task, retained, || Some(auth.clone())),
-        Err(StoreError::NotResubmittable)
-    ));
-    assert!(matches!(
-        store.save(&task, retained, edit, || Some(auth.clone())),
-        Err(StoreError::NotResubmittable)
-    ));
-    assert_eq!(record(&store, &task), saved);
-
-    // Only a published replacement discards the facts and reopens the row.
-    let replacement = DirectFixture::new(&task.owner, "prompt-3", 0);
-    let turn = store
-        .begin(&task, None, replacement.source.clone(), retained)
-        .unwrap();
-    assert_eq!(defect_id(&store, &task), [first]);
-    write_result(&turn, &draft_with(&["one"], &[]));
-    store.promote(turn, &replacement.finish()).unwrap();
-    let saved = record(&store, &task);
-    assert_eq!(saved.source, replacement.source);
-    assert_eq!(saved.confirmed_revision, None);
-    assert_eq!(saved.submission.state, SubmissionState::None);
-    assert!(saved.created.0.is_empty());
-    // The new draft is submitted like a first one: a new confirmation, a new defect.
-    let fresh = authority(&task, &replacement, None);
-    store
-        .confirm_defects(&task, saved.revision, || Some(fresh.clone()))
-        .unwrap();
-    let second = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
-    let accepted = store
-        .submit(
-            &task,
-            saved.revision,
-            || Some(fresh.clone()),
-            |_| unreachable!(),
-            |_| unreachable!(),
-            |request| {
-                assert_eq!(request.ordinal, 0);
-                confirmed_defect(&request, second)
-            },
-            |request| {
-                assert!(
-                    matches!(request.delivery, Delivery::Fail { defects, bug_ids, .. }
-                        if defects.is_empty() && bug_ids == &[second])
-                );
-                assert!(request.attachment_ids.is_empty());
-                SubmissionReply::Accepted
-            },
-        )
-        .unwrap();
-    assert_eq!(accepted.state, SubmissionState::Accepted);
-    assert_eq!(defect_id(&store, &task), [second]);
 }
 
 /// A refused creation fails the submission outright, so the row may be sent again.
@@ -286,9 +209,6 @@ fn rejected_and_invalid_defect_receipts_stop_with_the_right_code() {
         &draft_with(&["one"], &[existing]),
     );
     let auth = authority(&task, &f, None);
-    store
-        .confirm_defects(&task, revision, || Some(auth.clone()))
-        .unwrap();
     let refused = |auth: SubmissionAuthority| {
         store.submit(
             &task,
@@ -359,9 +279,6 @@ fn rejected_and_invalid_defect_receipts_stop_with_the_right_code() {
             &draft_with(&["one"], &[existing]),
         );
         let auth = authority(&task, &f, None);
-        store
-            .confirm_defects(&task, revision, || Some(auth.clone()))
-            .unwrap();
         let outcome = store
             .submit(
                 &task,
@@ -413,9 +330,6 @@ fn rejected_and_invalid_defect_receipts_stop_with_the_right_code() {
         &draft_with(&["one", "two"], &[]),
     );
     let auth = authority(&task, &f, None);
-    store
-        .confirm_defects(&task, revision, || Some(auth.clone()))
-        .unwrap();
     let first = Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap();
     let partial = store
         .submit(
@@ -490,9 +404,6 @@ fn created_defects_receive_the_report_files_as_evidence_in_manifest_order() {
         .collect();
     assert_eq!(listed, ["logs", "report"]);
     let auth = authority(&task, &f, Some(schema));
-    store
-        .confirm_defects(&task, revision, || Some(auth.clone()))
-        .unwrap();
     let report = "2a4c6e8f-1b3d-4f5a-9c7e-8d0b2f4a6c8e";
     let logs = "7c1e2d3f-0a4b-4c5d-8e6f-9a0b1c2d3e4f";
     let report_link = format!("/api/attachments/{report}/download");
@@ -618,9 +529,6 @@ fn created_defects_receive_the_report_files_as_evidence_in_manifest_order() {
     );
     let revision = store.promote(turn, &f.finish()).unwrap();
     let auth = authority(&task, &f, Some(schema));
-    store
-        .confirm_defects(&task, revision, || Some(auth.clone()))
-        .unwrap();
     let evidence: Mutex<Vec<(usize, Vec<String>)>> = Mutex::new(Vec::new());
     let accepted = store
         .submit(

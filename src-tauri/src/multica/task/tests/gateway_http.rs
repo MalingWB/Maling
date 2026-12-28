@@ -63,7 +63,9 @@ fn fixture_adapter(exe: String, fixture: &str) -> AcpAdapterConfig {
 
 /// Minimal sequential HTTP/1.1 mock: one request per connection, replies in
 /// order, captures raw request text for assertions.
-fn mock_http(responses: Vec<(u16, String)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+pub(super) fn mock_http(
+    responses: Vec<(u16, String)>,
+) -> (String, std::thread::JoinHandle<Vec<String>>) {
     mock_with_reporting(responses, None)
 }
 
@@ -276,7 +278,7 @@ fn managed_transcript_limits_tool_data_and_closes_a_paused_run() {
             worker.paths.run_dir(&run.task_id, &run.id),
         )
         .unwrap();
-    let (worker, drain) = report.attach(worker, run);
+    let (worker, drain) = report.attach(worker, run, |_, _| {});
     let mut context = AcpLiveEventContext {
         task_id: run.task_id.clone(),
         task_uuid: run.task_uuid.clone(),
@@ -316,7 +318,7 @@ fn managed_transcript_limits_tool_data_and_closes_a_paused_run() {
         node_id: context.node_id,
         attempt_id: context.attempt_id,
         node_label: "fixture-node".into(),
-        pause_reason: gold_band::domain::PauseReason::RuntimeAbnormal,
+        pause_reason: gold_band::domain::PauseReason::ErrorBlocked,
         task_title: None,
     });
     drop(drain);
@@ -453,7 +455,7 @@ async fn http_gateway_claims_starts_executes_and_submits_pass_over_contract_http
     assert_eq!(vm["runOutcome"], "success");
     assert_eq!(vm["delivery"]["revision"], 2);
     assert_eq!(vm["delivery"]["conclusion"], "pass");
-    assert_eq!(vm["delivery"]["confirmed"], false);
+    assert!(vm["delivery"].get("confirmed").is_none());
     assert_eq!(vm["delivery"]["submission"], json!({"state": "none"}));
     for event in collected {
         deliver_test_event(app.handle(), event, || {}).await;
@@ -948,6 +950,29 @@ fn http_gateway_retains_claim_after_rejected_send_and_clears_after_acceptance() 
             Some("Bearer mat_http_fixture")
         );
     }
+}
+
+#[test]
+fn started_claim_loss_is_detected_from_expiration_before_pruning() {
+    let Some(home) = isolated_home() else { return };
+    let (base, server) = mock_http(vec![
+        (200, claim_response("direct fixture request")),
+        (200, "{}".into()),
+    ]);
+    let (gateway, target, task, _) = claimed_gateway(home, base);
+    assert!(gateway.start(&target, &task));
+    assert!(!gateway.claim_lost(&target));
+    gateway
+        .claims
+        .lock()
+        .unwrap()
+        .get_mut(&TokenKey::from_target(&target), Instant::now())
+        .unwrap()
+        .expires_at = Instant::now();
+    assert!(gateway.claim_lost(&target));
+    gateway.forget_claim(&target);
+    assert!(gateway.claim_lost(&target));
+    assert_eq!(server.join().unwrap().len(), 2);
 }
 
 /// The issue detail an accepted conclusion answers with (F5 shape), for the claimed node.

@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { getLocalDeliveryState, subscribeRemoteTaskUpdates } from '@/api';
+import { abandonRemoteTask, continueRemoteTask, getLocalDeliveryState, subscribeRemoteTaskUpdates } from '@/api';
 import { RemoteDeliveryNotice } from '@/components/conversation/RemoteDeliveryNotice';
 import i18n from '@/i18n';
 import type { LocalRunDeliveryVm } from '@/types';
@@ -11,15 +11,16 @@ const contains = (text: string | null | undefined, expected: string[]) => { for 
 
 vi.mock('@/api');
 vi.mock('@/components/conversation/RemoteDeliverySheet', () => ({
-  RemoteDeliverySheet: ({ locator, revision, stage }: { locator: { remoteTaskId: string }; revision: number; stage: string }) =>
-    <div role="dialog">{locator.remoteTaskId}:{revision}:{stage}</div>,
+  RemoteDeliverySheet: ({ locator, revision, readOnly }: { locator: { remoteTaskId: string }; revision: number; readOnly: boolean }) =>
+    <div role="dialog">{locator.remoteTaskId}:{revision}:{readOnly ? 'view' : 'review'}</div>,
 }));
 
 const run = { projectId: 'p', taskId: 't', taskUuid: 'uuid', runId: 'run-001' };
-const current: LocalRunDeliveryVm = {
+const current = {
   locator: { remoteTaskId: 'remote', runtimeId: 'r', workspaceId: 'ws', registrationId: 'reg', bindingGeneration: 1 },
-  delivery: { revision: 7, conclusion: 'pass', confirmed: false, missingResult: false, resubmittable: true, submission: { state: 'none' } },
-};
+  paused: false, canContinue: false, canAbandon: true, staleAfterChange: false,
+  delivery: { revision: 7, conclusion: 'pass', missingResult: false, resubmittable: true, submission: { state: 'none' } },
+} satisfies LocalRunDeliveryVm;
 const read = vi.mocked(getLocalDeliveryState);
 let host: HTMLDivElement;
 let root: Root;
@@ -80,50 +81,82 @@ it('coalesces updates during a read and ignores a late reply from a different pr
   expect(button('review')).toBeNull();
 });
 
-// The desktop's word about the result decides what the notice offers; the submission state alone does not.
 it.each([
-  ['a failed result taken again', { submission: { state: 'failed' } }, true, true, false],
-  ['an unknown result', { submission: { state: 'unknown' }, resubmittable: false }, false, false, true],
-  ['a failed result the desktop would not take again', { submission: { state: 'failed' }, resubmittable: false }, false, false, true],
-  ['an unsubmitted draft', { submission: { state: 'none' } }, true, true, false],
-  ['an unsubmitted draft the desktop would not take', { submission: { state: 'none' }, resubmittable: false }, false, false, true],
-  ['a missing draft the desktop would not take', { submission: { state: 'none' }, resubmittable: false, missingResult: true }, false, false, false],
-  ['an accepted result', { submission: { state: 'accepted' }, resubmittable: false }, false, false, false],
-  ['a result being sent', { submission: { state: 'sending' }, resubmittable: false }, false, false, false],
-] as const)('shows only valid actions for %s', async (_name, patch, edit, review, view) => {
-  read.mockResolvedValue({ ...current, delivery: { ...current.delivery, ...patch } });
+  ['unknown', { submission: { state: 'unknown' }, resubmittable: false }],
+  ['failed', { submission: { state: 'failed' } }],
+  ['no authority', { resubmittable: false }],
+  ['accepted', { submission: { state: 'accepted' }, resubmittable: false }],
+  ['sending', { submission: { state: 'sending' }, resubmittable: false }],
+] as const)('keeps %s results viewable but never offers another submission', async (_name, patch) => {
+  read.mockResolvedValue({ ...current, canAbandon: false, delivery: { ...current.delivery, ...patch } });
   await render();
-  expect(Boolean(button('edit'))).toBe(edit);
-  expect(Boolean(button('review'))).toBe(review);
-  expect(Boolean(button('view'))).toBe(view);
-  if (view) expect(button('view')!.textContent).toBe(i18n.t('remote.pending.view'));
-  if (review) expect(button('review')!.textContent).toBe(i18n.t('remote.result.reviewAction'));
-});
-
-it('offers a released result for viewing only, with the explanation of its stop', async () => {
-  const stopped = { state: 'unknown' as const, step: 'upload' as const, field: 'evidence', detail: { code: 'delivery.released' } };
-  read.mockResolvedValue({ ...current, delivery: { ...current.delivery, resubmittable: false, submission: stopped } });
-  await render();
-  const line = host.querySelector('[data-testid="remote-delivery-notice-line"]')!;
-  contains(line.textContent, [i18n.t('remote.queue.resultUnknown'), i18n.t('errors.delivery.released')]);
-  expect(line.textContent).not.toContain(i18n.t('remote.delivery.mayDuplicate'));
-  // Nothing says "review and submit": the entry is the same "view" the pending rows offer.
   expect(button('edit')).toBeNull();
   expect(button('review')).toBeNull();
-  expect(button('view')!.textContent).toBe(i18n.t('remote.pending.view'));
+  expect(button('abandon')).toBeNull();
   await act(async () => button('view')!.click());
-  expect(host.querySelector('[role="dialog"]')?.textContent).toBe('remote:7:review');
+  expect(host.querySelector('[role="dialog"]')?.textContent).toBe('remote:7:view');
 });
 
-it('tells that the task ended in Multica when that is why the submission stopped, with nothing left to edit', async () => {
-  read.mockResolvedValue({ ...current, delivery: { ...current.delivery, resubmittable: false,
-    submission: { state: 'failed', step: 'conclusion', detail: { code: 'delivery.remote_ended' } } } });
+it.each(['delivery.released', 'delivery.remote_ended'])('reports %s from its terminal detail only', async code => {
+  read.mockResolvedValue({ ...current, canAbandon: false, delivery: { ...current.delivery, resubmittable: false,
+    submission: { state: 'unknown', step: 'upload', field: 'evidence', detail: { code } } } });
   await render();
-  contains(host.querySelector('[data-testid="remote-delivery-notice-line"]')!.textContent,
-    // Not "to retry": the desktop would not take this result again.
-    [i18n.t('remote.queue.resultUnknown'), i18n.t('errors.delivery.remote_ended')]);
-  expect(host.querySelector('[data-testid="remote-delivery-notice-line"]')!.textContent).not.toContain(i18n.t('remote.queue.resultFailed'));
-  expect(button('edit')).toBeNull();
+  expect(host.textContent).toContain(i18n.t('errors.' + code));
   expect(button('review')).toBeNull();
   expect(button('view')).not.toBeNull();
+});
+
+it('keeps one result across questions, blocks stale output, and replaces it when a new revision arrives', async () => {
+  read.mockResolvedValue(current);
+  await render();
+  await act(async () => button('review')!.click());
+  const dialog = () => host.querySelector('[role="dialog"]')?.textContent;
+  await act(async () => notify());
+  expect(dialog()).toBe('remote:7:review');
+  read.mockResolvedValue({ ...current, staleAfterChange: true });
+  await act(async () => notify());
+  expect(dialog()).toBe('remote:7:view');
+  expect(host.textContent).toContain(i18n.t('errors.delivery.stale_after_change'));
+  read.mockResolvedValue({ ...current, delivery: { ...current.delivery, revision: 8 } });
+  await act(async () => notify());
+  expect(dialog()).toBe('remote:8:review');
+  expect(host.querySelectorAll('[role="dialog"]')).toHaveLength(1);
+});
+
+it('asks for a first result without offering submission or an editor', async () => {
+  read.mockResolvedValue({ ...current, delivery: { ...current.delivery, missingResult: true, conclusion: null } });
+  await render();
+  contains(host.textContent, [i18n.t('remote.queue.resultMissing')]);
+  for (const action of ['edit', 'review', 'view']) expect(button(action)).toBeNull();
+});
+
+it('continues the exact paused run once, blocks competing actions and settles after refresh', async () => {
+  let release!: () => void;
+  vi.mocked(continueRemoteTask).mockReturnValueOnce(new Promise<void>(resolve => { release = resolve; }));
+  read.mockResolvedValueOnce({ ...current, delivery: null, paused: true, canContinue: true }).mockResolvedValue(current);
+  await render();
+  expect(host.textContent).toContain(i18n.t('remote.delivery.paused'));
+  await act(async () => { button('continue')!.click(); button('continue')!.click(); });
+  expect(continueRemoteTask).toHaveBeenCalledExactlyOnceWith(run);
+  expect(button('continue')!.disabled).toBe(true);
+  expect(button('abandon')!.disabled).toBe(true);
+  await act(async () => release());
+  expect(button('continue')).toBeNull();
+  expect(button('abandon')!.disabled).toBe(false);
+});
+
+it('confirms abandonment, exposes a recoverable failure and honors revoked access', async () => {
+  vi.mocked(abandonRemoteTask).mockRejectedValueOnce({ code: 'delivery.conflict', params: {} });
+  read.mockResolvedValue({ ...current, delivery: null, paused: true, canContinue: false });
+  await render();
+  expect(button('continue')).toBeNull();
+  await act(async () => button('abandon')!.click());
+  expect(abandonRemoteTask).not.toHaveBeenCalled();
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="remote-notice-abandon-confirm"]')!.click());
+  expect(abandonRemoteTask).toHaveBeenCalledExactlyOnceWith(run);
+  expect(host.textContent).toContain(i18n.t('errors.delivery.conflict'));
+  expect(button('abandon')!.disabled).toBe(false);
+  read.mockResolvedValue({ ...current, delivery: null, canAbandon: false });
+  await act(async () => notify());
+  expect(host.querySelector('[data-testid="remote-delivery-notice-line"]')).toBeNull();
 });

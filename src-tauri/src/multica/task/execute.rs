@@ -15,7 +15,8 @@ use serde::Deserialize;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 use super::{
-    Access, Launch, MulticaError, board::RemoteQueueLocator, bridge, pending, with_registration,
+    Access, Launch, MulticaError, auto, board::RemoteQueueLocator, bridge, pending,
+    with_registration,
 };
 use crate::{
     commands::{self, CommandErrorVm, CommandResult, command_error},
@@ -140,6 +141,15 @@ pub(crate) async fn start_remote_queued_task<R: Runtime>(
     app: AppHandle<R>,
     request: StartRemoteTaskRequest,
 ) -> CommandResult<ConversationRunLocatorVm> {
+    start(app, request, None).await
+}
+
+/// Only the background scheduler can supply a validated automatic candidate.
+pub(super) async fn start<R: Runtime>(
+    app: AppHandle<R>,
+    request: StartRemoteTaskRequest,
+    automatic: Option<auto::Candidate>,
+) -> CommandResult<ConversationRunLocatorVm> {
     let StartRemoteTaskRequest {
         locator,
         source_content,
@@ -174,6 +184,12 @@ pub(crate) async fn start_remote_queued_task<R: Runtime>(
     if locator.remote_task_id.trim().is_empty() {
         return Err(invalid_request());
     }
+    if let Some(candidate) = &automatic {
+        if !candidate.matches(&locator, &input) {
+            return Err(invalid_request());
+        }
+        auto::preflight(app.clone(), candidate.entry.clone()).await?;
+    }
     let project_id = input.project_id.clone();
     let command = prepare(app.clone(), input).await?;
     let (current_origin, current) = pin()?;
@@ -192,16 +208,34 @@ pub(crate) async fn start_remote_queued_task<R: Runtime>(
     // Keep the original Arc through the blocking-pool queue wait. The worker
     // rechecks that exact instance at admission, registration, start and bind.
     let (started, receipt) = tokio::sync::oneshot::channel();
+    let (mode, auto_target, slot) = match automatic {
+        Some(candidate) => {
+            let slot = auto::reserve(&app, &shared, &target, &registration, candidate.entry)
+                .ok_or_else(|| ipc_error(MulticaError::RuntimeOffline))?;
+            (LaunchMode::Automatic, Some(candidate.expected), Some(slot))
+        }
+        None => (LaunchMode::Manual, None, None),
+    };
     let launch = Launch {
-        mode: LaunchMode::Manual,
+        mode,
+        auto_target,
         registration: registration.clone(),
         source_content,
         started,
     };
     let worker = tauri::async_runtime::spawn(async move {
-        let result = super::run_pinned(app.clone(), project_id, target, command, launch, gateway)
-            .await
-            .map_err(start_error);
+        // Keep the permit on the detached worker, never on the discovery/IPC waiter.
+        let _slot = slot;
+        let result = super::run_pinned(
+            app.clone(),
+            project_id,
+            target.clone(),
+            command,
+            launch,
+            gateway,
+        )
+        .await
+        .map_err(start_error);
         // The IPC may already have returned. Let listeners re-read the durable
         // state on both outcomes, without sending diagnostics, tokens or prompts.
         let current = with_registration(
@@ -214,6 +248,11 @@ pub(crate) async fn start_remote_queued_task<R: Runtime>(
         )
         .unwrap_or(false);
         if current {
+            if mode == LaunchMode::Automatic
+                && let Ok(outcome) = &result
+            {
+                super::notify_auto_attention(&app, &target, outcome);
+            }
             let event = match &result {
                 Ok(outcome) => serde_json::json!({
                     "origin": null, "locator": locator, "runId": outcome.run.id,

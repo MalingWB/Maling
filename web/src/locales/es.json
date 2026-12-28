@@ -1234,17 +1234,17 @@
       "workspace-not-found": "No se pudo encontrar este vínculo de espacio de trabajo."
     },
     "delivery": {
-      "authority_unavailable": "Esta tarea ya no se puede guardar ni enviar desde este dispositivo. Vuelve a enviarla y vuelve a intentarlo.",
+      "stale_after_change": "El código ha cambiado. Pide al Agent que actualice el resultado antes de enviarlo.",
+      "authority_unavailable": "Ya no puedes enviar esta tarea desde este dispositivo. Comprueba su estado en Multica.",
       "conflict": "Esta acción entra en conflicto con el estado actual de la entrega. Actualiza la vista y vuelve a intentarlo.",
       "invalid_claim": "La tarea actual o la autorización ya no son válidas. Actualiza la vista y vuelve a intentarlo.",
       "invalid_request": "Los parámetros de ejecución no son válidos. Revisa las opciones seleccionadas y vuelve a intentarlo.",
       "corrupt": "No se pudo leer este registro de entrega. Actualiza la vista y vuelve a intentarlo.",
       "invalid_schema": "El protocolo de salida actual no es válido. No se puede continuar el envío.",
       "node_cannot_fail": "Este nodo solo admite una ronda y no permite enviar un resultado no aprobado.",
-      "missing_output_note": "Escribe una nota sobre el resultado.",
+      "missing_output_note": "Pide al Agent que añada una nota sobre el resultado.",
       "output_too_long": "Los campos de salida y la nota no pueden superar los 16000 caracteres en total.",
       "invalid_source": "El origen de la entrega ya no es válido. Vuelve a enviar la tarea.",
-      "confirmation_required": "Confirma los defectos propuestos antes de enviar.",
       "invalid_revision": "El contenido no cumple las reglas. Revísalo y vuelve a intentarlo.",
       "interrupted": "El último envío se interrumpió.",
       "upload_rejected": "La subida del adjunto {{field}} fue rechazada.",
@@ -3648,6 +3648,20 @@
     "forgeModifyTemplate": "Modificar {{name}} conversando"
   },
   "remote": {
+    "auto": {
+      "title": "Ejecución automática",
+      "notificationTitle": "Una tarea automática requiere tu atención",
+      "attention": "Requiere tu atención",
+      "concurrency": "Máximo de tareas simultáneas en este dispositivo",
+      "selectProject": "Selecciona un proyecto remoto",
+      "enable": "Ejecutar automáticamente las tareas de este proyecto",
+      "policy": "Las tareas que cumplan los requisitos se ejecutarán en modo Direct en un worktree independiente y enviarán los resultados automáticamente. Desactivar esta opción no detendrá las tareas en curso.",
+      "local": "Espacio de trabajo local",
+      "branch": "Rama base",
+      "loading": "Cargando la configuración de ejecución automática…",
+      "loadFailed": "No se pudo cargar la configuración de ejecución automática",
+      "invalid": "Esta configuración no está disponible. Revisa el espacio de trabajo, la rama y el Agent."
+    },
     "board": {
       "project": "Proyecto",
       "allProjects": "Todos los proyectos",
@@ -3690,68 +3704,25 @@
       "recent": "De las tareas finalizadas, solo se muestran las de los últimos 30 días."
     },
     "delivery": {
-      "reviewTitle": "Revisar entrega",
-      "editTitle": "Editar borrador de entrega",
-      "edit": "Editar",
-      "back": "Volver a la revisión",
-      "loading": "Cargando borrador de entrega…",
-      "reviewFailed": "No se pudo cargar el borrador de entrega.",
-      "confirmDefects": "Confirmar defectos a crear",
-      "revokeDefects": "Revocar confirmación",
-      "confirming": "Confirmando…",
-      "revoking": "Revocando…",
-      "submit": "Enviar entrega",
-      "resubmit": "Enviar de nuevo",
+      "reviewTitle": "Resultado de entrega actual",
+      "loading": "Cargando el resultado de la entrega…",
+      "reviewFailed": "No se pudo cargar el resultado de la entrega",
+      "submit": "Enviar",
       "submitting": "Enviando…",
-      "saving": "Guardando…",
-      "confirmRequired": "Confirma los defectos a crear arriba antes de enviar.",
-      "noChanges": "No hay cambios que guardar.",
-      "conclusionRequired": "Selecciona una conclusión.",
-      "fieldRequired": "Los campos con * son obligatorios.",
-      "invalidFormat": "Comprueba el formato de los campos y completa los obligatorios antes de intentarlo de nuevo.",
-      "chooseOption": "Selecciona una opción",
-      "lockedField": "Este campo está bloqueado y no se puede editar.",
-      "lockedConclusion": "Ya se crearon defectos, por lo que solo se puede seleccionar No aprobado.",
-      "lockedBlocked": "Hay archivos adjuntos locales, por lo que la conclusión no puede cambiarse a Bloqueado.",
-      "mayDuplicate": "Esto puede generar duplicados. Verifícalo antes de reintentar.",
-      "willCreate": "Se creará",
-      "readOnly": "Solo lectura. El borrador no se puede modificar ni enviar ahora.",
+      "paused": "En pausa",
+      "continue": "Continuar",
+      "abandon": "Abandonar la tarea",
+      "abandonHint": "Se detendrá la ejecución en este dispositivo. No podrás continuar la tarea ni enviar el resultado desde esta conversación.",
       "factUploaded": "Adjunto subido: {{field}}",
       "factCreated": "Defecto #{{ordinal}} creado: {{title}}",
-      "reasonPlaceholder": "Describe el motivo",
-      "addDefect": "Agregar defecto",
-      "removeDefect": "Quitar",
-      "defectTitle": "Título del defecto",
-      "defectSeverity": "Gravedad",
-      "defectFoundStage": "Etapa de detección",
-      "bugIdsLabel": "Referencias a defectos existentes",
-      "bugIdsPlaceholder": "Introduce UUID de defectos, uno por línea o separados por comas",
-      "categoryLabel": "Categoría del bloqueo",
-      "chooseCategory": "Selecciona una categoría de bloqueo",
-      "blockIssueLabel": "ID de la Issue relacionada",
-      "blockIssuePlaceholder": "Introduce el UUID de la Issue",
-      "fieldKind": {
-        "number": "Número",
-        "text": "Texto",
-        "long": "Texto largo",
-        "enum": "Enum",
-        "date": "Fecha",
-        "link": "Enlace",
-        "file": "Archivo"
-      },
-      "fieldLinkPlaceholder": "https://...",
-      "fieldFilePlaceholder": "Enlace HTTP(S) o UUID de adjunto existente",
-      "fieldDatePlaceholder": "YYYY-MM-DD",
       "noReferences": "Ninguno",
-      "staleResult": "El borrador de entrega ha cambiado. Actualiza para ver el estado más reciente.",
       "saveFileAs": "Guardar como",
       "savingFile": "Guardando…",
       "viewInMultica": "Ver en Multica"
     },
     "pending": {
       "tab": {
-        "verify": "Por verificar",
-        "revise": "Por revisar",
+        "attention": "Requiere intervención",
         "draft": "Por enviar"
       },
       "loading": "Cargando pendientes locales…",
@@ -3760,12 +3731,7 @@
       "unavailable": "Los pendientes locales no están disponibles temporalmente.",
       "corrupt": "No se pudo leer este registro.",
       "more": "Cargar más",
-      "manualCheckAction": "Gestión manual",
-      "manualLabel": "Nota de gestión",
-      "manualPlaceholder": "Describe cómo se gestionó",
-      "manualHint": "Al registrarlo, se oculta el aviso sin modificar el borrador ni el estado de la tarea remota.",
-      "manualRecording": "Registrando…",
-      "manualTooLong": "La nota de gestión no puede superar 4096 bytes.",
+      "acknowledge": "Ya gestionado en Multica",
       "state": {
         "sending": "Enviando",
         "accepted": "Aceptado",
@@ -3779,7 +3745,7 @@
         "conclusion": "Enviar conclusión"
       },
       "revision": "Versión {{revision}}",
-      "view": "Ver",
+      "view": "Ver resultado",
       "conclusionLabel": "Conclusión",
       "conclusion": {
         "pass": "Aprobado",
@@ -3795,7 +3761,7 @@
       },
       "fieldsLabel": "Campos",
       "attachmentsLabel": "Adjuntos",
-      "defectsLabel": "Defectos a crear",
+      "defectsLabel": "Defectos",
       "referencesLabel": "Referencias a defectos existentes",
       "referencesMore": "{{count}} elementos en total, mostrando los primeros {{shown}}",
       "defectSeverity": {
@@ -3846,10 +3812,9 @@
         "gateway": "El canal de ejecución de este equipo no está listo. Confirma que Multica está conectado y vuelve a intentarlo."
       },
       "content": "Contenido de la tarea",
-      "resultUnknown": "Resultado del envío pendiente de verificar",
-      "resultFailed": "Envío fallido. Resuélvelo y vuelve a intentarlo.",
-      "resultMissing": "Ausencia de borrador de entrega confirmada",
-      "resultDraft": "Borrador de entrega generado, aún no enviado"
+      "resultUnknown": "Comprueba el estado del nodo en Multica.",
+      "resultMissing": "Aún no hay resultado de entrega. Continúa la conversación y pide al Agent que lo genere.",
+      "resultDraft": "Resultado de entrega actual"
     },
     "connect": {
       "body": "A punto de conectar con:",
@@ -3865,10 +3830,6 @@
       "restoring": "Restaurando…",
       "save": "Guardar",
       "title": "Dirección de conexión"
-    },
-    "result": {
-      "reviewAction": "Revisar y enviar",
-      "editAction": "Editar borrador"
     },
     "taskManagement": {
       "account": {

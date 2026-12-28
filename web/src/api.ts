@@ -3,7 +3,7 @@ export function resolveRightWorkspaceFileTarget(source: import('./types').Prompt
 export function revealRightWorkspaceFile(source: import('./types').PromptWorkspaceFileRef) { return getRuntimeApi().revealRightWorkspaceFile(source); }
 import { AGENT_MODEL_CONFIG_UPDATED_EVENT } from './lib/agent-diagnostic-update';
 import type { RuntimeApi } from './api/client';
-import type { ConversationRunLocatorVm, CreateWorkspaceEntryInput, DetachedWindowKind, DetachedWindowVm, FeishuScanMode, LocalDeliveryReviewRequest, LocalPendingQuery, RecordLocalManualCheckRequest, RecentConnectionVm, RemoteIssueLocator, RemoteQueueLocator, RemoteSkillPullEventVm, RemoteTaskBoardQuery, RemoteTaskOptionsQuery, ResolvedColorScheme, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, SaveLocalDeliveryRequest, LocalDeliveryFileRequest, LocalDeliveryFileExportRequest, ServerConnectionInput, ServerConnectionVm, StartRemoteTaskRequest, TerminalEventVm, TerminalHistorySnapshotVm, TerminalSessionVm, WorkspaceRootRef } from './types';
+import type { ConversationRunLocatorVm, CreateWorkspaceEntryInput, DetachedWindowKind, DetachedWindowVm, FeishuScanMode, LocalDeliveryReviewRequest, LocalPendingQuery, RecentConnectionVm, RemoteIssueLocator, RemoteQueueLocator, RemoteSkillPullEventVm, RemoteTaskBoardQuery, RemoteTaskOptionsQuery, ResolvedColorScheme, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, LocalDeliveryFileRequest, LocalDeliveryFileExportRequest, ServerConnectionInput, ServerConnectionVm, StartRemoteTaskRequest, TerminalEventVm, TerminalHistorySnapshotVm, TerminalSessionVm, WorkspaceRootRef } from './types';
 
 export { isTauriRuntime } from './api/shared';
 export function readProjectMemory(projectId: string) { return getRuntimeApi().readProjectMemory(projectId); }
@@ -857,6 +857,18 @@ export function requestMulticaWorkspaceSync(): Promise<void> {
   return getRuntimeApi().requestMulticaWorkspaceSync();
 }
 
+export function getMulticaAutoExecuteSettings() {
+  return getRuntimeApi().getMulticaAutoExecuteSettings();
+}
+
+export function saveMulticaAutoExecuteProject(entry: import('@/types').MulticaAutoProjectConfigVm) {
+  return getRuntimeApi().saveMulticaAutoExecuteProject(entry);
+}
+
+export function saveMulticaAutoExecuteConcurrency(value: number) {
+  return getRuntimeApi().saveMulticaAutoExecuteConcurrency(value);
+}
+
 export function getRemoteTaskBoard(query: RemoteTaskBoardQuery) {
   return getRuntimeApi().getRemoteTaskBoard(query);
 }
@@ -897,24 +909,20 @@ export function pickSaveDestination(defaultName: string) {
   return getRuntimeApi().pickSaveDestination(defaultName);
 }
 
-export function recordLocalManualCheck(request: RecordLocalManualCheckRequest) {
-  return getRuntimeApi().recordLocalManualCheck(request);
+export function continueRemoteTask(run: ConversationRunLocatorVm) {
+  return getRuntimeApi().continueRemoteTask(run);
+}
+
+export function abandonRemoteTask(run: ConversationRunLocatorVm) {
+  return getRuntimeApi().abandonRemoteTask(run);
+}
+
+export function acknowledgeLocalDelivery(request: LocalDeliveryReviewRequest) {
+  return getRuntimeApi().acknowledgeLocalDelivery(request);
 }
 
 export function reviewLocalDelivery(request: LocalDeliveryReviewRequest) {
   return getRuntimeApi().reviewLocalDelivery(request);
-}
-
-export function saveLocalDelivery(request: SaveLocalDeliveryRequest) {
-  return getRuntimeApi().saveLocalDelivery(request);
-}
-
-export function confirmLocalDeliveryDefects(request: LocalDeliveryReviewRequest) {
-  return getRuntimeApi().confirmLocalDeliveryDefects(request);
-}
-
-export function revokeLocalDeliveryDefects(request: LocalDeliveryReviewRequest) {
-  return getRuntimeApi().revokeLocalDeliveryDefects(request);
 }
 
 export function submitLocalDelivery(request: LocalDeliveryReviewRequest) {

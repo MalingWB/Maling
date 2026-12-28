@@ -190,7 +190,7 @@ pub(super) fn board_wire_query(
 ) -> Result<(DaemonTaskBoardQuery, bool), MulticaError> {
     let status_group = match query.filter {
         RemoteBoardFilter::All => None,
-        RemoteBoardFilter::Queued => Some("queued".to_owned()),
+        RemoteBoardFilter::Queued => Some("queued,active".to_owned()),
         RemoteBoardFilter::Running => Some("active".to_owned()),
         RemoteBoardFilter::Finished => Some("done".to_owned()),
     };
@@ -385,6 +385,7 @@ fn map_group(issue: DaemonTaskBoardIssue) -> RemoteTaskGroupVm {
         (Some(raw), Some(name)) if !ISSUE_STATUS_CATEGORIES.contains(&raw.as_str()) => Some(name),
         _ => None,
     };
+    let project_id = non_empty(issue.project_id);
     let project_name = non_empty(issue.project_name);
     // null/empty plan id = unscheduled; id without name = unresolvable plan.
     let plan_name = match non_empty(issue.release_plan_id) {
@@ -397,6 +398,14 @@ fn map_group(issue: DaemonTaskBoardIssue) -> RemoteTaskGroupVm {
         .map(|row| {
             let node_name = non_empty(row.node_name).or_else(|| non_empty(row.node_key));
             RemoteBoardTaskVm {
+                // A task from another project must never disappear from the manual queue.
+                auto_execute: row.auto_execute.filter(|flag| {
+                    !*flag
+                        || (row.project_id == project_id
+                            && project_id.is_some()
+                            && non_empty(row.flow_node_run_id).is_some())
+                }),
+                needs_attention: false,
                 is_node_task: (node_name.is_some() || non_empty(row.node_id).is_some())
                     .then_some(true),
                 remote_task_id: row.task_id,
@@ -410,6 +419,8 @@ fn map_group(issue: DaemonTaskBoardIssue) -> RemoteTaskGroupVm {
         })
         .collect();
     RemoteTaskGroupVm {
+        project_id,
+        auto_executable: false,
         issue_id,
         issue_key,
         issue_title,
@@ -536,6 +547,19 @@ pub(super) fn map_preview(
                 .or(task.flow_round)
                 .is_some_and(|round| round > 0)
     });
+    let auto_target = task.flow.as_ref().and_then(|flow| {
+        if !is_node_task || task.auto_execute != Some(true) {
+            return None;
+        }
+        Some(super::auto::AutoTarget {
+            project_id: non_empty(task.project_id)?,
+            issue_id: non_empty(task.issue_id)?,
+            flow_node_run_id: non_empty(task.flow_node_run_id)?,
+            run_id: flow.run.as_ref()?.id.clone()?,
+            node_id: flow.node.as_ref()?.id.clone()?,
+            round: flow.round.or(task.flow_round)?,
+        })
+    });
     let output_fields = task
         .flow
         .and_then(|flow| flow.output_schema)
@@ -545,6 +569,7 @@ pub(super) fn map_preview(
         .map_err(|_| MulticaError::NetworkFailed("invalid preview output fields".into()))?
         .unwrap_or_default();
     Ok(Preview {
+        auto_target,
         goal,
         content,
         materials,

@@ -147,7 +147,8 @@ async function mountRemoteBoard(atlas: ConversationRunModeVm = initialModes.atla
   vi.spyOn(browserApi, 'getRemoteTaskBoard').mockResolvedValue({
     ...scope, nextCursor: null, execution: 'ready', groups: [{
       issueId: 'issue', issueKey: 'GB-7', issueTitle: 'Refunds', issueStatus: 'in_progress', projectName: null, nextCursor: null,
-      tasks: [{ remoteTaskId: locator.remoteTaskId, nodeName: 'Design', round: 2, agentName: 'Designer', status: 'queued', isNodeTask: true }],
+      projectId: null, autoExecutable: false,
+      tasks: [{ remoteTaskId: locator.remoteTaskId, autoExecute: null, nodeName: 'Design', round: 2, agentName: 'Designer', status: 'queued', isNodeTask: true }],
     }],
   });
   vi.spyOn(browserApi, 'getRemoteTaskOptions').mockResolvedValue({ ...scope, projectId: null, items: [], nextCursor: null });

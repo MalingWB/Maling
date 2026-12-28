@@ -5,13 +5,10 @@ use crate::multica::{
     task::{
         board::RemoteQueueLocator,
         delivery_actions::{
-            DraftInputVm, ExportLocalDeliveryFileRequest, LocalDeliveryFileRequest,
-            LocalDeliveryRequest, RecordLocalManualCheckRequest, SaveLocalDeliveryRequest,
-            confirm_local_delivery_defects as confirm, export_local_delivery_file as export_file,
+            ExportLocalDeliveryFileRequest, LocalDeliveryFileRequest, LocalDeliveryRequest,
+            acknowledge_local_delivery as check, export_local_delivery_file as export_file,
             get_local_delivery_state, read_local_delivery_file as read_file,
-            record_local_manual_check as check, review_local_delivery as review,
-            revoke_local_delivery_defects as revoke, save_local_delivery as save,
-            submit_local_delivery as submit,
+            review_local_delivery as review, submit_local_delivery as submit,
         },
         pending::{LocalPendingQuery, list_local_pending_submissions as list_pending},
     },
@@ -42,8 +39,6 @@ const DEFECT: &str = "11111111-1111-4111-8111-111111111111";
 const LINK: &str =
     "https://multica.example.invalid/api/attachments/2a4c6e8f-1b3d-4f5a-9c7e-8d0b2f4a6c8e/download";
 const CREATED: &[u8] = br#"[{"kind":"defect","ordinal":0,"title":"broken link","defect_id":"11111111-1111-4111-8111-111111111111"}]"#;
-/// Definitions without a required field: a note is allowed, not demanded.
-const COUNT_SCHEMA: &[u8] = br#"[{"key":"count","name":"Count","type":"number"}]"#;
 
 type Handle = tauri::AppHandle<MockRuntime>;
 
@@ -190,6 +185,21 @@ impl Gateway for FakeGateway {
             && self.live.load(Ordering::SeqCst)
     }
 
+    fn claim_lost(&self, _: &Target) -> bool {
+        !self.live.load(Ordering::SeqCst)
+    }
+
+    fn forget_claim(&self, _: &Target) {
+        self.live.store(false, Ordering::SeqCst);
+    }
+
+    fn fail(&self, target: &Target, task: &DeliveryTask, _: &str, reason: &str) -> bool {
+        assert_eq!(reason, "agent_blocked");
+        assert_eq!(target.remote_task_id, task.remote_task_id);
+        self.calls.lock().unwrap().push("abandon");
+        self.live.swap(false, Ordering::SeqCst)
+    }
+
     fn send(&self, _: &Target, request: SubmissionRequest<'_>) -> SubmissionReply {
         self.calls.lock().unwrap().push("send");
         *self.sent.lock().unwrap() = Some(request.delivery.clone());
@@ -315,26 +325,6 @@ fn for_task(
     }
 }
 
-fn draft(value: serde_json::Value) -> DraftInputVm {
-    serde_json::from_value(value).unwrap()
-}
-
-fn save_request(request: &LocalDeliveryRequest, draft: DraftInputVm) -> SaveLocalDeliveryRequest {
-    SaveLocalDeliveryRequest {
-        locator: request.locator.clone(),
-        revision: request.revision,
-        draft,
-    }
-}
-
-fn check_request(request: &LocalDeliveryRequest, note: &str) -> RecordLocalManualCheckRequest {
-    RecordLocalManualCheckRequest {
-        locator: request.locator.clone(),
-        revision: request.revision,
-        note: note.into(),
-    }
-}
-
 fn pending(category: &str, generation: u64) -> LocalPendingQuery {
     serde_json::from_value(json!({
         "workspaceId": "ws",
@@ -346,15 +336,7 @@ fn pending(category: &str, generation: u64) -> LocalPendingQuery {
     .unwrap()
 }
 
-/// The four writes share one chain of local checks and must stop at the same step.
 async fn writes(handle: &Handle, request: &LocalDeliveryRequest, code: &str) {
-    let note = draft(json!({"conclusion": "pass", "note": "edited"}));
-    expect_error(
-        save(handle.clone(), save_request(request, note)).await,
-        code,
-    );
-    expect_error(confirm(handle.clone(), request.clone()).await, code);
-    expect_error(revoke(handle.clone(), request.clone()).await, code);
     expect_error(submit(handle.clone(), request.clone()).await, code);
 }
 
@@ -404,21 +386,6 @@ async fn writes_require_registration_input_gateway_capability_and_readiness() {
     ] {
         writes(&handle, &bad, "delivery.invalid_request").await;
     }
-    for bad in [
-        json!({"conclusion": "unknown"}),
-        json!({"conclusion": "pass", "fields": {"count": true}}),
-        json!({"conclusion": "pass", "blockCategory": "upstream"}),
-        json!({"conclusion": "blocked", "reason": "x", "blockCategory": "issue"}),
-        json!({"conclusion": "fail", "reason": "x", "bugIds": ["not-a-uuid"]}),
-        json!({"conclusion": "fail", "reason": "x", "bugIds": [FIXED, FIXED]}),
-        json!({"conclusion": "fail", "reason": "x",
-               "defects": [{"title": "t", "severity": "huge", "foundStage": "dev"}]}),
-    ] {
-        expect_error(
-            save(handle.clone(), save_request(&current(), draft(bad))).await,
-            "delivery.invalid_request",
-        );
-    }
 
     gateway.ready.store(false, Ordering::SeqCst);
     writes(&handle, &current(), "multica.runtime-offline").await;
@@ -466,12 +433,12 @@ async fn previous_result_is_read_only_while_the_task_is_running() {
         },
     );
     let review_result = json!(review(handle.clone(), request.clone()).await.unwrap());
-    assert_eq!(review_result["writable"], false);
+    assert_eq!(review_result["resubmittable"], false);
     writes(&handle, &request, "delivery.conflict").await;
     assert!(gateway.calls().is_empty());
     shared.lock().unwrap().drop_active_run(REMOTE);
     assert_eq!(
-        json!(review(handle.clone(), request.clone()).await.unwrap())["writable"],
+        json!(review(handle.clone(), request.clone()).await.unwrap())["resubmittable"],
         true
     );
     submit(handle, request).await.unwrap();
@@ -544,7 +511,7 @@ async fn conversation_delivery_is_scoped_to_the_exact_managed_run_and_current_cl
     let resubmittable = || async {
         let run = json!(state(locator()).await.unwrap().unwrap());
         let page = json!(
-            list_pending(handle.clone(), pending("revise", target.generation))
+            list_pending(handle.clone(), pending("attention", target.generation))
                 .await
                 .unwrap()
         );
@@ -553,7 +520,8 @@ async fn conversation_delivery_is_scoped_to_the_exact_managed_run_and_current_cl
         assert_eq!(page["items"][0]["remoteTaskId"], REMOTE);
         assert_eq!(&page["items"][0]["resubmittable"], flag);
         assert_eq!(&draft["resubmittable"], flag);
-        assert_eq!(&draft["writable"], flag);
+        assert_eq!(draft["staleAfterChange"], false);
+        assert!(draft.get("writable").is_none());
         flag.clone()
     };
     let set_row = |state: &'static str, detail: &[u8]| {
@@ -564,6 +532,60 @@ async fn conversation_delivery_is_scoped_to_the_exact_managed_run_and_current_cl
             )
             .unwrap();
     };
+    // A Workflow whose manifest failed node validation has a reservation but
+    // neither a published result nor a confirmed absence. Only the idle owner
+    // may abandon it; the rejected candidate is never a draft.
+    let source: Vec<u8> = db
+        .query_row("SELECT source FROM deliveries", [], |r| r.get(0))
+        .unwrap();
+    db.execute("UPDATE deliveries SET result=NULL, missing_result=0, source=CAST(json_set(CAST(source AS TEXT),'$.producer','workflow') AS BLOB)", []).unwrap();
+    db.execute(
+        "UPDATE submissions SET state='none', detail=NULL, step=NULL",
+        [],
+    )
+    .unwrap();
+    let invalid = json!(state(locator()).await.unwrap().unwrap());
+    assert_eq!(invalid["canAbandon"], true);
+    assert_eq!(invalid["delivery"]["missingResult"], true);
+    assert_eq!(invalid["delivery"]["resubmittable"], false);
+    let owner = crate::multica::task::delivery_actions::resolve_run(&handle, &locator())
+        .unwrap()
+        .unwrap();
+    let busy = crate::multica::task::follow_up::Turn::reserve(&handle, &owner).unwrap();
+    assert!(state(locator()).await.unwrap().is_none());
+    drop(busy);
+    assert!(submit(handle.clone(), request.clone()).await.is_err());
+    assert!(gateway.calls().is_empty());
+    gateway.live.store(false, Ordering::SeqCst);
+    assert!(state(locator()).await.unwrap().is_none());
+    gateway.live.store(true, Ordering::SeqCst);
+    db.execute(
+        "UPDATE deliveries SET source=?1,result=?2",
+        rusqlite::params![source, br#"{"conclusion":"pass"}"#.as_slice()],
+    )
+    .unwrap();
+    // A changed workspace preserves the previous result for review, but only a
+    // new authorized follow-up may replace it. An admitted turn blocks submit.
+    set_row("none", br#"{"code":"delivery.stale_after_change"}"#);
+    let stale = json!(state(locator()).await.unwrap().unwrap());
+    assert_eq!(stale["staleAfterChange"], true);
+    assert_eq!(stale["delivery"]["resubmittable"], false);
+    assert_eq!(stale["canAbandon"], true);
+    let draft = json!(review(handle.clone(), request.clone()).await.unwrap());
+    assert_eq!(draft["staleAfterChange"], true);
+    assert_eq!(draft["resubmittable"], false);
+    let managed = crate::multica::task::delivery_actions::resolve_run(&handle, &locator())
+        .unwrap()
+        .unwrap();
+    let turn = crate::multica::task::follow_up::Turn::reserve(&handle, &managed).unwrap();
+    assert!(managed.current_record().unwrap().replaceable());
+    expect_error(
+        submit(handle.clone(), request.clone()).await,
+        "delivery.conflict",
+    );
+    assert!(crate::multica::task::follow_up::Turn::reserve(&handle, &managed).is_err());
+    drop(turn);
+    assert!(gateway.calls().is_empty());
     // A refusal with no remote write can be sent again while the claim is live and no run
     // is active; a running task keeps its previous result read-only.
     set_row("failed", REJECTED);
@@ -587,7 +609,16 @@ async fn conversation_delivery_is_scoped_to_the_exact_managed_run_and_current_cl
     shared.lock().unwrap().drop_active_run(REMOTE);
     // A row the remote closed, or one that already wrote remotely, is never submitted again.
     set_row("failed", RELEASED);
-    assert_eq!(resubmittable().await, false);
+    let closed = json!(
+        list_pending(handle.clone(), pending("attention", target.generation))
+            .await
+            .unwrap()
+    );
+    assert_eq!(closed["items"], json!([]));
+    assert_eq!(
+        json!(review(handle.clone(), request.clone()).await.unwrap())["resubmittable"],
+        false
+    );
     let created: &[u8] =
         br#"[{"kind":"upload","field":"report","attachment_id":"2a4c6e8f-1b3d-4f5a-9c7e-8d0b2f4a6c8e"}]"#;
     let set_created = |created: &[u8]| {
@@ -633,13 +664,109 @@ async fn conversation_delivery_is_scoped_to_the_exact_managed_run_and_current_cl
     run.uuid = Some(run_uuid);
     write_json(&path, &run).unwrap();
     gateway.live.store(false, Ordering::SeqCst);
-    assert!(state(locator()).await.unwrap().is_none());
+    let archived = json!(state(locator()).await.unwrap().unwrap());
+    assert_eq!(archived["delivery"]["submission"]["state"], "unknown");
+    assert_eq!(archived["delivery"]["resubmittable"], false);
+    assert_eq!(archived["canAbandon"], false);
+    assert_eq!(archived["canContinue"], false);
+    assert!(
+        crate::multica::task::delivery_actions::resolve_run(&handle, &locator())
+            .unwrap()
+            .is_none()
+    );
     gateway.live.store(true, Ordering::SeqCst);
-    check(handle.clone(), check_request(&request, "handled"))
-        .await
-        .unwrap();
+    check(handle.clone(), request.clone()).await.unwrap();
     assert!(state(locator()).await.unwrap().is_none());
     drop((prepared, task));
+}
+
+#[tokio::test]
+async fn reopened_conversation_can_review_a_completed_delivery_without_restoring_a_claim() {
+    use crate::view_models_conversation::ConversationRunLocatorVm;
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let (app, project, target) = desktop(home);
+    let handle = app.handle().clone();
+    let gateway = FakeGateway::new(&target);
+    gateway.install(&app);
+    let local = app
+        .state::<DesktopState>()
+        .app()
+        .unwrap()
+        .with_remote_execution();
+    let (_task, prepared) = local.prepare_conversation_run(&command()).unwrap();
+    let mut run = prepared.run().clone();
+    run.status = gold_band::domain::RunStatus::Completed;
+    run.outcome = Some(RunOutcome::Success);
+    run.execution.phase = gold_band::runtime::RuntimeExecutionPhase::Terminal;
+    write_json(&local.paths.run_file(&run.task_id, &run.id), &run).unwrap();
+    let locator = || ConversationRunLocatorVm {
+        project_id: project.clone(),
+        task_id: run.task_id.clone(),
+        task_uuid: run.task_uuid.clone(),
+        run_id: run.id.clone(),
+    };
+    let mut report = Seed::new(REMOTE, "none", None, 1);
+    report.result = Some(REPORT);
+    report.output_schema = Some(FILE_SCHEMA);
+    seed(&app, &target.scope.origin, &[report]);
+    freeze_report(&app, &target.scope.origin, REMOTE, b"report");
+    let db = database(&app);
+    db.execute("UPDATE deliveries SET
+        task=CAST(json_set(CAST(task AS TEXT),'$.owner.projectId',?1,'$.owner.taskUuid',?2,'$.owner.runUuid',?3) AS BLOB),
+        source=CAST(json_set(CAST(source AS TEXT),'$.locator.projectId',?1,'$.locator.taskUuid',?2,'$.runUuid',?3,'$.locator.taskId',?4,'$.locator.runId',?5) AS BLOB)",
+        rusqlite::params![project, run.task_uuid, run.uuid, run.task_id, run.id]).unwrap();
+    let request = for_task(&target, &registration_id(&app), REMOTE, 1);
+    submit(handle.clone(), request.clone()).await.unwrap();
+    gateway.live.store(false, Ordering::SeqCst);
+    assert!(gateway.registered.get().is_none());
+    let sent = gateway.calls();
+    let archived = json!(
+        get_local_delivery_state(handle.clone(), locator())
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    assert_eq!(archived["delivery"]["submission"]["state"], "accepted");
+    assert_eq!(archived["locator"]["registrationId"], registration_id(&app));
+    assert_eq!(archived["locator"]["remoteTaskId"], REMOTE);
+    assert_eq!(archived["delivery"]["resubmittable"], false);
+    assert_eq!(archived["canAbandon"], false);
+    let review_request = LocalDeliveryRequest {
+        locator: serde_json::from_value(archived["locator"].clone()).unwrap(),
+        revision: archived["delivery"]["revision"].as_u64().unwrap(),
+    };
+    let detail = json!(review(handle.clone(), review_request).await.unwrap());
+    assert_eq!(detail["attachments"][0]["markdownUrl"], LINK);
+    assert_eq!(detail["resubmittable"], false);
+    // The same identity is not a write capability, even for a clean, retryable draft.
+    db.execute(
+        "UPDATE deliveries SET result=?1,attachments=NULL,created=X'5B5D',output_schema=NULL",
+        [br#"{"conclusion":"pass"}"#.as_slice()],
+    )
+    .unwrap();
+    for detail in [RELEASED, REMOTE_ENDED, REJECTED] {
+        db.execute("UPDATE submissions SET state='failed',detail=?1", [detail])
+            .unwrap();
+        let state = json!(
+            get_local_delivery_state(handle.clone(), locator())
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        assert_eq!(state["delivery"]["resubmittable"], false);
+        assert_eq!(state["canAbandon"], false);
+        assert!(submit(handle.clone(), request.clone()).await.is_err());
+    }
+    assert_eq!(gateway.calls(), sent);
+    db.execute("UPDATE deliveries SET task=CAST(json_set(CAST(task AS TEXT),'$.owner.origin.account','foreign') AS BLOB)", []).unwrap();
+    assert!(
+        get_local_delivery_state(handle.clone(), locator())
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -684,7 +811,8 @@ async fn draft_page_preserves_cursor_across_a_full_page_of_expired_claims() {
         second["items"],
         json!([{
             "kind":"submission", "remoteTaskId":REMOTE, "revision":2, "updatedAt":1,
-            "state":"none", "missingResult":true, "resubmittable":true
+            "state":"none", "missingResult":true, "resubmittable":false, "canAcknowledge":false,
+            "projectId":"project-1", "taskId":"task-1", "runId":"run-1", "staleAfterChange":false
         }])
     );
     assert_eq!(second["nextCursor"], json!(null));
@@ -742,27 +870,17 @@ async fn pending_rows_are_resubmittable_only_with_a_live_claim_and_a_clean_recor
                 .collect::<Vec<_>>()
         }
     };
-    // The whole row, as the UI reads it.
-    assert_eq!(
-        items("revise").await[0],
-        json!({
-            "kind": "submission", "remoteTaskId": "released-task", "updatedAt": 2,
-            "revision": 1, "state": "failed", "step": "conclusion",
-            "detail": {"code": "delivery.released"}, "resubmittable": false
-        })
-    );
-
-    // Without a live claim nothing can be submitted.
-    assert_eq!(
-        flags("revise").await,
-        [
-            ("released-task".to_owned(), json!(false)),
-            ("refused-task".to_owned(), json!(false)),
+    // Released and ended executions do not need attention. A clean refusal
+    // becomes actionable only while this exact task is held.
+    let expected = |claimed| {
+        vec![
+            ("lost-task".to_owned(), json!(false)),
+            ("refused-task".to_owned(), json!(claimed)),
         ]
-    );
+    };
+    assert_eq!(flags("attention").await, expected(false));
     let gateway = FakeGateway::new(&target);
     gateway.install(&app);
-    // The claim must name the exact task, not just its scope.
     let mut claimed = target.clone();
     claimed.remote_task_id = "refused-task".into();
     assert!(
@@ -771,34 +889,13 @@ async fn pending_rows_are_resubmittable_only_with_a_live_claim_and_a_clean_recor
             .set((String::new(), String::new(), String::new(), claimed))
             .is_ok()
     );
-    assert_eq!(
-        flags("revise").await,
-        [
-            ("released-task".to_owned(), json!(false)),
-            ("refused-task".to_owned(), json!(true)),
-        ]
-    );
-    // A lost answer stays unusable whatever the remote did with the task.
-    assert_eq!(
-        flags("verify").await,
-        [
-            ("ended-task".to_owned(), json!(false)),
-            ("lost-task".to_owned(), json!(false)),
-        ]
-    );
-    // The claim gone, the clean refusal is no longer resubmittable either.
+    assert_eq!(flags("attention").await, expected(true));
     gateway.live.store(false, Ordering::SeqCst);
-    assert_eq!(
-        flags("revise").await,
-        [
-            ("released-task".to_owned(), json!(false)),
-            ("refused-task".to_owned(), json!(false)),
-        ]
-    );
+    assert_eq!(flags("attention").await, expected(false));
 }
 
 #[tokio::test]
-async fn claim_rules_guard_both_edits_and_submissions_before_any_transport() {
+async fn claim_rules_guard_submissions_before_any_transport() {
     let Some(home) = isolated_home() else {
         return;
     };
@@ -825,47 +922,20 @@ async fn claim_rules_guard_both_edits_and_submissions_before_any_transport() {
                 result: Some(&long),
                 ..Seed::new("length", "none", None, 3)
             },
-            Seed {
-                result: None,
-                revision: 2,
-                ..Seed::new("edit", "none", None, 4)
-            },
         ],
     );
     freeze_report(&app, &target.scope.origin, "upload", b"body");
     let registration = registration_id(&app);
-    let edit = for_task(&target, &registration, "edit", 2);
-    let proposal = for_task(&target, &registration, "fail", 1);
-    confirm(handle.clone(), proposal).await.unwrap();
     *gateway.rules.lock().unwrap() = NodeRules {
         can_fail: false,
         require_output: true,
         attachment_list: false,
     };
-    let vm = json!(review(handle.clone(), edit.clone()).await.unwrap());
-    assert_eq!(vm["canFail"], false);
-    assert_eq!(vm["requireOutput"], true);
-    for (task, input, code) in [
-        (
-            "fail",
-            json!({"conclusion":"fail","reason":"wrong","note":"n"}),
-            "delivery.node_cannot_fail",
-        ),
-        (
-            "upload",
-            json!({"conclusion":"pass","note":"  "}),
-            "delivery.missing_output_note",
-        ),
-        (
-            "length",
-            json!({"conclusion":"pass","note":long_note}),
-            "delivery.output_too_long",
-        ),
+    for (task, code) in [
+        ("fail", "delivery.node_cannot_fail"),
+        ("upload", "delivery.missing_output_note"),
+        ("length", "delivery.output_too_long"),
     ] {
-        expect_error(
-            save(handle.clone(), save_request(&edit, draft(input))).await,
-            code,
-        );
         let request = for_task(&target, &registration, task, 1);
         expect_error(submit(handle.clone(), request.clone()).await, code);
         assert_eq!(
@@ -874,11 +944,6 @@ async fn claim_rules_guard_both_edits_and_submissions_before_any_transport() {
         );
     }
     assert!(gateway.calls().is_empty());
-    let valid = draft(json!({"conclusion":"pass","note":"done"}));
-    assert_eq!(
-        json!(save(handle, save_request(&edit, valid)).await.unwrap())["revision"],
-        3
-    );
 }
 
 #[tokio::test]
@@ -925,7 +990,7 @@ async fn review_projects_each_draft_and_needs_no_gateway() {
         .unwrap();
     connection
         .execute(
-            "UPDATE deliveries SET confirmed_revision=1, created=?1
+            "UPDATE deliveries SET created=?1
              WHERE task_key=(SELECT task_key FROM submissions WHERE remote_task_id='proposal-task')",
             [CREATED],
         )
@@ -945,12 +1010,9 @@ async fn review_projects_each_draft_and_needs_no_gateway() {
             "missingResult": false,
             "conclusion": "pass",
             "fields": [
-                {"key": "report", "name": "Report", "kind": "file", "required": true,
-                 "options": [], "current": "report.html", "frozen": true},
-                {"key": "count", "name": "Count", "kind": "number", "required": false,
-                 "options": [], "current": 3, "frozen": false},
-                {"key": "kind", "name": "Kind", "kind": "enum", "required": true,
-                 "options": ["a", "b"], "current": "a", "frozen": false}
+                {"key":"report","name":"Report","kind":"file","current":"report.html"},
+                {"key":"count","name":"Count","kind":"number","current":3},
+                {"key":"kind","name":"Kind","kind":"enum","current":"a"}
             ],
             "note": "ship it",
             "attachments": [{"field": "report", "name": "report.html", "bytes": 11,
@@ -958,12 +1020,9 @@ async fn review_projects_each_draft_and_needs_no_gateway() {
             "defects": [],
             "bugIds": [],
             "bugIdCount": 0,
-            "confirmed": false,
+            "staleAfterChange": false,
             "submission": {"state": "none"},
             "created": [],
-            "canFail": true,
-            "requireOutput": false,
-            "writable": false,
             "resubmittable": false
         })
     );
@@ -981,13 +1040,10 @@ async fn review_projects_each_draft_and_needs_no_gateway() {
                          "foundStage": "test"}],
             "bugIds": [FIXED],
             "bugIdCount": 1,
-            "confirmed": true,
+            "staleAfterChange": false,
             "submission": {"state": "failed", "step": "create_defect", "ordinal": 1,
                            "detail": {"code": "delivery.create_defect_unknown", "ordinal": 1}},
             "created": [{"kind": "defect", "ordinal": 0, "title": "broken link"}],
-            "canFail": true,
-            "requireOutput": false,
-            "writable": false,
             "resubmittable": false
         })
     );
@@ -1013,20 +1069,17 @@ async fn review_projects_each_draft_and_needs_no_gateway() {
             "missingResult": true,
             "conclusion": null,
             "fields": [
-                {"key": "report", "name": "Report", "kind": "file", "required": true, "options": [], "frozen": false},
-                {"key": "count", "name": "Count", "kind": "number", "required": false, "options": [], "frozen": false},
-                {"key": "kind", "name": "Kind", "kind": "enum", "required": true, "options": ["a", "b"], "frozen": false}
+                {"key":"report","name":"Report","kind":"file"},
+                {"key":"count","name":"Count","kind":"number"},
+                {"key":"kind","name":"Kind","kind":"enum"}
             ],
             "attachments": [],
             "defects": [],
             "bugIds": [],
             "bugIdCount": 0,
-            "confirmed": false,
+            "staleAfterChange": false,
             "submission": {"state": "accepted"},
             "created": [],
-            "canFail": true,
-            "requireOutput": false,
-            "writable": false,
             "resubmittable": false
         })
     );
@@ -1060,106 +1113,25 @@ async fn review_projects_each_draft_and_needs_no_gateway() {
         let request = for_task(&target, &registration, task, 1);
         async move {
             let vm = json!(review(handle, request).await.unwrap());
-            (vm["writable"].clone(), vm["resubmittable"].clone())
+            vm["resubmittable"].clone()
         }
     };
     // A row that already created a defect remotely is never written or sent again (T4),
     // however ready the runtime is.
-    assert_eq!(flags("proposal-task").await, (json!(false), json!(false)));
+    assert_eq!(flags("proposal-task").await, json!(false));
     // A row nothing has been sent for can be written and submitted.
-    assert_eq!(flags("fields-task").await, (json!(true), json!(true)));
+    assert_eq!(flags("fields-task").await, json!(true));
     gateway.ready.store(false, Ordering::SeqCst);
-    assert_eq!(flags("fields-task").await, (json!(false), json!(false)));
+    assert_eq!(flags("fields-task").await, json!(false));
     // After a restart the claim is gone while the gateway itself is ready again.
     gateway.ready.store(true, Ordering::SeqCst);
     gateway.live.store(false, Ordering::SeqCst);
-    assert_eq!(flags("fields-task").await, (json!(false), json!(false)));
+    assert_eq!(flags("fields-task").await, json!(false));
     assert!(
         gateway.calls().is_empty(),
         "a review never reaches transport"
     );
 }
-
-#[tokio::test]
-async fn confirm_and_revoke_defects_compare_and_set_on_the_revision() {
-    let Some(home) = isolated_home() else {
-        return;
-    };
-    let (app, _, target) = desktop(home);
-    let handle = app.handle().clone();
-    let registration = registration_id(&app);
-    let origin = target.scope.origin.clone();
-    seed(
-        &app,
-        &origin,
-        &[
-            Seed {
-                result: Some(FAIL),
-                ..Seed::new("proposal-task", "none", None, 1)
-            },
-            Seed::new("pass-task", "none", None, 2),
-        ],
-    );
-    let gateway = FakeGateway::new(&target);
-    gateway.install(&app);
-    let request = for_task(&target, &registration, "proposal-task", 1);
-    let stored = || async {
-        let vm = json!(review(handle.clone(), request.clone()).await.unwrap());
-        (vm["confirmed"].clone(), vm["writable"].clone())
-    };
-    let vm = json!(confirm(handle.clone(), request.clone()).await.unwrap());
-    assert_eq!(
-        (
-            vm["confirmed"].clone(),
-            vm["submission"].clone(),
-            vm["writable"].clone()
-        ),
-        (json!(true), json!({"state": "none"}), json!(true))
-    );
-    expect_error(
-        confirm(handle.clone(), request.clone()).await,
-        "delivery.conflict",
-    );
-    expect_error(
-        revoke(
-            handle.clone(),
-            for_task(&target, &registration, "proposal-task", 2),
-        )
-        .await,
-        "delivery.conflict",
-    );
-    assert_eq!(stored().await, (json!(true), json!(true)));
-    assert_eq!(
-        json!(revoke(handle.clone(), request.clone()).await.unwrap())["confirmed"],
-        false
-    );
-    expect_error(
-        revoke(handle.clone(), request.clone()).await,
-        "delivery.conflict",
-    );
-    // A draft without proposals has nothing to confirm.
-    expect_error(
-        confirm(
-            handle.clone(),
-            for_task(&target, &registration, "pass-task", 1),
-        )
-        .await,
-        "delivery.conflict",
-    );
-    // A lost claim changes nothing.
-    gateway.live.store(false, Ordering::SeqCst);
-    expect_error(
-        confirm(handle.clone(), request.clone()).await,
-        "delivery.authority_unavailable",
-    );
-    // A lost claim leaves the draft readable but no longer writable.
-    assert_eq!(stored().await, (json!(false), json!(false)));
-    assert!(
-        gateway.calls().is_empty(),
-        "confirmation never reaches transport"
-    );
-}
-
 #[tokio::test]
 async fn submit_returns_the_settled_row_for_each_outcome() {
     let Some(home) = isolated_home() else {
@@ -1173,10 +1145,6 @@ async fn submit_returns_the_settled_row_for_each_outcome() {
         &app,
         &origin,
         &[
-            Seed {
-                result: Some(FAIL),
-                ..Seed::new("proposal-task", "none", None, 1)
-            },
             // One row per outcome: a row that settled cannot be sent again (T4).
             Seed::new("rejected-task", "none", None, 2),
             Seed::new("unknown-task", "none", None, 3),
@@ -1189,11 +1157,6 @@ async fn submit_returns_the_settled_row_for_each_outcome() {
     gateway.install(&app);
     let emitted = updates(&app);
     let request = |task: &str| for_task(&target, &registration, task, 1);
-    expect_error(
-        submit(handle.clone(), request("proposal-task")).await,
-        "delivery.confirmation_required",
-    );
-    assert_eq!(emitted(), 0, "a refused submit emits nothing");
     for (task, reply, submission, resubmittable) in [
         (
             "rejected-task",
@@ -1312,7 +1275,7 @@ async fn submit_returns_the_settled_row_for_each_outcome() {
 }
 
 #[tokio::test]
-async fn submit_creates_confirmed_defects_before_the_conclusion() {
+async fn submit_creates_defects_without_confirmation_before_the_conclusion() {
     let Some(home) = isolated_home() else {
         return;
     };
@@ -1331,13 +1294,6 @@ async fn submit_creates_confirmed_defects_before_the_conclusion() {
     gateway.install(&app);
     let emitted = updates(&app);
     let request = for_task(&target, &registration, "proposal-task", 1);
-    expect_error(
-        submit(handle.clone(), request.clone()).await,
-        "delivery.confirmation_required",
-    );
-    assert!(gateway.calls().is_empty(), "{:?}", gateway.calls());
-    assert_eq!(emitted(), 0);
-    confirm(handle.clone(), request.clone()).await.unwrap();
 
     // A refused creation stops before the conclusion and says where and why.
     gateway.refuse_defect.store(true, Ordering::SeqCst);
@@ -1418,13 +1374,7 @@ async fn submit_releases_a_partial_success_once_and_never_resubmits_it() {
         json!([{"field": "report", "name": "report.html", "bytes": 19,
                 "markdownUrl": LINK, "independent": false}])
     );
-    assert_eq!(
-        (
-            released["writable"].clone(),
-            released["resubmittable"].clone(),
-        ),
-        (json!(false), json!(false))
-    );
+    assert_eq!(released["resubmittable"], false);
     assert_eq!(
         gateway.uploaded.lock().unwrap().as_deref(),
         Some(b"<html>report</html>".as_slice())
@@ -1454,25 +1404,11 @@ async fn submit_releases_a_partial_success_once_and_never_resubmits_it() {
         submit(handle.clone(), request.clone()).await,
         "delivery.not_resubmittable",
     );
-    expect_error(
-        save(
-            handle.clone(),
-            save_request(
-                &request,
-                draft(json!({"conclusion": "pass", "note": "again"})),
-            ),
-        )
-        .await,
-        "delivery.not_resubmittable",
-    );
     assert_eq!(gateway.calls(), ["upload", "send"]);
     // A fresh projection still reads the link from the fact.
     let vm = json!(review(handle, request).await.unwrap());
     assert_eq!(vm["attachments"][0]["markdownUrl"], json!(LINK));
-    assert_eq!(
-        (vm["writable"].clone(), vm["resubmittable"].clone()),
-        (json!(false), json!(false))
-    );
+    assert_eq!(vm["resubmittable"], false);
 }
 
 /// T4: a submission whose answer was lost is settled against the remote before the row is
@@ -1504,11 +1440,7 @@ async fn submit_settles_a_lost_answer_against_the_remote() {
         let request = request(task);
         async move {
             let vm = json!(submit(handle, request).await.unwrap());
-            (
-                vm["submission"].clone(),
-                vm["resubmittable"].clone(),
-                vm["writable"].clone(),
-            )
+            (vm["submission"].clone(), vm["resubmittable"].clone())
         }
     };
 
@@ -1521,7 +1453,7 @@ async fn submit_settles_a_lost_answer_against_the_remote() {
     }));
     assert_eq!(
         settled("landed-task").await,
-        (json!({"state": "accepted"}), json!(false), json!(false))
+        (json!({"state": "accepted"}), json!(false))
     );
     assert_eq!(
         gateway.pauses.load(Ordering::SeqCst),
@@ -1542,7 +1474,6 @@ async fn submit_settles_a_lost_answer_against_the_remote() {
             json!({"state": "unknown", "step": "conclusion",
                    "detail": {"code": "delivery.remote_ended"}}),
             json!(false),
-            json!(false),
         )
     );
 
@@ -1553,7 +1484,6 @@ async fn submit_settles_a_lost_answer_against_the_remote() {
         (
             json!({"state": "unknown", "step": "conclusion",
                    "detail": {"code": "delivery.send_unknown"}}),
-            json!(false),
             json!(false),
         )
     );
@@ -1566,7 +1496,6 @@ async fn submit_settles_a_lost_answer_against_the_remote() {
         (
             json!({"state": "unknown", "step": "conclusion",
                    "detail": {"code": "delivery.send_unknown"}}),
-            json!(false),
             json!(false),
         )
     );
@@ -1606,8 +1535,6 @@ async fn submit_creates_the_defect_with_its_description_and_the_uploaded_evidenc
     let gateway = FakeGateway::new(&target);
     gateway.install(&app);
     let request = for_task(&target, &registration_id(&app), "evidence-task", 1);
-    confirm(handle.clone(), request.clone()).await.unwrap();
-    // The review shows the text so that a later save can send it back unchanged.
     assert_eq!(
         json!(review(handle.clone(), request.clone()).await.unwrap())["defects"],
         json!([{"ordinal": 0, "title": "broken link", "severity": "major",
@@ -1625,93 +1552,6 @@ async fn submit_creates_the_defect_with_its_description_and_the_uploaded_evidenc
             vec![("report.html".into(), UPLOAD.to_string(), Some(LINK.into()))]
         )]
     );
-}
-
-/// A defect's text belongs to the draft: a save keeps it when the caller sends it
-/// back, stores a blank one as none, and keeps the stored text when it is left out.
-#[tokio::test]
-async fn save_and_review_carry_a_defect_description() {
-    let Some(home) = isolated_home() else {
-        return;
-    };
-    let (app, _, target) = desktop(home);
-    let handle = app.handle().clone();
-    seed(
-        &app,
-        &target.scope.origin,
-        &[Seed {
-            // A node with definitions takes a note; one without output takes none.
-            output_schema: Some(COUNT_SCHEMA),
-            result: Some(FAIL),
-            ..Seed::new("describe-task", "none", None, 1)
-        }],
-    );
-    let gateway = FakeGateway::new(&target);
-    gateway.install(&app);
-    let registration = registration_id(&app);
-    let at = |revision: u64| for_task(&target, &registration, "describe-task", revision);
-    let defect = |note: &str, description: Option<&str>| {
-        let mut defect = json!({"title": "broken link", "severity": "major", "foundStage": "test"});
-        if let Some(description) = description {
-            defect["description"] = json!(description);
-        }
-        draft(
-            json!({"conclusion": "fail", "reason": "mismatch", "note": note,
-                     "defects": [defect], "bugIds": [FIXED]}),
-        )
-    };
-
-    // The published draft has no text; a blank one is stored as none.
-    let saved = json!(
-        save(
-            handle.clone(),
-            save_request(&at(1), defect("first look", Some("  ")))
-        )
-        .await
-        .unwrap()
-    );
-    assert_eq!(saved["revision"], 2);
-    assert_eq!(
-        saved["defects"],
-        json!([{"ordinal": 0, "title": "broken link", "severity": "major",
-                "foundStage": "test"}])
-    );
-    let saved = json!(
-        save(
-            handle.clone(),
-            save_request(&at(2), defect("second look", Some("点击后 404")))
-        )
-        .await
-        .unwrap()
-    );
-    assert_eq!(saved["defects"][0]["description"], "点击后 404");
-    // Sending the projection back with another note keeps the text.
-    let saved = json!(
-        save(
-            handle.clone(),
-            save_request(&at(3), defect("third look", Some("点击后 404")))
-        )
-        .await
-        .unwrap()
-    );
-    assert_eq!(
-        (
-            saved["revision"].clone(),
-            saved["defects"][0]["description"].clone()
-        ),
-        (json!(4), json!("点击后 404"))
-    );
-    let saved = json!(
-        save(
-            handle.clone(),
-            save_request(&at(4), defect("fourth look", None))
-        )
-        .await
-        .unwrap()
-    );
-    // A caller that leaves the text out keeps what the draft already holds.
-    assert_eq!(saved["defects"][0]["description"], "点击后 404");
-    assert!(gateway.calls().is_empty(), "a save never reaches transport");
 }
 
 const FILES_SCHEMA: &[u8] = br#"[
@@ -1838,12 +1678,13 @@ async fn frozen_files_are_read_and_exported_through_scope_revision_and_recycling
     let gateway = FakeGateway::new(&target);
     gateway.install(&app);
     let draft_request = for_task(&target, &registration, "files-task", 1);
-    macro_rules! writable {
+    macro_rules! submittable {
         () => {
-            json!(review(handle.clone(), draft_request.clone()).await.unwrap())["writable"].clone()
+            json!(review(handle.clone(), draft_request.clone()).await.unwrap())["resubmittable"]
+                .clone()
         };
     }
-    assert_eq!(writable!(), true);
+    assert_eq!(submittable!(), true);
     let shared = app.state::<SharedMulticaState>().inner().clone();
     shared.lock().unwrap().register_active_run(
         "files-task",
@@ -1859,10 +1700,10 @@ async fn frozen_files_are_read_and_exported_through_scope_revision_and_recycling
             issue_kind: None,
         },
     );
-    assert_eq!(writable!(), false);
+    assert_eq!(submittable!(), false);
     read_file(handle.clone(), at(1, "report")).await.unwrap();
     shared.lock().unwrap().drop_active_run("files-task");
-    assert_eq!(writable!(), true);
+    assert_eq!(submittable!(), true);
 
     // The revision must be the published one, and the field one of its files.
     expect_error(
@@ -2021,169 +1862,7 @@ async fn review_marks_the_files_the_manifest_lists_on_its_own_as_independent() {
 }
 
 #[tokio::test]
-async fn save_publishes_a_new_revision_and_clears_the_submission() {
-    let Some(home) = isolated_home() else {
-        return;
-    };
-    let (app, _, target) = desktop(home);
-    let handle = app.handle().clone();
-    let registration = registration_id(&app);
-    let origin = target.scope.origin.clone();
-    seed(
-        &app,
-        &origin,
-        &[
-            Seed {
-                // A node with definitions takes a note; one without output takes none.
-                output_schema: Some(COUNT_SCHEMA),
-                ..Seed::new("failed-task", "failed", Some(REJECTED), 1)
-            },
-            Seed {
-                output_schema: Some(FILE_SCHEMA),
-                result: Some(REPORT),
-                ..Seed::new("frozen-task", "none", None, 2)
-            },
-            Seed::new("accepted-task", "accepted", None, 3),
-            Seed {
-                output_schema: Some(COUNT_SCHEMA),
-                result: None,
-                revision: 2,
-                ..Seed::new("missing-task", "none", None, 4)
-            },
-        ],
-    );
-    freeze_report(&app, &origin, "frozen-task", b"frozen report");
-    let gateway = FakeGateway::new(&target);
-    gateway.install(&app);
-    let at = |task: &str, revision: u64| for_task(&target, &registration, task, revision);
-
-    let saved = json!(
-        save(
-            handle.clone(),
-            save_request(
-                &at("failed-task", 1),
-                draft(json!({"conclusion": "pass", "note": "double checked"}))
-            )
-        )
-        .await
-        .unwrap()
-    );
-    assert_eq!(
-        (
-            saved["revision"].clone(),
-            saved["note"].clone(),
-            saved["submission"].clone()
-        ),
-        (json!(2), json!("double checked"), json!({"state": "none"}))
-    );
-    // An unchanged draft, a stale revision and content the rules refuse all change nothing.
-    expect_error(
-        save(
-            handle.clone(),
-            save_request(
-                &at("failed-task", 2),
-                draft(json!({"conclusion": "pass", "note": "double checked"})),
-            ),
-        )
-        .await,
-        "delivery.invalid_revision",
-    );
-    expect_error(
-        save(
-            handle.clone(),
-            save_request(&at("failed-task", 1), draft(json!({"conclusion": "pass"}))),
-        )
-        .await,
-        "delivery.conflict",
-    );
-    expect_error(
-        save(
-            handle.clone(),
-            save_request(&at("failed-task", 2), draft(json!({"conclusion": "fail"}))),
-        )
-        .await,
-        "delivery.invalid_revision",
-    );
-    assert_eq!(
-        json!(review(handle.clone(), at("failed-task", 2)).await.unwrap())["note"],
-        "double checked"
-    );
-
-    // A frozen attachment is named by its stored reference or not at all.
-    expect_error(
-        save(
-            handle.clone(),
-            save_request(
-                &at("frozen-task", 1),
-                draft(json!({"conclusion": "pass", "fields": {"report": "other.html"}})),
-            ),
-        )
-        .await,
-        "delivery.invalid_revision",
-    );
-    let frozen = json!(
-        save(
-            handle.clone(),
-            save_request(&at("frozen-task", 1), draft(json!({"conclusion": "pass", "fields": {"report": "report.html"}, "note": "checked"})))
-        )
-        .await
-        .unwrap()
-    );
-    assert_eq!(
-        (
-            frozen["revision"].clone(),
-            frozen["fields"][0]["frozen"].clone(),
-            frozen["attachments"].clone()
-        ),
-        (
-            json!(2),
-            json!(true),
-            json!([{"field": "report", "name": "report.html", "bytes": 13,
-                    "markdownUrl": null, "independent": false}])
-        )
-    );
-    // An accepted conclusion is final.
-    expect_error(
-        save(
-            handle.clone(),
-            save_request(
-                &at("accepted-task", 1),
-                draft(json!({"conclusion": "pass", "note": "late"})),
-            ),
-        )
-        .await,
-        "delivery.conflict",
-    );
-
-    // A missing result is completed here, and the completed draft can be sent.
-    let completed = json!(
-        save(
-            handle.clone(),
-            save_request(
-                &at("missing-task", 2),
-                draft(json!({"conclusion": "pass", "note": "written by hand"}))
-            )
-        )
-        .await
-        .unwrap()
-    );
-    assert_eq!(
-        (
-            completed["revision"].clone(),
-            completed["missingResult"].clone(),
-            completed["conclusion"].clone()
-        ),
-        (json!(3), json!(false), json!("pass"))
-    );
-    assert_eq!(
-        json!(submit(handle.clone(), at("missing-task", 3)).await.unwrap())["submission"],
-        json!({"state": "accepted"})
-    );
-    assert_eq!(gateway.calls(), ["send"]);
-}
-
-#[tokio::test]
-async fn manual_check_hides_failed_and_unknown_rows_without_a_claim() {
+async fn acknowledgement_hides_only_unsettled_irreversible_rows() {
     let Some(home) = isolated_home() else {
         return;
     };
@@ -2217,69 +1896,315 @@ async fn manual_check_hides_failed_and_unknown_rows_without_a_claim() {
     };
     let before = drafts();
     assert_eq!(before.len(), 3);
-    for task in ["failed-task", "unknown-task"] {
-        assert_eq!(
-            json!(
-                check(
-                    handle.clone(),
-                    check_request(&at(task, 1), "handled offline")
-                )
-                .await
-                .unwrap()
-            ),
-            json!({"remoteTaskId": task, "revision": 1})
+    check(handle.clone(), at("unknown-task", 1)).await.unwrap();
+    assert_eq!(emitted(), 1);
+    // Acknowledging twice has the same result. A clean refusal is still
+    // replaceable and must not be hidden, even while offline.
+    check(handle.clone(), at("unknown-task", 1)).await.unwrap();
+    for task in ["idle-task", "failed-task"] {
+        expect_error(
+            check(handle.clone(), at(task, 1)).await,
+            "delivery.conflict",
         );
     }
-    // Acknowledging again only replaces the note.
-    check(
-        handle.clone(),
-        check_request(&at("failed-task", 1), "seen twice"),
-    )
-    .await
-    .unwrap();
     expect_error(
-        check(handle.clone(), check_request(&at("idle-task", 1), "x")).await,
+        check(handle.clone(), at("unknown-task", 2)).await,
         "delivery.conflict",
     );
     expect_error(
-        check(handle.clone(), check_request(&at("failed-task", 2), "x")).await,
-        "delivery.conflict",
-    );
-    expect_error(
-        check(handle.clone(), check_request(&at("failed-task", 1), "   ")).await,
-        "delivery.invalid_revision",
-    );
-    expect_error(
-        check(handle.clone(), check_request(&at("failed-task", 0), "x")).await,
+        check(handle.clone(), at("unknown-task", 0)).await,
         "delivery.invalid_request",
     );
-
-    // Both lists are empty and the drafts were not touched.
-    for category in ["verify", "revise"] {
-        let page = json!(
-            list_pending(handle.clone(), pending(category, target.generation))
-                .await
-                .unwrap()
-        );
-        assert_eq!(page["items"], json!([]), "{category}");
-    }
-    assert_eq!(drafts(), before);
-    assert_eq!(emitted(), 0, "an acknowledgement emits nothing");
-    let connection = database(&app);
-    let notes = connection
-        .prepare("SELECT remote_task_id, note FROM submissions WHERE note IS NOT NULL ORDER BY 1")
-        .unwrap()
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .unwrap()
-        .map(Result::unwrap)
-        .collect::<Vec<_>>();
-    assert_eq!(
-        notes,
-        [
-            ("failed-task".to_owned(), "seen twice".to_owned()),
-            ("unknown-task".to_owned(), "handled offline".to_owned()),
-        ]
+    let page = json!(
+        list_pending(handle, pending("attention", target.generation))
+            .await
+            .unwrap()
     );
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page["items"][0]["remoteTaskId"], "failed-task");
+    assert_eq!(drafts(), before);
+    assert!(
+        serde_json::from_value::<LocalDeliveryRequest>(
+            json!({"locator":at("unknown-task",1).locator,"revision":1,"note":"obsolete"})
+        )
+        .is_err()
+    );
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Intervention {
+    Continue,
+    Abandon,
+    Cancel,
+    Expired,
+    Completed,
+}
+
+async fn paused_worker(action: Intervention) {
+    use crate::{
+        multica::{
+            bridge,
+            task::{
+                Binding,
+                interventions::{abandon_remote_task, continue_remote_task, needs_attention, poll},
+            },
+        },
+        view_models_conversation::ConversationRunLocatorVm,
+    };
+    use gold_band::{
+        app::multica_task::LaunchMode,
+        config::RemoteRetryOwner,
+        domain::{PauseReason, RunStatus},
+    };
+    let Some(home) = isolated_home() else { return };
+    let (base, server) = super::gateway_http::mock_http(if action == Intervention::Cancel {
+        vec![
+            (200, r#"{"status":"cancelled"}"#.into()),
+            (200, "{}".into()),
+        ]
+    } else if action == Intervention::Completed {
+        vec![(200, r#"{"status":"completed"}"#.into())]
+    } else {
+        vec![]
+    });
+    let adapter = offline_adapter(&home);
+    let (app, project, target) = configured_desktop(home, adapter, base);
+    let handle = app.handle().clone();
+    let shared = app.state::<SharedMulticaState>().inner().clone();
+    let gateway = FakeGateway::new(&target);
+    gateway.install(&app);
+    let local = app
+        .state::<DesktopState>()
+        .app()
+        .unwrap()
+        .with_remote_execution();
+    let (_task, prepared) = local.prepare_conversation_run(&command()).unwrap();
+    let mut run = prepared.run().clone();
+    run.status = RunStatus::Paused;
+    run.outcome = None;
+    run.pause_reason = Some(PauseReason::ProcessInterrupted);
+    write_json(&local.paths.run_file(&run.task_id, &run.id), &run).unwrap();
+    let task = DeliveryTask {
+        owner: RemoteRetryOwner {
+            origin: target.scope.origin.clone(),
+            workspace_id: target.scope.workspace_id.clone(),
+            runtime_id: target.scope.runtime_id.clone(),
+            agent_id: "agent".into(),
+            issue_id: Some("issue".into()),
+            project_id: project.clone(),
+            task_uuid: run.task_uuid.clone().unwrap(),
+            run_uuid: run.uuid.clone().unwrap(),
+        },
+        remote_task_id: REMOTE.into(),
+        flow_run_id: "flow".into(),
+        flow_node_id: "dev".into(),
+        flow_round: 1,
+    };
+    assert!(
+        gateway
+            .registered
+            .set((
+                project.clone(),
+                task.owner.task_uuid.clone(),
+                task.owner.run_uuid.clone(),
+                target.clone()
+            ))
+            .is_ok()
+    );
+    let locator = || ConversationRunLocatorVm {
+        project_id: project.clone(),
+        task_id: run.task_id.clone(),
+        task_uuid: run.task_uuid.clone(),
+        run_id: run.id.clone(),
+    };
+    let binding = Arc::new(Binding {
+        target: target.clone(),
+        registration: shared.lock().unwrap().runtime_ids["ws"].clone(),
+        control: Default::default(),
+        run: OnceLock::new(),
+        auto_target: None,
+    });
+    assert!(binding.control.task.set(task.clone()).is_ok());
+    let active = ActiveRemoteRun {
+        transcript_delivery: Default::default(),
+        workspace_id: "ws".into(),
+        local_project_id: project.clone(),
+        local_task_id: run.task_id.clone(),
+        local_run_id: run.id.clone(),
+        issue_id: task.owner.issue_id.clone(),
+        title: None,
+        started_at: run.started_at.clone(),
+        issue_kind: None,
+    };
+    assert!(
+        shared
+            .lock()
+            .unwrap()
+            .register_delivery(REMOTE, active, &binding)
+    );
+    let worker = Arc::new(DesktopGateway {
+        app: handle.clone(),
+        shared: shared.clone(),
+        binding: binding.clone(),
+        gateway: gateway.clone(),
+        delivery: Default::default(),
+        claim_read: Default::default(),
+    });
+    let current = worker.clone();
+    let pinned = target.clone();
+    use tauri::Listener;
+    let (signal, mut ready) = tokio::sync::mpsc::channel(1);
+    app.listen_any(crate::remote::REMOTE_TASKS_UPDATED_EVENT, move |_| {
+        let _ = signal.try_send(());
+    });
+    let wait_run = run.clone();
+    let (ended, done) = tokio::sync::oneshot::channel();
+    let waiting = std::thread::spawn(move || {
+        let resumed = current.wait_for_resume(
+            &pinned,
+            &task,
+            &wait_run,
+            if action == Intervention::Expired {
+                LaunchMode::Automatic
+            } else {
+                LaunchMode::Manual
+            },
+        );
+        let _ = ended.send(());
+        resumed
+    });
+    tokio::time::timeout(WAIT, ready.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(needs_attention(&handle, REMOTE));
+    let state = json!(
+        get_local_delivery_state(handle.clone(), locator())
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    assert_eq!(state["paused"], true);
+    assert_eq!(state["canContinue"], true);
+    assert_eq!(state["canAbandon"], true);
+    assert!(state["delivery"].is_null());
+    let other = || ConversationRunLocatorVm {
+        task_uuid: Some("wrong".into()),
+        ..locator()
+    };
+    assert!(continue_remote_task(handle.clone(), other()).await.is_err());
+    assert!(abandon_remote_task(handle.clone(), other()).await.is_err());
+    assert!(needs_attention(&handle, REMOTE));
+    match action {
+        Intervention::Continue => {
+            *gateway.task_live.lock().unwrap() = None;
+            assert!(
+                continue_remote_task(handle.clone(), locator())
+                    .await
+                    .is_err()
+            );
+            assert!(needs_attention(&handle, REMOTE));
+            *gateway.task_live.lock().unwrap() = Some(true);
+            continue_remote_task(handle.clone(), locator())
+                .await
+                .unwrap();
+            assert!(
+                continue_remote_task(handle.clone(), locator())
+                    .await
+                    .is_err()
+            );
+        }
+        Intervention::Abandon => {
+            abandon_remote_task(handle.clone(), locator())
+                .await
+                .unwrap();
+            assert!(
+                abandon_remote_task(handle.clone(), locator())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(gateway.calls(), ["abandon"]);
+        }
+        Intervention::Expired => {
+            gateway.forget_claim(&target);
+            // No heartbeat or user signal: a confirmed credential loss must
+            // release the worker even while its runtime registration survives.
+            tokio::time::timeout(WAIT, done).await.unwrap().unwrap();
+            assert!(gateway.calls().is_empty());
+        }
+        Intervention::Completed => {
+            use gold_band::{
+                app::multica_task::close_unfinished,
+                multica_delivery::local::{DeliveryStore, Settlement},
+            };
+            let task = binding.control.task.get().unwrap();
+            seed(
+                &app,
+                &target.scope.origin,
+                &[Seed::new(REMOTE, "unknown", Some(LOST), 1)],
+            );
+            database(&app).execute("UPDATE deliveries SET task=?1, source=CAST(json_set(CAST(source AS TEXT),'$.locator.projectId',?2,'$.locator.taskUuid',?3,'$.runUuid',?4,'$.locator.taskId',?5,'$.locator.runId',?6) AS BLOB)",rusqlite::params![serde_json::to_vec(task).unwrap(), project, task.owner.task_uuid,task.owner.run_uuid,run.task_id,run.id]).unwrap();
+            let client =
+                bridge::multica_client(&bridge::desktop_context(&handle).unwrap()).unwrap();
+            poll(handle.clone(), client, target.generation).await;
+            assert!(!worker.may_report(&target));
+            assert!(!gateway.holds_claim(&target));
+            *gateway.task_live.lock().unwrap() = Some(false);
+            *gateway.node.lock().unwrap() = Some(Some(NodeState {
+                state: "done".into(),
+                round: Some(1),
+                fields: Some(json!({})),
+                ..Default::default()
+            }));
+            let store = DeliveryStore::open(&local.paths).unwrap();
+            let reader: Arc<dyn Gateway> = worker.clone();
+            let closed = close_unfinished(&store, &reader, &target, task, 1, true).unwrap();
+            assert!(matches!(closed, Some((_, Settlement::AcceptedLate))));
+            assert!(!worker.may_report(&target));
+            assert!(gateway.calls().is_empty());
+            assert!(gateway.released.lock().unwrap().is_empty());
+        }
+        Intervention::Cancel => {
+            let client =
+                bridge::multica_client(&bridge::desktop_context(&handle).unwrap()).unwrap();
+            poll(handle.clone(), client.clone(), target.generation + 1).await;
+            assert!(needs_attention(&handle, REMOTE));
+            poll(handle.clone(), client.clone(), target.generation).await;
+            poll(handle.clone(), client, target.generation).await;
+            assert!(gateway.calls().is_empty());
+        }
+    }
+    assert_eq!(waiting.join().unwrap(), action == Intervention::Continue);
+    assert_eq!(worker.may_report(&target), action == Intervention::Continue);
+    assert!(!needs_attention(&handle, REMOTE));
+    let requests = server.join().unwrap();
+    if action == Intervention::Cancel {
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].starts_with("GET /api/daemon/tasks/remote-task/status "));
+        assert!(requests[1].starts_with("POST /api/daemon/tasks/remote-task/cancel-ack "));
+        assert!(!gateway.holds_claim(&target));
+    }
+}
+
+#[tokio::test]
+async fn continue_only_wakes_the_authorized_waiting_worker_once() {
+    paused_worker(Intervention::Continue).await;
+}
+#[tokio::test]
+async fn abandonment_wakes_waiter_and_reports_agent_blocked_once() {
+    paused_worker(Intervention::Abandon).await;
+}
+#[tokio::test]
+async fn heartbeat_cancellation_revokes_and_acknowledges_without_failing() {
+    paused_worker(Intervention::Cancel).await;
+}
+
+#[tokio::test]
+async fn paused_worker_exits_on_claim_expiry_without_registration_change() {
+    paused_worker(Intervention::Expired).await;
+}
+
+#[tokio::test]
+async fn completed_poll_does_not_block_late_acceptance_or_restore_writes() {
+    paused_worker(Intervention::Completed).await;
 }

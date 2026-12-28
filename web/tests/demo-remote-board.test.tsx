@@ -32,12 +32,15 @@ it('opens a read-only inline preview and navigates from a paged task to its save
     const button = (id: string) => document.querySelector<HTMLButtonElement>(`[data-testid="remote-${id}"]`);
     await vi.waitFor(async () => {
       await act(async () => { await vi.dynamicImportSettled(); });
-      expect(button('prepare-demo-refund-api')).not.toBeNull();
-    });
+      expect(button('preview-demo-refund-api')).not.toBeNull();
+    }, { timeout: 10_000 });
     expect(preview).not.toHaveBeenCalled();
-    await act(async () => button('prepare-demo-refund-api')!.click());
+    expect(button('execute-demo-refund-api')?.disabled).toBe(true);
+    await act(async () => button('preview-demo-refund-api')!.click());
     expect(preview).toHaveBeenCalledTimes(1);
-    expect(button('queue-start')?.disabled).toBe(true);
+    expect(button('queue-content')).not.toBeNull();
+    expect(button('queue-unavailable')).not.toBeNull();
+    expect(button('queue-execute')).toBeNull();
     await act(async () => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
     expect(button('queue-sheet')).toBeNull();
     await act(async () => button('more-groups')!.click());

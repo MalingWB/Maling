@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { browserApi } from '@/api/browser';
 import i18n from '@/i18n';
 import type { RemoteTaskBoardPageVm, RemoteTaskBoardQuery } from '@/types';
-import { byId, click, deferred, group, localTask, other, page, press, reads, renderPage, scope, select, typeInto, unavailable } from './remote-task-board-fixture';
+import { absent, byId, click, deferred, group, localTask, other, page, press, reads, renderPage, respond, scope, select, submission, typeInto, unavailable } from './remote-task-board-fixture';
 
 const firstQuery: RemoteTaskBoardQuery = { ...scope, filter: 'all', search: '', projectId: null, issueId: null, cursor: null };
 const board = reads.getRemoteTaskBoard;
@@ -36,6 +36,56 @@ describe('task board', () => {
     expect(reads.previewRemoteQueuedTask).not.toHaveBeenCalled();
     expect(reads.getConversationWorkspaces).not.toHaveBeenCalled();
     expect(reads.getRemoteExecutionHistory).not.toHaveBeenCalled();
+  });
+
+  it('keeps manual and attention rows, then opens the exact pending run only on user request', async () => {
+    const auto = { ...group.tasks[0], autoExecute: true };
+    const active = { ...auto, status: 'running' };
+    board.mockResolvedValue({ ...page, groups: [{ ...group, autoExecutable: true, tasks: [
+      auto, group.tasks[1], { ...active, remoteTaskId: 'unattended' }, { ...active, remoteTaskId: 'paused', needsAttention: true },
+      { ...active, remoteTaskId: 'awaiting' },
+    ] }, { ...group, issueId: 'disabled', tasks: [{ ...auto, remoteTaskId: 'manual' }] }] });
+    reads.getRemoteExecutionSummary.mockResolvedValue({ ...scope, syncComplete: true, tasks: [
+      { ...localTask, id: 'awaiting' }, { ...localTask, id: 'paused' }, { ...localTask, id: 'unrelated' },
+    ] });
+    reads.listLocalPendingSubmissions.mockImplementation(async q => respond(q, q.category === 'attention' ? [
+      submission('awaiting', { projectId: 'original', taskId: 'task-id', runId: 'run-id' }), submission('off-page'),
+    ] : []));
+    const { onSelectRun, onExecuteTask } = await renderPage();
+    expect(absent('remote-task-one')).toBe(false);
+    await press(byId('remote-filter-queued'), 'Enter');
+    expect(latest().filter).toBe('queued');
+    for (const id of ['remote-task-one', 'remote-task-unattended', 'remote-local-unrelated']) expect(absent(id)).toBe(true);
+    for (const id of ['remote-task-two', 'remote-task-manual', 'remote-task-paused', 'local-pending-item-awaiting', 'local-pending-item-off-page']) expect(absent(id)).toBe(false);
+    expect(onSelectRun).not.toHaveBeenCalled();
+    expect(onExecuteTask).not.toHaveBeenCalled();
+    await click(byId('remote-open-paused'));
+    expect(onSelectRun).toHaveBeenLastCalledWith(localTask.projectId, localTask.localTaskId, localTask.runId);
+    await click(byId('remote-open-awaiting'));
+    expect(onSelectRun).toHaveBeenLastCalledWith('original', 'task-id', 'run-id');
+    expect(reads.reviewLocalDelivery).not.toHaveBeenCalled();
+    expect(reads.previewRemoteQueuedTask).not.toHaveBeenCalled();
+    await typeInto(byId('task-search-input'), 'GB-7');
+    await press(byId('task-search-input'), 'Enter');
+    expect(absent('local-pending-item-off-page')).toBe(true);
+    expect(absent('local-pending-item-awaiting')).toBe(false);
+  });
+
+  it('uses the remote project and release plan instead of local names for pending membership', async () => {
+    reads.getRemoteTaskOptions.mockImplementation(async query => ({ ...query, registrationId: page.registrationId, nextCursor: null,
+      items: query.projectId ? [{ id: '-7', name: 'Winter' }] : [{ id: 'cloud:p1', name: 'Billing' }] }));
+    reads.listLocalPendingSubmissions.mockImplementation(async q => respond(q, q.category === 'draft' ? [
+      submission('one', { state: 'none' }), submission('outside', { state: 'none' }),
+    ] : []));
+    board.mockImplementation(async q => ({ ...page, groups: q.planId === '-7' ? [] : [group] }));
+    await renderPage();
+    await press(byId('remote-filter-queued'), 'Enter');
+    await select('remote-board-project', 'Billing');
+    expect(absent('local-pending-item-outside')).toBe(true);
+    expect(absent('local-pending-item-one')).toBe(false);
+    await select('remote-board-plan', 'Winter');
+    expect(latest()).toMatchObject({ projectId: 'cloud:p1', planId: '-7', filter: 'queued' });
+    expect(absent('local-pending-item-one')).toBe(true);
   });
 
   it('shows the workspace name of a custom status and translates builtin ones', async () => {

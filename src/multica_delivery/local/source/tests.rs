@@ -169,7 +169,9 @@ impl DirectFixture {
 
     fn finish_with<'a>(&'a self, completion: DeliveryCompletion<'a>) -> DeliveryFinish<'a> {
         let mode = match &completion {
-            DeliveryCompletion::Direct { .. } => ConversationRunMode::Direct,
+            DeliveryCompletion::Direct { .. } | DeliveryCompletion::FollowUp { .. } => {
+                ConversationRunMode::Direct
+            }
             DeliveryCompletion::Workflow { .. } => ConversationRunMode::Workflow,
         };
         DeliveryFinish {
@@ -427,6 +429,50 @@ fn only_an_explicit_direct_business_follow_up_can_finish_without_another_run_eve
         *project_id = "other".into();
     }
     assert!(!follow_up.accepts(&f.finish()));
+}
+
+#[test]
+fn admitted_follow_up_requires_the_actual_terminal_operation_and_empty_queue() {
+    let mut f = DirectFixture::new(&owner(), "reply", 0);
+    let mut admitted = AcpLifecycleOwner {
+        turn_id: "reply".into(),
+        operation_id: "operation".into(),
+        revision: 4,
+    };
+    f.lifecycle.operation_id = Some(admitted.operation_id.clone());
+    f.lifecycle.revision = 5;
+    let source = DeliverySource::direct(
+        &f.invocation(ConversationRunMode::Direct),
+        DirectDeliveryTurn::ContinueRemoteWork,
+    )
+    .unwrap();
+    let accepts = |admitted: &AcpLifecycleOwner, f: &DirectFixture| {
+        let finish = f.finish_with(DeliveryCompletion::FollowUp {
+            owner: admitted,
+            queue: &f.queue,
+        });
+        assert!(!f.source.accepts(&finish));
+        source.accepts(&finish)
+    };
+    assert!(accepts(&admitted, &f));
+    admitted.revision -= 1;
+    assert!(!accepts(&admitted, &f));
+    admitted.revision += 1;
+    admitted.operation_id = "other".into();
+    assert!(!accepts(&admitted, &f));
+    admitted.operation_id = "operation".into();
+    f.queue.items.push(QueuedPrompt {
+        id: "queued".into(),
+        prompt_id: "next".into(),
+        content: "next".into(),
+        quotes: vec![],
+        role: None,
+        attachment_paths: vec![],
+        workspace_files: vec![],
+        created_at: "2".into(),
+        state: QueuedPromptState::Queued,
+    });
+    assert!(!accepts(&admitted, &f));
 }
 
 fn begin_pass(store: &DeliveryStore, task: &DeliveryTask, source: &DeliverySource) -> DeliveryTurn {

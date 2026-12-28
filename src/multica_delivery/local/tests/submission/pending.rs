@@ -40,7 +40,7 @@ fn pending_ids(page: &PendingPage) -> Vec<&str> {
 }
 
 #[test]
-fn pending_lists_failed_and_unknown_in_separate_categories_within_scope() {
+fn pending_lists_unsettled_failures_and_unknown_together_within_scope() {
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
     let failed = remote(&task, "remote-1");
@@ -50,10 +50,8 @@ fn pending_lists_failed_and_unknown_in_separate_categories_within_scope() {
     let accepted = remote(&task, "remote-3");
     settle(&store, &accepted, SubmissionReply::Accepted);
     let checked = remote(&task, "remote-4");
-    let (_, checked_revision) = settle(&store, &checked, SubmissionReply::Rejected);
-    store
-        .record_manual_check(&checked, checked_revision, "seen")
-        .unwrap();
+    let (_, checked_revision) = settle(&store, &checked, SubmissionReply::Unknown);
+    store.acknowledge(&checked, checked_revision).unwrap();
     let mut foreign_owner = task.owner.clone();
     foreign_owner.workspace_id = "workspace-2".into();
     let mut foreign = remote(&task, "remote-5");
@@ -61,24 +59,35 @@ fn pending_lists_failed_and_unknown_in_separate_categories_within_scope() {
     settle(&store, &foreign, SubmissionReply::Rejected);
 
     let current = scope(&task);
-    let verify = store
-        .pending_submissions(|| Some(current.clone()), PendingCategory::Verify, None)
+    let attention = store
+        .pending_submissions(|| Some(current.clone()), PendingCategory::Attention, None)
         .unwrap();
-    assert_eq!(pending_ids(&verify), ["remote-2"]);
-    assert!(verify.next_cursor.is_none());
-    let item = &verify.items[0];
+    let mut ids = pending_ids(&attention);
+    ids.sort();
+    assert_eq!(ids, ["remote-1", "remote-2"]);
+    assert!(attention.next_cursor.is_none());
+    let item = attention
+        .items
+        .iter()
+        .find(|i| i.remote_task_id == "remote-2")
+        .unwrap();
+    let source = record(&store, &unknown).source;
+    assert_eq!(item.project_id.as_ref(), Some(&source.locator.project_id));
+    assert_eq!(item.task_id.as_ref(), Some(&source.locator.task_id));
+    assert_eq!(item.run_id.as_ref(), Some(&source.locator.run_id));
+    assert!(!item.resubmittable);
     assert_eq!(item.revision, unknown_revision);
     let submission = item.submission.as_ref().unwrap();
     assert_eq!(submission.state, SubmissionState::Unknown);
     assert_eq!(submission.step, Some(SubmissionStep::Conclusion));
     assert_eq!(submission.detail, Some(Stop::SendUnknown));
 
-    let revise = store
-        .pending_submissions(|| Some(current.clone()), PendingCategory::Revise, None)
+    let item = attention
+        .items
+        .iter()
+        .find(|i| i.remote_task_id == "remote-1")
         .unwrap();
-    assert_eq!(pending_ids(&revise), ["remote-1"]);
-    assert!(revise.next_cursor.is_none());
-    let item = &revise.items[0];
+    assert!(item.resubmittable);
     let submission = item.submission.as_ref().unwrap();
     assert_eq!(submission.state, SubmissionState::Failed);
     assert_eq!(submission.step, Some(SubmissionStep::Conclusion));
@@ -118,7 +127,6 @@ fn failed_after_defect_creation_is_read_only_in_both_summaries_and_detail() {
     let draft = br#"{"conclusion":"fail","reason":"mismatch","defects":[{"title":"broken link","severity":"major","found_stage":"test"}]}"#;
     let revision = publish(&store, &task, &f, None, 0, draft);
     let live = || Some(authority(&task, &f, None));
-    store.confirm_defects(&task, revision, live).unwrap();
     let failed = store
         .submit(
             &task,
@@ -133,7 +141,7 @@ fn failed_after_defect_creation_is_read_only_in_both_summaries_and_detail() {
     assert_eq!(failed.detail, Some(Stop::SendRejected));
     let current = || Some(scope(&task));
     let page = store
-        .pending_submissions(current, PendingCategory::Revise, None)
+        .pending_submissions(current, PendingCategory::Attention, None)
         .unwrap();
     let run = store
         .pending_run_state(current, &task.remote_task_id)
@@ -179,7 +187,7 @@ fn invalid_created_is_isolated_from_clean_refusals() {
             )
             .unwrap();
         let page = store
-            .pending_submissions(current, PendingCategory::Revise, None)
+            .pending_submissions(current, PendingCategory::Attention, None)
             .unwrap();
         assert_eq!(page.items.len(), 2);
         for item in page.items {
@@ -195,6 +203,35 @@ fn invalid_created_is_isolated_from_clean_refusals() {
             Err(StoreError::Corrupt)
         ));
     }
+}
+
+#[test]
+fn a_foreign_source_never_exposes_a_conversation_link_or_authorizes_a_retry() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    settle(&store, &task, SubmissionReply::Rejected);
+    let mut other = task.owner.clone();
+    other.run_uuid = Uuid::new_v4().to_string();
+    let foreign = DirectFixture::new(&other, "foreign", 0);
+    store
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE deliveries SET source=?1",
+            [store::encode(&foreign.source).unwrap()],
+        )
+        .unwrap();
+    let current = || Some(scope(&task));
+    let page = store
+        .pending_submissions(current, PendingCategory::Attention, None)
+        .unwrap();
+    let item = &page.items[0];
+    assert!(item.project_id.is_none() && item.task_id.is_none() && item.run_id.is_none());
+    assert!(!item.resubmittable);
+    assert!(matches!(
+        store.pending_run_state(current, &task.remote_task_id),
+        Err(StoreError::InvalidSource)
+    ));
 }
 
 #[test]
@@ -242,8 +279,8 @@ fn pending_pages_are_served_by_the_pending_index_without_a_sort() {
     let conn = store.connection().unwrap();
     let sql = crate::multica_delivery::local::submission::pending::page_sql;
     for (category, after) in [
-        (PendingCategory::Revise, false),
-        (PendingCategory::Revise, true),
+        (PendingCategory::Attention, false),
+        (PendingCategory::Attention, true),
         (PendingCategory::Draft, false),
         (PendingCategory::Draft, true),
     ] {
@@ -271,11 +308,19 @@ fn pending_paginates_fifty_rows_and_cursor_is_strict() {
     let store = DeliveryStore::open(&paths).unwrap();
     for index in 0..53 {
         let current = remote(&task, &format!("remote-{index:02}"));
-        settle(&store, &current, SubmissionReply::Rejected);
+        settle(
+            &store,
+            &current,
+            if index % 2 == 0 {
+                SubmissionReply::Rejected
+            } else {
+                SubmissionReply::Unknown
+            },
+        );
     }
     let current = scope(&task);
     let first = store
-        .pending_submissions(|| Some(current.clone()), PendingCategory::Revise, None)
+        .pending_submissions(|| Some(current.clone()), PendingCategory::Attention, None)
         .unwrap();
     assert_eq!(first.items.len(), 50);
     let cursor = first.next_cursor.as_ref().expect("more pages");
@@ -284,7 +329,7 @@ fn pending_paginates_fifty_rows_and_cursor_is_strict() {
     let second = store
         .pending_submissions(
             || Some(current.clone()),
-            PendingCategory::Revise,
+            PendingCategory::Attention,
             Some(&decoded),
         )
         .unwrap();
@@ -303,7 +348,7 @@ fn pending_paginates_fifty_rows_and_cursor_is_strict() {
     assert!(matches!(
         store.pending_submissions(
             || Some(current.clone()),
-            PendingCategory::Verify,
+            PendingCategory::Draft,
             Some(&decoded)
         ),
         Err(StoreError::Conflict)
@@ -316,7 +361,7 @@ fn pending_paginates_fifty_rows_and_cursor_is_strict() {
     assert!(matches!(
         store.pending_submissions(
             || Some(other.clone()),
-            PendingCategory::Revise,
+            PendingCategory::Attention,
             Some(&decoded)
         ),
         Err(StoreError::Conflict)
@@ -357,65 +402,81 @@ fn pending_paginates_fifty_rows_and_cursor_is_strict() {
 }
 
 #[test]
-fn manual_check_hides_only_from_pending_and_keeps_stop() {
+fn acknowledge_only_hides_unresolved_non_replayable_rows_and_preserves_the_stop() {
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
-    let (f, revision) = settle(&store, &task, SubmissionReply::Rejected);
+    let (_, revision) = settle(&store, &task, SubmissionReply::Unknown);
+    let mut foreign = task.clone();
+    foreign.flow_round += 1;
     assert!(matches!(
-        store.record_manual_check(&task, revision, "   "),
-        Err(StoreError::InvalidRevision)
+        store.acknowledge(&foreign, revision),
+        Err(StoreError::InvalidClaim)
     ));
     assert!(matches!(
-        store.record_manual_check(&task, revision, &"x".repeat(4097)),
-        Err(StoreError::InvalidRevision)
-    ));
-    assert!(matches!(
-        store.record_manual_check(&task, revision + 1, "seen"),
+        store.acknowledge(&task, revision + 1),
         Err(StoreError::Conflict)
     ));
-    store.record_manual_check(&task, revision, "seen").unwrap();
-    let current = scope(&task);
-    let page = store
-        .pending_submissions(|| Some(current.clone()), PendingCategory::Revise, None)
-        .unwrap();
-    assert!(page.items.is_empty());
-    let saved = record(&store, &task).submission;
-    assert_eq!(saved.state, SubmissionState::Failed);
-    assert_eq!(saved.detail, Some(Stop::SendRejected));
-    assert!(saved.manually_checked_at.is_some());
-    assert_eq!(saved.note.as_deref(), Some("seen"));
-
+    store.acknowledge(&task, revision).unwrap();
+    let saved = record(&store, &task);
+    assert_eq!(saved.submission.state, SubmissionState::Unknown);
+    assert_eq!(saved.submission.detail, Some(Stop::SendUnknown));
+    assert!(saved.submission.manually_checked_at.is_some());
     drop(store);
-    let reopened = DeliveryStore::open(&paths).unwrap();
-    let page = reopened
-        .pending_submissions(|| Some(current.clone()), PendingCategory::Revise, None)
-        .unwrap();
-    assert!(page.items.is_empty());
-    assert_eq!(
-        record(&reopened, &task).submission.note.as_deref(),
-        Some("seen")
+    let store = DeliveryStore::open(&paths).unwrap();
+    store.acknowledge(&task, revision).unwrap();
+    assert_eq!(record(&store, &task), saved);
+    let current = || Some(scope(&task));
+    assert!(
+        store
+            .pending_submissions(current, PendingCategory::Attention, None)
+            .unwrap()
+            .items
+            .is_empty()
     );
-    let auth = authority(&task, &f, None);
-    let accepted = reopened
-        .submit(
-            &task,
-            revision,
-            || Some(auth.clone()),
-            |_| unreachable!(),
-            |_| unreachable!(),
-            |_| unreachable!(),
-            |_| SubmissionReply::Accepted,
-        )
-        .unwrap();
-    assert_eq!(accepted.state, SubmissionState::Accepted);
-    // The submission starts from a clean row: the acknowledgement does not survive it.
-    assert!(accepted.manually_checked_at.is_none());
-    assert!(accepted.note.is_none());
-    assert_eq!(record(&reopened, &task).submission, accepted);
+    assert!(
+        store
+            .pending_run_state(current, &task.remote_task_id)
+            .unwrap()
+            .is_none()
+    );
+    let retryable = remote(&task, "retryable");
+    let (_, revision) = settle(&store, &retryable, SubmissionReply::Rejected);
     assert!(matches!(
-        reopened.record_manual_check(&task, revision, "again"),
+        store.acknowledge(&retryable, revision),
         Err(StoreError::Conflict)
     ));
+    assert_eq!(
+        pending_ids(
+            &store
+                .pending_submissions(current, PendingCategory::Attention, None)
+                .unwrap()
+        ),
+        ["retryable"]
+    );
+    let draft = remote(&task, "draft");
+    let f = DirectFixture::new(&task.owner, "prompt", 0);
+    let revision = publish(&store, &draft, &f, None, 0, PASS);
+    assert!(matches!(
+        store.acknowledge(&draft, revision),
+        Err(StoreError::Conflict)
+    ));
+    store.mark_remote_ended(&draft, revision).unwrap();
+    assert!(
+        store
+            .pending_submissions(current, PendingCategory::Draft, None)
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .pending_run_state(current, &draft.remote_task_id)
+            .unwrap()
+            .unwrap()
+            .submission
+            .detail,
+        Some(Stop::RemoteEnded)
+    );
 }
 
 #[test]
@@ -440,23 +501,18 @@ fn corrupt_and_hidden_rows_are_isolated_and_fully_hidden_page_advances() {
         )
         .unwrap();
     }
-    let revise = store
-        .pending_submissions(|| Some(current.clone()), PendingCategory::Revise, None)
+    let attention = store
+        .pending_submissions(|| Some(current.clone()), PendingCategory::Attention, None)
         .unwrap();
-    // A damaged projection is reported as corrupt, with the ID recovered from its key.
-    assert_eq!(pending_ids(&revise), ["remote-1"]);
-    assert!(matches!(
-        revise.items[0].submission,
-        Err(StoreError::Corrupt)
-    ));
-    let verify = store
-        .pending_submissions(|| Some(current.clone()), PendingCategory::Verify, None)
-        .unwrap();
-    assert_eq!(pending_ids(&verify), ["remote-2"]);
-    assert!(matches!(
-        verify.items[0].submission,
-        Err(StoreError::Corrupt)
-    ));
+    let mut ids = pending_ids(&attention);
+    ids.sort();
+    assert_eq!(ids, ["remote-1", "remote-2"]);
+    assert!(
+        attention
+            .items
+            .iter()
+            .all(|row| matches!(row.submission, Err(StoreError::Corrupt)))
+    );
 
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
@@ -485,7 +541,7 @@ fn corrupt_and_hidden_rows_are_isolated_and_fully_hidden_page_advances() {
         }
     }
     let first = store
-        .pending_submissions(|| Some(current.clone()), PendingCategory::Revise, None)
+        .pending_submissions(|| Some(current.clone()), PendingCategory::Attention, None)
         .unwrap();
     assert!(first.items.is_empty());
     let cursor = first
@@ -496,7 +552,7 @@ fn corrupt_and_hidden_rows_are_isolated_and_fully_hidden_page_advances() {
     let second = store
         .pending_submissions(
             || Some(current.clone()),
-            PendingCategory::Revise,
+            PendingCategory::Attention,
             Some(&cursor),
         )
         .unwrap();
@@ -568,7 +624,7 @@ fn load_scoped_and_pending_recheck_scope_after_read() {
                     second.clone()
                 }
             },
-            PendingCategory::Revise,
+            PendingCategory::Attention,
             None,
         );
         assert!(matches!(outcome, Err(StoreError::InvalidClaim)));

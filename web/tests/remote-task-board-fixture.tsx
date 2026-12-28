@@ -7,7 +7,7 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import { RemoteTaskManagementPage } from '@/pages/RemoteTaskManagementPage';
 import type {
   LocalDeliveryDraftVm, LocalPendingItemVm, LocalPendingPageVm, LocalPendingQuery,
-  MulticaSettingsVm, RemoteDeliveryOutcomeVm, RemoteQueuePreviewVm, RemoteTaskBoardPageVm, RemoteTaskGroupVm, RemoteTaskVm,
+  MulticaSettingsVm, RemoteQueuePreviewVm, RemoteTaskBoardPageVm, RemoteTaskGroupVm, RemoteTaskVm,
 } from '@/types';
 
 vi.mock('@/api');
@@ -22,16 +22,16 @@ export const settings: MulticaSettingsVm = {
 };
 export const group: RemoteTaskGroupVm = {
   issueId: 'issue', issueKey: 'GB-7', issueTitle: 'Refunds', issueStatus: 'in_review',
-  projectName: 'Billing', planName: 'December', nextCursor: null,
+  projectId: 'cloud:p1', autoExecutable: false, projectName: 'Billing', planName: 'December', nextCursor: null,
   tasks: [
-    { remoteTaskId: 'one', nodeName: 'Design', round: 1, agentName: 'Designer', status: 'queued' },
-    { remoteTaskId: 'two', nodeName: 'Review', round: 2, agentName: 'Reviewer', status: 'queued' },
+    { remoteTaskId: 'one', autoExecute: null, nodeName: 'Design', round: 1, agentName: 'Designer', status: 'queued' },
+    { remoteTaskId: 'two', autoExecute: null, nodeName: 'Review', round: 2, agentName: 'Reviewer', status: 'queued' },
   ],
 };
 export type SubmissionItem = Extract<LocalPendingItemVm, { kind: 'submission' }>;
 /** A pending row as the desktop lists it: unknown, so not taken again, until a test says otherwise. */
 export function submission(remoteTaskId: string, overrides: Partial<SubmissionItem> = {}): LocalPendingItemVm {
-  return { kind: 'submission', remoteTaskId, updatedAt: 1_757_379_600, revision: 2, state: 'unknown', step: 'conclusion', resubmittable: false, ...overrides };
+  return { kind: 'submission', remoteTaskId, updatedAt: 1_757_379_600, revision: 2, state: 'unknown', step: 'conclusion', staleAfterChange: false, resubmittable: false, canAcknowledge: true, ...overrides };
 }
 /** The page the desktop answers to a pending read; a continuation keeps the registration it was asked for. */
 export function respond(query: LocalPendingQuery, items: LocalPendingItemVm[], options: { nextCursor?: string | null; registrationId?: string } = {}): LocalPendingPageVm {
@@ -54,13 +54,11 @@ export const readyPreview: RemoteQueuePreviewVm = {
 };
 export const absent = (id: string) => document.querySelector(`[data-testid="${id}"]`) === null;
 export const contains = (text: string | null | undefined, expected: string[]) => { for (const part of expected) expect(text, part).toContain(part); };
-export const outcome = (overrides: Partial<RemoteDeliveryOutcomeVm> = {}): RemoteDeliveryOutcomeVm =>
-  ({ revision: 3, conclusion: 'pass', missingResult: false, confirmed: false, resubmittable: true, submission: { state: 'none' }, ...overrides });
-/** A writable pass draft that was never submitted and can still be; tests override the conclusion, stop and facts they need. */
+/** An unsubmitted result. Tests override the conclusion, stop and facts they need. */
 export function draft(remoteTaskId: string, overrides: Partial<LocalDeliveryDraftVm> = {}): LocalDeliveryDraftVm {
   return {
     remoteTaskId, revision: 2, missingResult: false, conclusion: 'pass', fields: [], attachments: [], defects: [], bugIds: [], bugIdCount: 0,
-    confirmed: false, submission: { state: 'none' }, created: [], writable: true, resubmittable: true, ...overrides,
+    staleAfterChange: false, submission: { state: 'none' }, created: [], resubmittable: true, ...overrides,
   };
 }
 export function deferred<T>() {
@@ -94,8 +92,8 @@ beforeEach(() => {
   reads.getRemoteTaskOptions.mockImplementation(async query => ({ ...query, registrationId: query.registrationId ?? page.registrationId, items: [], nextCursor: null }));
   reads.listLocalPendingSubmissions.mockImplementation(async query => respond(query, []));
   // The delivery commands: each test decides which of them answer.
-  for (const write of [reads.recordLocalManualCheck, reads.reviewLocalDelivery, reads.saveLocalDelivery,
-    reads.confirmLocalDeliveryDefects, reads.revokeLocalDeliveryDefects, reads.submitLocalDelivery]) write.mockRejectedValue(unavailable);
+  for (const write of [reads.acknowledgeLocalDelivery, reads.reviewLocalDelivery, reads.submitLocalDelivery,
+    reads.continueRemoteTask, reads.abandonRemoteTask]) write.mockRejectedValue(unavailable);
   for (const read of [reads.getRemoteExecutionSummary, reads.getRemoteExecutionHistory]) {
     read.mockImplementation(async workspaceId => ({ ...scope, workspaceId, syncComplete: true, tasks: [] }));
   }

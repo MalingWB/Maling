@@ -121,7 +121,7 @@ pub(crate) const RUNTIME_CONCLUSION_ATTACHMENTS_V1: &str = "runtime-conclusion-a
 /// 键缺失表示未加载，领取必须失败；未回显时码灵不要求该键。
 pub(crate) const RUNTIME_FLOW_INPUTS_V1: &str = "runtime-flow-inputs-v1";
 
-/// E0 能力键：任务行快照 `auto_execute` 与自动领取（E3）。本批只声明并读取字段。
+/// E0 能力键：任务行快照 `auto_execute` 与自动领取（E3）。
 pub(crate) const RUNTIME_AUTO_EXECUTE_V1: &str = "runtime-auto-execute-v1";
 
 /// 本 daemon 声明的全部能力，随每个请求发送；服务端只在注册时读取。
@@ -246,9 +246,43 @@ pub struct DaemonTaskBoardIssue {
     pub next_tasks_cursor: Option<String>,
 }
 
+/// E3. Fetch just one candidate per idle project; nodes of a project run serially.
+#[derive(Debug, Deserialize)]
+pub(crate) struct DaemonAutoPage {
+    pub tasks: Vec<DaemonAutoTask>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct DaemonAutoTask {
+    pub task_id: String,
+    #[serde(flatten)]
+    pub target: DaemonAutoTarget,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub(crate) struct DaemonAutoTarget {
+    pub project_id: String,
+    pub issue_id: String,
+    pub flow_node_run_id: String,
+    pub run_id: String,
+    pub node_id: String,
+    pub round: u32,
+}
+
+pub(crate) fn daemon_id_segment(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
 /// B1 看板组内任务行。
 #[derive(Debug, Default, Deserialize)]
 pub struct DaemonTaskBoardRow {
+    pub project_id: Option<String>,
+    pub flow_node_run_id: Option<String>,
+    pub auto_execute: Option<bool>,
     #[serde(default)]
     pub task_id: String,
     #[serde(default)]
@@ -1537,6 +1571,40 @@ impl MulticaClient {
         }
     }
 
+    pub(crate) async fn daemon_auto_pending(
+        &self,
+        runtime_id: &str,
+        project_id: &str,
+        cursor: Option<&str>,
+    ) -> Result<DaemonAutoPage, MulticaError> {
+        if !daemon_id_segment(runtime_id) || !daemon_id_segment(project_id) {
+            return Err(MulticaError::RuntimeOffline);
+        }
+        let path = format!("/api/daemon/runtimes/{runtime_id}/tasks/auto-pending");
+        let mut query = vec![
+            ("project_id", project_id.to_owned()),
+            ("limit", "1".to_owned()),
+        ];
+        if let Some(cursor) = cursor {
+            query.push(("cursor", cursor.to_owned()));
+        }
+        let resp = self.daemon_get(&path, &query).await?;
+        map_daemon_task_board_status(&path, resp.status())?;
+        // One row of identifiers and one opaque cursor; never buffer a task backlog.
+        let page = response_bytes(resp, 64 * 1024)
+            .await
+            .and_then(|bytes| serde_json::from_slice::<DaemonAutoPage>(&bytes).ok())
+            .ok_or_else(|| MulticaError::NetworkFailed(path.clone()))?;
+        if page.tasks.len() > 1
+            || page.next_cursor.as_deref().is_some_and(|next| {
+                page.tasks.is_empty() || next.trim().is_empty() || Some(next) == cursor
+            })
+        {
+            return Err(MulticaError::NetworkFailed(path));
+        }
+        Ok(page)
+    }
+
     /// `POST /api/daemon/runtimes/{runtime_id}/tasks/{task_id}/claim` —— 指定领取。
     ///
     /// 单次请求、空 body、Bearer self.token；不附加 `X-Workspace-ID` / `X-Actor-Source` /
@@ -1547,9 +1615,33 @@ impl MulticaClient {
         runtime_id: &str,
         task_id: &str,
     ) -> Result<Option<DaemonTask>, MulticaError> {
+        self.claim_task(runtime_id, task_id, false).await
+    }
+
+    pub(crate) async fn daemon_claim_task_auto(
+        &self,
+        runtime_id: &str,
+        task_id: &str,
+    ) -> Result<Option<DaemonTask>, MulticaError> {
+        if !daemon_id_segment(runtime_id) || !daemon_id_segment(task_id) {
+            return Err(MulticaError::RuntimeOffline);
+        }
+        self.claim_task(runtime_id, task_id, true).await
+    }
+
+    async fn claim_task(
+        &self,
+        runtime_id: &str,
+        task_id: &str,
+        automatic: bool,
+    ) -> Result<Option<DaemonTask>, MulticaError> {
         let path = format!("/api/daemon/runtimes/{runtime_id}/tasks/{task_id}/claim");
-        let resp = self
-            .empty_post(&path)
+        let mut request = self.empty_post_request(&path);
+        if automatic {
+            request = request.header("X-Claim-Mode", "auto");
+        }
+        let resp = request
+            .send()
             .await
             .map_err(|e| MulticaError::NetworkFailed(format!("POST {path} failed: {e}")))?;
         let status = resp.status();
@@ -1559,6 +1651,15 @@ impl MulticaClient {
                 .await
                 .map_err(|e| MulticaError::NetworkFailed(format!("decode {path} failed: {e}")))?;
             return Ok(parsed.task);
+        }
+        if automatic
+            && status == StatusCode::CONFLICT
+            && response_bytes(resp, 8 * 1024)
+                .await
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .is_some_and(|body| body["code"] == "auto_claim_conflict")
+        {
+            return Ok(None);
         }
         match status.as_u16() {
             404 => Ok(None),
@@ -1575,6 +1676,14 @@ impl MulticaClient {
     pub(crate) async fn daemon_start_task(&self, task_id: &str) -> DaemonWriteOutcome {
         let path = format!("/api/daemon/tasks/{task_id}/start");
         self.empty_write_post(&path).await
+    }
+
+    pub(crate) async fn daemon_cancel_ack(&self, task_id: &str) -> DaemonWriteOutcome {
+        if !daemon_id_segment(task_id) {
+            return DaemonWriteOutcome::Rejected;
+        }
+        self.empty_write_post(&format!("/api/daemon/tasks/{task_id}/cancel-ack"))
+            .await
     }
 
     /// `POST /api/daemon/tasks/{task_id}/fail` —— 已确认启动的执行没有成功结束时上报技术
@@ -1724,19 +1833,17 @@ impl MulticaClient {
     }
 
     /// 单次空 body POST（Bearer self.token，不加 `X-Workspace-ID`）。
-    async fn empty_post(&self, path: &str) -> Result<Response, reqwest::Error> {
+    fn empty_post_request(&self, path: &str) -> reqwest::RequestBuilder {
         let mut req = self.http.request(Method::POST, self.url(path));
         if let Some(t) = self.token.as_deref().filter(|t| !t.is_empty()) {
             req = req.bearer_auth(t);
         }
         req.header(reqwest::header::CONTENT_LENGTH, "0")
-            .send()
-            .await
     }
 
     /// 空 body 写请求 → [`DaemonWriteOutcome`]（网络/发送错误 → Unknown）。
     async fn empty_write_post(&self, path: &str) -> DaemonWriteOutcome {
-        match self.empty_post(path).await {
+        match self.empty_post_request(path).send().await {
             Ok(resp) => write_outcome_from_status(resp.status()),
             Err(_) => DaemonWriteOutcome::Unknown,
         }
@@ -4667,6 +4774,92 @@ pub(crate) mod tests {
         for forbidden in ["x-workspace-id", "x-actor-source", "x-task-id"] {
             assert!(!lower.contains(forbidden), "{request}");
         }
+    }
+
+    #[tokio::test]
+    async fn daemon_auto_pending_uses_project_keyset_and_does_not_read_details() {
+        let (base, handle) = mock_http_responses(vec![
+            (
+                200,
+                r#"{"tasks":[{"task_id":"t1","project_id":"p","issue_id":"i","flow_node_run_id":"f","node_id":"n","run_id":"r","round":3}],"next_cursor":"a+/="}"#,
+            ),
+            (200, r#"{"tasks":[],"next_cursor":null}"#),
+        ]);
+        let client = test_client(base);
+        let page = client.daemon_auto_pending("rt", "p", None).await.unwrap();
+        assert_eq!(page.tasks[0].task_id, "t1");
+        assert_eq!(page.tasks[0].target.round, 3);
+        let page = client
+            .daemon_auto_pending("rt", "p", page.next_cursor.as_deref())
+            .await
+            .unwrap();
+        assert!(page.tasks.is_empty());
+        assert!(page.next_cursor.is_none());
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].starts_with(
+            "GET /api/daemon/runtimes/rt/tasks/auto-pending?project_id=p&limit=1 HTTP/"
+        ));
+        assert!(requests[1].contains("&cursor=a%2B%2F%3D"));
+        assert!(requests.iter().all(|r| {
+            r.to_ascii_lowercase()
+                .contains("authorization: bearer pat-test")
+        }));
+    }
+
+    #[tokio::test]
+    async fn daemon_auto_conflict_does_not_retry_or_downgrade_and_ack_has_no_claim_header() {
+        let (base, handle) = mock_http_responses(vec![
+            (409, r#"{"code":"auto_claim_conflict"}"#),
+            (409, r#"{"code":"auto_claim_conflict"}"#),
+            (200, r#"{"task":{"id":"t","auto_execute":true}}"#),
+            (200, "{}"),
+        ]);
+        let client = test_client(base);
+        assert!(
+            client
+                .daemon_claim_task_auto("rt", "t")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(client.daemon_claim_task("rt", "t").await.is_err());
+        assert_eq!(
+            client
+                .daemon_claim_task_auto("rt", "t")
+                .await
+                .unwrap()
+                .unwrap()
+                .auto_execute,
+            Some(true)
+        );
+        assert_eq!(
+            client.daemon_cancel_ack("t").await,
+            DaemonWriteOutcome::Accepted
+        );
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 4);
+        for (index, request) in requests.iter().enumerate() {
+            let headers = request.to_ascii_lowercase();
+            assert!(headers.contains("authorization: bearer pat-test"));
+            assert_eq!(
+                headers.contains("x-claim-mode: auto"),
+                matches!(index, 0 | 2)
+            );
+            assert!(request_body(request).is_empty());
+        }
+        assert!(requests[0].starts_with("POST /api/daemon/runtimes/rt/tasks/t/claim HTTP/"));
+        assert!(requests[3].starts_with("POST /api/daemon/tasks/t/cancel-ack HTTP/"));
+        assert_eq!(
+            client.daemon_cancel_ack("../other").await,
+            DaemonWriteOutcome::Rejected
+        );
+        assert!(
+            client
+                .daemon_claim_task_auto("rt", "x?claim")
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

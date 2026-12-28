@@ -30,7 +30,7 @@ const evidence = { field: 'evidence', name: 'evidence.png', bytes: 2048, indepen
 const fileKey = (field: string) => remoteDeliveryFileWorkspaceResourceKey({ locator, revision: 1, field });
 const draft = (overrides: Partial<LocalDeliveryDraftVm> = {}): LocalDeliveryDraftVm => ({
   remoteTaskId: 'remote-1', revision: 3, missingResult: false, conclusion: 'pass', fields: [], attachments: [report, evidence], defects: [],
-  bugIds: [], bugIdCount: 0, confirmed: false, submission: { state: 'none' }, created: [], writable: true, resubmittable: true, ...overrides,
+  bugIds: [], bugIdCount: 0, staleAfterChange: false, submission: { state: 'none' }, created: [], resubmittable: true, ...overrides,
 });
 const reportText = { title: 'report.md', kind: 'remote-delivery-file', content: '# Delivery report', metadata: { encoding: 'text', mimeType: 'text/markdown', size: 17 } };
 
@@ -48,21 +48,21 @@ function WorkspaceSurface() {
 }
 
 /** The conversation entry: the sheet closes when its caller is told to, and reopens when `epoch` changes. */
-function Page({ entry, revision, epoch }: { entry: 'review' | 'edit'; revision: number; epoch: number }) {
+function Page({ revision, epoch }: { revision: number; epoch: number }) {
   const [open, setOpen] = useState(true);
   useEffect(() => { setOpen(true); }, [epoch]);
   return <RightWorkspaceProvider scope={scope}>
     <TooltipProvider>
       <WorkspaceSurface />
-      {open && <RemoteDeliverySheet locator={locator} revision={revision} stage={entry} onClose={() => setOpen(false)} />}
+      {open && <RemoteDeliverySheet locator={locator} revision={revision} onClose={() => setOpen(false)} />}
     </TooltipProvider>
   </RightWorkspaceProvider>;
 }
 
 let host: HTMLDivElement;
 let root: Root;
-const render = (entry: 'review' | 'edit' = 'review', revision = 3, epoch = 0) =>
-  act(async () => { root.render(<Page entry={entry} revision={revision} epoch={epoch} />); });
+const render = (revision = 3, epoch = 0) =>
+  act(async () => { root.render(<Page revision={revision} epoch={epoch} />); });
 const byId = (id: string) => {
   const el = document.querySelector<HTMLElement>(`[data-testid="${id}"]`);
   if (!el) throw new Error(`Missing ${id}`);
@@ -107,27 +107,7 @@ describe('delivery files at a conversation entry', () => {
     // Reviewing and previewing are reads only: nothing was written.
     expect(reads.reviewLocalDelivery).toHaveBeenCalledExactlyOnceWith({ locator, revision: 3 });
     expect(reads.exportLocalDeliveryFile).not.toHaveBeenCalled();
-    expect(reads.saveLocalDelivery).not.toHaveBeenCalled();
     expect(reads.submitLocalDelivery).not.toHaveBeenCalled();
-  });
-
-  it('offers no preview in the edit layer: a file name is plain text that leaves the editor and its input alone', async () => {
-    await render('edit');
-    expect(byId('remote-delivery-sheet').textContent).toContain(i18n.t('remote.delivery.editTitle'));
-    expect(absent('remote-delivery-file-report-preview')).toBe(true);
-    expect(absent('remote-delivery-file-evidence-preview')).toBe(true);
-    // Saving a copy does not leave the editor.
-    expect(absent('remote-delivery-file-report-save')).toBe(false);
-    await typeInto(byId('remote-delivery-note'), 'Typed note');
-    const name = [...document.querySelectorAll<HTMLElement>('[data-testid="remote-delivery-sheet"] span')]
-      .find(node => node.textContent === report.name)!;
-    await click(name);
-    // Nothing is read or opened, and the sheet keeps what was typed.
-    expect(absent('remote-delivery-sheet')).toBe(false);
-    expect(reads.readLocalDeliveryFile).not.toHaveBeenCalled();
-    expect(byId('tabs').textContent).toBe('');
-    expect((byId('remote-delivery-note') as HTMLTextAreaElement).value).toBe('Typed note');
-    expect(reads.saveLocalDelivery).not.toHaveBeenCalled();
   });
 
   it('keeps one tab per file: files are told apart by field, and a newer revision replaces the tab', async () => {
@@ -137,13 +117,13 @@ describe('delivery files at a conversation entry', () => {
     expect(byId('tabs').textContent).toBe(fileKey('report'));
 
     reads.reviewLocalDelivery.mockResolvedValueOnce(draft({ revision: 4, attachments: [evidence] }));
-    await render('review', 4, 1);
+    await render(4, 1);
     await click(byId('remote-delivery-file-evidence-preview'));
     expect(byId('tabs').textContent).toBe(`${fileKey('report')}\n${fileKey('evidence')}`);
     expect(reads.readLocalDeliveryFile).toHaveBeenLastCalledWith({ locator, revision: 4, field: 'evidence' });
 
     reads.reviewLocalDelivery.mockResolvedValueOnce(draft({ revision: 5, attachments: [report] }));
-    await render('review', 5, 2);
+    await render(5, 2);
     await click(byId('remote-delivery-file-report-preview'));
     expect(byId('tabs').textContent).toBe(`${fileKey('report')}\n${fileKey('evidence')}`);
     expect(reads.readLocalDeliveryFile).toHaveBeenLastCalledWith({ locator, revision: 5, field: 'report' });

@@ -132,7 +132,8 @@ describe('remote board perf dataset', () => {
   it('filters by status, project and plan, and searches issue keys and titles', () => {
     const all = walkAll(data, query());
     const buckets: Record<'queued' | 'running' | 'finished', readonly string[]> = {
-      queued: ['queued'], running: ['dispatched', 'running', 'waiting_local_directory'], finished: ['completed', 'failed', 'cancelled'],
+      queued: ['queued', 'dispatched', 'running', 'waiting_local_directory'],
+      running: ['dispatched', 'running', 'waiting_local_directory'], finished: ['completed', 'failed', 'cancelled'],
     };
     for (const filter of ['queued', 'running', 'finished'] as const) {
       const walked = walkAll(data, query({ filter }));
@@ -174,23 +175,23 @@ describe('remote board perf dataset', () => {
     expect(failure(() => data.options({ ...scope, projectId: null, cursor: plans[0].nextCursor, registrationId: 'demo-registration' }))).toMatchObject({ code: 'demo.invalid-cursor' });
     expect(failure(() => data.options({ ...scope, projectId: 'perf-project-2', cursor: plans[0].nextCursor, registrationId: 'demo-registration' }))).toMatchObject({ code: 'demo.invalid-cursor' });
     expect(failure(() => data.options({ ...scope, projectId, cursor: plans[0].nextCursor, registrationId: 'stale' }))).toMatchObject({ code: 'demo.resource-not-found' });
-    expect(data.pending(pendingQuery('draft', null))).toMatchObject({ category: 'draft', items: [], nextCursor: null });
-    // Verify holds the unknown outcomes, revise the failed ones.
-    const expected = { verify: [50, 50, 20], revise: [50, 30] } as const;
-    for (const category of ['verify', 'revise'] as const) {
+    const expected = { attention: [50, 50, 20], draft: [50, 30] } as const;
+    for (const category of ['attention', 'draft'] as const) {
       const pages = [data.pending(pendingQuery(category, null))];
       while (pages.at(-1)!.nextCursor) pages.push(data.pending(pendingQuery(category, pages.at(-1)!.nextCursor)));
       expect(pages.map(page => page.items.length)).toEqual(expected[category]);
       expect(pages.every(page => page.category === category && page.items.length <= PERF_PAGE_SIZE.pending)).toBe(true);
       expect(new Set(pages.flatMap(page => page.items.map(item => item.remoteTaskId))).size).toBe(expected[category].reduce((sum, size) => sum + size, 0));
     }
-    const [first, revise] = [data.pending(pendingQuery('verify', null)), data.pending(pendingQuery('revise', null))];
+    const [first, draft] = [data.pending(pendingQuery('attention', null)), data.pending(pendingQuery('draft', null))];
     expect(first.items[0]).toMatchObject({ kind: 'submission', remoteTaskId: 'perf-task-1', revision: 1, state: 'unknown', step: 'upload',
       resubmittable: false, detail: { code: 'delivery.upload_unknown', field: 'report' } });
     expect(first.items[0]).not.toHaveProperty('operationId');
-    expect(revise.items[0]).toMatchObject({ state: 'failed', resubmittable: true, detail: { code: 'delivery.upload_rejected' } });
-    expect(failure(() => data.pending(pendingQuery('verify', revise.nextCursor!)))).toMatchObject({ code: 'demo.invalid-cursor' });
-    expect(failure(() => data.pending({ ...pendingQuery('verify', null), registrationId: 'stale' }))).toMatchObject({ code: 'demo.resource-not-found' });
+    expect(first.items[0]).toMatchObject({ canAcknowledge: true });
+    expect(first.items[1]).toMatchObject({ state: 'failed', resubmittable: false, canAcknowledge: false, detail: { code: 'delivery.upload_rejected' } });
+    expect(draft.items[0]).toMatchObject({ state: 'none', resubmittable: true, canAcknowledge: false });
+    expect(failure(() => data.pending(pendingQuery('attention', draft.nextCursor!)))).toMatchObject({ code: 'demo.invalid-cursor' });
+    expect(failure(() => data.pending({ ...pendingQuery('attention', null), registrationId: 'stale' }))).toMatchObject({ code: 'demo.resource-not-found' });
   });
 
   it('previews only queued tasks and reports the synthetic local runs', () => {

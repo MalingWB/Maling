@@ -10,13 +10,8 @@ use super::{
 };
 use crate::multica_delivery::{Delivery, MAX_NEW_DEFECTS};
 
-mod changes;
-pub use changes::{DraftConclusion, DraftInput};
-mod confirmation;
 mod defects;
 pub use defects::{CreateDefectReply, CreateDefectRequest, DefectConfirmation, EvidenceRef};
-mod edit;
-mod manual;
 pub(in crate::multica_delivery::local) mod pending;
 pub use pending::*;
 mod references;
@@ -119,6 +114,8 @@ pub enum SubmissionReply {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "code")]
 pub enum Stop {
+    #[serde(rename = "delivery.stale_after_change")]
+    StaleAfterChange,
     #[serde(rename = "delivery.interrupted")]
     Interrupted,
     #[serde(rename = "delivery.verification.unavailable")]
@@ -152,6 +149,7 @@ pub enum Stop {
 impl Stop {
     pub fn code(&self) -> &'static str {
         match self {
+            Self::StaleAfterChange => "delivery.stale_after_change",
             Self::Interrupted => "delivery.interrupted",
             Self::VerificationUnavailable => "delivery.verification.unavailable",
             Self::VerificationUnverified => "delivery.verification.unverified",
@@ -165,6 +163,10 @@ impl Stop {
             Self::Released => "delivery.released",
             Self::RemoteEnded => "delivery.remote_ended",
         }
+    }
+
+    pub(super) fn settled(&self) -> bool {
+        matches!(self, Self::Released | Self::RemoteEnded)
     }
 
     /// The remote may already hold the effect of the step that stopped.
@@ -196,20 +198,23 @@ pub struct Submission {
     pub updated_at: i64,
     /// A pending item the user acknowledged locally. The draft and the remote are untouched.
     pub manually_checked_at: Option<i64>,
-    pub note: Option<String>,
 }
 
 impl Submission {
     /// Record eligibility only. Callers still need an idle task and a live claim.
     pub fn resubmittable(&self, has_created: bool) -> bool {
-        if has_created || self.state.is_locked() {
-            return false;
-        }
-        // Only a verified empty history reaches the same check as the writer.
-        super::settlement::resubmittable(self.state, self.detail.as_ref(), &CreatedFacts::default())
+        !self.stale_after_change()
+            && super::settlement::replaceable(self.state, self.detail.as_ref(), has_created)
     }
 
-    /// Read the columns `state, step, detail, updated_at, manually_checked_at, note`.
+    pub(super) fn stale_after_change(&self) -> bool {
+        self.detail == Some(Stop::StaleAfterChange)
+    }
+
+    pub(super) fn settled(&self) -> bool {
+        self.detail.as_ref().is_some_and(Stop::settled)
+    }
+
     pub(super) fn read(row: &Row<'_>) -> Result<Self, StoreError> {
         let corrupt = |_| StoreError::Corrupt;
         let state: String = row.get("state").map_err(corrupt)?;
@@ -224,7 +229,6 @@ impl Submission {
             detail: detail.as_deref().map(store::decode).transpose()?,
             updated_at: row.get("updated_at").map_err(corrupt)?,
             manually_checked_at: row.get("manually_checked_at").map_err(corrupt)?,
-            note: row.get("note").map_err(corrupt)?,
         })
     }
 }
@@ -266,7 +270,7 @@ pub struct SubmissionRequest<'a> {
 }
 
 /// Metadata of one frozen attachment of the published draft. Payloads are opened separately.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReviewAttachment {
     pub field: String,
     pub name: String,
@@ -295,14 +299,6 @@ pub enum CreatedFact {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreatedFacts(pub Vec<CreatedFact>);
-
-impl CreatedFacts {
-    pub(super) fn has_defect(&self) -> bool {
-        self.0
-            .iter()
-            .any(|fact| matches!(fact, CreatedFact::Defect { .. }))
-    }
-}
 
 pub(super) fn operation_scope(owner: &RemoteRetryOwner) -> Result<Vec<u8>, StoreError> {
     pending::scope_key(&owner.origin, &owner.workspace_id, &owner.runtime_id)

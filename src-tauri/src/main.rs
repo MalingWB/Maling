@@ -480,6 +480,7 @@ fn run() -> anyhow::Result<()> {
             app.manage::<std::sync::Arc<dyn multica::task::board::TaskBoardSource>>(
                 std::sync::Arc::new(board_source),
             );
+            app.manage(multica::attention::NativeAttention(multica::attention::send));
             let task_gateway = multica::task::gateway::HttpGateway::new(app.handle().clone());
             app.manage::<std::sync::Arc<dyn gold_band::app::multica_task::Gateway>>(
                 std::sync::Arc::new(task_gateway),
@@ -809,11 +810,13 @@ fn run() -> anyhow::Result<()> {
             multica::task::pending::list_local_pending_submissions,
             multica::task::delivery_actions::get_local_delivery_state,
             multica::task::delivery_actions::review_local_delivery,
-            multica::task::delivery_actions::save_local_delivery,
-            multica::task::delivery_actions::confirm_local_delivery_defects,
-            multica::task::delivery_actions::revoke_local_delivery_defects,
             multica::task::delivery_actions::submit_local_delivery,
-            multica::task::delivery_actions::record_local_manual_check,
+            multica::task::delivery_actions::acknowledge_local_delivery,
+            multica::task::interventions::continue_remote_task,
+            multica::task::interventions::abandon_remote_task,
+            multica::task::auto::get_multica_auto_execute_settings,
+            multica::task::auto::save_multica_auto_execute_project,
+            multica::task::auto::save_multica_auto_execute_concurrency,
             multica::task::delivery_actions::read_local_delivery_file,
             multica::task::delivery_actions::export_local_delivery_file,
             remove_remote_completed_task,

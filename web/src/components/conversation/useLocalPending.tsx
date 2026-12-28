@@ -3,14 +3,13 @@ import { listLocalPendingSubmissions } from '@/api';
 import { useStableCallbacks } from '@/hooks/use-stable-callbacks';
 import { RefreshSingleFlight } from '@/lib/refresh-single-flight';
 import type {
-  LocalPendingCategory, LocalPendingItemVm, RemoteDeliveryOutcomeVm, RemoteQueueLocator,
+  LocalPendingCategory, LocalPendingItemVm, RemoteQueueLocator,
 } from '@/types';
 import { checkBoardScope, readFailure, runScopedRead, type AccessLost, type BoardScope } from './remoteTaskReads';
 
-export const CATEGORIES: readonly LocalPendingCategory[] = ['draft', 'revise', 'verify'];
+export const CATEGORIES: readonly LocalPendingCategory[] = ['draft', 'attention'];
 const PAGE_LIMIT = 50;
 const WINDOW_PAGES = 3;
-const STATES = { draft: 'none', revise: 'failed', verify: 'unknown' } as const;
 export type Registration = Omit<RemoteQueueLocator, 'remoteTaskId'>;
 // A first read may discover a registration only when B1 had a transport failure. Once
 // any read has established it all pages and all subsequent writes pin this same identity.
@@ -42,7 +41,9 @@ function newer(a: LocalPendingItemVm, b: LocalPendingItemVm) {
 function sameItem(a: LocalPendingItemVm, b: LocalPendingItemVm) {
   if (a.remoteTaskId !== b.remoteTaskId || a.updatedAt !== b.updatedAt || a.kind !== b.kind) return false;
   if (a.kind === 'corrupt' || b.kind === 'corrupt') return true;
-  return a.state === b.state && a.revision === b.revision && a.resubmittable === b.resubmittable && a.missingResult === b.missingResult
+  return a.state === b.state && a.revision === b.revision && a.missingResult === b.missingResult
+    && a.resubmittable === b.resubmittable && a.canAcknowledge === b.canAcknowledge
+    && a.projectId === b.projectId && a.taskId === b.taskId && a.runId === b.runId && a.staleAfterChange === b.staleAfterChange
     && a.step === b.step && a.field === b.field && a.ordinal === b.ordinal
     && Object.keys(a.detail ?? {}).length === Object.keys(b.detail ?? {}).length
     && Object.entries(a.detail ?? {}).every(([key, value]) => b.detail?.[key] === value);
@@ -62,7 +63,7 @@ async function readChunk(scope: PendingScope, category: LocalPendingCategory, cu
   const prior = new Map(previous?.entries.map(entry => [entry.item.remoteTaskId, entry]));
   const entries = page.items.map(item => {
     if (!item.remoteTaskId?.trim() || (item.kind !== 'corrupt' && (item.kind !== 'submission'
-      || item.state !== STATES[category] || !Number.isSafeInteger(item.revision) || item.revision < 1))) {
+      || (category === 'draft' ? item.state !== 'none' : item.state !== 'failed' && item.state !== 'unknown') || !Number.isSafeInteger(item.revision) || item.revision < 1))) {
       throw new Error('Invalid local pending item');
     }
     const old = prior.get(item.remoteTaskId);
@@ -86,7 +87,7 @@ function useCategory(scope: PendingScope | null, category: LocalPendingCategory,
   const publish = (next: Window) => { latest.current = next; setView(next); };
   const { read, apply } = useStableCallbacks<{
     read(operation: Operation): Promise<void>;
-    apply(entry: PendingEntry, replacement?: PendingEntry): void;
+    apply(entry: PendingEntry): void;
   }>({
     async read(operation: Operation): Promise<void> {
       if (!scope) return;
@@ -128,22 +129,15 @@ function useCategory(scope: PendingScope | null, category: LocalPendingCategory,
       }
     },
     // A write hands the board its new state. An outstanding read must not put the old row back.
-    apply(entry: PendingEntry, replacement?: PendingEntry) {
+    apply(entry: PendingEntry) {
       const base = latest.current;
       if (!scope?.registration || base.scope !== scope) return;
       const id = entry.item.remoteTaskId;
       const chunks = base.chunks.map(page => ({ ...page, entries: page.entries.filter(row => row.item.remoteTaskId !== id) }));
-      if (replacement?.category === category) {
-        if (!chunks.length) chunks.push({ registration: scope.registration, cursor: null, nextCursor: null, entries: [] });
-        chunks[0].entries.unshift(replacement);
-      }
       ++sequence.current;
       queued.current = false;
-      const overflow = (chunks[0]?.entries.length ?? 0) > PAGE_LIMIT;
-      if (overflow) chunks[0].entries.pop();
       publish({ ...base, chunks, reading: undefined });
-      // Refresh moves the displaced boundary item to the next page.
-      if (base.reading || overflow) void read('refresh');
+      if (base.reading) void read('refresh');
     },
   });
   useLayoutEffect(() => () => { ++sequence.current; queued.current = false; }, [scope]);
@@ -153,12 +147,11 @@ function useCategory(scope: PendingScope | null, category: LocalPendingCategory,
 
 export function useLocalPending(scope: PendingScope | null, onAccessLost: AccessLost) {
   const draft = useCategory(scope, 'draft', onAccessLost);
-  const revise = useCategory(scope, 'revise', onAccessLost);
-  const verify = useCategory(scope, 'verify', onAccessLost);
-  const pages = { draft, revise, verify };
+  const attention = useCategory(scope, 'attention', onAccessLost);
+  const pages = { draft, attention };
   const byTask = useMemo(() => {
     const index = new Map<string, PendingEntry>();
-    for (const view of [draft.view, revise.view, verify.view]) {
+    for (const view of [draft.view, attention.view]) {
       for (const chunk of view?.chunks ?? []) for (const entry of chunk.entries) {
         const id = entry.item.remoteTaskId;
         const existing = index.get(id);
@@ -166,16 +159,10 @@ export function useLocalPending(scope: PendingScope | null, onAccessLost: Access
       }
     }
     return index;
-  }, [draft.view, revise.view, verify.view]);
-  function settle(entry: PendingEntry, result?: RemoteDeliveryOutcomeVm) {
-    const latest = byTask.get(entry.item.remoteTaskId)?.item;
-    if (result && latest?.kind === 'submission' && latest.revision > result.revision) return;
-    const category = CATEGORIES.find(name => STATES[name] === result?.submission.state);
-    const replacement: PendingEntry | undefined = result && category ? {
-      category, item: { kind: 'submission', remoteTaskId: entry.item.remoteTaskId, updatedAt: entry.item.updatedAt,
-        revision: result.revision, resubmittable: result.resubmittable, ...result.submission, state: STATES[category], missingResult: result.missingResult },
-    } : undefined;
-    for (const name of CATEGORIES) pages[name].apply(entry, replacement);
+  }, [draft.view, attention.view]);
+  function settle(entry: PendingEntry) {
+    if (byTask.get(entry.item.remoteTaskId) !== entry) return;
+    for (const name of CATEGORIES) pages[name].apply(entry);
   }
   return { pages, byTask, settle, refresh: () => { for (const name of CATEGORIES) void pages[name].read('refresh'); } };
 }

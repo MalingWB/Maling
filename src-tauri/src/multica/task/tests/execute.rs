@@ -134,6 +134,7 @@ impl Gateway for MockGateway {
             issue_id: "issue".into(),
             flow_run_id: "flow".into(),
             flow_node_id: "dev".into(),
+            flow_node_run_id: None,
             flow_round: 1,
             content: self.content.clone(),
             output_schema: None,
@@ -143,6 +144,19 @@ impl Gateway for MockGateway {
             auto_execute: None,
             project_id: None,
         })
+    }
+
+    fn claim_queued_auto(&self, target: &Target) -> Option<Claim> {
+        let mut claim = self.claim_queued(target)?;
+        claim.auto_execute = Some(true);
+        claim.project_id = Some("p".into());
+        claim.flow_node_run_id = Some("node-run".into());
+        Some(claim)
+    }
+    fn release(&self, target: &Target) -> bool {
+        assert!(target == &self.target);
+        self.calls.lock().unwrap().push("release");
+        true
     }
 
     fn register(&self, target: &Target, task: &DeliveryTask, run: &RunState) -> bool {
@@ -225,6 +239,7 @@ async fn replacement_after_preflight_cannot_claim_for_the_old_preview() {
     let (started, receipt) = tokio::sync::oneshot::channel();
     let launch = crate::multica::task::Launch {
         mode: LaunchMode::Manual,
+        auto_target: None,
         registration,
         source_content: INPUT.into(),
         started,
@@ -704,4 +719,51 @@ async fn start_workflow_remote_task_uses_saved_template_and_leaves_a_pending_dra
         deliver_test_event(app.handle(), event, || {}).await;
     }
     assert!(!shared.lock().unwrap().active_runs.contains_key(REMOTE));
+}
+
+#[test]
+fn automatic_launch_releases_a_changed_preview_without_starting() {
+    use crate::multica::task::{Binding, auto::AutoTarget};
+    let Some(home) = isolated_home() else { return };
+    let (app, project, target) = desktop(home);
+    let shared = app.state::<SharedMulticaState>().inner().clone();
+    let registration = shared.lock().unwrap().runtime_ids["ws"].clone();
+    let fresh = || AutoTarget {
+        project_id: "p".into(),
+        issue_id: "issue".into(),
+        run_id: "flow".into(),
+        node_id: "dev".into(),
+        round: 1,
+        flow_node_run_id: "node-run".into(),
+    };
+    let changes: &[fn(&mut AutoTarget)] = &[
+        |a| a.project_id = "other".into(),
+        |a| a.issue_id = "other".into(),
+        |a| a.run_id = "other".into(),
+        |a| a.node_id = "other".into(),
+        |a| a.flow_node_run_id = "other".into(),
+        |a| a.round = 2,
+    ];
+    for change in changes {
+        let mut preview = fresh();
+        change(&mut preview);
+        let gateway = MockGateway::new(&target, &project, INPUT);
+        let worker = DesktopGateway {
+            app: app.handle().clone(),
+            shared: shared.clone(),
+            gateway: gateway.clone(),
+            binding: Arc::new(Binding {
+                target: target.clone(),
+                registration: registration.clone(),
+                auto_target: Some(preview),
+                run: OnceLock::new(),
+                control: Default::default(),
+            }),
+            delivery: Default::default(),
+            claim_read: Default::default(),
+        };
+        assert!(worker.claim_queued(&target).is_none());
+        assert!(worker.claim_queued_auto(&target).is_none());
+        assert_eq!(*gateway.calls.lock().unwrap(), ["claim", "release"]);
+    }
 }

@@ -90,7 +90,10 @@ describe('remote task connection and membership', () => {
     expect(reads.getMulticaSettings).toHaveBeenCalledTimes(1);
     expect(board).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(scope));
     expect(reads.getRemoteTaskOptions).toHaveBeenCalledTimes(1);
-    expect(reads.listLocalPendingSubmissions).toHaveBeenCalledTimes(3);
+    expect(reads.listLocalPendingSubmissions).toHaveBeenCalledTimes(2);
+    for (const category of ['draft', 'attention']) {
+      expect(reads.listLocalPendingSubmissions).toHaveBeenCalledWith(expect.objectContaining({ category, cursor: null }));
+    }
     expect(summary).toHaveBeenCalledExactlyOnceWith(space.id);
     expect(history).not.toHaveBeenCalled();
   });

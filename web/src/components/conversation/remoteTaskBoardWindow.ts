@@ -21,10 +21,11 @@ function mergeGroup(group: RemoteTaskGroupVm, next: RemoteTaskGroupVm) {
 // Listing every field is required: a field missing here would stop updating a row or header.
 const TASK_FIELDS = {
   remoteTaskId: true, nodeName: true, round: true, agentName: true, status: true, isNodeTask: true,
+  autoExecute: true, needsAttention: true,
 } as const satisfies Record<keyof RemoteBoardTaskVm, true>;
 const GROUP_FIELDS = {
   issueId: true, issueKey: true, issueTitle: true, issueStatus: true, issueStatusName: true,
-  projectName: true, planName: true,
+  projectId: true, autoExecutable: true, projectName: true, planName: true,
 } as const satisfies Record<keyof Omit<RemoteTaskGroupVm, 'tasks' | 'nextCursor'>, true>;
 const TASK_KEYS = Object.keys(TASK_FIELDS) as (keyof RemoteBoardTaskVm)[];
 const GROUP_KEYS = Object.keys(GROUP_FIELDS) as (keyof RemoteTaskGroupVm)[];

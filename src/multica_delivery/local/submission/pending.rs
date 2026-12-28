@@ -13,6 +13,21 @@ use crate::config::RemoteTranscriptOrigin;
 const PAGE_SIZE: usize = 50;
 const MAX_CURSOR_TASK_KEY_BYTES: usize = 8192;
 
+// A claim expires; its immutable local owner is already in the task. Exclude
+// corrupt JSON from both index creation on an existing database and lookup.
+const RUN_OWNER: &str =
+    "json_extract(CAST(task AS TEXT), '$.owner.projectId', '$.owner.taskUuid', '$.owner.runUuid')";
+
+pub(in crate::multica_delivery::local) fn index_run_owner(
+    db: &rusqlite::Connection,
+) -> Result<(), StoreError> {
+    db.execute_batch(&format!(
+        "CREATE INDEX IF NOT EXISTS deliveries_run_owner ON deliveries({RUN_OWNER})
+         WHERE json_valid(CAST(task AS TEXT));"
+    ))?;
+    Ok(())
+}
+
 // The store writes [] as a BLOB. Guard JSON functions so a damaged history yields
 // NULL for this row instead of aborting the page or granting a retry.
 const HAS_CREATED_SQL: &str = "CASE
@@ -53,26 +68,14 @@ impl PendingScope {
     }
 }
 
-/// Actionable delivery categories, each backed by a single submission state.
+/// Actionable local results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PendingCategory {
-    /// `unknown`: a step may have taken effect remotely.
-    Verify,
-    /// `failed`: the submission did not complete.
-    Revise,
-    /// `none` after publication; the desktop additionally checks the live claim.
+    /// A published result or an explicit missing-result notice.
     Draft,
-}
-
-impl PendingCategory {
-    fn state(self) -> &'static str {
-        match self {
-            Self::Verify => "unknown",
-            Self::Revise => "failed",
-            Self::Draft => "none",
-        }
-    }
+    /// A failed or unknown submission not yet closed or acknowledged.
+    Attention,
 }
 
 /// Opaque continuation of one listing. Never a source of authorization.
@@ -113,6 +116,10 @@ impl fmt::Debug for PendingCursor {
 
 #[derive(Debug)]
 pub struct PendingSummary {
+    pub project_id: Option<String>,
+    pub task_id: Option<String>,
+    pub run_id: Option<String>,
+    pub stale_after_change: bool,
     pub remote_task_id: String,
     /// Corruption is local to this task; its position remains usable for paging.
     pub submission: Result<Submission, StoreError>,
@@ -131,7 +138,7 @@ pub struct PendingRunState {
     pub source: DeliverySource,
     pub revision: u64,
     pub conclusion: Option<&'static str>,
-    pub confirmed: bool,
+    pub stale_after_change: bool,
     pub submission: Submission,
     /// Record eligibility only; not authorization to write.
     pub resubmittable: bool,
@@ -197,8 +204,58 @@ impl DeliveryStore {
         Ok(PendingPage { items, next_cursor })
     }
 
-    /// Primary-key projection for one visible conversation. Resolve the local run
-    /// from the gateway first; never scan old delivery rows for a matching run.
+    /// Read-only lookup after a restart or claim removal. An ambiguous local
+    /// identity is not a locator. Never infer a claim from a stored result.
+    pub fn archived_run_state(
+        &self,
+        project_id: &str,
+        task_uuid: &str,
+        run_uuid: &str,
+        mut current_scope: impl FnMut(&str) -> Option<PendingScope>,
+    ) -> Result<Option<PendingRunState>, StoreError> {
+        let key = {
+            let db = self.connection()?;
+            let mut statement = db.prepare(&format!(
+                "SELECT task_key FROM deliveries INDEXED BY deliveries_run_owner
+                 WHERE json_valid(CAST(task AS TEXT)) AND {RUN_OWNER}=json_array(?1,?2,?3) LIMIT 2"
+            ))?;
+            let mut rows = statement.query(params![project_id, task_uuid, run_uuid])?;
+            let Some(row) = rows.next()? else {
+                return Ok(None);
+            };
+            let key = row.get::<_, Vec<u8>>(0)?;
+            if rows.next()?.is_some() {
+                return Ok(None);
+            }
+            key
+        };
+        let [_, _, workspace, _, remote] = store::decode::<[String; 5]>(&key)?;
+        let state = match self.pending_run_state(
+            || {
+                current_scope(&workspace)
+                    .filter(|scope| scope.key(&remote).as_ref().ok() == Some(&key))
+            },
+            &remote,
+        ) {
+            // An old account, a changed registration or a mismatched binding must
+            // not even expose the existence of an archived delivery.
+            Err(StoreError::InvalidClaim) => return Ok(None),
+            other => other?,
+        };
+        Ok(state
+            .filter(|state| {
+                let owner = &state.task.owner;
+                owner.project_id == project_id
+                    && owner.task_uuid == task_uuid
+                    && owner.run_uuid == run_uuid
+            })
+            .map(|mut state| {
+                state.resubmittable = false;
+                state
+            }))
+    }
+
+    /// Primary-key projection for the conversation, independent of list membership.
     pub fn pending_run_state(
         &self,
         mut current_scope: impl FnMut() -> Option<PendingScope>,
@@ -211,13 +268,12 @@ impl DeliveryStore {
             .query_row(
                 &format!(
                     "SELECT d.task, d.source, d.revision, d.missing_result,
-                            d.confirmed_revision IS d.revision,
                             json_extract(CAST(d.result AS TEXT), '$.conclusion'),
-                            s.state, s.step, s.detail, s.updated_at, s.manually_checked_at, s.note,
+                            s.state, s.step, s.detail, s.updated_at, s.manually_checked_at,
                             {HAS_CREATED_SQL}
                      FROM deliveries d JOIN submissions s ON s.task_key=d.task_key
                      WHERE d.task_key=?1 AND s.remote_task_id=?2 AND s.manually_checked_at IS NULL
-                       AND s.state IN ('none','failed','unknown')
+                       AND s.state IN ('none','failed','unknown','accepted')
                        AND (d.result IS NOT NULL OR d.missing_result=1)"
                 ),
                 params![key, remote_task_id],
@@ -227,8 +283,7 @@ impl DeliveryStore {
                         row.get::<_, Vec<u8>>(1)?,
                         row.get::<_, u64>(2)?,
                         row.get::<_, bool>(3)?,
-                        row.get::<_, bool>(4)?,
-                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Option<String>>(4)?,
                         read_pending_submission(row),
                     ))
                 },
@@ -237,7 +292,7 @@ impl DeliveryStore {
         if current_scope().as_ref() != Some(&scope) {
             return Err(StoreError::InvalidClaim);
         }
-        let Some((task, source, revision, missing, confirmed, conclusion, submission)) = raw else {
+        let Some((task, source, revision, missing, conclusion, submission)) = raw else {
             return Ok(None);
         };
         let task: DeliveryTask = store::decode(&task)?;
@@ -265,7 +320,7 @@ impl DeliveryStore {
             task,
             source,
             revision,
-            confirmed,
+            stale_after_change: submission.stale_after_change(),
             conclusion,
             submission,
             resubmittable,
@@ -333,8 +388,32 @@ fn read_summary(
         }
         (id, Err(StoreError::Corrupt))
     };
-    let resubmittable = submission.as_ref().is_ok_and(|(_, allowed)| *allowed);
+    if submission.as_ref().is_ok_and(|(s, _)| s.settled()) {
+        return Ok(None);
+    }
+    // Only a bound source in this scope can link back to a conversation. A
+    // damaged identity must not grant a link or break the rest of the page.
+    let locator = (|| {
+        let task: DeliveryTask = store::decode(row.get_ref("task").ok()?.as_blob().ok()?).ok()?;
+        let source: DeliverySource =
+            store::decode(row.get_ref("source").ok()?.as_blob().ok()?).ok()?;
+        (task.validate().is_ok()
+            && task.remote_task_id == remote_task_id
+            && task.owner.origin == scope.origin
+            && task.owner.workspace_id == scope.workspace_id
+            && task.owner.runtime_id == scope.runtime_id
+            && source.validate(&task.owner))
+        .then_some(source.locator)
+    })();
+    let stale_after_change = submission
+        .as_ref()
+        .is_ok_and(|(s, _)| s.stale_after_change());
+    let resubmittable = locator.is_some() && submission.as_ref().is_ok_and(|(_, allowed)| *allowed);
     Ok(Some(PendingSummary {
+        project_id: locator.as_ref().map(|l| l.project_id.clone()),
+        task_id: locator.as_ref().map(|l| l.task_id.clone()),
+        run_id: locator.map(|l| l.run_id),
+        stale_after_change,
         remote_task_id,
         submission: submission.map(|(submission, _)| submission),
         resubmittable,
@@ -354,15 +433,24 @@ pub(in crate::multica_delivery::local) fn page_sql(
     } else {
         ""
     };
-    // A fixed LIMIT avoids SQLite STAT4 reprepare on step.
-    format!(
+    // Merge two ordered index ranges: IN would sort the entire failed/unknown history.
+    let select = |state: &str| {
+        format!(
         "SELECT s.task_key, s.remote_task_id, s.state, s.step, s.detail, s.updated_at,
-                s.manually_checked_at, s.note, d.revision, d.missing_result, {HAS_CREATED_SQL},
+                s.manually_checked_at, d.revision, d.missing_result, d.task, d.source, {HAS_CREATED_SQL},
                 (s.state='none' AND d.result IS NULL AND d.missing_result=0) AS unpublished
          FROM submissions s LEFT JOIN deliveries d ON d.task_key=s.task_key
-         WHERE s.scope = ?1 AND s.state = '{}' AND s.manually_checked_at IS NULL {seek}
-         ORDER BY s.updated_at DESC, s.task_key DESC LIMIT {}",
-        category.state(),
+         WHERE s.scope = ?1 AND s.state = '{state}' AND s.manually_checked_at IS NULL {seek}"
+    )
+    };
+    let rows = match category {
+        PendingCategory::Draft => select("none"),
+        PendingCategory::Attention => {
+            format!("{} UNION ALL {}", select("failed"), select("unknown"))
+        }
+    };
+    format!(
+        "{rows} ORDER BY s.updated_at DESC, s.task_key DESC LIMIT {}",
         PAGE_SIZE + 1
     )
 }

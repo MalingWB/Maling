@@ -1234,17 +1234,17 @@
       "workspace-not-found": "找不到該工作區綁定。"
     },
     "delivery": {
-      "authority_unavailable": "目前任務已無法在本機儲存或提交，請重新派發後再試。",
+      "stale_after_change": "程式碼已變更。請先讓 Agent 更新交付結果再提交。",
+      "authority_unavailable": "本機已無法提交這項任務，請在 Multica 確認任務狀態。",
       "conflict": "操作與目前交付狀態衝突，請重新整理後再試。",
       "invalid_claim": "目前任務或授權已失效，請重新整理後再試。",
       "invalid_request": "執行參數無效，請檢查所選項目後再試。",
       "corrupt": "無法讀取該交付記錄，請重新整理後再試。",
       "invalid_schema": "目前輸出協議無效，無法繼續提交。",
       "node_cannot_fail": "此節點只有一輪，無法提交不通過。",
-      "missing_output_note": "請填寫產出備註。",
+      "missing_output_note": "請讓 Agent 補上產出備註。",
       "output_too_long": "產出欄位與備註合計不得超過 16000 個字元。",
       "invalid_source": "目前交付來源無效，請重新派發任務。",
-      "confirmation_required": "請先完成擬新增缺陷確認後再提交。",
       "invalid_revision": "內容不符合規則，請檢查後再試。",
       "interrupted": "上次提交被中斷。",
       "upload_rejected": "附件 {{field}} 上傳被拒絕。",
@@ -3648,6 +3648,20 @@
     "forgeModifyTemplate": "對話式修改 {{name}}"
   },
   "remote": {
+    "auto": {
+      "title": "自動執行",
+      "notificationTitle": "自動執行的任務需要你處理",
+      "attention": "需要你處理",
+      "concurrency": "本機同時執行的任務上限",
+      "selectProject": "選擇遠端專案",
+      "enable": "自動執行此專案的任務",
+      "policy": "符合條件的任務會透過 Direct 在獨立的 worktree 中執行並自動提交結果。關閉後，已啟動的任務仍會繼續執行。",
+      "local": "本機工作空間",
+      "branch": "基準分支",
+      "loading": "正在載入自動執行設定…",
+      "loadFailed": "無法載入自動執行設定",
+      "invalid": "設定無法使用，請檢查工作空間、分支和 Agent。"
+    },
     "board": {
       "project": "專案",
       "allProjects": "全部專案",
@@ -3690,68 +3704,25 @@
       "recent": "僅顯示近 30 天內結束的任務"
     },
     "delivery": {
-      "reviewTitle": "核對交付稿",
-      "editTitle": "編輯交付稿",
-      "edit": "編輯",
-      "back": "返回核對",
-      "loading": "正在載入交付稿…",
-      "reviewFailed": "交付稿載入失敗",
-      "confirmDefects": "確認擬新增缺陷",
-      "revokeDefects": "撤銷確認",
-      "confirming": "正在確認…",
-      "revoking": "正在撤銷…",
-      "submit": "提交交付",
-      "resubmit": "重新提交",
+      "reviewTitle": "目前的交付結果",
+      "loading": "正在載入交付結果…",
+      "reviewFailed": "無法載入交付結果",
+      "submit": "提交",
       "submitting": "正在提交…",
-      "saving": "正在儲存…",
-      "confirmRequired": "請先確認以上擬新增缺陷",
-      "noChanges": "沒有需要儲存的變更。",
-      "conclusionRequired": "請選擇結論",
-      "fieldRequired": "帶 * 的欄位為必填項",
-      "invalidFormat": "請檢查欄位格式，並補全必填項後再試。",
-      "chooseOption": "請選擇",
-      "lockedField": "此欄位已鎖定，無法修改。",
-      "lockedConclusion": "已有建立成功的缺陷，只能選擇不通過。",
-      "lockedBlocked": "已包含本機附件，不能改為受阻。",
-      "mayDuplicate": "可能產生重複，請先核實",
-      "willCreate": "將建立缺陷",
-      "readOnly": "目前只能查看，不能修改或提交。",
+      "paused": "已暫停",
+      "continue": "繼續",
+      "abandon": "放棄任務",
+      "abandonHint": "放棄後，本機會停止執行，你將無法在此對話中繼續任務或提交結果。",
       "factUploaded": "已上傳附件：{{field}}",
       "factCreated": "已建立缺陷 #{{ordinal}}：{{title}}",
-      "reasonPlaceholder": "說明原因",
-      "addDefect": "新增缺陷",
-      "removeDefect": "移除",
-      "defectTitle": "缺陷標題",
-      "defectSeverity": "嚴重程度",
-      "defectFoundStage": "發現階段",
-      "bugIdsLabel": "已有缺陷引用",
-      "bugIdsPlaceholder": "每行或逗號分隔，填寫缺陷 UUID",
-      "categoryLabel": "受阻類別",
-      "chooseCategory": "選擇受阻類別",
-      "blockIssueLabel": "關聯 Issue ID",
-      "blockIssuePlaceholder": "填寫 Issue UUID",
-      "fieldKind": {
-        "number": "數字",
-        "text": "文字",
-        "long": "長文字",
-        "enum": "列舉",
-        "date": "日期",
-        "link": "連結",
-        "file": "附件"
-      },
-      "fieldLinkPlaceholder": "https://...",
-      "fieldFilePlaceholder": "HTTP(S) 連結或已有附件 UUID",
-      "fieldDatePlaceholder": "YYYY-MM-DD",
       "noReferences": "無",
-      "staleResult": "交付稿已變更，請重新整理後查看最新狀態。",
       "saveFileAs": "另存新檔",
       "savingFile": "正在另存新檔…",
       "viewInMultica": "在 Multica 檢視"
     },
     "pending": {
       "tab": {
-        "verify": "待核實",
-        "revise": "待修訂",
+        "attention": "需要人工介入",
         "draft": "待提交"
       },
       "loading": "正在載入本機待處理記錄…",
@@ -3760,12 +3731,7 @@
       "unavailable": "本機待處理暫時無法使用",
       "corrupt": "無法讀取該記錄",
       "more": "載入更多",
-      "manualCheckAction": "人工處理",
-      "manualLabel": "處理備註",
-      "manualPlaceholder": "說明處理情況",
-      "manualHint": "記錄後不再提示此項，不會變更交付草稿或遠端任務狀態。",
-      "manualRecording": "正在記錄…",
-      "manualTooLong": "處理備註不能超過 4096 位元組。",
+      "acknowledge": "已在 Multica 處理",
       "state": {
         "sending": "傳送中",
         "accepted": "已受理",
@@ -3779,7 +3745,7 @@
         "conclusion": "提交結論"
       },
       "revision": "第 {{revision}} 版",
-      "view": "查看",
+      "view": "檢視結果",
       "conclusionLabel": "結論",
       "conclusion": {
         "pass": "通過",
@@ -3795,7 +3761,7 @@
       },
       "fieldsLabel": "欄位",
       "attachmentsLabel": "附件",
-      "defectsLabel": "擬新增缺陷",
+      "defectsLabel": "缺陷",
       "referencesLabel": "已有缺陷引用",
       "referencesMore": "共 {{count}} 項，顯示前 {{shown}} 項",
       "defectSeverity": {
@@ -3846,10 +3812,9 @@
         "gateway": "本機執行通道尚未就緒，請確認已連線 Multica 後再試。"
       },
       "content": "任務內容",
-      "resultUnknown": "提交結果待核實",
-      "resultFailed": "提交失敗，需處理後重試",
-      "resultMissing": "確認缺稿",
-      "resultDraft": "已產生交付稿，尚未提交"
+      "resultUnknown": "請在 Multica 確認節點狀態。",
+      "resultMissing": "尚無交付結果，請繼續對話，讓 Agent 產生結果。",
+      "resultDraft": "目前的交付結果"
     },
     "connect": {
       "body": "即將連線到以下網址：",
@@ -3865,10 +3830,6 @@
       "restoring": "還原中…",
       "save": "儲存",
       "title": "連線網址設定"
-    },
-    "result": {
-      "reviewAction": "核對並提交",
-      "editAction": "編輯交付稿"
     },
     "taskManagement": {
       "account": {

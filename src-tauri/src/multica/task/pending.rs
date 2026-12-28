@@ -56,12 +56,20 @@ pub(crate) enum LocalPendingItemVm {
     Submission {
         remote_task_id: String,
         updated_at: i64,
-        /// The revision the user saw; a manual check is compared against it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
         revision: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
         missing_result: Option<bool>,
+        stale_after_change: bool,
         /// The row can start a submission now: a live claim, and a record that may be submitted again.
         resubmittable: bool,
+        /// A temporary loss of write authority does not make a refusal irreversible.
+        can_acknowledge: bool,
         #[serde(flatten)]
         submission: SubmissionVm,
     },
@@ -129,7 +137,6 @@ pub(crate) struct DeliveryVm {
     pub revision: u64,
     pub conclusion: Option<&'static str>,
     pub missing_result: bool,
-    pub confirmed: bool,
     pub submission: SubmissionVm,
     /// The row can start a submission now: writable, nothing sent or the last send refused with
     /// no remote write, and not one that must not be submitted again.
@@ -143,11 +150,12 @@ pub(super) fn outcome_vm(record: &DeliveryRecord) -> DeliveryVm {
         revision: record.revision,
         conclusion: record.draft.as_ref().map(conclusion_str),
         missing_result: record.has_missing_result(),
-        confirmed: record.confirmed_revision == Some(record.revision),
         submission: submission_vm(&record.submission),
-        resubmittable: record
-            .submission
-            .resubmittable(!record.created.0.is_empty()),
+        resubmittable: !record.stale_after_change
+            && !record.has_missing_result()
+            && record
+                .submission
+                .resubmittable(!record.created.0.is_empty()),
     }
 }
 
@@ -160,9 +168,8 @@ pub(super) fn delivery_vm(
         revision: state.revision,
         conclusion: state.conclusion,
         missing_result: state.conclusion.is_none(),
-        confirmed: state.confirmed,
         submission: submission_vm(&state.submission),
-        resubmittable,
+        resubmittable: resubmittable && !state.stale_after_change && state.conclusion.is_some(),
     }
 }
 
@@ -174,26 +181,18 @@ pub(crate) struct DraftFieldVm {
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
     kind: &'static str,
-    required: bool,
-    options: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     current: Option<serde_json::Value>,
-    /// The value names a frozen local artifact and is sent back unchanged.
-    frozen: bool,
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct FieldSpec {
     key: String,
     #[serde(default)]
     name: Option<String>,
     #[serde(rename = "type")]
     kind: String,
-    #[serde(default)]
-    required: bool,
-    #[serde(default)]
-    options: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -215,7 +214,6 @@ struct DraftDefectVm {
     title: String,
     severity: DefectSeverity,
     found_stage: FoundStage,
-    /// The defect's own text, sent back unchanged with a save and on to the defect (F6).
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<String>,
 }
@@ -249,15 +247,9 @@ pub(crate) struct LocalDeliveryDraftVm {
     defects: Vec<DraftDefectVm>,
     bug_ids: Vec<String>,
     bug_id_count: usize,
-    confirmed: bool,
+    stale_after_change: bool,
     submission: SubmissionVm,
     created: Vec<CreatedVm>,
-    can_fail: bool,
-    require_output: bool,
-    /// Saving, confirming and submitting can run now.
-    writable: bool,
-    /// The row can start a submission now: writable, nothing sent yet or the last send refused
-    /// with no remote write, and not one that must not be submitted again.
     resubmittable: bool,
 }
 
@@ -265,11 +257,12 @@ pub(crate) fn draft_vm(
     record: &DeliveryRecord,
     rules: Option<NodeRules>,
 ) -> CommandResult<LocalDeliveryDraftVm> {
-    let writable = rules.is_some()
+    let resubmittable = rules.is_some()
+        && !record.stale_after_change
+        && !record.has_missing_result()
         && record
             .submission
             .resubmittable(!record.created.0.is_empty());
-    let rules = rules.unwrap_or_default();
     let corrupt = || coded("delivery.corrupt");
     let value = |key: &str| {
         record
@@ -300,11 +293,8 @@ pub(crate) fn draft_vm(
                         serde_json::Value::String(text.clone())
                     }
                 }),
-                frozen: matches!(current, Some(FieldValue::File(_))),
                 key: spec.key,
                 name: spec.name,
-                required: spec.required,
-                options: spec.options,
             });
         }
     }
@@ -374,8 +364,6 @@ pub(crate) fn draft_vm(
                 field: attachment.field.clone(),
                 name: attachment.name.clone(),
                 bytes: attachment.bytes,
-                // A save never changes a frozen file, so the latest upload of the
-                // field is the one this attachment became.
                 markdown_url: record.created.0.iter().rev().find_map(|fact| match fact {
                     CreatedFact::Upload {
                         field,
@@ -393,7 +381,7 @@ pub(crate) fn draft_vm(
         defects,
         bug_id_count: bug_ids.len(),
         bug_ids: bug_ids.iter().take(MAX_LISTED_BUG_IDS).cloned().collect(),
-        confirmed: record.confirmed_revision == Some(record.revision),
+        stale_after_change: record.stale_after_change,
         submission: submission_vm(&record.submission),
         created: record
             .created
@@ -409,10 +397,7 @@ pub(crate) fn draft_vm(
                 }),
             })
             .collect(),
-        can_fail: rules.can_fail,
-        require_output: rules.require_output,
-        writable,
-        resubmittable: writable,
+        resubmittable,
     })
 }
 
@@ -478,8 +463,7 @@ pub(crate) async fn list_local_pending_submissions<R: Runtime>(
         return Err(ipc_error(MulticaError::RuntimeOffline));
     }
     let category = match query.category.as_str() {
-        "verify" => PendingCategory::Verify,
-        "revise" => PendingCategory::Revise,
+        "attention" => PendingCategory::Attention,
         "draft" => PendingCategory::Draft,
         _ => return Err(conflict()),
     };
@@ -549,7 +533,14 @@ pub(crate) async fn list_local_pending_submissions<R: Runtime>(
             }
             items.push(match item.submission {
                 Ok(submission) => LocalPendingItemVm::Submission {
+                    project_id: item.project_id,
+                    task_id: item.task_id,
+                    run_id: item.run_id,
+                    stale_after_change: item.stale_after_change,
+                    can_acknowledge: !draft && !item.resubmittable && !item.stale_after_change,
                     resubmittable: item.resubmittable
+                        && !item.stale_after_change
+                        && !item.missing_result
                         && held
                         && *registration_ready.get_or_insert_with(|| {
                             gateway.as_ref().is_some_and(|g| g.ready(&target))

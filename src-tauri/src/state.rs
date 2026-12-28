@@ -175,6 +175,7 @@ pub enum UpdateBadgeSeenTarget {
 #[serde(rename_all = "camelCase")]
 pub struct NotificationAttentionInput {
     pub background_message_title: Option<String>,
+    pub multica_auto_title: Option<String>,
     pub project_id: Option<String>,
     pub task_id: Option<String>,
     pub run_id: Option<String>,
@@ -199,6 +200,7 @@ pub struct NotificationAttentionTarget<'a> {
 #[derive(Debug, Clone, Default)]
 pub struct NotificationAttentionState {
     background_message_title: Option<String>,
+    multica_auto_title: Option<String>,
     project_id: Option<String>,
     task_id: Option<String>,
     run_id: Option<String>,
@@ -213,6 +215,9 @@ impl NotificationAttentionState {
     fn update(&mut self, input: NotificationAttentionInput) {
         if input.background_message_title.is_some() {
             self.background_message_title = input.background_message_title;
+        }
+        if input.multica_auto_title.is_some() {
+            self.multica_auto_title = input.multica_auto_title;
         }
         self.project_id = input.project_id;
         self.task_id = input.task_id;
@@ -559,6 +564,14 @@ impl DesktopState {
             .lock()
             .ok()?
             .background_message_title
+            .clone()
+    }
+
+    pub(crate) fn multica_auto_title(&self) -> Option<String> {
+        self.notification_attention
+            .lock()
+            .ok()?
+            .multica_auto_title
             .clone()
     }
 
@@ -2876,6 +2889,7 @@ mod tests {
     fn input() -> NotificationAttentionInput {
         NotificationAttentionInput {
             background_message_title: None,
+            multica_auto_title: None,
             project_id: Some("project-1".to_string()),
             task_id: Some("task-1".to_string()),
             run_id: Some("run-1".to_string()),

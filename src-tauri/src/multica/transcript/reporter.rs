@@ -474,6 +474,10 @@ impl ManagedTranscript {
         self,
         app: gold_band::app::App,
         run: &gold_band::runtime::RunState,
+        observe: impl Fn(&gold_band::app::AcpLiveEventContext, &gold_band::acp::events::AcpUiEvent)
+        + Send
+        + Sync
+        + 'static,
     ) -> (gold_band::app::App, Option<Self>) {
         use gold_band::app::{RuntimeLifecycleEvent as Event, observability::RuntimeLifecycleBus};
         let project = app.paths.project_id.clone();
@@ -488,6 +492,7 @@ impl ManagedTranscript {
         let live = owns.clone();
         let project = app.paths.project_id.clone();
         let app = app.with_acp_live_update(Arc::new(move |context, mut event, _| {
+            observe(&context, &event);
             if is_reported_event(&event)
                 && gold_band::acp::branches::event_branch_id(&event)
                     == gold_band::acp::branches::ROOT_BRANCH_ID
@@ -559,15 +564,22 @@ impl ManagedTranscript {
                         round_id,
                         node_id,
                         attempt_id,
+                        pause_reason,
                         node_label,
                         ..
                     } if owns(project_id, task_id, task_uuid, run_id) => {
-                        // A managed pause returns to the server as a technical
-                        // failure, so there will be no later RunCompleted event.
+                        // A paused worker may resume on the same run. Preserve
+                        // the usage boundary without reporting a terminal failure.
                         let dir = paths.attempt_dir(task_id, run_id, round_id, node_id, attempt_id);
                         let mut state = reporter.lock();
                         state.usage_pending.insert(dir.into_string());
-                        state.project.push_error(node_label);
+                        use gold_band::domain::PauseReason;
+                        if !matches!(
+                            pause_reason,
+                            PauseReason::ProcessInterrupted | PauseReason::RuntimeAbnormal
+                        ) {
+                            state.project.push_error(node_label);
+                        }
                     }
                     Event::RunCompleted {
                         project_id,

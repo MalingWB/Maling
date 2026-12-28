@@ -100,6 +100,8 @@ import type {
   FeishuScanMode,
   ImScanAuthorizationVm,
   MulticaSettingsVm,
+  MulticaAutoExecuteSettingsVm,
+  MulticaAutoProjectConfigVm,
   RemoteSkillListItemVm,
   RemoteSkillDetailVm,
   RemoteSkillPullEventVm,
@@ -112,11 +114,8 @@ import type {
   RemoteTaskOptionsPageVm,
   LocalPendingQuery,
   LocalPendingPageVm,
-  RecordLocalManualCheckRequest,
-  LocalManualCheckVm,
   LocalDeliveryDraftVm,
   LocalDeliveryReviewRequest,
-  SaveLocalDeliveryRequest,
   LocalDeliveryFileRequest,
   LocalDeliveryFileExportRequest,
   RemoteQueueLocator,
@@ -701,17 +700,19 @@ export interface RuntimeApi {
   cancelMulticaConnect(): Promise<void>;
   /// 请求后端校准成员资格；后端限频，有变更时通过设置事件通知。
   requestMulticaWorkspaceSync(): Promise<void>;
+  getMulticaAutoExecuteSettings(): Promise<MulticaAutoExecuteSettingsVm>;
+  saveMulticaAutoExecuteProject(entry: MulticaAutoProjectConfigVm): Promise<MulticaAutoExecuteSettingsVm>;
+  saveMulticaAutoExecuteConcurrency(value: number): Promise<MulticaAutoExecuteSettingsVm>;
   getRemoteTaskBoard(query: RemoteTaskBoardQuery): Promise<RemoteTaskBoardPageVm>;
   getRemoteTaskOptions(query: RemoteTaskOptionsQuery): Promise<RemoteTaskOptionsPageVm>;
   getRemoteIssueProgress(locator: RemoteIssueLocator): Promise<RemoteIssueProgressVm>;
   previewRemoteQueuedTask(locator: RemoteQueueLocator): Promise<RemoteQueuePreviewVm>;
   startRemoteQueuedTask(request: StartRemoteTaskRequest): Promise<StartRemoteTaskVm>;
   listLocalPendingSubmissions(query: LocalPendingQuery): Promise<LocalPendingPageVm>;
-  recordLocalManualCheck(request: RecordLocalManualCheckRequest): Promise<LocalManualCheckVm>;
+  continueRemoteTask(run: ConversationRunLocatorVm): Promise<void>;
+  abandonRemoteTask(run: ConversationRunLocatorVm): Promise<void>;
+  acknowledgeLocalDelivery(request: LocalDeliveryReviewRequest): Promise<void>;
   reviewLocalDelivery(request: LocalDeliveryReviewRequest): Promise<LocalDeliveryDraftVm>;
-  saveLocalDelivery(request: SaveLocalDeliveryRequest): Promise<LocalDeliveryDraftVm>;
-  confirmLocalDeliveryDefects(request: LocalDeliveryReviewRequest): Promise<LocalDeliveryDraftVm>;
-  revokeLocalDeliveryDefects(request: LocalDeliveryReviewRequest): Promise<LocalDeliveryDraftVm>;
   submitLocalDelivery(request: LocalDeliveryReviewRequest): Promise<LocalDeliveryDraftVm>;
   /** 当前会话的待处理交付；无匹配的运行或领取上下文时为 null。 */
   getLocalDeliveryState(run: ConversationRunLocatorVm): Promise<LocalRunDeliveryVm | null>;
