@@ -53,7 +53,8 @@
           "PortugueseBR",
           "Spanish"
         ],
-        "displayLanguageSelector": false
+        "displayLanguageSelector": false,
+        "installerHooks": "./windows/hooks.nsi"
       }
     }
   },

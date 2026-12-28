@@ -268,7 +268,7 @@ export const RightWorkspaceIconRail = memo(function RightWorkspaceIconRail({
         </TooltipTrigger>;
         return (
           <Tooltip key={option.id}>
-            {target && ((folder && count > 0) || (option.id === 'browser' && !workspaceWindowOwner(target))) ? (
+            {target && (folder || (option.id === 'browser' && !workspaceWindowOwner(target))) ? (
               <RightWorkspaceFileMenu key={JSON.stringify([target.scopeKey, target.key])} tab={target}
                 switchItems={folder && files.length > 1 ? <PreviewChoices tabs={files} selected={target.key} /> : null}>{button}</RightWorkspaceFileMenu>
             ) : button}

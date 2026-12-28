@@ -56,6 +56,7 @@ fn invocation() -> WorkerInvocation {
         requirement_text: Some("Need an implementation".to_string()),
         adapter_workspace_dir: Utf8PathBuf::from("/repo"),
         workspace_dir: Utf8PathBuf::from("/repo"),
+        workspace_resolution_dir: Utf8PathBuf::from("/repo"),
         attempt_dir: runtime_context().attempt_dir,
         output_contract: Some(PromptOutputContract {
             artifact: "dev-result".to_string(),

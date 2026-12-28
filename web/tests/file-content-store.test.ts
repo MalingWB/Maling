@@ -18,7 +18,7 @@ import { FileContentStore } from '@/components/workspace/files/file-content-stor
 import { prepareWorkspaceFileHandoff, acceptWorkspaceFileHandoff } from '@/components/workspace/files/file-handoff';
 import { FALLBACK_WORKSPACE_FILES } from '@/components/workspace/workspace-layout';
 import type { FileWorkspaceResource } from '@/components/workspace/right-workspace-context';
-import type { ExternalFileAccessGrantVm, FileRevisionVm, TextFileSnapshotVm, WorkspaceFileChangedEventVm } from '@/types';
+import type { DocumentFileSnapshotVm, ExternalFileAccessGrantVm, FileRevisionVm, TextFileSnapshotVm, WorkspaceFileChangedEventVm } from '@/types';
 
 const revision = (hash: string): FileRevisionVm => ({ byteLength: 5, modifiedAtNs: hash, contentHash: hash });
 const resource: FileWorkspaceResource = {
@@ -78,6 +78,25 @@ function externalSnapshot(content = 'outside', grant = externalGrant('grant-1'))
   };
 }
 
+const bigPdf = (name: string, byteLength: number): DocumentFileSnapshotVm => ({
+  kind: 'document',
+  locator: { ...resource.locator, canonicalPath: `D:/repo/${name}`, relativePath: name },
+  name,
+  revision: { byteLength, modifiedAtNs: 'pdf-1', contentHash: 'pdf-1' },
+  format: 'pdf',
+  mimeType: 'application/pdf',
+  byteLength,
+  previewGrant: previewGrant(`grant-${name}`),
+  externalAccessGrant: null,
+});
+
+const pdfResource = (name: string): FileWorkspaceResource => ({
+  ...resource,
+  key: `file:project-1:D:/repo/${name}`,
+  title: name,
+  locator: { ...resource.locator, canonicalPath: `D:/repo/${name}`, relativePath: name },
+});
+
 function createStore() {
   const store = new FileContentStore();
   store.configure({ ...FALLBACK_WORKSPACE_FILES, autoSaveDelayMs: 300 });
@@ -92,7 +111,7 @@ const previewGrant = (token: string, expiresInMs = 5 * 60 * 1_000) => ({
 beforeEach(() => {
   vi.useFakeTimers();
   vi.clearAllMocks();
-  api.readFileResource.mockResolvedValue(snapshot());
+  api.readFileResource.mockReset().mockResolvedValue(snapshot());
   api.resolveMarkdownImage.mockResolvedValue({
     kind: 'ready',
     canonicalPath: 'D:/repo/image.png',
@@ -114,6 +133,208 @@ beforeEach(() => {
 afterEach(() => vi.useRealTimers());
 
 describe('FileContentStore autosave contract', () => {
+  it('keeps a document snapshot open even when the file on disk exceeds the text cache budget', async () => {
+    // A PDF/DOCX entry holds a grant, not bytes; its viewer bounds its own memory. Counting the
+    // file size against the text budget evicted the entry that was just installed, and the open
+    // tab spun on "loading" forever.
+    const store = createStore();
+    expect(FALLBACK_WORKSPACE_FILES.contentCacheMaxBytes).toBeLessThan(20 * 1024 * 1024);
+    api.readFileResource.mockImplementation(async (root, canonicalPath) => (String(canonicalPath).endsWith('.pdf')
+      ? bigPdf('manual.pdf', 20 * 1024 * 1024)
+      : snapshot()));
+    await store.load(resource);
+    const pdf = pdfResource('manual.pdf');
+    await store.load(pdf);
+    expect(store.snapshot(pdf.key).status).toBe('ready');
+    expect(store.snapshot(pdf.key).snapshot?.kind).toBe('document');
+    expect(api.releaseWorkspaceFilePreview).not.toHaveBeenCalledWith('grant-manual.pdf');
+    // Text entries are still evicted by the byte budget.
+    const nineMegabytes = (hash: string): FileRevisionVm => ({ byteLength: 9 * 1024 * 1024, modifiedAtNs: hash, contentHash: hash });
+    api.readFileResource.mockImplementation(async () => snapshot('x'.repeat(9 * 1024 * 1024), nineMegabytes('big-1')));
+    const bigText = { ...resource, key: 'file:project-1:D:/repo/big.txt', locator: { ...resource.locator, canonicalPath: 'D:/repo/big.txt', relativePath: 'big.txt' } };
+    await store.load(bigText);
+    const another = { ...bigText, key: 'file:project-1:D:/repo/big2.txt', locator: { ...resource.locator, canonicalPath: 'D:/repo/big2.txt', relativePath: 'big2.txt' } };
+    await store.load(another);
+    expect(store.snapshot(bigText.key).status).toBe('idle');
+    expect(store.snapshot(pdf.key).status).toBe('ready');
+  });
+
+  it.each(['pdf', 'docx'] as const)('renews an unchanged %s three times and releases only retired leases', async (format) => {
+    const store = createStore();
+    const file = pdfResource(`guide.${format}`);
+    let reads = 0;
+    api.readFileResource.mockImplementation(async () => ({ ...bigPdf(file.title, 2048), format, previewGrant: previewGrant(`lease-${++reads}`, 61_000) }));
+    await store.load(file);
+    const initial = store.snapshot(file.key).contentRevision;
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(reads).toBe(4);
+    expect(store.snapshot(file.key)).toMatchObject({ contentRevision: initial, snapshot: { previewGrant: { token: 'lease-4' } } });
+    expect(api.releaseWorkspaceFilePreview.mock.calls.flat()).toEqual(['lease-1', 'lease-2', 'lease-3']);
+    await store.close(file.key);
+    await vi.advanceTimersByTimeAsync(100_000);
+    expect(reads).toBe(4);
+    expect(api.releaseWorkspaceFilePreview.mock.calls.flat()).toEqual(['lease-1', 'lease-2', 'lease-3', 'lease-4']);
+  });
+
+  it('refreshes an expired cached preview once after sleep without rereading healthy leases', async () => {
+    const store = createStore(), file = pdfResource('sleep.pdf');
+    const original = bigPdf(file.title, 2048);
+    let resolve!: (snapshot: DocumentFileSnapshotVm) => void;
+    api.readFileResource.mockResolvedValueOnce(original).mockReturnValueOnce(new Promise(r => { resolve = r; }));
+    await store.load(file);
+    await store.load(file);
+    expect(api.readFileResource).toHaveBeenCalledTimes(1);
+    vi.setSystemTime(Number(original.previewGrant.expiresAtMs) + 1); // wake before delayed timers fire
+    const p1 = store.load(file), p2 = store.load(file);
+    expect(api.readFileResource).toHaveBeenCalledTimes(2);
+    const fresh = { ...original, previewGrant: previewGrant('awake') };
+    resolve(fresh);
+    await Promise.all([p1, p2]);
+    expect(store.snapshot(file.key).snapshot).toEqual(fresh);
+    expect(api.releaseWorkspaceFilePreview.mock.calls.flat()).toEqual([original.previewGrant.token]);
+    await store.close(file.key);
+  });
+
+  it('retains the installed preview on failure, retries, and accepts changed content', async () => {
+    const store = createStore();
+    const file = pdfResource('guide.pdf');
+    const doc = bigPdf(file.title, 2048);
+    api.readFileResource.mockResolvedValueOnce({ ...doc, previewGrant: previewGrant('old', 61_000) })
+      .mockRejectedValueOnce({ code: 'workspace-file.read-failed' })
+      .mockResolvedValueOnce({ ...doc, revision: revision('replacement'), previewGrant: previewGrant('new') });
+    await store.load(file);
+    const initial = store.snapshot(file.key).contentRevision;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(store.snapshot(file.key)).toMatchObject({ status: 'ready', contentRevision: initial, snapshot: { previewGrant: { token: 'old' } } });
+    expect(api.releaseWorkspaceFilePreview).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(store.snapshot(file.key)).toMatchObject({ status: 'ready', contentRevision: initial + 1, snapshot: { previewGrant: { token: 'new' } } });
+    expect(api.releaseWorkspaceFilePreview.mock.calls.flat()).toEqual(['old']);
+    await store.close(file.key);
+  });
+
+  it('does not roll an external grant back when a preview read finishes after grant rotation', async () => {
+    const store = createStore(), file = pdfResource('external.pdf');
+    const doc = { ...bigPdf(file.title, 2048), externalAccessGrant: { ...externalGrant('outside'), expiresAtMs: String(Date.now() + 61_000) } };
+    let finish!: (snapshot: DocumentFileSnapshotVm) => void;
+    api.readFileResource.mockResolvedValueOnce(doc).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    await store.load(file);
+    const pending = store.reconcile(file.key);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(store.externalAccessToken(file.key)).toBe('grant-renewed');
+    finish({ ...doc, previewGrant: previewGrant('next-preview') });
+    await pending;
+    expect(store.externalAccessToken(file.key)).toBe('grant-renewed');
+    await store.close(file.key);
+    expect(api.releaseExternalFileAccess.mock.calls.flat()).toEqual(['grant-renewed']);
+  });
+
+  it('reclaims a late external renewal without modifying a reopened document', async () => {
+    const store = createStore(), file = pdfResource('external.pdf');
+    const doc = { ...bigPdf(file.title, 2048), externalAccessGrant: { ...externalGrant('outside'), expiresAtMs: String(Date.now() + 61_000) } };
+    let finish!: (grant: ExternalFileAccessGrantVm) => void;
+    api.renewExternalFileAccess.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    api.readFileResource.mockResolvedValueOnce(doc).mockResolvedValueOnce({ ...doc, externalAccessGrant: externalGrant('reopened') });
+    await store.load(file);
+    await vi.advanceTimersByTimeAsync(1000);
+    await store.close(file.key);
+    await store.load(file);
+    finish(externalGrant('late'));
+    await Promise.resolve();
+    expect(store.externalAccessToken(file.key)).toBe('reopened');
+    expect(api.releaseExternalFileAccess.mock.calls.flat()).toEqual(['outside', 'late']);
+    await store.close(file.key);
+  });
+
+  it('reclaims a late preview after a close and reopen without revoking the live token', async () => {
+    const store = createStore();
+    const file = pdfResource('guide.pdf');
+    const doc = bigPdf(file.title, 2048);
+    let finish!: (doc: DocumentFileSnapshotVm) => void;
+    api.readFileResource.mockReturnValueOnce(new Promise(resolve => { finish = resolve; })).mockResolvedValueOnce(doc);
+    const pending = store.load(file);
+    await store.close(file.key);
+    await store.load(file);
+    finish({ ...doc, previewGrant: previewGrant('late') });
+    await pending;
+    expect(store.snapshot(file.key).snapshot).toEqual(doc);
+    expect(api.releaseWorkspaceFilePreview.mock.calls.flat()).toEqual(['late']);
+    api.readFileResource.mockResolvedValueOnce(doc);
+    await store.reconcile(file.key);
+    expect(api.releaseWorkspaceFilePreview.mock.calls.flat()).toEqual(['late']);
+    await store.close(file.key);
+  });
+
+  it('shares the first page with its mounted viewer after reconciling unchanged bytes', async () => {
+    const store = createStore(), file = pdfResource('same.csv');
+    const table = { activeSheet: '', sheets: [], columns: ['A'], rows: [[{ kind: 'text', value: 'first' }]], offset: 0, totalRows: null, truncated: true };
+    const original = { ...snapshot(), kind: 'table', mimeType: 'text/csv', table };
+    api.readFileResource.mockResolvedValueOnce(original).mockResolvedValueOnce(structuredClone(original));
+    await store.load(file);
+    const before = store.snapshot(file.key);
+    await store.reconcile(file.key);
+    const after = store.snapshot(file.key);
+    expect(after.contentRevision).toBe(before.contentRevision);
+    expect(after.snapshot?.kind === 'table' && after.snapshot.table).toBe(table);
+  });
+
+  it('never evicts an admitted table into a reread loop when pinned drafts exhaust the cache', async () => {
+    const store = createStore();
+    store.configure({ ...FALLBACK_WORKSPACE_FILES, contentCacheMaxBytes: 4096, contentCacheEntries: 1 });
+    api.readFileResource.mockResolvedValueOnce(snapshot('x'.repeat(4096), { ...revision('draft'), byteLength: 4096 }));
+    await store.load(resource);
+    store.updateText(resource.key, 'unsaved');
+    const file = pdfResource('pinned.csv');
+    api.readFileResource.mockResolvedValueOnce({ ...snapshot(), kind: 'table', mimeType: 'text/csv', table: {
+      activeSheet: '', sheets: [], columns: [], rows: [[{ kind: 'text', value: 'fits' }]], offset: 0, totalRows: null, truncated: false,
+    } });
+    await store.load(file);
+    await store.load(file);
+    expect(api.readFileResource).toHaveBeenCalledTimes(2);
+    expect(store.snapshot(file.key).snapshot?.kind).toBe('table');
+    expect(store.snapshot(resource.key)).toMatchObject({ snapshot: { content: 'unsaved' }, saveState: { kind: 'scheduled' } });
+  });
+
+  it('does not evict the visible table when a background lease renews at zero cache cost', async () => {
+    const store = createStore(), doc = pdfResource('background.pdf'), file = pdfResource('visible.csv');
+    store.configure({ ...FALLBACK_WORKSPACE_FILES, contentCacheMaxBytes: 4096, autoSaveDelayMs: 60_000 });
+    const pdf = bigPdf(doc.title, 2048);
+    api.readFileResource.mockResolvedValueOnce({ ...pdf, previewGrant: previewGrant('old', 61_000) })
+      .mockResolvedValueOnce(snapshot('x'.repeat(4096), { ...revision('draft'), byteLength: 4096 }))
+      .mockResolvedValueOnce({ ...snapshot(), kind: 'table', mimeType: 'text/csv', table: {
+        activeSheet: '', sheets: [], columns: [], rows: [[{ kind: 'text', value: 'visible' }]], offset: 0, totalRows: null, truncated: false,
+      } })
+      .mockResolvedValueOnce({ ...pdf, previewGrant: previewGrant('new') });
+    await store.load(doc);
+    await store.load(resource);
+    store.updateText(resource.key, 'draft');
+    await store.load(file);
+    expect(store.snapshot(file.key).snapshot?.kind).toBe('table');
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(store.snapshot(doc.key).snapshot).toMatchObject({ previewGrant: { token: 'new' } });
+    expect(store.snapshot(file.key).snapshot?.kind).toBe('table');
+    expect(store.snapshot(resource.key).saveState.kind).toBe('scheduled');
+  });
+
+  it('budgets table first pages, not compressed file sizes, and does not reload an oversized page', async () => {
+    const store = createStore();
+    store.configure({ ...FALLBACK_WORKSPACE_FILES, contentCacheMaxBytes: 4096 });
+    const table = (width: number) => ({ ...snapshot(), kind: 'table', mimeType: 'text/csv', table: {
+      activeSheet: '', sheets: [], columns: ['name'], rows: [[{ kind: 'text', value: 'x'.repeat(width) }]], offset: 0, totalRows: null, truncated: false,
+    } });
+    const a = pdfResource('a.csv'), b = pdfResource('b.csv');
+    api.readFileResource.mockResolvedValueOnce(table(1400)).mockResolvedValueOnce(table(1400));
+    await store.load(a);
+    await store.load(b);
+    expect(store.snapshot(a.key).status).toBe('idle');
+    expect(store.snapshot(b.key).snapshot?.kind).toBe('table');
+    api.readFileResource.mockResolvedValueOnce(table(5000));
+    await store.load(a);
+    await store.load(a);
+    expect(store.snapshot(a.key)).toMatchObject({ status: 'ready', snapshot: { kind: 'unsupported', limitationCode: 'workspace-file.table-too-large' } });
+    expect(api.readFileResource).toHaveBeenCalledTimes(3);
+  });
+
   it('hands off a saved file using its locator and reading position without transferring document text', async () => {
     const source = createStore();
     const destination = createStore();

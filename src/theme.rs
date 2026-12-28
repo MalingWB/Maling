@@ -157,6 +157,32 @@ pub struct SemanticThemeTokens {
     pub scrollbar_thumb_hover: String,
 }
 
+/// Syntax palette shared by the CodeMirror editor and chat code blocks (`--gb-code-*`).
+/// Mirrors `theme-sdk/src/contract.mjs` `CODE_TOKEN_NAMES`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodeTokens {
+    pub comment: String,
+    pub keyword: String,
+    pub control_keyword: String,
+    pub string: String,
+    pub number: String,
+    pub constant: String,
+    pub r#type: String,
+    pub function: String,
+    pub variable: String,
+    pub property: String,
+    pub operator: String,
+    pub punctuation: String,
+    pub tag_name: String,
+    pub attribute_name: String,
+    pub regexp: String,
+    pub annotation: String,
+    pub invalid: String,
+    pub heading: String,
+    pub link: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MaterialTokens {
@@ -303,6 +329,7 @@ pub struct ThemeScheme {
     pub window_surface: String,
     pub preview: ThemePreviewPalette,
     pub semantic: SemanticThemeTokens,
+    pub code: CodeTokens,
     pub material: MaterialTokens,
     pub shape: ThemeShapeTokens,
     pub elevation: ThemeElevationTokens,

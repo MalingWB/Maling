@@ -282,7 +282,7 @@ fn public_task_management_lifecycle() {
     .unwrap();
     assert_eq!(compiled["status"], "saved", "{compiled}");
     let review = &compiled["trial"];
-    let created_trial = ipc(&view,"forge_start_trial",json!({"projectId":pid,"templateId":review["templateId"],"revision":review["revision"],"intent":"Synthetic trial"})).unwrap();
+    let created_trial = ipc(&view,"forge_start_trial",json!({"projectId":pid,"templateId":review["templateId"],"revision":review["revision"],"intent":"Synthetic trial","taskId":forge,"taskUuid":forge_uuid,"draftRevision":compiled["spec"]["revision"]})).unwrap();
     let trial = created_trial["taskId"].as_str().unwrap().to_owned();
     let trial_uuid = created_trial["taskUuid"].as_str().unwrap().to_owned();
     assert_eq!(

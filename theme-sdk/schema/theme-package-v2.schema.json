@@ -92,6 +92,7 @@
             "windowSurface",
             "preview",
             "semantic",
+            "code",
             "material",
             "shape",
             "elevation",
@@ -606,6 +607,109 @@
                   "minLength": 1
                 },
                 "scrollbarThumbHover": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            },
+            "code": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "comment",
+                "keyword",
+                "controlKeyword",
+                "string",
+                "number",
+                "constant",
+                "type",
+                "function",
+                "variable",
+                "property",
+                "operator",
+                "punctuation",
+                "tagName",
+                "attributeName",
+                "regexp",
+                "annotation",
+                "invalid",
+                "heading",
+                "link"
+              ],
+              "properties": {
+                "comment": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "keyword": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "controlKeyword": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "string": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "number": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "constant": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "type": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "function": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "variable": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "property": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "operator": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "punctuation": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "tagName": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "attributeName": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "regexp": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "annotation": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "invalid": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "heading": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "link": {
                   "type": "string",
                   "minLength": 1
                 }
@@ -985,6 +1089,7 @@
             "windowSurface",
             "preview",
             "semantic",
+            "code",
             "material",
             "shape",
             "elevation",
@@ -1499,6 +1604,109 @@
                   "minLength": 1
                 },
                 "scrollbarThumbHover": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            },
+            "code": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "comment",
+                "keyword",
+                "controlKeyword",
+                "string",
+                "number",
+                "constant",
+                "type",
+                "function",
+                "variable",
+                "property",
+                "operator",
+                "punctuation",
+                "tagName",
+                "attributeName",
+                "regexp",
+                "annotation",
+                "invalid",
+                "heading",
+                "link"
+              ],
+              "properties": {
+                "comment": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "keyword": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "controlKeyword": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "string": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "number": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "constant": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "type": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "function": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "variable": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "property": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "operator": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "punctuation": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "tagName": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "attributeName": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "regexp": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "annotation": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "invalid": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "heading": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "link": {
                   "type": "string",
                   "minLength": 1
                 }

@@ -203,6 +203,28 @@ describe('GitBranchSelector', () => {
     }
   });
 
+  it('reports a workspace that is not a Git repository as a fact instead of an error', async () => {
+    getSnapshot.mockRejectedValueOnce({ code: 'git.repository-not-found', params: {} });
+    const { container, root } = await renderSelector(
+      <GitBranchSelector projectId="project-a" />,
+      new GitBranchPickerSnapshotStore(),
+    );
+    try {
+      await act(async () => Promise.resolve());
+      const trigger = container.querySelector<HTMLButtonElement>('[data-git-branch-selector="editable"]')!;
+      expect(trigger.textContent).toContain('conversation.branchPicker.notRepository');
+      await act(async () => trigger.click());
+      expect(document.body.querySelector('[data-git-branch-not-repository="true"]')).not.toBeNull();
+      expect(document.body.textContent).toContain('conversation.branchPicker.notRepositoryDescription');
+      // No error styling, no retry, nothing to search.
+      expect(document.body.querySelector('[role="alert"]')).toBeNull();
+      expect(document.body.textContent).not.toContain('common.retry');
+      expect(document.body.querySelector('[data-slot="command-input"]')).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
   it('shows an unidentified Git version state instead of the unsupported-version label', async () => {
     getSnapshot.mockRejectedValueOnce({
       code: 'git.version-unavailable',

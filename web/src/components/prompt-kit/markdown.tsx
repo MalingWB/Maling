@@ -37,6 +37,7 @@ import {
 import { wasmCode } from '@/lib/streamdown-wasm-code';
 import { MERMAID_LANGUAGE } from '@/lib/mermaid-diagram';
 import { MarkdownMermaidBlock } from './markdown-mermaid';
+import { MarkdownResourceLinkMenu, type MarkdownLinkPosition } from './markdown-link-menu';
 
 /**
  * Every flavor renders CommonMark + GFM, including GitHub alerts (`> [!NOTE]` …).
@@ -63,12 +64,35 @@ export type MarkdownResourceLinkOpenResult =
   | { status: 'opened' }
   | { status: 'error'; error: MarkdownResourceLinkError };
 
+/** A resolved local link: enough to open it elsewhere (external apps, file manager, copy, reference). */
+export interface MarkdownLocalFileTarget {
+  projectId: string;
+  workspacePath: string | null;
+  canonicalPath: string;
+  relativePath: string | null;
+  externalAccessToken: string | null;
+  /** Position the link itself carries (":12:5" or "#L12"); null for a plain path. */
+  line: number | null;
+  column: number | null;
+}
+
+export type MarkdownLocalFileResolution =
+  | { status: 'resolved'; target: MarkdownLocalFileTarget }
+  | { status: 'error'; error: MarkdownResourceLinkError };
+
 export interface MarkdownResourceLinkHandler {
   openLocalFile: (
     rawHref: string,
     baseCanonicalPath?: string | null,
   ) => void | MarkdownResourceLinkOpenResult | Promise<void | MarkdownResourceLinkOpenResult>;
   openWebUrl?: (href: string) => void | Promise<void>;
+  /** Resolves a link to its canonical target for the link context menu without opening it. */
+  resolveLocalFile?: (
+    rawHref: string,
+    baseCanonicalPath?: string | null,
+  ) => Promise<MarkdownLocalFileResolution>;
+  revealLocalFile?: (target: MarkdownLocalFileTarget) => Promise<void>;
+  referenceLocalFile?: (target: MarkdownLocalFileTarget) => Promise<void>;
 }
 
 const MarkdownResourceLinkContext = createContext<MarkdownResourceLinkHandler | null>(null);
@@ -176,8 +200,7 @@ function MarkdownLink({ href, children, ...props }: React.AnchorHTMLAttributes<H
       if (openingRef.current?.revision === revision) openingRef.current = null;
     }
   }, [handler, localHref]);
-  return (
-    <>
+  const link = (
       <a
         {...props}
         className={cn(
@@ -223,6 +246,15 @@ function MarkdownLink({ href, children, ...props }: React.AnchorHTMLAttributes<H
           ) : null}
         </span>
       </a>
+  );
+  const menuPosition: MarkdownLinkPosition | null = target && localHref
+    ? { line: target.line, column: target.column }
+    : null;
+  return (
+    <>
+      {local && handler
+        ? <MarkdownResourceLinkMenu localHref={localHref ?? ''} position={menuPosition} handler={handler} onOpen={() => void openResolvedLocalFile()}>{link}</MarkdownResourceLinkMenu>
+        : link}
       {openError ? (
         <span
           role="alert"

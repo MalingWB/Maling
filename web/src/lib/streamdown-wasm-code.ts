@@ -3,14 +3,16 @@ import {
   bundledLanguagesInfo,
   createHighlighter,
   type BundledLanguage,
-  type BundledTheme,
   type Highlighter,
 } from 'shiki/bundle/web';
-import type { CodeHighlighterPlugin } from 'streamdown';
+import type { CodeHighlighterPlugin, ThemeInput } from 'streamdown';
+import { CODE_THEME_NAME, createGoldBandCodeTheme } from './shiki-code-theme';
 
 type HighlightResult = NonNullable<ReturnType<CodeHighlighterPlugin['highlight']>>;
 type HighlightCallback = NonNullable<Parameters<CodeHighlighterPlugin['highlight']>[1]>;
-type ThemePair = [BundledTheme, BundledTheme];
+// Both slots point at the same CSS-variable theme: the palette follows the active theme through
+// `--gb-code-*`, so Streamdown's light/dark switch is a no-op and no block is re-highlighted.
+type ThemePair = [ThemeInput, ThemeInput];
 
 interface WasmShikiRuntime {
   readonly bundledLanguages: typeof bundledLanguages;
@@ -24,7 +26,7 @@ export interface WasmCodePluginOptions {
   readonly onInitializationError?: (error: unknown) => void;
 }
 
-const DEFAULT_THEMES = ['github-light', 'github-dark'] as ThemePair;
+export const CODE_HIGHLIGHT_THEMES: ThemePair = [CODE_THEME_NAME, CODE_THEME_NAME];
 const DEFAULT_CACHE_SIZE = 128;
 const defaultRuntime: WasmShikiRuntime = {
   bundledLanguages,
@@ -52,7 +54,7 @@ export function createWasmCodePlugin(
   options: WasmCodePluginOptions = {},
   runtime: WasmShikiRuntime = defaultRuntime,
 ): CodeHighlighterPlugin {
-  const themes = options.themes ?? DEFAULT_THEMES;
+  const themes = options.themes ?? CODE_HIGHLIGHT_THEMES;
   const cacheSize = Math.max(1, options.cacheSize ?? DEFAULT_CACHE_SIZE);
   const aliases = new Map<string, BundledLanguage>();
   const languages = new Set(Object.keys(runtime.bundledLanguages) as BundledLanguage[]);
@@ -73,7 +75,10 @@ export function createWasmCodePlugin(
   };
 
   const highlighter = () => {
-    highlighterPromise ??= runtime.createHighlighter({ themes: [...themes], langs: [] });
+    highlighterPromise ??= runtime.createHighlighter({
+      themes: themes.map((name) => (name === CODE_THEME_NAME ? createGoldBandCodeTheme() : String(name))),
+      langs: [],
+    });
     return highlighterPromise;
   };
 
@@ -92,12 +97,8 @@ export function createWasmCodePlugin(
     supportsLanguage: (language) => languages.has(normalizeLanguage(language)),
     highlight({ code, language, themes: requestedThemes }, callback) {
       const normalizedLanguage = normalizeLanguage(language);
-      const lightTheme = typeof requestedThemes[0] === 'string'
-        ? requestedThemes[0] as BundledTheme
-        : themes[0];
-      const darkTheme = typeof requestedThemes[1] === 'string'
-        ? requestedThemes[1] as BundledTheme
-        : themes[1];
+      const lightTheme = typeof requestedThemes[0] === 'string' ? requestedThemes[0] : String(themes[0]);
+      const darkTheme = typeof requestedThemes[1] === 'string' ? requestedThemes[1] : String(themes[1]);
       const key = `${normalizedLanguage}\u0000${lightTheme}\u0000${darkTheme}\u0000${code}`;
       const cached = results.get(key);
       if (cached) {

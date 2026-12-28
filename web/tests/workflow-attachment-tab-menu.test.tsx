@@ -16,6 +16,11 @@ vi.mock('@/api', () => ({
   getTurnFileChangeSet: mocks.changeSet,
   resolveRightWorkspaceFileTarget: mocks.resolve,
   revealRightWorkspaceFile: mocks.reveal,
+  // No editor detected in tests: the "打开方式" row degrades to "用默认应用打开".
+  listExternalApps: async () => [],
+  getExternalAppPreferences: async () => ({ hidden: [], order: [], custom: [] }),
+  openWithExternalApp: vi.fn(),
+  openFileWithSystemApp: vi.fn(),
 }));
 vi.mock('@/components/workspace/AgentConversationPanel', () => ({ AgentConversationPanel: () => null }));
 
@@ -84,22 +89,28 @@ it('opens a delivery card attachment in the real dock and executes all four menu
     container.querySelector<HTMLElement>('[data-turn-attachments-card] [role="listitem"]')!
       .dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2, clientX: 10, clientY: 10 }));
   });
-  const select = async (index: number) => act(async () => document.querySelectorAll<HTMLElement>('[role="menuitem"]')[index]!.click());
+  const labels = () => [...document.querySelectorAll('[role="menuitem"]')].map(item => item.textContent?.trim() ?? '');
+  const select = async (label: string) => act(async () => {
+    const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((candidate) => candidate.textContent?.trim().startsWith(label));
+    expect(item, `menu item ${label}`).toBeInstanceOf(HTMLElement);
+    item!.click();
+  });
 
   await openMenu();
-  expect([...document.querySelectorAll('[role="menuitem"]')].map(item => item.textContent)).toEqual([
-    '复制绝对路径', '复制相对路径', '在文件管理器中打开', '引用到对话',
-  ]);
+  // Unified menu v1: ① 打开方式 · 在文件管理器中打开 ── ② 引用到对话 · 复制路径 · 复制相对路径 ── 固定 ── 关闭族.
+  expect(labels().slice(0, 5)).toEqual(['用默认应用打开', '在文件管理器中打开', '引用到对话', '复制绝对路径', '复制相对路径']);
+  // The chat attachment row has no tab, so it offers no pin or close family.
+  expect(labels()).toHaveLength(5);
   expect(mocks.resolve).toHaveBeenCalledExactlyOnceWith(source);
-  await select(0);
+  await select('复制绝对路径');
   expect(navigator.clipboard.writeText).toHaveBeenLastCalledWith(target.absolutePath);
   await openMenu();
-  await select(1);
+  await select('复制相对路径');
   expect(navigator.clipboard.writeText).toHaveBeenLastCalledWith('reports/report.md');
   await openMenu();
-  await select(2);
+  await select('在文件管理器中打开');
   expect(mocks.reveal).toHaveBeenCalledExactlyOnceWith(source);
   await openMenu();
-  await select(3);
+  await select('引用到对话');
   expect(mocks.reference).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ source, name: 'report.md', canonicalPath: target.absolutePath }), { isDocked: false });
 });

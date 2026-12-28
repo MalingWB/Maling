@@ -127,7 +127,7 @@ it.each([
     ...structuredClone(mockErrorBlockedConversationRun), projectId: projectId!, taskId, taskUuid: projectId === owner && taskId === 'task-shared' ? currentUuid : `instance-${taskId}`, runId,
   }));
   vi.spyOn(browserApi, 'forgeGetSpec').mockResolvedValue({
-    specVersion: '0.1', name: 'Trial', intent: 'sample requirement', sourceSkills: [], openQuestions: [],
+    specVersion: '0.1', revision: 1, name: 'Trial', intent: 'sample requirement', sourceSkills: [], openQuestions: [],
     workflows: [{ name: 'Trial', stages: [{ id: 'first', role: 'dev', goal: 'check', outputKind: 'none', onFailure: 'end', manualCheck: false }] }],
   });
   vi.spyOn(browserApi, 'forgeCompile').mockResolvedValue({ status: 'saved', trial: { templateId: 'workflow', revision: 'review-A', group: null }, templateIds: ['workflow'], createdCount: 1, updatedCount: 0,
@@ -140,7 +140,7 @@ it.each([
     await act(async () => root.render(<App />));
     await act(async () => host.querySelector<HTMLButtonElement>('[data-forge-save]')!.click());
     await act(async () => host.querySelector<HTMLButtonElement>('[data-forge-saved] button')!.click());
-    expect(ipc).toHaveBeenCalledWith('forge_start_trial', { projectId: owner, templateId: 'workflow', revision: 'review-A', intent: 'sample requirement' });
+    expect(ipc).toHaveBeenCalledWith('forge_start_trial', { projectId: owner, templateId: 'workflow', revision: 'review-A', intent: 'sample requirement', taskId: 'forge-task', taskUuid: 'instance-forge-task', draftRevision: 1 });
     if (recycle) {
       expect(tasks.get(owner)!.get(taskId)).toEqual([]);
       expect(window.location.pathname).toBe(`/chat/projects/${owner}/tasks/forge-task/runs/source`);

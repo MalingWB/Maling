@@ -1,6 +1,9 @@
 pub mod configuration;
 pub mod core_state;
+mod publish;
 pub mod sqlite;
+pub use publish::publish_noreplace;
+pub(crate) use publish::rename_at;
 
 use crate::config::{
     ManagedAgentId, ProjectIdentityConfig, SettingsConfig, project_identity_config,
@@ -450,6 +453,14 @@ impl GoldBandPaths {
 
     pub fn conversation_worktrees_dir(&self) -> Utf8PathBuf {
         self.runtime_root.join("worktrees")
+    }
+
+    /// The working directory of workflow-generation ("Forge") agent sessions: an app-owned,
+    /// project-less directory under this project's runtime root. The agent never runs in the
+    /// project itself, so it cannot auto-load the project's `CLAUDE.md`, `.claude/` or `.mcp.json`;
+    /// materials reach it as absolute paths under the task directory instead.
+    pub fn forge_workspace_dir(&self) -> Utf8PathBuf {
+        self.runtime_root.join("forge-workspace")
     }
 
     pub fn scheduled_tasks_dir(&self) -> Utf8PathBuf {

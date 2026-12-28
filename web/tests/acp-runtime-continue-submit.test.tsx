@@ -988,7 +988,7 @@ describe('ACP runtime continue submission', () => {
     } finally { await unmount(root); }
   });
 
-  it('opens three same-name persisted images by canonical path and reuses only the selected image tab', async () => {
+  async function renderSameNamePersistedImages() {
     const images = [
       'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC',
       'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg+M8AAAICAQB7CYF4AAAAAElFTkSuQmCC',
@@ -1006,10 +1006,15 @@ describe('ACP runtime continue submission', () => {
       kind: 'userTextDelta', content: '', status: 'completed',
       raw: { attachments: [{ name: 'image.png', path, type: 'image/png', size: 69 }] },
     }));
-    const { container, root, id, session, render } = await renderPausedDialog({
+    const dialog = await renderPausedDialog({
       showAttachmentWorkspace: true,
-      session: { events },
+      session: { events, eventPage: { ...readySessionHistory().eventPage, loadedCount: events.length, total: events.length, newestSeq: events.length, newestCursor: String(events.length) } },
     });
+    return { ...dialog, images, paths };
+  }
+
+  it('opens three same-name persisted images by canonical path and reuses only the selected image tab', async () => {
+    const { container, root, id, session, images, paths } = await renderSameNamePersistedImages();
     try {
       const thumbnails = Array.from(container.querySelectorAll<HTMLButtonElement>('[data-acp-attachment-row="images"] button[aria-label="image.png"]'));
       expect(thumbnails).toHaveLength(3);
@@ -1041,6 +1046,17 @@ describe('ACP runtime continue submission', () => {
         expect(container.querySelector('[data-workspace-image-canvas] img')?.getAttribute('src')).toBe(images[index]);
         expect(container.querySelector('[data-attachment-workspace-count]')?.getAttribute('data-attachment-workspace-count')).toBe('3');
       }
+    } finally { await unmount(root); }
+  });
+
+  it('keeps the same image locator distinct across attempts and branches and reuses the original on return', async () => {
+    const { container, root, id, session, render, images, paths } = await renderSameNamePersistedImages();
+    try {
+      // Establish the same three already-open resources as the normal navigation case.
+      const thumbnails = container.querySelectorAll<HTMLButtonElement>('[data-acp-attachment-row="images"] button[aria-label="image.png"]');
+      expect(thumbnails).toHaveLength(3);
+      for (const thumbnail of thumbnails) await flushInteraction(() => thumbnail.click());
+      expect(container.querySelector('[data-attachment-workspace-count]')?.getAttribute('data-attachment-workspace-count')).toBe('3');
       // The same canonical relative path in another attempt or branch is a
       // different workspace resource, never an alias of the original tab.
       const otherAttempt = { ...session, attemptId: `${session.attemptId}-other` };

@@ -1,4 +1,4 @@
-//! Create, rename, delete (to system trash) and restore workspace entries.
+//! Create, rename, move, copy, delete (to system trash) and restore workspace entries.
 //! Callers resolve and authorize paths; these functions only mutate.
 
 use std::fs::OpenOptions;
@@ -8,8 +8,7 @@ use crate::commands::CommandResult;
 
 use super::models::{WorkspaceDirectoryEntryVm, WorkspaceEntryKindInput};
 use super::paths::{
-    ResolvedWorkspaceRoot, display_path, error, io_path_error, path_is_within, same_entry,
-    validate_entry_name,
+    ResolvedWorkspaceRoot, display_path, error, io_path_error, path_is_within, validate_entry_name,
 };
 use super::service::entry_vm_for_path;
 use super::trash_bin::{TrashError, TrashedEntry, move_to_trash, restore_from_trash};
@@ -52,17 +51,147 @@ pub(crate) fn rename_entry(
     if target.as_os_str() == source.as_os_str() {
         return entry_vm_for_path(root, source);
     }
-    // `rename` silently replaces an existing target on Unix, so an occupied
-    // name is rejected unless it is this entry under another letter case.
-    if std::fs::symlink_metadata(&target).is_ok() && !same_entry(source, &target) {
+    relocate_entry(root, source, &target)
+}
+
+/// Moves an entry into another directory of the same workspace root (same volume, so `rename`
+/// is atomic). `new_name` defaults to the current name. Rejects an occupied destination and a
+/// directory moved into itself or a descendant.
+pub(crate) fn move_entry(
+    root: &ResolvedWorkspaceRoot,
+    source: &Path,
+    target_parent: &Path,
+    new_name: Option<&str>,
+) -> CommandResult<WorkspaceDirectoryEntryVm> {
+    let name: String = new_name.map(str::to_string).unwrap_or_else(|| {
+        source
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    });
+    validate_entry_name(&name)?;
+    let target = target_parent.join(&name);
+    if target.as_os_str() == source.as_os_str() {
+        return entry_vm_for_path(root, source);
+    }
+    if source.is_dir() && path_is_within(target_parent, source) {
         return Err(error(
-            "workspace-file.already-exists",
-            serde_json::json!({ "path": display_path(&target) }),
+            "workspace-file.path-invalid",
+            serde_json::json!({ "path": display_path(&target), "reason": "into-self" }),
         ));
     }
-    std::fs::rename(source, &target)
-        .map_err(|io_error| io_path_error(io_error, source, "write"))?;
+    relocate_entry(root, source, &target)
+}
+
+fn relocate_entry(
+    root: &ResolvedWorkspaceRoot,
+    source: &Path,
+    target: &Path,
+) -> CommandResult<WorkspaceDirectoryEntryVm> {
+    gold_band::storage::publish_noreplace(source, target)
+        .map_err(|io| io_path_error(io, target, "write"))?;
+    entry_vm_for_path(root, target)
+}
+
+/// Copies a file or a whole directory. An occupied name yields the next free Explorer-style
+/// name (`name (2).ext`, `name (2)`); permissions are preserved for files. The caller keeps the
+/// final component unresolved, so a symlink is copied as the link itself on Unix and refused on
+/// Windows (no privilege) instead of following it out of the workspace; a directory is never
+/// copied into its own subtree.
+pub(crate) fn copy_entry(
+    root: &ResolvedWorkspaceRoot,
+    source: &Path,
+    target_parent: &Path,
+) -> CommandResult<WorkspaceDirectoryEntryVm> {
+    let metadata = std::fs::symlink_metadata(source)
+        .map_err(|io_error| io_path_error(io_error, source, "read"))?;
+    let name = source
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let target = unique_destination(target_parent, &name)?;
+    if metadata.is_dir() && path_is_within(target_parent, source) {
+        return Err(error(
+            "workspace-file.path-invalid",
+            serde_json::json!({ "path": display_path(&target), "reason": "into-self" }),
+        ));
+    }
+    // Only publish once every child has copied successfully. TempDir owns cleanup on error;
+    // the final rename never replaces a destination created by another writer in the meantime.
+    let stage = tempfile::Builder::new()
+        .prefix(".gold-band-copy-")
+        .tempdir_in(target_parent)
+        .map_err(|io| io_path_error(io, target_parent, "write"))?;
+    let payload = stage.path().join("entry");
+    copy_one(source, &payload, &metadata)?;
+    if metadata.is_dir() && !metadata.is_symlink() {
+        for item in walkdir::WalkDir::new(source)
+            .min_depth(1)
+            .follow_links(false)
+            .follow_root_links(false)
+        {
+            let item = item.map_err(|err| io_path_error(err.into(), source, "read"))?;
+            let relative = item
+                .path()
+                .strip_prefix(source)
+                .expect("walker entries are rooted at source");
+            let meta = item
+                .metadata()
+                .map_err(|err| io_path_error(err.into(), item.path(), "read"))?;
+            copy_one(item.path(), &payload.join(relative), &meta)?;
+        }
+    }
+    gold_band::storage::publish_noreplace(&payload, &target)
+        .map_err(|io| io_path_error(io, &target, "write"))?;
     entry_vm_for_path(root, &target)
+}
+
+/// `name.ext` → `name (2).ext`, `name (3).ext` …; directories have no extension to split.
+/// An exhausted range is a structured error, never a silent overwrite.
+pub(crate) fn unique_destination(parent: &Path, name: &str) -> CommandResult<std::path::PathBuf> {
+    let candidate = parent.join(name);
+    if std::fs::symlink_metadata(&candidate).is_err() {
+        return Ok(candidate);
+    }
+    let (stem, dot_ext) = match name.rfind('.') {
+        Some(index) if index > 0 => (&name[..index], &name[index..]),
+        _ => (name, ""),
+    };
+    (2..=10_000)
+        .map(|counter| parent.join(format!("{stem} ({counter}){dot_ext}")))
+        .find(|candidate| std::fs::symlink_metadata(candidate).is_err())
+        .ok_or_else(|| {
+            error(
+                "workspace-file.already-exists",
+                serde_json::json!({ "path": display_path(&candidate) }),
+            )
+        })
+}
+
+fn copy_one(source: &Path, target: &Path, metadata: &std::fs::Metadata) -> CommandResult<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(error(
+                "workspace-file.path-invalid",
+                serde_json::json!({ "path": display_path(source), "reason": "symlink" }),
+            ));
+        }
+    }
+    #[cfg(unix)]
+    if metadata.is_symlink() {
+        let link = std::fs::read_link(source).map_err(|io| io_path_error(io, source, "read"))?;
+        return std::os::unix::fs::symlink(link, target)
+            .map_err(|io| io_path_error(io, source, "write"));
+    }
+    if metadata.is_dir() {
+        std::fs::create_dir(target)
+    } else {
+        std::fs::copy(source, target).map(|_| ())
+    }
+    .map_err(|io| io_path_error(io, source, "write"))
 }
 
 pub(crate) fn delete_entry(
@@ -118,6 +247,204 @@ mod tests {
     use super::*;
     use crate::workspace_files::paths::resolve_workspace_entry_path;
     use tempfile::tempdir;
+
+    fn root_for(path: &Path) -> ResolvedWorkspaceRoot {
+        ResolvedWorkspaceRoot {
+            project_id: "project-1".to_string(),
+            path: path.to_path_buf(),
+            workspace_scope_path: None,
+            config: gold_band::config::WorkspaceFilesConfig::default(),
+        }
+    }
+
+    #[test]
+    fn relocation_commit_never_replaces_another_writers_file() {
+        let dir = tempdir().unwrap();
+        let root = root_for(dir.path());
+        let source = dir.path().join("source");
+        let target = dir.path().join("destination");
+        std::fs::write(&source, b"mine").unwrap();
+        assert!(!target.exists());
+        std::fs::write(&target, b"theirs").unwrap();
+        let err = relocate_entry(&root, &source, &target).unwrap_err();
+        assert_eq!(err.code, "workspace-file.already-exists");
+        assert_eq!(std::fs::read(&source).unwrap(), b"mine");
+        assert_eq!(std::fs::read(&target).unwrap(), b"theirs");
+    }
+
+    #[test]
+    fn move_entry_moves_files_and_directories_and_rejects_bad_targets() {
+        let dir = tempdir().unwrap();
+        let root = root_for(dir.path());
+        std::fs::create_dir_all(dir.path().join("src/nested")).unwrap();
+        std::fs::write(dir.path().join("src/a.txt"), "a").unwrap();
+        std::fs::create_dir_all(dir.path().join("dst")).unwrap();
+        let moved = move_entry(
+            &root,
+            &dir.path().join("src/a.txt"),
+            &dir.path().join("dst"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(moved.relative_path, "dst/a.txt");
+        assert!(!dir.path().join("src/a.txt").exists());
+        let renamed = move_entry(
+            &root,
+            &dir.path().join("dst/a.txt"),
+            &dir.path().join("dst"),
+            Some("b.txt"),
+        )
+        .unwrap();
+        assert_eq!(renamed.relative_path, "dst/b.txt");
+        // Occupied destination, directory into itself and invalid names are structured errors.
+        std::fs::write(dir.path().join("src/c.txt"), "c").unwrap();
+        let occupied = move_entry(
+            &root,
+            &dir.path().join("src/c.txt"),
+            &dir.path().join("dst"),
+            Some("b.txt"),
+        )
+        .unwrap_err();
+        assert_eq!(occupied.code, "workspace-file.already-exists");
+        assert_eq!(std::fs::read(dir.path().join("src/c.txt")).unwrap(), b"c");
+        assert_eq!(std::fs::read(dir.path().join("dst/b.txt")).unwrap(), b"a");
+        let into_self = move_entry(
+            &root,
+            &dir.path().join("src"),
+            &dir.path().join("src/nested"),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(into_self.code, "workspace-file.path-invalid");
+        assert_eq!(into_self.params["reason"], "into-self");
+        let invalid = move_entry(
+            &root,
+            &dir.path().join("src/c.txt"),
+            &dir.path().join("dst"),
+            Some("bad/name"),
+        )
+        .unwrap_err();
+        assert_eq!(invalid.code, "workspace-file.name-invalid");
+        assert_eq!(invalid.params["reason"], "invalid-character");
+        assert_eq!(std::fs::read(dir.path().join("src/c.txt")).unwrap(), b"c");
+    }
+
+    #[test]
+    fn copy_entry_picks_the_next_free_name_and_copies_directories() {
+        let dir = tempdir().unwrap();
+        let root = root_for(dir.path());
+        std::fs::create_dir_all(dir.path().join("pkg/lib")).unwrap();
+        std::fs::write(dir.path().join("pkg/lib/x.rs"), "x").unwrap();
+        std::fs::create_dir_all(dir.path().join("out")).unwrap();
+        let first = copy_entry(
+            &root,
+            &dir.path().join("pkg/lib/x.rs"),
+            &dir.path().join("out"),
+        )
+        .unwrap();
+        assert_eq!(first.relative_path, "out/x.rs");
+        let second = copy_entry(
+            &root,
+            &dir.path().join("pkg/lib/x.rs"),
+            &dir.path().join("out"),
+        )
+        .unwrap();
+        assert_eq!(second.relative_path, "out/x (2).rs");
+        let folder = copy_entry(&root, &dir.path().join("pkg"), &dir.path().join("out")).unwrap();
+        assert_eq!(folder.relative_path, "out/pkg");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("out/pkg/lib/x.rs")).unwrap(),
+            "x"
+        );
+        assert_eq!(
+            unique_destination(dir.path(), "notes")
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "notes"
+        );
+        // Copying a directory into its own subtree is refused before anything is written.
+        std::fs::create_dir_all(dir.path().join("out/pkg/inner")).unwrap();
+        let into_self = copy_entry(
+            &root,
+            &dir.path().join("out/pkg"),
+            &dir.path().join("out/pkg/inner"),
+        )
+        .unwrap_err();
+        assert_eq!(into_self.code, "workspace-file.path-invalid");
+        assert_eq!(into_self.params["reason"], "into-self");
+    }
+
+    #[test]
+    fn failed_directory_copy_does_not_publish_a_partial_and_can_retry_at_the_same_name() {
+        let dir = tempdir().unwrap();
+        let workspace = root_for(dir.path());
+        let source = dir.path().join("source");
+        let dest = dir.path().join("destination");
+        std::fs::create_dir_all(source.join("nested")).unwrap();
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(source.join("keep.txt"), b"preserve").unwrap();
+        let blocked = source.join("nested/blocked");
+        #[cfg(windows)]
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::write(&blocked, b"locked").unwrap();
+            OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&blocked)
+                .unwrap()
+        };
+        #[cfg(unix)]
+        let held = std::os::unix::net::UnixListener::bind(&blocked).unwrap();
+        assert!(copy_entry(&workspace, &source, &dest).is_err());
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
+        drop(held);
+        std::fs::remove_file(&blocked).unwrap();
+        assert_eq!(
+            copy_entry(&workspace, &source, &dest)
+                .unwrap()
+                .relative_path,
+            "destination/source"
+        );
+        assert_eq!(
+            std::fs::read(dest.join("source/keep.txt")).unwrap(),
+            b"preserve"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_directory_junctions_both_as_source_and_inside_a_copy() {
+        let dir = tempdir().unwrap();
+        let workspace = root_for(dir.path());
+        let source = dir.path().join("source");
+        let dest = dir.path().join("destination");
+        let linked = dir.path().join("linked");
+        for path in [&source, &dest, &linked] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let link = source.join("junction");
+        let status = gold_band::process::background_command("cmd.exe")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&linked)
+            .output()
+            .unwrap();
+        assert!(
+            status.status.success(),
+            "{}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        for path in [&link, &source] {
+            let failure = copy_entry(&workspace, path, &dest).unwrap_err();
+            assert_eq!(failure.code, "workspace-file.path-invalid");
+            assert_eq!(failure.params["reason"], "symlink");
+            assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
+        }
+    }
 
     fn root(path: &Path) -> ResolvedWorkspaceRoot {
         ResolvedWorkspaceRoot {

@@ -122,4 +122,75 @@ describe('workspace HTML source entry', () => {
       await act(async () => root.unmount());
     }
   });
+
+  it('gives HTML the same 预览｜源码 switch as Markdown: preview renders the current text in a sandboxed frame and the choice is remembered per extension', async () => {
+    window.localStorage.clear();
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    const props = {
+      documentKey: 'html-switch',
+      value: '<p>hello</p>',
+      language: 'html',
+      highlight: false,
+      contentRevision: 1,
+      target: null,
+      targetRevision: 0,
+      onChange: () => undefined,
+      onSave: () => undefined,
+      initialStateJson: null,
+      onPersistState: () => undefined,
+      quoteLabel: 'docs/index.html',
+      onOpenInBrowser: () => undefined,
+    } as const;
+    try {
+      await act(async () => root.render(
+        <TooltipProvider>
+          <WorkspaceFileEditor {...props} editable />
+        </TooltipProvider>,
+      ));
+      // HTML opens on its source, with the switch beside the browser button.
+      const option = (mode: string) => container.querySelector<HTMLElement>(`[data-markdown-view-option="${mode}"]`);
+      expect(option('preview')).not.toBeNull();
+      expect(option('source')?.getAttribute('data-state')).toBe('active');
+      expect(container.querySelector('[data-html-preview="true"]')).toBeNull();
+      expect(container.querySelector('[data-html-open-in-browser="true"]')).not.toBeNull();
+
+      await act(async () => option('preview')!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })));
+      const frame = container.querySelector<HTMLIFrameElement>('[data-html-preview="true"]');
+      expect(frame, 'preview renders the document in place').not.toBeNull();
+      expect(frame!.getAttribute('sandbox')).toBe('');
+      expect(frame!.getAttribute('csp')).toContain("default-src 'none'");
+      expect(frame!.srcdoc).toBe('<p>hello</p>');
+      expect(container.querySelector('[data-editor-host="true"]')?.classList.contains('hidden')).toBe(true);
+      expect(JSON.parse(window.localStorage.getItem('gold-band:markdown-view-mode')!)).toEqual({ schemaVersion: 1, byExtension: { html: 'preview' } });
+
+      // Back to source restores the editor and the remembered choice.
+      await act(async () => option('source')!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })));
+      expect(container.querySelector('[data-html-preview="true"]')).toBeNull();
+      expect(container.querySelector('[data-editor-host="true"]')?.classList.contains('hidden')).toBe(false);
+      expect(JSON.parse(window.localStorage.getItem('gold-band:markdown-view-mode')!).byExtension).toEqual({ html: 'source' });
+
+      // A later file of the same extension reopens on the remembered mode; other extensions keep their own default.
+      await act(async () => option('preview')!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })));
+      await act(async () => root.unmount());
+      const later = document.createElement('div');
+      document.body.append(later);
+      const laterRoot = createRoot(later);
+      try {
+        await act(async () => laterRoot.render(
+          <TooltipProvider>
+            <WorkspaceFileEditor {...props} documentKey="html-switch-2" quoteLabel="other/page.html" editable />
+          </TooltipProvider>,
+        ));
+        expect(later.querySelector('[data-html-preview="true"]'), 'same extension reopens on the remembered preview').not.toBeNull();
+      } finally {
+        await act(async () => laterRoot.unmount());
+        later.remove();
+      }
+    } finally {
+      await act(async () => root.unmount());
+      window.localStorage.clear();
+    }
+  });
 });

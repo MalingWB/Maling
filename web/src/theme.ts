@@ -4,6 +4,8 @@ import { isTauriRuntime } from './api/shared';
 import { themeDisplayLocale } from './languages';
 import type { AppearancePreference, DesktopLanguage, PersonalizationPreference, ResolvedColorScheme, VisualQuality, WallpaperPreferencesVm } from './types';
 import {
+  CODE_TOKEN_NAMES,
+  codeCssVariable,
   MAX_FONT_FAMILY_CODE_POINTS,
   MAX_FONT_STACK_FAMILIES,
   type MaterialTokens,
@@ -153,6 +155,10 @@ function resolveTypography(theme: ThemePackage, stackId: string, size: number, l
   return { families: families.length ? families : fallbackFamilies, size, lineHeight };
 }
 
+// Editor stacks end with a generic monospace family that lacks CJK glyphs; append the UI CJK
+// families before it so Chinese comments keep the interface typeface instead of a font-link guess.
+const EDITOR_CJK_FALLBACK_FAMILIES = ['Microsoft YaHei UI', 'PingFang SC', 'Noto Sans CJK SC'] as const;
+
 const semanticVariableNames: Record<keyof SemanticThemeTokens, string> = {
   background:'--background',foreground:'--foreground',title:'--title',card:'--card',cardForeground:'--card-foreground',popover:'--popover',popoverForeground:'--popover-foreground',primary:'--primary',primaryForeground:'--primary-foreground',secondary:'--secondary',secondaryForeground:'--secondary-foreground',muted:'--muted',mutedForeground:'--muted-foreground',accent:'--accent',accentForeground:'--accent-foreground',destructive:'--destructive',border:'--border',input:'--input',ring:'--ring',selection:'--text-selection',selectionForeground:'--text-selection-foreground',messageUser:'--message-user',messageUserForeground:'--message-user-foreground',contentHeader:'--gb-content-header',contentHeaderForeground:'--gb-content-header-foreground',conversationBackground:'--gb-conversation-background',conversationForeground:'--gb-conversation-foreground',messageAssistant:'--gb-message-assistant',messageAssistantForeground:'--gb-message-assistant-foreground',composer:'--gb-composer',composerForeground:'--gb-composer-foreground',activity:'--gb-activity',activityForeground:'--gb-activity-foreground',toolCard:'--gb-tool-card',toolCardForeground:'--gb-tool-card-foreground',permissionCard:'--gb-permission-card',permissionCardForeground:'--gb-permission-card-foreground',workspaceTab:'--gb-workspace-tab',workspaceTabForeground:'--gb-workspace-tab-foreground',resourceHeader:'--gb-resource-header',resourceHeaderForeground:'--gb-resource-header-foreground',fileTree:'--gb-file-tree',fileTreeForeground:'--gb-file-tree-foreground',editor:'--gb-editor',editorForeground:'--gb-editor-foreground',diffAdded:'--gb-diff-added',diffAddedForeground:'--gb-diff-added-foreground',diffRemoved:'--gb-diff-removed',diffRemovedForeground:'--gb-diff-removed-foreground',diffModified:'--gb-diff-modified',diffModifiedForeground:'--gb-diff-modified-foreground',sidebar:'--sidebar',sidebarForeground:'--sidebar-foreground',sidebarPrimary:'--sidebar-primary',sidebarPrimaryForeground:'--sidebar-primary-foreground',sidebarAccent:'--sidebar-accent',sidebarAccentForeground:'--sidebar-accent-foreground',sidebarBorder:'--sidebar-border',sidebarRing:'--sidebar-ring',workspace:'--gold-workspace',surfaceLow:'--gold-surface-low',surfaceHigh:'--gold-surface-high',lineSoft:'--gold-line-soft',windowOutline:'--gold-window-outline',windowEdgeShadow:'--gold-window-edge-shadow',link:'--link',running:'--gold-running',success:'--gold-success',warning:'--gold-warning',danger:'--gold-danger',permission:'--gold-permission',titlebar:'--titlebar',titlebarForeground:'--titlebar-foreground',titlebarMuted:'--titlebar-muted',titlebarBorder:'--titlebar-border',titlebarHover:'--titlebar-hover',scrollbarTrack:'--gold-scrollbar-track',scrollbarThumb:'--gold-scrollbar-thumb',scrollbarThumbHover:'--gold-scrollbar-thumb-hover',
   attention: '--gold-attention',
@@ -199,6 +205,7 @@ export function applyAppearance(preference: AppearancePreference): EffectiveAppe
   root.classList.toggle('dark', effective.colorScheme === 'dark');
   root.style.colorScheme = effective.colorScheme;
   for (const [key, value] of Object.entries(effective.semantic) as [keyof SemanticThemeTokens, string][]) root.style.setProperty(semanticVariableNames[key], value);
+  for (const key of CODE_TOKEN_NAMES) root.style.setProperty(codeCssVariable(key), effective.scheme.code[key]);
   applyRootVariables(root, effective);
   currentEffectiveAppearance = effective;
   applyVisibleWallpapers(effective, true);
@@ -233,7 +240,7 @@ function applyRootVariables(root: HTMLElement, effective: EffectiveAppearance) {
     '--gb-material-specular-highlight': material.specularHighlight, '--gb-material-edge-shadow': material.edgeShadow,
     '--gb-theme-background-image': material.backgroundImage, '--gb-theme-texture-opacity': String(material.textureOpacity),
     '--gb-theme-ui-font-family': serializeThemeFontStack(typography.ui.families, 'sans-serif'),
-    '--gb-theme-editor-font-family': serializeThemeFontStack(typography.editor.families, 'monospace'),
+    '--gb-theme-editor-font-family': serializeThemeFontStack([...typography.editor.families, ...EDITOR_CJK_FALLBACK_FAMILIES], 'monospace'),
     '--gb-theme-ui-font-size': `${typography.ui.size}px`, '--gb-theme-editor-font-size': `${typography.editor.size}px`,
     '--gb-theme-ui-line-height': String(typography.ui.lineHeight), '--gb-theme-editor-line-height': String(typography.editor.lineHeight),
   };

@@ -1,5 +1,13 @@
-import { useState } from 'react';
-import { fileContentStore, type MarkdownEditorMode } from './file-content-store';
+import { useCallback, useState } from 'react';
+import type { WorkspaceRootRef } from '@/types';
+import {
+  loadMarkdownViewPreference,
+  markdownViewFromEditorMode,
+  saveMarkdownViewPreference,
+  type MarkdownViewMode,
+} from '@/lib/markdown-view-preference';
+import { fileContentStore } from './file-content-store';
+import { RenderedMarkdownWorkspaceViewer } from './RenderedMarkdownWorkspaceViewer';
 import { WorkspaceFileEditor } from './WorkspaceFileEditor';
 
 interface ReadonlyMarkdownWorkspaceViewerProps {
@@ -8,20 +16,48 @@ interface ReadonlyMarkdownWorkspaceViewerProps {
   contentRevision?: number;
   onMarkdownLinkClick?: (href: string) => void;
   quoteLabel?: string | null;
+  /** File name or canonical path; selects the remembered view preference and anchors relative links/images. */
+  documentPath?: string | null;
+  /** Workspace root the document belongs to; local images need a project to resolve grants. */
+  root?: WorkspaceRootRef | null;
 }
 
 const noop = () => undefined;
 
+/**
+ * Read-only Markdown: "预览" renders through the chat renderer, "源码" shows the read-only editor.
+ * The view preference is remembered per extension, so every Markdown file opens the way the user
+ * last left Markdown; documents above the live-preview limit are pinned to source.
+ */
 function ReadonlyMarkdownWorkspaceViewerSession({
   documentKey,
   value,
   contentRevision = 0,
   onMarkdownLinkClick,
   quoteLabel,
+  documentPath = null,
+  root = null,
 }: ReadonlyMarkdownWorkspaceViewerProps) {
-  const [requestedMode, setRequestedMode] = useState<MarkdownEditorMode>('live-preview');
+  const [requestedMode, setRequestedMode] = useState<MarkdownViewMode>(() => loadMarkdownViewPreference(documentPath ?? ''));
   const livePreviewAvailable = fileContentStore.canUseMarkdownLivePreview(value.length);
-  const markdownMode = livePreviewAvailable ? requestedMode : 'source';
+  const viewMode: MarkdownViewMode = livePreviewAvailable ? requestedMode : 'source';
+  const changeMode = useCallback((mode: MarkdownViewMode) => {
+    setRequestedMode(mode);
+    saveMarkdownViewPreference(documentPath ?? '', mode);
+  }, [documentPath]);
+
+  if (viewMode === 'preview') {
+    return (
+      <RenderedMarkdownWorkspaceViewer
+        documentKey={documentKey}
+        value={value}
+        documentPath={documentPath}
+        root={root}
+        viewMode="preview"
+        onViewModeChange={changeMode}
+      />
+    );
+  }
 
   return (
     <WorkspaceFileEditor
@@ -37,9 +73,10 @@ function ReadonlyMarkdownWorkspaceViewerSession({
       onSave={noop}
       initialStateJson={null}
       onPersistState={noop}
-      markdownMode={markdownMode}
-      markdownLivePreviewAvailable={livePreviewAvailable}
-      onMarkdownModeChange={setRequestedMode}
+      markdownMode="source"
+      markdownLivePreviewAvailable={false}
+      markdownRenderedPreviewAvailable={livePreviewAvailable}
+      onMarkdownModeChange={(mode) => changeMode(markdownViewFromEditorMode(mode))}
       onMarkdownLinkClick={onMarkdownLinkClick}
       quoteLabel={quoteLabel}
     />

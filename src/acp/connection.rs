@@ -1127,6 +1127,8 @@ pub struct AdapterConnection {
     pid: u32,
     stdin: parking_lot::Mutex<Option<ChildStdin>>,
     stdin_available: parking_lot::Condvar,
+    #[cfg(test)]
+    next_control_frame_padding: Mutex<Option<String>>,
     write_owner: std::sync::Weak<Self>,
     next_id: Mutex<u64>,
     pending: Mutex<HashMap<u64, PendingRequestSender>>,
@@ -1510,6 +1512,8 @@ impl AdapterConnection {
             child: Mutex::new(child),
             stdin: parking_lot::Mutex::new(Some(stdin)),
             stdin_available: parking_lot::Condvar::new(),
+            #[cfg(test)]
+            next_control_frame_padding: Mutex::new(None),
             write_owner: owner.clone(),
             next_id: Mutex::new(1),
             pending: Mutex::new(HashMap::new()),
@@ -1846,6 +1850,12 @@ impl AdapterConnection {
         };
         drop(slot);
         let line = serde_json::to_string(frame)?;
+        #[cfg(test)]
+        let line = if control.is_some() {
+            lifecycle_tests::pad_next_control_frame(self, line)
+        } else {
+            line
+        };
         let Some(control) = control else {
             return writer.write(&line, None);
         };

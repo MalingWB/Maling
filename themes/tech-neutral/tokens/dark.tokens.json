@@ -332,6 +332,84 @@
       "$value": "rgba(232,232,232,.32)"
     }
   },
+  "code": {
+    "comment": {
+      "$type": "color",
+      "$value": "#929292"
+    },
+    "keyword": {
+      "$type": "color",
+      "$value": "#f28b8b"
+    },
+    "controlKeyword": {
+      "$type": "color",
+      "$value": "#ffb3b3"
+    },
+    "string": {
+      "$type": "color",
+      "$value": "#a5c3f5"
+    },
+    "number": {
+      "$type": "color",
+      "$value": "#82b1ff"
+    },
+    "constant": {
+      "$type": "color",
+      "$value": "#82b1ff"
+    },
+    "type": {
+      "$type": "color",
+      "$value": "#d6b26a"
+    },
+    "function": {
+      "$type": "color",
+      "$value": "#c9a8f5"
+    },
+    "variable": {
+      "$type": "color",
+      "$value": "#e8e8e8"
+    },
+    "property": {
+      "$type": "color",
+      "$value": "#d6b26a"
+    },
+    "operator": {
+      "$type": "color",
+      "$value": "#e8e8e8"
+    },
+    "punctuation": {
+      "$type": "color",
+      "$value": "#929292"
+    },
+    "tagName": {
+      "$type": "color",
+      "$value": "#8bd7b2"
+    },
+    "attributeName": {
+      "$type": "color",
+      "$value": "#82b1ff"
+    },
+    "regexp": {
+      "$type": "color",
+      "$value": "#a5c3f5"
+    },
+    "annotation": {
+      "$type": "color",
+      "$value": "#d6b26a"
+    },
+    "invalid": {
+      "$type": "color",
+      "$value": "#ff8a8a"
+    },
+    "heading": {
+      "$type": "color",
+      "$value": "#e8e8e8"
+    },
+    "link": {
+      "$type": "color",
+      "$value": "#9bc4ff"
+    }
+  },
   "material": {
     "model": {
       "$type": "string",

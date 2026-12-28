@@ -27,6 +27,13 @@ use super::runtime::WorkspaceFileRuntime;
 const SEARCH_SKIPPED_ENTRY_NAME: &str = ".git";
 
 pub(crate) fn revision_for_path(path: &Path) -> CommandResult<FileRevisionVm> {
+    revision_for_path_with(path, |_| {})
+}
+
+pub(super) fn revision_for_path_with(
+    path: &Path,
+    mut observe: impl FnMut(&[u8]),
+) -> CommandResult<FileRevisionVm> {
     let metadata =
         std::fs::metadata(path).map_err(|io_error| io_path_error(io_error, path, "read"))?;
     let mut file = File::open(path).map_err(|io_error| io_path_error(io_error, path, "read"))?;
@@ -40,6 +47,7 @@ pub(crate) fn revision_for_path(path: &Path) -> CommandResult<FileRevisionVm> {
             break;
         }
         hasher.update(&buffer[..read]);
+        observe(&buffer[..read]);
     }
     Ok(FileRevisionVm {
         byte_length: metadata.len(),
@@ -143,11 +151,36 @@ pub(crate) fn entry_vm_for_path(
     Ok(directory_entry_vm(root, path, file_type, metadata))
 }
 
-pub(crate) fn search_files(
+fn search_walk(root: &Path, scope: Option<PathBuf>) -> ignore::Walk {
+    WalkBuilder::new(root)
+        .hidden(false)
+        .follow_links(false)
+        .git_ignore(true)
+        .git_exclude(true)
+        .git_global(true)
+        .filter_entry(move |entry| {
+            if entry.file_name() == SEARCH_SKIPPED_ENTRY_NAME {
+                return false;
+            }
+            let Some(scope) = &scope else {
+                return true;
+            };
+            let path = entry.path();
+            // Keep the ancestor chain so inherited ignore rules still apply. Prune sibling
+            // directories here, before the walker opens them, rather than filtering their files.
+            (path != scope && path.starts_with(scope))
+                || (scope.starts_with(path) && entry.file_type().is_some_and(|t| t.is_dir()))
+        })
+        .build()
+}
+
+/// Search within an optional workspace-relative directory; all result locators stay root-relative.
+pub(crate) fn search_files_scoped(
     root: &ResolvedWorkspaceRoot,
     query: &str,
     request_id: String,
     requested_limit: usize,
+    scope: Option<&str>,
 ) -> CommandResult<WorkspaceFileSearchVm> {
     let query = query.trim();
     if query.is_empty() {
@@ -192,14 +225,28 @@ pub(crate) fn search_files(
     let mut relative_path_buf = Vec::new();
     let mut ranked_entries = BinaryHeap::with_capacity(limit);
     let mut truncated = false;
-    let walker = WalkBuilder::new(&root.path)
-        .hidden(false)
-        .follow_links(false)
-        .git_ignore(true)
-        .git_exclude(true)
-        .git_global(true)
-        .filter_entry(|entry| entry.file_name() != SEARCH_SKIPPED_ENTRY_NAME)
-        .build();
+    let scope = scope
+        .map(|s| s.trim().replace('\\', "/"))
+        .filter(|s| !s.is_empty());
+    let scope = match scope {
+        Some(relative) => {
+            let path = Path::new(&relative);
+            if path.components().any(|c| {
+                !matches!(
+                    c,
+                    std::path::Component::Normal(_) | std::path::Component::CurDir
+                )
+            }) {
+                return Err(error(
+                    "workspace-file.path-outside-workspace",
+                    serde_json::json!({ "path": relative }),
+                ));
+            }
+            Some(root.path.join(path))
+        }
+        None => None,
+    };
+    let walker = search_walk(&root.path, scope);
     for result in walker {
         let Ok(entry) = result else { continue };
         if entry.depth() == 0 || !entry.file_type().is_some_and(|kind| kind.is_file()) {
@@ -330,6 +377,37 @@ pub(crate) fn read_file(
     external_access_grant: Option<ExternalFileAccessGrantVm>,
     prefer_source: bool,
 ) -> CommandResult<WorkspaceFileSnapshotVm> {
+    let view = if prefer_source {
+        ReadView::WorkspaceSource
+    } else {
+        ReadView::Workspace
+    };
+    read_file_for_view(root, runtime, path, external_access_grant, view)
+}
+
+pub(super) fn read_run_directory_file(
+    root: &ResolvedWorkspaceRoot,
+    runtime: &WorkspaceFileRuntime,
+    path: &Path,
+) -> CommandResult<WorkspaceFileSnapshotVm> {
+    read_file_for_view(root, runtime, path, None, ReadView::RunDirectory)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadView {
+    Workspace,
+    WorkspaceSource,
+    RunDirectory,
+}
+
+fn read_file_for_view(
+    root: &ResolvedWorkspaceRoot,
+    runtime: &WorkspaceFileRuntime,
+    path: &Path,
+    external_access_grant: Option<ExternalFileAccessGrantVm>,
+    view: ReadView,
+) -> CommandResult<WorkspaceFileSnapshotVm> {
+    let prefer_source = view == ReadView::WorkspaceSource;
     let metadata =
         std::fs::metadata(path).map_err(|io_error| io_path_error(io_error, path, "read"))?;
     let locator = locator_for_path(root, path);
@@ -354,6 +432,28 @@ pub(crate) fn read_file(
             name,
             revision,
             image,
+            external_access_grant,
+        );
+    }
+
+    // Explicit routing for tables and documents (extension + signature) happens before the
+    // generic MIME gate, only when the user opens the file.
+    let format = super::documents::route(path, &prefix);
+    // The run directory has a read-only text viewer, not a workspace table pager.
+    let delimited_source = view == ReadView::RunDirectory
+        && matches!(format, Some(super::documents::RoutedFormat::Csv { .. }));
+    if let Some(format) = format
+        && !delimited_source
+    {
+        return super::documents::structured_snapshot(
+            root,
+            runtime,
+            path,
+            metadata.len(),
+            locator,
+            name,
+            &prefix,
+            format,
             external_access_grant,
         );
     }
@@ -388,7 +488,16 @@ pub(crate) fn read_file(
 
     let bytes = std::fs::read(path).map_err(|io_error| io_path_error(io_error, path, "read"))?;
     let revision = revision_from_bytes(&bytes, &metadata);
-    let (content, encoding) = match decode_text(&bytes) {
+    let decoded = if delimited_source
+        && !bytes.starts_with(&[0xff, 0xfe])
+        && !bytes.starts_with(&[0xfe, 0xff])
+        && looks_like_binary(&bytes)
+    {
+        Err("workspace-file.encoding-unsupported")
+    } else {
+        decode_text(&bytes)
+    };
+    let (content, encoding) = match decoded {
         Ok(decoded) => decoded,
         Err(code) => {
             return Ok(WorkspaceFileSnapshotVm::Unsupported {
@@ -401,7 +510,8 @@ pub(crate) fn read_file(
             });
         }
     };
-    let editable = metadata.len() <= root.config.text_editable_max_bytes
+    let editable = view != ReadView::RunDirectory
+        && metadata.len() <= root.config.text_editable_max_bytes
         && (locator.scope == "workspace" || external_access_grant.is_some());
     Ok(WorkspaceFileSnapshotVm::Text {
         locator,
@@ -412,7 +522,10 @@ pub(crate) fn read_file(
         content,
         encoding: encoding.to_string(),
         editable,
-        limitation_code: (!editable).then(|| "workspace-file.read-only-size-limit".to_string()),
+        limitation_code: (!editable
+            && (view != ReadView::RunDirectory
+                || metadata.len() > root.config.text_editable_max_bytes))
+            .then(|| "workspace-file.read-only-size-limit".to_string()),
         external_access_grant,
     })
 }
@@ -621,25 +734,115 @@ fn decode_text(bytes: &[u8]) -> Result<(String, &'static str), &'static str> {
             .map(|content| (content.to_string(), "utf-8-bom"))
             .map_err(|_| "workspace-file.encoding-unsupported");
     }
+    // A BOM only marks the encoding; the decoded text must still read as text, so ciphertext
+    // that happens to start with FFFE is not shown as "valid" garbage.
     if let Some(content) = bytes.strip_prefix(&[0xff, 0xfe]) {
         let (decoded, _, had_errors) = encoding_rs::UTF_16LE.decode(content);
-        return (!had_errors)
+        return (!had_errors && !has_text_controls(&decoded))
             .then(|| (decoded.into_owned(), "utf-16le-bom"))
             .ok_or("workspace-file.encoding-unsupported");
     }
     if let Some(content) = bytes.strip_prefix(&[0xfe, 0xff]) {
         let (decoded, _, had_errors) = encoding_rs::UTF_16BE.decode(content);
-        return (!had_errors)
+        return (!had_errors && !has_text_controls(&decoded))
             .then(|| (decoded.into_owned(), "utf-16be-bom"))
             .ok_or("workspace-file.encoding-unsupported");
     }
-    std::str::from_utf8(bytes)
-        .map(|content| (content.to_string(), "utf-8"))
-        .map_err(|_| "workspace-file.encoding-unsupported")
+    if let Ok(content) = std::str::from_utf8(bytes) {
+        return Ok((content.to_string(), "utf-8"));
+    }
+    // Legacy Chinese text (GBK/GB18030). Only bytes that do not look like binary or ciphertext
+    // are considered: transparently encrypted files read as high-entropy noise here and must stay
+    // "unsupported" instead of turning into mojibake.
+    if looks_like_binary(bytes) {
+        return Err("workspace-file.encoding-unsupported");
+    }
+    let mut detector = chardetng::EncodingDetector::new();
+    detector.feed(bytes, true);
+    let guess = detector.guess(None, false);
+    let legacy_chinese = guess == encoding_rs::GB18030 || guess == encoding_rs::GBK;
+    let western = guess == encoding_rs::WINDOWS_1252;
+    if !legacy_chinese && !western {
+        return Err("workspace-file.encoding-unsupported");
+    }
+    let (decoded, _encoding_used, had_errors) = guess.decode(bytes);
+    if had_errors
+        || decoded.contains('\u{fffd}')
+        || has_text_controls(&decoded)
+        || !looks_like_legacy_text(&decoded, legacy_chinese)
+    {
+        return Err("workspace-file.encoding-unsupported");
+    }
+    // The write-back encoding is the superset GB18030 for every Chinese legacy guess so a later
+    // save can represent everything the file contained.
+    let write_back = if legacy_chinese {
+        "gb18030"
+    } else {
+        "windows-1252"
+    };
+    Ok((decoded.into_owned(), write_back))
+}
+
+/// NUL bytes, or (for a sample long enough to judge) more than 5% control characters, mark
+/// binary content. ESC is excluded: ANSI-coloured logs are text.
+pub(super) fn looks_like_binary(bytes: &[u8]) -> bool {
+    let sample = &bytes[..bytes.len().min(64 * 1024)];
+    if sample.contains(&0) {
+        return true;
+    }
+    if sample.len() < 64 {
+        return false;
+    }
+    let controls = sample
+        .iter()
+        .filter(|byte| matches!(byte, 0x01..=0x08 | 0x0e..=0x1a | 0x1c..=0x1f))
+        .count();
+    controls * 20 > sample.len()
+}
+
+/// Control characters other than the text whitespace set never appear in decodable text.
+pub(super) fn has_text_controls(text: &str) -> bool {
+    text.chars()
+        .take(64 * 1024)
+        // ESC stays allowed: ANSI-coloured logs are text (same rule as `looks_like_binary`).
+        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t' | '\u{c}' | '\u{1b}'))
+}
+
+/// Chinese legacy text must actually contain CJK; Western legacy text must be mostly ASCII. Both
+/// rules keep ciphertext that decodes without errors from passing as text.
+pub(super) fn looks_like_legacy_text(text: &str, legacy_chinese: bool) -> bool {
+    let mut total = 0usize;
+    let mut cjk = 0usize;
+    let mut ascii = 0usize;
+    for ch in text.chars().take(64 * 1024) {
+        total += 1;
+        let code = ch as u32;
+        if ch.is_ascii() {
+            ascii += 1;
+        }
+        if matches!(code, 0x3400..=0x9fff | 0x3000..=0x303f | 0xff00..=0xffef) {
+            cjk += 1;
+        }
+    }
+    if total == 0 {
+        return true;
+    }
+    if legacy_chinese {
+        cjk * 20 >= total
+    } else {
+        ascii * 2 >= total
+    }
 }
 
 fn encode_text(content: &str, encoding: &str) -> Option<Vec<u8>> {
     match encoding {
+        "gb18030" => Some(encoding_rs::GB18030.encode(content).0.into_owned()),
+        "windows-1252" => {
+            // Single-byte encoders spell unencodable characters as HTML references; refuse
+            // instead of writing a silently altered file (GB18030 and UTF-16 cover all of Unicode).
+            let (bytes, _, had_errors) = encoding_rs::WINDOWS_1252.encode(content);
+            (!had_errors).then(|| bytes.into_owned())
+        }
         "utf-8" => Some(content.as_bytes().to_vec()),
         "utf-8-bom" => {
             let mut bytes = Vec::with_capacity(content.len() + 3);
@@ -837,7 +1040,8 @@ mod tests {
         std::fs::write(dir.path().join("match.rs"), "visible").unwrap();
         let workspace = root(dir.path());
 
-        let result = search_files(&workspace, "match", "request-git".to_string(), 10).unwrap();
+        let result =
+            search_files_scoped(&workspace, "match", "request-git".to_string(), 10, None).unwrap();
         let paths = result
             .entries
             .iter()
@@ -845,6 +1049,82 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(paths, ["match.rs", ".github/match.yml"]);
         assert!(!result.truncated);
+    }
+
+    #[test]
+    fn scoped_walker_does_not_visit_sibling_subtrees() {
+        let dir = tempdir().unwrap();
+        for subdir in [
+            ".git",
+            "src/feature",
+            "src/feature-old/deep",
+            "vendor/deep",
+            "ignored",
+        ] {
+            std::fs::create_dir_all(dir.path().join(subdir)).unwrap();
+        }
+        std::fs::write(
+            dir.path().join(".gitignore"),
+            "ignored/
+*.tmp
+",
+        )
+        .unwrap();
+        for file in [
+            "src/feature/f.rs",
+            "src/feature/h.tmp",
+            "src/feature-old/deep/f.rs",
+            "vendor/deep/f.rs",
+            "ignored/f.rs",
+        ] {
+            std::fs::write(dir.path().join(file), "x").unwrap();
+        }
+        let scope = dir.path().join("src/feature");
+        let paths: Vec<_> = search_walk(dir.path(), Some(scope.clone()))
+            .map(|e| e.unwrap().into_path())
+            .collect();
+        assert_eq!(
+            paths.len(),
+            4,
+            "only root, src, feature and f.rs should be visited: {paths:?}"
+        );
+        assert!(paths.contains(&scope.join("f.rs")));
+        let workspace = root(dir.path());
+        let ignored =
+            search_files_scoped(&workspace, "f", "scoped".into(), 5, Some("ignored")).unwrap();
+        assert!(ignored.entries.is_empty());
+    }
+
+    #[test]
+    fn search_scope_only_returns_entries_inside_the_directory() {
+        let workspace = tempdir().unwrap();
+        std::fs::create_dir_all(workspace.path().join("src/nested")).unwrap();
+        std::fs::create_dir_all(workspace.path().join("tests")).unwrap();
+        std::fs::write(workspace.path().join("src/nested/report.md"), "a").unwrap();
+        std::fs::write(workspace.path().join("src/report.md"), "b").unwrap();
+        std::fs::write(workspace.path().join("tests/report_test.md"), "c").unwrap();
+        let root = root(&workspace.path().to_path_buf());
+        let scoped =
+            search_files_scoped(&root, "report", "scope".to_string(), 10, Some("src")).unwrap();
+        let paths: Vec<&str> = scoped
+            .entries
+            .iter()
+            .map(|entry| entry.relative_path.as_str())
+            .collect();
+        // Scoped results keep the global ranking (shallower paths first).
+        assert_eq!(paths, vec!["src/report.md", "src/nested/report.md"]);
+        let nested = search_files_scoped(
+            &root,
+            "report",
+            "scope".to_string(),
+            10,
+            Some("src/nested/"),
+        )
+        .unwrap();
+        assert_eq!(nested.entries.len(), 1);
+        assert_eq!(nested.entries[0].relative_path, "src/nested/report.md");
+        let all = search_files_scoped(&root, "report", "scope".to_string(), 10, Some("")).unwrap();
+        assert_eq!(all.entries.len(), 3);
     }
 
     #[test]
@@ -859,7 +1139,8 @@ mod tests {
         std::fs::write(dir.path().join("src").join("match2.rs"), "visible").unwrap();
         let workspace = root(dir.path());
 
-        let result = search_files(&workspace, "match", "request-1".to_string(), 1).unwrap();
+        let result =
+            search_files_scoped(&workspace, "match", "request-1".to_string(), 1, None).unwrap();
         assert_eq!(result.request_id, "request-1");
         assert_eq!(result.entries.len(), 1);
         assert!(result.entries[0].relative_path.starts_with("src/"));
@@ -876,7 +1157,8 @@ mod tests {
         std::fs::write(dir.path().join("read-guides").join("value.rs"), "path").unwrap();
         let workspace = root(dir.path());
 
-        let result = search_files(&workspace, "read", "request-rank".to_string(), 10).unwrap();
+        let result =
+            search_files_scoped(&workspace, "read", "request-rank".to_string(), 10, None).unwrap();
         let paths = result
             .entries
             .iter()
@@ -897,9 +1179,16 @@ mod tests {
         std::fs::write(dir.path().join("workspace.ts"), "other").unwrap();
         let workspace = root(dir.path());
 
-        let result = search_files(&workspace, "wft", "request-fuzzy".to_string(), 10).unwrap();
-        let unicode_result =
-            search_files(&workspace, "工区树", "request-unicode".to_string(), 10).unwrap();
+        let result =
+            search_files_scoped(&workspace, "wft", "request-fuzzy".to_string(), 10, None).unwrap();
+        let unicode_result = search_files_scoped(
+            &workspace,
+            "工区树",
+            "request-unicode".to_string(),
+            10,
+            None,
+        )
+        .unwrap();
 
         assert_eq!(result.entries.len(), 1);
         assert_eq!(result.entries[0].name, "WorkspaceFileTree.tsx");
@@ -919,7 +1208,8 @@ mod tests {
         std::fs::write(dir.path().join("WorkspaceFileTree.tsx"), "file-name").unwrap();
         let workspace = root(dir.path());
 
-        let result = search_files(&workspace, "wft", "request-top-k".to_string(), 1).unwrap();
+        let result =
+            search_files_scoped(&workspace, "wft", "request-top-k".to_string(), 1, None).unwrap();
 
         assert_eq!(result.entries.len(), 1);
         assert_eq!(result.entries[0].name, "WorkspaceFileTree.tsx");
@@ -1109,5 +1399,115 @@ mod tests {
             revision.content_hash,
             blake3::hash(&bytes).to_hex().to_string()
         );
+    }
+}
+
+#[cfg(test)]
+mod encoding_tests {
+    use super::*;
+
+    #[test]
+    fn utf8_and_bom_encodings_keep_their_existing_contract() {
+        assert_eq!(
+            decode_text("plain".as_bytes()).unwrap(),
+            ("plain".to_string(), "utf-8")
+        );
+        assert_eq!(
+            decode_text("\u{feff}bom".as_bytes()).unwrap(),
+            ("bom".to_string(), "utf-8-bom")
+        );
+        let utf16: Vec<u8> = [0xff, 0xfe]
+            .iter()
+            .copied()
+            .chain("hi".encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        assert_eq!(decode_text(&utf16).unwrap().1, "utf-16le-bom");
+    }
+
+    #[test]
+    fn gbk_text_decodes_and_writes_back_as_gb18030() {
+        let (bytes, _, _) = encoding_rs::GB18030.encode("println!(\"你好，世界\");\n// 中文注释\n");
+        let (content, encoding) = decode_text(&bytes).expect("gbk decodes");
+        assert_eq!(encoding, "gb18030");
+        assert!(content.contains("你好，世界"));
+        assert!(content.contains("中文注释"));
+        // Round trip: the write-back encoding re-encodes the same text.
+        let written = encode_text(&content, encoding).expect("gb18030 encodes");
+        let (again, _) = decode_text(&written).unwrap();
+        assert_eq!(again, content);
+    }
+
+    #[test]
+    fn binary_and_ciphertext_are_not_mistaken_for_legacy_text() {
+        // NUL bytes mark binary regardless of the rest.
+        let binary = [0u8, 1, 2, 3, 0, 255, 254];
+        assert_eq!(
+            decode_text(&binary),
+            Err("workspace-file.encoding-unsupported")
+        );
+        // A UTF-16 BOM on random bytes decodes "validly" but contains control characters.
+        let fake_utf16 = [0xff, 0xfe, 0x00, 0x01, 0x02, 0x00];
+        assert_eq!(
+            decode_text(&fake_utf16),
+            Err("workspace-file.encoding-unsupported")
+        );
+        // High-entropy random bytes (what a transparently encrypted file looks like) must not decode.
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let noise: Vec<u8> = (0..4096)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed >> 24) as u8
+            })
+            .collect();
+        assert_eq!(
+            decode_text(&noise),
+            Err("workspace-file.encoding-unsupported")
+        );
+    }
+
+    #[test]
+    fn western_legacy_text_decodes_as_windows_1252() {
+        // Mostly ASCII with a few accented letters, like real Western legacy source.
+        let (bytes, _, _) = encoding_rs::WINDOWS_1252
+            .encode("const label = \"caf\u{e9}\u{2014}r\u{e9}sum\u{e9}\"; // \u{fc}ber\n");
+        let (content, encoding) = decode_text(&bytes).expect("windows-1252 decodes");
+        assert_eq!(encoding, "windows-1252");
+        assert!(content.contains("caf\u{e9}"));
+        let written = encode_text(&content, encoding).unwrap();
+        assert_eq!(decode_text(&written).unwrap().0, content);
+    }
+
+    #[test]
+    fn windows_1252_writes_refuse_characters_the_encoding_cannot_represent() {
+        let (bytes, _, _) = encoding_rs::WINDOWS_1252.encode("caf\u{e9}");
+        assert_eq!(
+            encode_text("caf\u{e9}", "windows-1252"),
+            Some(bytes.into_owned())
+        );
+        // A character outside Windows-1252 must never be written as an HTML reference.
+        assert_eq!(encode_text("\u{4e2d}", "windows-1252"), None);
+        assert_eq!(
+            encode_text("\u{4e2d}", "gb18030"),
+            Some(encoding_rs::GB18030.encode("\u{4e2d}").0.into_owned())
+        );
+        // ANSI-coloured UTF-16 logs are text.
+        let coloured: Vec<u8> = [0xff, 0xfe]
+            .iter()
+            .copied()
+            .chain(
+                "\u{1b}[31mred\u{1b}[0m\n"
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes),
+            )
+            .collect();
+        assert_eq!(decode_text(&coloured).unwrap().1, "utf-16le-bom");
+    }
+
+    #[test]
+    fn binary_detection_ignores_common_text_controls() {
+        assert!(!looks_like_binary(b"line\r\n\ttab\x1b[0m"));
+        assert!(looks_like_binary(b"abc\0def"));
     }
 }

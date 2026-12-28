@@ -15,6 +15,8 @@ import { FALLBACK_WORKSPACE_FILES } from '../workspace-layout';
 import type {
   ExternalFileAccessGrantVm,
   FileRevisionVm,
+  TableCellVm,
+  TableSnapshotVm,
   WorkspaceFileChangedEventVm,
   WorkspaceFileSnapshotVm,
   WorkspaceFilesVm,
@@ -25,6 +27,7 @@ import type { FileWorkspaceResource } from '../right-workspace-context';
 import type { EditorViewportAnchor } from './WorkspaceFileEditor';
 import { workspacePathIsWithin } from './workspace-path';
 import { workspaceRootKey, workspaceRootRef } from '@/lib/workspace-root';
+import { defaultMarkdownEditorMode, markdownViewFromEditorMode, saveMarkdownViewPreference } from '@/lib/markdown-view-preference';
 
 export type FileSaveState =
   | { kind: 'clean' }
@@ -48,6 +51,7 @@ export interface FileContentEntry {
   errorCode: string | null;
   requestRevision: number;
   contentRevision: number;
+  retainedTableBytes: number;
   watchEpoch: number;
   localRevision: number;
   savedLocalRevision: number;
@@ -62,6 +66,7 @@ const EMPTY_ENTRY: FileContentEntry = {
   errorCode: null,
   requestRevision: 0,
   contentRevision: 0,
+  retainedTableBytes: 0,
   watchEpoch: 0,
   localRevision: 0,
   savedLocalRevision: 0,
@@ -78,12 +83,15 @@ interface SaveRuntime {
   externalAccessGrant: ExternalFileAccessGrantVm | null;
   renewalTimer: ReturnType<typeof setTimeout> | null;
   previewRefreshTimer: ReturnType<typeof setTimeout> | null;
+  previewRead: Promise<FileContentEntry | null> | null;
   editorStateJson: unknown | null;
   viewportAnchor: EditorViewportAnchor | null;
   viewportScrollTop: number;
   consumedLocationRevision: number;
   imageViewState: ImageCanvasViewState | null;
   markdownMode: MarkdownEditorMode;
+  /** Last primary-cursor line reported by the editor; lets "打开方式" open at the caret without a DOM query. */
+  cursorLine: number | null;
   markdownImages: Map<string, MarkdownImageState>;
   markdownImageSources: Set<string>;
   markdownImageRequestRevision: number;
@@ -126,10 +134,35 @@ function sameDiskContent(
     && previous.revision.contentHash === next.revision.contentHash;
 }
 
+// Estimate retained JS objects, row arrays and UTF-16 text, not the compressed file size.
+const TABLE_OBJECT_BYTES = 32;
+export function tableColumnBytes(columns: string[]) {
+  return columns.reduce((n, label) => n + TABLE_OBJECT_BYTES + 2 * label.length, 0);
+}
+export function tableRowBytes(rows: TableCellVm[][]) {
+  let bytes = TABLE_OBJECT_BYTES * rows.length;
+  for (const row of rows) for (const cell of row) {
+    bytes += TABLE_OBJECT_BYTES + 2 * (cell.kind === 'text' ? cell.value.length : cell.kind === 'number' ? cell.raw.length : 0);
+  }
+  return bytes;
+}
+function tableSnapshotBytes(table: TableSnapshotVm) {
+  return tableRowBytes(table.rows) + tableColumnBytes(table.columns) + 2 * table.activeSheet.length
+    + table.sheets.reduce((n, sheet) => n + TABLE_OBJECT_BYTES + 2 * sheet.name.length + tableColumnBytes(sheet.columns), 0);
+}
+function retainedBytes(entry: FileContentEntry): number {
+  return entry.snapshot?.kind === 'text' ? entry.snapshot.revision.byteLength : entry.retainedTableBytes;
+}
+function previewToken(snapshot: WorkspaceFileSnapshotVm | null | undefined) {
+  return snapshot?.kind === 'image' || snapshot?.kind === 'document' ? snapshot.previewGrant.token : null;
+}
+
 export class FileContentStore {
+  private nextReadRevision = 0;
   private config: WorkspaceFilesVm = FALLBACK_WORKSPACE_FILES;
   private readonly entries = new Map<string, FileContentEntry>();
   private readonly runtimes = new Map<string, SaveRuntime>();
+  private readonly writeProtectedPaths = new Set<{ projectId: string; canonicalPath: string }>();
   private readonly primedGrants = new Map<string, PrimedExternalGrant>();
   private readonly listeners = new Set<() => void>();
   private readonly changeListeners = new Set<(event: WorkspaceFileChangedEventVm) => void>();
@@ -144,6 +177,8 @@ export class FileContentStore {
   configure(config: WorkspaceFilesVm) {
     this.config = config;
   }
+
+  get tableWindowMaxBytes() { return this.config.contentCacheMaxBytes; }
 
   shouldHighlight(characters: number) {
     return characters <= this.config.textHighlightMaxChars;
@@ -164,11 +199,23 @@ export class FileContentStore {
     if (mode === 'live-preview' && entry.snapshot?.kind === 'text'
       && !this.canUseMarkdownLivePreview(entry.snapshot.content.length)) return;
     runtime.markdownMode = mode;
+    // The view choice is a per-extension user preference, so the next Markdown file opens the same way.
+    if (entry.snapshot?.kind === 'text') saveMarkdownViewPreference(entry.snapshot.name, markdownViewFromEditorMode(mode));
     this.setEntry(resourceKey, { ...entry });
   }
 
   markdownImages(resourceKey: string) {
     return new Map(this.runtimes.get(resourceKey)?.markdownImages ?? []);
+  }
+
+  cursorLine(resourceKey: string): number | null {
+    return this.runtimes.get(resourceKey)?.cursorLine ?? null;
+  }
+
+  /** Transient per-document state; never published, so moving the caret re-renders nothing. */
+  setCursorLine(resourceKey: string, line: number) {
+    const runtime = this.runtimes.get(resourceKey);
+    if (runtime) runtime.cursorLine = line;
   }
 
   async syncMarkdownImages(resourceKey: string, rawSources: string[]) {
@@ -322,13 +369,21 @@ export class FileContentStore {
     this.primedGrants.set(resourceKey, { projectId, canonicalPath, grant });
   }
 
-  async load(resource: FileWorkspaceResource, preferSource = false, force = false, preserveReady = false) {
+  async load(resource: FileWorkspaceResource, preferSource = false, force = false, preserveReady = false): Promise<FileContentEntry | null> {
     const existing = this.entries.get(resource.key);
     const watchEpoch = this.contentEpoch(resourceRootKey(resource));
-    if (!force && existing?.status === 'ready' && existing.watchEpoch === watchEpoch) return existing;
-    const requestRevision = (existing?.requestRevision ?? 0) + 1;
+    if (!force && existing?.status === 'ready' && existing.watchEpoch === watchEpoch) {
+      const snapshot = existing.snapshot;
+      if ((snapshot?.kind === 'image' || snapshot?.kind === 'document') && existing.saveState.kind === 'clean'
+        && Number(snapshot.previewGrant.expiresAtMs) <= Date.now()) {
+        const runtime = this.runtimes.get(resource.key);
+        if (runtime) return this.refreshPreview(existing, runtime);
+      }
+      return existing;
+    }
+    const requestRevision = ++this.nextReadRevision;
     // A later watch epoch still re-reads disk, but an open file must stay visible.
-    const keepReady = existing?.status === 'ready' && existing.snapshot !== null && (preserveReady || existing.status === 'ready');
+    const keepReady = existing?.status === 'ready' && existing.snapshot !== null;
     this.setEntry(resource.key, {
       ...(existing ?? { ...EMPTY_ENTRY, key: resource.key, resource }),
       resource,
@@ -340,46 +395,42 @@ export class FileContentStore {
       ?? this.primedGrants.get(resource.key)?.grant
       ?? null;
     try {
-      const snapshot = await readFileResource(
+      let snapshot = await readFileResource(
         workspaceRootRef(resource.projectId, resource.workspacePath),
         resource.locator.canonicalPath,
         grant?.token,
         preferSource,
       );
-      if (this.entries.get(resource.key)?.requestRevision !== requestRevision) return this.entries.get(resource.key) ?? null;
       const current = this.entries.get(resource.key);
-      const unchanged = Boolean(
-        current
-        && current.status === 'ready'
-        && current.saveState.kind === 'clean'
-        && sameDiskContent(current.snapshot, snapshot),
-      );
-      if (unchanged && current) {
-        const runtime = this.runtimes.get(resource.key);
-        if (runtime) {
-          if (snapshot.kind === 'text') {
-            runtime.latestContent = snapshot.content;
-            runtime.encoding = snapshot.encoding;
-            runtime.lineEnding = snapshot.lineEnding;
-          }
-          runtime.diskRevision = snapshot.revision;
-          runtime.externalAccessGrant = snapshot.externalAccessGrant;
-        } else {
-          this.installRuntime(resource.key, snapshot);
-        }
-        const next: FileContentEntry = {
-          ...current,
-          resource,
-          status: 'ready',
-          snapshot,
-          errorCode: null,
-          requestRevision,
-          watchEpoch: this.contentEpoch(resourceRootKey(resource)) === watchEpoch ? watchEpoch : current.watchEpoch,
-        };
-        this.setEntry(resource.key, next);
-        this.touch(resource.key);
-        return next;
+      if (current?.requestRevision !== requestRevision) {
+        this.releaseRetiredPreview(snapshot, current?.snapshot);
+        return current ?? null;
       }
+      // readFileResource echoes the access grant used to authorize its read. A renewal or
+      // explicit reauthorization during that read owns the newer token.
+      const liveGrant = current.snapshot?.externalAccessGrant;
+      if (liveGrant && liveGrant.token !== grant?.token && snapshot.externalAccessGrant?.token === grant?.token) {
+        snapshot = { ...snapshot, externalAccessGrant: liveGrant };
+      }
+      let retainedTableBytes = 0;
+      if (snapshot.kind === 'table') {
+        if (current.snapshot?.kind === 'table' && sameDiskContent(current.snapshot, snapshot)
+          && current.retainedTableBytes <= this.config.contentCacheMaxBytes) {
+          // The mounted window can still reference these rows; don't retain a second copy.
+          snapshot = { ...snapshot, table: current.snapshot.table };
+          retainedTableBytes = current.retainedTableBytes;
+        } else {
+          retainedTableBytes = tableSnapshotBytes(snapshot.table);
+        }
+      }
+      if (retainedTableBytes > this.config.contentCacheMaxBytes && snapshot.kind === 'table') {
+        // An individually uncacheable first page must settle, not evict itself and read again.
+        const { table: _page, ...metadata } = snapshot;
+        snapshot = { ...metadata, kind: 'unsupported', limitationCode: 'workspace-file.table-too-large' };
+        retainedTableBytes = 0;
+      }
+      const unchanged = current.status === 'ready' && current.saveState.kind === 'clean'
+        && sameDiskContent(current.snapshot, snapshot);
       if (snapshot.externalAccessGrant) {
         this.primedGrants.set(resource.key, {
           projectId: resource.projectId,
@@ -387,36 +438,47 @@ export class FileContentStore {
           grant: snapshot.externalAccessGrant,
         });
       }
-      if (
-        existing?.snapshot?.kind === 'image'
-        && (snapshot.kind !== 'image' || snapshot.previewGrant.token !== existing.snapshot.previewGrant.token)
-      ) {
-        await releaseWorkspaceFilePreview(existing.snapshot.previewGrant.token).catch(() => undefined);
-      }
       const next: FileContentEntry = {
-        key: resource.key,
+        ...current,
         resource,
         status: 'ready',
         snapshot,
+        retainedTableBytes,
         errorCode: null,
-        requestRevision,
-        contentRevision: (existing?.contentRevision ?? 0) + 1,
-        watchEpoch: this.contentEpoch(resourceRootKey(resource)) === watchEpoch ? watchEpoch : existing?.watchEpoch ?? watchEpoch,
-        localRevision: 0,
-        savedLocalRevision: 0,
-        saveState: { kind: 'clean' },
+        contentRevision: current.contentRevision + (unchanged ? 0 : 1),
+        watchEpoch: this.contentEpoch(resourceRootKey(resource)) === watchEpoch ? watchEpoch : current.watchEpoch,
+        ...(unchanged ? {} : { localRevision: 0, savedLocalRevision: 0, saveState: { kind: 'clean' as const } }),
       };
       this.setEntry(resource.key, next);
-      this.installRuntime(resource.key, snapshot);
+      const runtime = this.runtimes.get(resource.key);
+      if (unchanged && runtime) {
+        if (snapshot.kind === 'text') {
+          runtime.latestContent = snapshot.content;
+          runtime.encoding = snapshot.encoding;
+          runtime.lineEnding = snapshot.lineEnding;
+        }
+        runtime.diskRevision = snapshot.revision;
+        runtime.externalAccessGrant = snapshot.externalAccessGrant;
+        if (previewToken(snapshot)) this.schedulePreviewRefresh(resource.key, runtime);
+      } else {
+        this.installRuntime(resource.key, snapshot);
+      }
+      this.releaseRetiredPreview(current.snapshot, snapshot);
       this.touch(resource.key);
-      this.prune();
+      // Renewal is not admission: a zero-cost background refresh must not evict an open
+      // window while pinned drafts temporarily exceed the budget.
+      if (!current.snapshot || retainedBytes(next) > retainedBytes(current)) this.prune(resource.key);
       return next;
     } catch (reason) {
-      if (this.entries.get(resource.key)?.requestRevision === requestRevision) {
+      const current = this.entries.get(resource.key);
+      if (current?.requestRevision === requestRevision) {
+        const runtime = this.runtimes.get(resource.key);
+        const retryPreview = preserveReady && previewToken(current.snapshot) && runtime;
+        if (retryPreview) this.schedulePreviewRefresh(resource.key, runtime, PREVIEW_REFRESH_RETRY_MS);
         this.setEntry(resource.key, {
-          ...(this.entries.get(resource.key) ?? { ...EMPTY_ENTRY, key: resource.key, resource }),
+          ...current,
           resource,
-          status: 'error',
+          status: retryPreview ? 'ready' : 'error',
           errorCode: errorCode(reason),
           requestRevision,
         });
@@ -436,7 +498,7 @@ export class FileContentStore {
   updateText(resourceKey: string, content: string) {
     const entry = this.entries.get(resourceKey);
     const runtime = this.runtimes.get(resourceKey);
-    if (!entry || !runtime || entry.snapshot?.kind !== 'text' || !entry.snapshot.editable) return;
+    if (!entry || !runtime || entry.snapshot?.kind !== 'text' || !entry.snapshot.editable || this.isPathWriteProtected(entry.resource)) return false;
     runtime.latestContent = content;
     if (runtime.markdownMode === 'live-preview' && !this.canUseMarkdownLivePreview(content.length)) {
       runtime.markdownMode = 'source';
@@ -455,9 +517,12 @@ export class FileContentStore {
     this.setEntry(resourceKey, {
       ...entry,
       snapshot: { ...entry.snapshot, content },
+      // A disk read started before this accepted edit cannot replace it (even if the save fails).
+      requestRevision: ++this.nextReadRevision,
       localRevision,
       saveState,
     });
+    return true;
   }
 
   async flush(resourceKey: string): Promise<boolean> {
@@ -494,6 +559,9 @@ export class FileContentStore {
     const runtime = this.runtimes.get(resourceKey);
     if (!runtime) return true;
     if (runtime.promise) await runtime.promise;
+    // Unlike flush, overwrite writes even a clean file. Recheck the path after the pending save.
+    const entry = this.entries.get(resourceKey);
+    if (!entry || this.runtimes.get(resourceKey) !== runtime || this.isPathWriteProtected(entry.resource)) return false;
     runtime.promise = this.runSaveLoop(resourceKey, true).finally(() => {
       const current = this.runtimes.get(resourceKey);
       if (current) current.promise = null;
@@ -569,7 +637,9 @@ export class FileContentStore {
     if (runtime?.timer) clearTimeout(runtime.timer);
     if (runtime?.renewalTimer) clearTimeout(runtime.renewalTimer);
     if (runtime?.previewRefreshTimer) clearTimeout(runtime.previewRefreshTimer);
-    const previewToken = entry?.snapshot?.kind === 'image' ? entry.snapshot.previewGrant.token : null;
+    const previewToken = entry?.snapshot?.kind === 'image' || entry?.snapshot?.kind === 'document'
+      ? entry.snapshot.previewGrant.token
+      : null;
     const markdownPreviewTokens = runtime
       ? [...runtime.markdownImages.values()].flatMap((image) => image.kind === 'ready' ? [image.previewGrant.token] : [])
       : [];
@@ -593,6 +663,29 @@ export class FileContentStore {
       .map(([key]) => key);
     const results = await Promise.all(keys.map((key) => this.flush(key)));
     return results.every(Boolean);
+  }
+
+  isPathWriteProtected(resource: FileWorkspaceResource) {
+    for (const path of this.writeProtectedPaths) {
+      if (path.projectId === resource.projectId && workspacePathIsWithin(resource.locator.canonicalPath, path.canonicalPath)) return true;
+    }
+    return false;
+  }
+
+  /** Seal the source subtree before draining accepted edits, including editors opened during the IPC. */
+  async withPathWriteProtection<T>(projectId: string, canonicalPath: string, mutate: () => Promise<T>): Promise<T> {
+    const path = { projectId, canonicalPath };
+    this.writeProtectedPaths.add(path);
+    try {
+      this.emit();
+      if (!await this.flushWithin(projectId, canonicalPath)) {
+        throw { code: 'workspace-file.unsaved-changes', params: { path: canonicalPath } };
+      }
+      return await mutate();
+    } finally {
+      this.writeProtectedPaths.delete(path);
+      this.emit();
+    }
   }
 
   private keysWithin(projectId: string, canonicalPath: string) {
@@ -819,6 +912,7 @@ export class FileContentStore {
       externalAccessGrant: snapshot.externalAccessGrant,
       renewalTimer: null,
       previewRefreshTimer: null,
+      previewRead: null,
       // A disk reload creates a new undo boundary. Tab deactivation does not call load,
       // so normal Tab switches still preserve the serialized CodeMirror history.
       editorStateJson: null,
@@ -826,7 +920,8 @@ export class FileContentStore {
       viewportScrollTop: 0,
       consumedLocationRevision: 0,
       imageViewState: existing?.imageViewState ?? null,
-      markdownMode: existing?.markdownMode ?? 'live-preview',
+      markdownMode: existing?.markdownMode ?? defaultMarkdownEditorMode(snapshot.name),
+      cursorLine: null,
       markdownImages: new Map(),
       markdownImageSources: new Set(),
       markdownImageRequestRevision: (existing?.markdownImageRequestRevision ?? 0) + 1,
@@ -839,6 +934,7 @@ export class FileContentStore {
   }
 
   private scheduleGrantRenewal(key: string, runtime: SaveRuntime) {
+    if (runtime.renewalTimer) clearTimeout(runtime.renewalTimer);
     const grant = runtime.externalAccessGrant;
     if (!grant) return;
     const remaining = Number(grant.expiresAtMs) - Date.now();
@@ -846,15 +942,34 @@ export class FileContentStore {
     runtime.renewalTimer = setTimeout(async () => {
       try {
         const next = await renewExternalFileAccess(grant.token);
-        runtime.externalAccessGrant = next;
+        const owner = this.runtimes.get(key);
+        if (owner?.externalAccessGrant?.token !== grant.token) {
+          if (next.token !== this.externalAccessToken(key)) await releaseExternalFileAccess(next.token).catch(() => undefined);
+          return;
+        }
+        owner.externalAccessGrant = next;
+        const primed = this.primedGrants.get(key);
+        if (primed?.grant.token === grant.token) primed.grant = next;
         const entry = this.entries.get(key);
         if (entry?.snapshot) this.setEntry(key, { ...entry, snapshot: { ...entry.snapshot, externalAccessGrant: next } });
-        this.scheduleGrantRenewal(key, runtime);
+        this.scheduleGrantRenewal(key, owner);
       } catch (reason) {
+        if (this.runtimes.get(key)?.externalAccessGrant?.token !== grant.token) return;
         const entry = this.entries.get(key);
         if (entry) this.setEntry(key, { ...entry, saveState: { kind: 'error', localRevision: entry.localRevision, errorCode: errorCode(reason) } });
       }
     }, delay);
+  }
+
+  private releaseRetiredPreview(retired: WorkspaceFileSnapshotVm | null, active?: WorkspaceFileSnapshotVm | null) {
+    const token = previewToken(retired);
+    if (token && token !== previewToken(active)) void releaseWorkspaceFilePreview(token).catch(() => undefined);
+  }
+
+  private refreshPreview(entry: FileContentEntry, runtime: SaveRuntime) {
+    // Timers delayed by suspension and multiple consumers waking up share one acquisition.
+    return runtime.previewRead ??= this.load(entry.resource, false, true, true)
+      .finally(() => { runtime.previewRead = null; });
   }
 
   private schedulePreviewRefresh(key: string, runtime: SaveRuntime, retryDelay?: number) {
@@ -862,7 +977,7 @@ export class FileContentStore {
     const entry = this.entries.get(key);
     const snapshot = entry?.snapshot;
     if (!snapshot) return;
-    const expirations = snapshot.kind === 'image'
+    const expirations = snapshot.kind === 'image' || snapshot.kind === 'document'
       ? [Number(snapshot.previewGrant.expiresAtMs)]
       : [...runtime.markdownImages.values()].flatMap((image) => image.kind === 'ready'
         ? [Number(image.previewGrant.expiresAtMs)]
@@ -875,8 +990,8 @@ export class FileContentStore {
       const currentEntry = this.entries.get(key);
       const currentRuntime = this.runtimes.get(key);
       if (!currentEntry || currentRuntime !== runtime) return;
-      if (currentEntry.snapshot?.kind === 'image' && currentEntry.saveState.kind === 'clean') {
-        void this.load(currentEntry.resource, false, true);
+      if ((currentEntry.snapshot?.kind === 'image' || currentEntry.snapshot?.kind === 'document') && currentEntry.saveState.kind === 'clean') {
+        void this.refreshPreview(currentEntry, runtime);
       } else if (currentEntry.snapshot?.kind === 'text') {
         void this.refreshMarkdownImages(key);
       }
@@ -977,12 +1092,22 @@ export class FileContentStore {
     this.entries.set(key, entry);
   }
 
-  private prune() {
-    let totalBytes = [...this.entries.values()].reduce((total, entry) => total + (entry.snapshot?.revision.byteLength ?? 0), 0);
+  private prune(admittedKey: string) {
+    // Drafts are not disposable cache entries. When they consume the whole budget, retain
+    // the one just-admitted active snapshot; the next admission makes it evictable again.
+    // Table pages were weighed on admission; eviction never traverses their rows or cells.
+    let totalBytes = [...this.entries.values()].reduce((total, entry) => total + retainedBytes(entry), 0);
+    // Bytes first: only entries that hold bytes can bring the budget down.
     for (const [key, entry] of this.entries) {
-      if (this.entries.size <= this.config.contentCacheEntries && totalBytes <= this.config.contentCacheMaxBytes) break;
-      if (entry.saveState.kind !== 'clean') continue;
-      totalBytes -= entry.snapshot?.revision.byteLength ?? 0;
+      if (totalBytes <= this.config.contentCacheMaxBytes) break;
+      if (key === admittedKey || entry.saveState.kind !== 'clean' || retainedBytes(entry) === 0) continue;
+      totalBytes -= retainedBytes(entry);
+      void this.release(key);
+    }
+    // Then the entry count, oldest first.
+    for (const [key, entry] of this.entries) {
+      if (this.entries.size <= this.config.contentCacheEntries) break;
+      if (key === admittedKey || entry.saveState.kind !== 'clean') continue;
       void this.release(key);
     }
   }
@@ -997,6 +1122,11 @@ function normalizePathKey(path: string) {
 }
 
 export const fileContentStore = new FileContentStore();
+
+export function usePathWriteProtected(resource: FileWorkspaceResource) {
+  const snapshot = () => fileContentStore.isPathWriteProtected(resource);
+  return useSyncExternalStore(fileContentStore.subscribe, snapshot, snapshot);
+}
 
 export function useFileContentEntry(resourceKey: string) {
   return useSyncExternalStore(

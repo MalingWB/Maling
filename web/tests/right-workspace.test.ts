@@ -739,3 +739,45 @@ describe('right workspace resource model', () => {
     expect(store.has(otherRun)).toBe(false);
   });
 });
+
+describe('right workspace pin and close family', () => {
+  const file = (name: string) => ({
+    kind: 'file' as const,
+    key: fileWorkspaceResourceKey('project-1', `D:/repo/${name}`),
+    scopeKey: 'conversation:project-1:task-1:run-1',
+    projectId: 'project-1',
+    workspacePath: null,
+    title: name,
+    attention: false,
+    locator: { projectId: 'project-1', canonicalPath: `D:/repo/${name}`, relativePath: name, scope: 'workspace' as const },
+    target: null,
+    targetRevision: 0,
+  });
+  const tool = (key: string) => ({ kind: 'terminal' as const, key, scopeKey: 'conversation:project-1:task-1:run-1', title: key, attention: false });
+
+  it('pins a tab explicitly and keeps the file-browser pin when another file is opened in it', () => {
+    let state = rightWorkspaceReducer(createInitialRightWorkspaceState(), { type: 'open', resource: file('a.ts') });
+    expect(state.tabs[0].pinned).toBeUndefined();
+    state = rightWorkspaceReducer(state, { type: 'pin', key: state.tabs[0].key, pinned: true });
+    expect(state.tabs[0].pinned).toBe(true);
+    state = rightWorkspaceReducer(state, { type: 'open', resource: file('b.ts') });
+    expect(state.tabs[0]).toMatchObject({ kind: 'file-browser', pinned: true, selectedFile: { title: 'b.ts' } });
+    // Pinning twice is a no-op; unpinning clears the flag and a later file open drops it entirely.
+    const pinned = state;
+    expect(rightWorkspaceReducer(pinned, { type: 'pin', key: pinned.tabs[0].key, pinned: true })).toBe(pinned);
+    state = rightWorkspaceReducer(pinned, { type: 'pin', key: pinned.tabs[0].key, pinned: false });
+    expect(state.tabs[0].pinned).toBe(false);
+    state = rightWorkspaceReducer(state, { type: 'open', resource: file('c.ts') });
+    expect(state.tabs[0].pinned).toBeUndefined();
+  });
+
+  it('does not let pinning change which tab is active or reorder tabs', () => {
+    let state = rightWorkspaceReducer(createInitialRightWorkspaceState(), { type: 'open', resource: tool('terminal') });
+    state = rightWorkspaceReducer(state, { type: 'open', resource: file('a.ts') });
+    const active = state.activeTabKey;
+    const keys = state.tabs.map((tab) => tab.key);
+    state = rightWorkspaceReducer(state, { type: 'pin', key: 'terminal', pinned: true });
+    expect(state.activeTabKey).toBe(active);
+    expect(state.tabs.map((tab) => tab.key)).toEqual(keys);
+  });
+});

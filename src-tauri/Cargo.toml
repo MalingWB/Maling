@@ -20,6 +20,11 @@ chrono-tz = "0.10"
 gold-band = { path = ".." }
 keepawake = "0.6.0"
 encoding_rs = "0.8"
+chardetng = "0.1"
+csv = "1"
+# 0.39.0 is the first release with the RUSTSEC-2026-0628 fixes (legacy .xls/.xlsb/.ods parsers
+# panic/OOM); 0.38.0 fixed RUSTSEC-2026-0436 (CFB container). Keep >= 0.39.
+calamine = "0.39"
 ignore = "0.4"
 infer = "0.19"
 mime_guess = "2"
@@ -72,7 +77,7 @@ tauri-winrt-notification = "0.7"
 # 用于区分 Win10 的应用轮廓降级与 Win11 的 DWM 原生圆角。
 windows-version = "0.1.7"
 webview2-com = "0.38"
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_Com", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 plist = "1.9.0"

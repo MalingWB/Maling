@@ -16,6 +16,18 @@ const ADAPTER_ARGS: [&str; 4] = [
     "--nocapture",
 ];
 
+const BLOCKED_SESSION: &str = "blocked-control-session";
+
+// JSON permits whitespace before the line terminator. Presize the padding in setup so real
+// pipe backpressure does not depend on hashing or encoding a 1 MiB session identifier.
+pub(super) fn pad_next_control_frame(conn: &AdapterConnection, mut line: String) -> String {
+    if let Some(padding) = conn.next_control_frame_padding.lock().unwrap().take() {
+        line.push_str(&padding);
+    }
+    line
+}
+
+#[track_caller]
 fn until(f: impl Fn() -> bool) {
     let deadline = Instant::now() + WATCHDOG;
     while !f() {
@@ -87,10 +99,9 @@ fn adapter() {
         std::io::stdin().read_line(&mut line).unwrap();
         let frame: Value = serde_json::from_str(&line).unwrap();
         if frame["method"] == "session/close" {
-            assert_eq!(
-                frame["params"]["sessionId"].as_str().unwrap().len(),
-                FRAME_BYTES
-            );
+            assert_eq!(frame["params"]["sessionId"], BLOCKED_SESSION);
+            let wire_line = line.lines().next().unwrap();
+            assert_eq!(wire_line.len() - wire_line.trim_end().len(), FRAME_BYTES);
             fs::write("complete", b"").unwrap();
             // The caller has already timed out and replaced its local route.
             println!("{}", json!({"jsonrpc":"2.0","id":frame["id"],"result":{}}));
@@ -917,7 +928,8 @@ fn single_session_control_in_flight_has_one_writer_and_a_bounded_caller() {
     let (_dir, cwd) = root();
     let manager = AdapterConnectionManager::default();
     let conn = spawn(&manager, &cwd, "resume-write");
-    let session_id = "x".repeat(FRAME_BYTES);
+    *conn.next_control_frame_padding.lock().unwrap() = Some(" ".repeat(FRAME_BYTES));
+    let session_id = BLOCKED_SESSION.to_owned();
     let first = conn.register_session_event_pump(&session_id);
     let retained = session_id.clone();
     let second = conn.register_session_event_pump("s");
@@ -929,8 +941,16 @@ fn single_session_control_in_flight_has_one_writer_and_a_bounded_caller() {
         let result = c.close_session_bounded(&session_id, budget);
         tx.send((result, start.elapsed())).unwrap();
     });
-    until(|| cwd.join("backpressure").exists());
     let result = rx.recv_timeout(Duration::from_millis(850));
+    if let Ok((outcome, _)) = &result {
+        assert!(
+            outcome
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("write unconfirmed")),
+            "not an in-flight write: {outcome:?}"
+        );
+    }
+    until(|| cwd.join("backpressure").exists());
     let on_time = result.is_ok();
     assert!(conn.stdin.lock().is_none());
     assert!(!conn.is_exited());

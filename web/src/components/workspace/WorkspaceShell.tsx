@@ -12,6 +12,7 @@ import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { MarkdownLocalImageConfigProvider } from '@/components/prompt-kit/markdown-local-images';
 import { cn } from '@/lib/utils';
+import { isCloseTabShortcut, targetOwnsCloseTabShortcut } from '@/lib/workspace-shortcuts';
 import { overlayOwnerAttribute, rightWorkspaceOverlayOwner, CollisionBoundaryContext, conversationOverlayCollisionBoundary } from '@/lib/portal-container';
 import {
   isWorkspaceLayoutDiagnosticsEnabled,
@@ -184,15 +185,20 @@ function DockTerminal({ resource, scopeKey, activeWorkspacePath, workspaces }: {
 }) {
   const { t } = useTranslation();
   const panel = useWorkspaceWindow(resource);
-  const { rememberTerminalSelection } = useRightWorkspace();
+  const { rememberTerminalSelection, clearTerminalInitialCwd } = useRightWorkspace();
   const onSelection = useCallback((id: string | null) => {
     rememberTerminalSelection(resource, scopeKey, id);
   }, [rememberTerminalSelection, resource, scopeKey]);
   const { remoteConnectionsEnabled } = useFeatureAvailability();
+  const onInitialCwdConsumed = useCallback(() => {
+    if (resource.initialCwd) clearTerminalInitialCwd(resource);
+  }, [clearTerminalInitialCwd, resource]);
   return <>
     {panel.error ? <p role="alert">{t('workspace.windows.failed')}</p> : null}
     <LazyTerminalPanel workspaces={workspaces} scopeKey={scopeKey} activeWorkspacePath={activeWorkspacePath} onSelection={onSelection}
       initialSessionId={resource.selection?.scopeKey === scopeKey ? resource.selection.sessionId : null}
+      initialCwd={resource.initialCwd ?? null}
+      onInitialCwdConsumed={onInitialCwdConsumed}
       windowAction={(id, blocked) => isTauriRuntime() && <WindowAction action="open" busy={panel.busy} disabled={blocked}
         onAction={() => void panel.openTerminal({scopeKey, activeWorkspacePath, remoteConnectionsEnabled,
           workspaces: workspaces.map(({projectId, name}) => ({projectId, name}))}, id)} />} />
@@ -467,6 +473,23 @@ function WorkspaceShellLayout({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [openTerminalResource]);
+
+  // Cmd/Ctrl+W closes the active right-workspace tab, matching the tab menu's shortcut. Text
+  // fields (composer), the terminal and the in-app browser keep the keystroke for themselves; the
+  // CodeMirror file editor does not, so the shortcut works while editing like in an IDE. Capture
+  // phase keeps the host WebView from treating Ctrl+W as a window command.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!isCloseTabShortcut(event)) return;
+      if (targetOwnsCloseTabShortcut(event.target as Element | null)) return;
+      if (!workspace.requestedOpen || !workspace.activeTabKey) return;
+      event.preventDefault();
+      event.stopPropagation();
+      void workspace.closeTab(workspace.activeTabKey);
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [workspace.activeTabKey, workspace.closeTab, workspace.requestedOpen]);
   const [memoryWorkspace, setMemoryWorkspace] = useState<{ projectId: string; name: string } | null>(null);
   const openProjectMemory = useCallback((workspace: { projectId: string; name: string }) => {
     setMemoryWorkspace(workspace);
