@@ -4192,6 +4192,7 @@ export const browserApi: RuntimeApi = {
     return Promise.resolve(null);
   },
   forgeReviewDependencies() { return browserCommandError('workflow-dependency.unsupported'); },
+  forgeReviewAnswerDefinition() { return browserCommandError('forge.answer-recording-unavailable'); },
   forgeRecordAnswers() { return browserCommandError('forge.answer-recording-unavailable'); },
   pickWorkflowDependency() { return browserCommandError('workflow-dependency.unsupported'); },
   listWorkflowDependencyServers() { return browserCommandError('workflow-dependency.unsupported'); },

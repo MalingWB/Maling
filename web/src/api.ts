@@ -236,6 +236,10 @@ export function forgeReviewDependencies(...args: Parameters<RuntimeApi['forgeRev
   return getRuntimeApi().forgeReviewDependencies(...args);
 }
 
+export function forgeReviewAnswerDefinition(...args: Parameters<RuntimeApi['forgeReviewAnswerDefinition']>) {
+  return getRuntimeApi().forgeReviewAnswerDefinition(...args);
+}
+
 export function forgeRecordAnswers(...args: Parameters<RuntimeApi['forgeRecordAnswers']>) {
   return getRuntimeApi().forgeRecordAnswers(...args);
 }
@@ -284,8 +288,8 @@ export function forgeLaunchTrial(projectId: string, taskId: string, taskUuid: st
   return getRuntimeApi().forgeLaunchTrial(projectId, taskId, taskUuid);
 }
 
-export function forgeStartTrial(projectId: string, templateId: string, revision: string, intent: string) {
-  return getRuntimeApi().forgeStartTrial(projectId, templateId, revision, intent);
+export function forgeStartTrial(...args: Parameters<RuntimeApi['forgeStartTrial']>) {
+  return getRuntimeApi().forgeStartTrial(...args);
 }
 
 export function forgeSetStageFailure(projectId: string, taskId: string, stageId: string, onFailure: Parameters<RuntimeApi['forgeSetStageFailure']>[3], taskUuid: string, expected: Parameters<RuntimeApi['forgeSetStageFailure']>[5]) {

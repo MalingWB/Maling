@@ -18,7 +18,7 @@ pub use session_source::{ForgeSourceMessage, ForgeSourceSession};
 
 use crate::app::{App, CreateTaskInput, TaskSummary, WorkflowModelBindings};
 use crate::forge::archive::{
-    FirstPublication, ForgeDraft, TemplateBinding, checkpoint, load_authoring_checkpoint,
+    FirstPublication, ForgeDraft, TemplateBinding, load_authoring_checkpoint,
     member_publication_digest,
 };
 use crate::forge::spec::ForgeError;
@@ -278,10 +278,73 @@ impl App {
         revision: &str,
         intent: &str,
     ) -> Result<TaskSummary> {
+        self.forge_trial_inner(template_id, revision, intent, None)
+    }
+
+    /// The preview is a draft operation, not an independent template-library launch.
+    pub fn forge_trial_for_instance(
+        &self,
+        task_id: &str,
+        task_uuid: &str,
+        draft_revision: u64,
+        template_id: &str,
+        revision: &str,
+        intent: &str,
+    ) -> Result<TaskSummary> {
+        self.forge_trial_inner(
+            template_id,
+            revision,
+            intent,
+            Some((task_id, task_uuid, draft_revision)),
+        )
+    }
+
+    fn forge_trial_inner(
+        &self,
+        template_id: &str,
+        revision: &str,
+        intent: &str,
+        owner: Option<(&str, &str, u64)>,
+    ) -> Result<TaskSummary> {
         if intent.trim().is_empty() {
             bail!("forge trial intent cannot be empty");
         }
+        let guard = owner
+            .map(|(id, _, _)| self.forge_write_lock(id))
+            .transpose()?;
+        if let Some((id, uuid, expected)) = owner {
+            let dir = self.forge_instance_dir(id, Some(uuid))?;
+            let draft = load_authoring_checkpoint(&dir)?.ok_or(ForgeError::DraftMissing)?;
+            check_forge_revision(expected, Some(&draft))?;
+            anyhow::ensure!(
+                !draft.answer_review_required(),
+                ForgeError::AnswerReviewRequired
+            );
+            let published = draft.spec.workflows.iter().find_map(|workflow| {
+                let TemplateBinding::Bound {
+                    template_id: bound,
+                    publication:
+                        Some(crate::forge::archive::MemberPublication::Published { digest, trial }),
+                    ..
+                } = draft.targets.get(&workflow.id)?
+                else {
+                    return None;
+                };
+                (bound == template_id
+                    && trial.template_id == template_id
+                    && *digest == member_publication_digest(workflow))
+                .then_some(trial)
+            });
+            let published = published.ok_or(ForgeTaskAccessError::InvalidLocator)?;
+            // An independently edited template may be reviewed afresh for an ordinary trial.
+            // Where answers were checked, only this draft's actual published version is proof.
+            anyhow::ensure!(
+                draft.answers.is_empty() || published.revision == revision,
+                ForgeError::AnswerReviewRequired
+            );
+        }
         let store = self.read_workflow_templates()?;
+        drop(guard); // Both the template and decision facts have been pinned; create outside the authoring lock.
         let template = store
             .templates
             .iter()
@@ -358,6 +421,7 @@ impl App {
                 targets,
                 interview: None,
                 answers: Vec::new(),
+                answer_review_checkpoint: None,
                 dependencies: Default::default(),
                 settled_turns: Default::default(),
                 generation_prompts: Default::default(),
@@ -430,6 +494,15 @@ impl App {
                 base.as_ref().is_none_or(|d| d.interview.is_none()),
                 ForgeError::ConfirmationRequired
             );
+            if let Some(draft) = base.as_ref().filter(|d| !d.answers.is_empty()) {
+                check_forge_revision(spec.revision, Some(draft))?;
+                anyhow::ensure!(
+                    !draft.answer_review_required()
+                        && FirstPublication::digest(spec, None)?
+                            == FirstPublication::digest(&draft.spec, None)?,
+                    ForgeError::AnswerReviewRequired
+                );
+            }
             if copy.is_some() {
                 // Save As still uses only the archive, including when resuming a
                 // publication. Never report a changed binding as successfully copied.
@@ -511,7 +584,7 @@ impl App {
                         pending.workflow_id,
                         TemplateBinding::Unverified,
                     );
-                    checkpoint(&dir, &mut detached)?;
+                    detached.checkpoint_publication(&dir)?;
                     FirstPublication::clear(&dir, pending.installing)?;
                     self.project_committed_forge_title(&dir, &detached.spec)?;
                     copy_revision = detached.spec.revision;
@@ -872,7 +945,7 @@ impl App {
                         );
                         // Authoring size was checked before publishing. Never reject the
                         // binding receipt of an already committed template on that basis.
-                        checkpoint(dir, &mut draft)?;
+                        draft.checkpoint_publication(dir)?;
                         if creating {
                             FirstPublication::checkpoint_committed(dir);
                         }
@@ -1013,7 +1086,7 @@ impl App {
         saved.trial.get_or_insert(trial);
         saved.template_ids.push(template_id);
         saved.created_count += 1;
-        checkpoint(dir, &mut draft)?;
+        draft.checkpoint_publication(dir)?;
         FirstPublication::checkpoint_committed(dir);
         self.project_committed_forge_title(dir, &draft.spec)?;
         Ok((draft, saved))
@@ -1535,6 +1608,7 @@ impl App {
                 targets: Default::default(),
                 interview: None,
                 answers: Vec::new(),
+                answer_review_checkpoint: None,
                 dependencies: Default::default(),
                 settled_turns: Default::default(),
                 generation_prompts: Default::default(),
@@ -2283,7 +2357,14 @@ fn prepare_full_draft(submitted: &ForgeSpec, baseline: Option<ForgeDraft>) -> Re
     }
     assign_draft_stage_ids(&mut spec, baseline.as_ref())?;
     // The authoring body cannot replace settled receipts or dependency review facts.
-    let (mut targets, settled_turns, dependencies, generation_prompts, answers) = baseline
+    let (
+        mut targets,
+        settled_turns,
+        dependencies,
+        generation_prompts,
+        answers,
+        answer_review_checkpoint,
+    ) = baseline
         .map(|b| {
             (
                 b.targets,
@@ -2291,6 +2372,7 @@ fn prepare_full_draft(submitted: &ForgeSpec, baseline: Option<ForgeDraft>) -> Re
                 b.dependencies,
                 b.generation_prompts,
                 b.answers,
+                b.answer_review_checkpoint,
             )
         })
         .unwrap_or_default();
@@ -2301,6 +2383,7 @@ fn prepare_full_draft(submitted: &ForgeSpec, baseline: Option<ForgeDraft>) -> Re
         targets,
         interview: None,
         answers,
+        answer_review_checkpoint,
         dependencies,
         settled_turns,
         generation_prompts,
@@ -4000,7 +4083,7 @@ pub(crate) mod tests {
         assert!(material.content.contains("审查正文:逐文件核对变更与风险"));
     }
 
-    /// Spec 不实现相等比较：按序列化结果比较。
+    /// 按序列化结果比较持久化投影。
     fn spec_json<T: serde::Serialize>(value: &T) -> serde_json::Value {
         serde_json::to_value(value).expect("spec is serializable")
     }
@@ -4203,6 +4286,7 @@ pub(crate) mod tests {
                 targets: Default::default(),
                 interview: None,
                 answers: Vec::new(),
+                answer_review_checkpoint: None,
                 dependencies: Default::default(),
                 settled_turns: Default::default(),
                 generation_prompts: Default::default(),
@@ -4375,6 +4459,188 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn forge_publish_requires_actual_definition_review_after_answer_dispatch_fails() {
+        check_answer_publication(OnFailure::Retry, OnFailure::ManualCheck, "manual-check");
+    }
+
+    #[test]
+    fn forge_publishes_the_reviewed_automatic_retry_policy_not_the_previous_manual_check() {
+        check_answer_publication(OnFailure::ManualCheck, OnFailure::Retry, "retry");
+    }
+
+    fn check_answer_publication(original: OnFailure, requested: OnFailure, answer: &str) {
+        use crate::forge::{archive::ForgeAnswer, spec::ForgeQuestion};
+        let (app, _temp, _guard) = forge_test_app();
+        let id = forge_task(&app);
+        let uuid = app.task_show(&id).unwrap().uuid.unwrap();
+        let mut spec = sample_spec();
+        let stage = &mut spec.workflows[0].stages[0];
+        stage.on_failure = original.clone();
+        stage.manual_check = original == OnFailure::ManualCheck;
+        stage.output_kind = StageOutputKind::None;
+        stage.artifact = None;
+        stage.schema_hint = None;
+        stage.success_condition = None;
+        let question = "What happens on failure?";
+        spec.open_questions.push(ForgeQuestion {
+            question: question.into(),
+            recommendation: Some(answer.into()),
+        });
+        // Publish the normal, undecided workflow first. Its trial must not become a shortcut.
+        let mut plain = spec.clone();
+        plain.open_questions.clear();
+        let initial = expect_saved(app.forge_compile_for_instance(&plain, &id, &uuid, 1, None));
+        let trial = initial.trial.unwrap();
+        let mut next = initial.spec.unwrap();
+        next.open_questions = spec.open_questions;
+        let saved = app.save_forge_spec_for_instance(&id, &uuid, &next).unwrap();
+        app.forge_record_answers(
+            &id,
+            &uuid,
+            saved.revision,
+            vec![ForgeAnswer {
+                question: question.into(),
+                answer: answer.into(),
+            }],
+        )
+        .unwrap();
+        // Dispatch rejected before a turn starts. Read again as a freshly opened preview.
+        let reopened = app.forge_spec_for_instance(&id, &uuid).unwrap().unwrap();
+        assert!(reopened.spec.open_questions.is_empty());
+        assert_eq!(reopened.answered_questions[0].answer, answer);
+        assert_eq!(reopened.spec.workflows[0].stages[0].on_failure, original);
+        let result = app.forge_compile_for_instance(&reopened.spec, &id, &uuid, 1, None);
+        assert_eq!(
+            result
+                .err()
+                .and_then(|e| e.downcast::<ForgeError>().ok())
+                .map(|e| e.code()),
+            Some("forge/answer-review-required"),
+            "the original definition must not be published"
+        );
+        assert!(reopened.publications.values().all(|p| p.trial.is_none()));
+        let try_trial = |rev| {
+            app.forge_trial_for_instance(
+                &id,
+                &uuid,
+                rev,
+                &trial.template_id,
+                &trial.revision,
+                "sample",
+            )
+        };
+        assert!(matches!(
+            try_trial(reopened.spec.revision)
+                .unwrap_err()
+                .downcast_ref::<ForgeError>(),
+            Some(ForgeError::AnswerReviewRequired)
+        ));
+        let settle = |attempt, reply: &str| {
+            write_forge_turn(&app, &id, attempt, reply);
+            app.forge_settle_turn_for_instance(
+                &crate::app::AcpLiveEventContext {
+                    task_id: id.clone(),
+                    task_uuid: Some(uuid.clone()),
+                    run_id: "run-1".into(),
+                    round_id: "round-1".into(),
+                    node_id: "node-1".into(),
+                    attempt_id: attempt.into(),
+                    outer_node_id: None,
+                    outer_attempt_id: None,
+                },
+                Some("forge-prompt"),
+                crate::app::AcpTurnOutcome::Completed,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        assert!(!settle("no-change", "Done.").spec_updated);
+        let unchanged = app.forge_spec_for_instance(&id, &uuid).unwrap().unwrap();
+        assert_eq!(unchanged.spec.revision, reopened.spec.revision);
+        assert!(unchanged.answer_review_required);
+        let unrelated = "```json\n{\"intent\":\"a different objective\"}\n```";
+        assert!(settle("other", unrelated).spec_updated);
+        let unrelated = app.forge_spec_for_instance(&id, &uuid).unwrap().unwrap();
+        assert!(unrelated.answer_review_required);
+        assert!(matches!(
+            app.forge_compile_for_instance(&unrelated.spec, &id, &uuid, 1, None)
+                .unwrap_err()
+                .downcast_ref::<ForgeError>(),
+            Some(ForgeError::AnswerReviewRequired)
+        ));
+        let mut applied = unrelated.spec.workflows[0].stages[0].clone();
+        applied.on_failure = requested.clone();
+        applied.manual_check = requested == OnFailure::ManualCheck;
+        let update = format!(
+            "```json
+{}
+```",
+            serde_json::json!({"stages":[applied]})
+        );
+        assert!(settle("retry", &update).spec_updated);
+        let actual = app.forge_spec_for_instance(&id, &uuid).unwrap().unwrap();
+        assert_eq!(actual.spec.workflows[0].stages[0].on_failure, requested);
+        assert!(actual.answer_review_required);
+        assert!(
+            app.forge_review_answer_definition(&id, &uuid, unrelated.spec.revision)
+                .is_err()
+        );
+        let confirmed = app
+            .forge_review_answer_definition(&id, &uuid, actual.spec.revision)
+            .unwrap();
+        assert!(!confirmed.answer_review_required);
+        // Forging the definition at the same revision cannot consume this approval.
+        let mut swapped = confirmed.spec.clone();
+        swapped.workflows[0].stages[0].on_failure = original;
+        assert!(
+            app.forge_compile_for_instance(&swapped, &id, &uuid, 1, None)
+                .is_err()
+        );
+        assert!(try_trial(confirmed.spec.revision).is_err());
+        let published =
+            expect_saved(app.forge_compile_for_instance(&confirmed.spec, &id, &uuid, 1, None));
+        let committed = app.forge_spec_for_instance(&id, &uuid).unwrap().unwrap();
+        assert!(!committed.answer_review_required);
+        let current = published.trial.unwrap();
+        let installed = template_of(&app, &current.template_id);
+        let worker = worker_of(&installed, 0);
+        assert_eq!(
+            worker.manual_check.unwrap_or(false),
+            requested == OnFailure::ManualCheck
+        );
+        assert_eq!(
+            installed
+                .workflow
+                .edges
+                .iter()
+                .any(|edge| edge.on == crate::dsl::EdgeOutcome::Failure
+                    && edge.from == worker.id
+                    && edge.to == worker.id),
+            requested == OnFailure::Retry
+        );
+        app.forge_trial_for_instance(
+            &id,
+            &uuid,
+            committed.spec.revision,
+            &current.template_id,
+            &current.revision,
+            "sample",
+        )
+        .unwrap();
+        // Edits revoke review; replaying the old successful terminal cannot renew it.
+        let mutated = app
+            .save_forge_spec_for_instance(&id, &uuid, &committed.spec)
+            .unwrap();
+        assert!(settle("retry", &update).spec_updated);
+        assert!(matches!(
+            app.forge_compile_for_instance(&mutated, &id, &uuid, 1, None)
+                .unwrap_err()
+                .downcast_ref::<ForgeError>(),
+            Some(ForgeError::AnswerReviewRequired)
+        ));
+    }
+
+    #[test]
     fn full_save_and_publication_preserve_authoring_decisions() {
         use crate::forge::archive::ForgeAnswer;
         use crate::forge::spec::ForgeQuestion;
@@ -4396,7 +4662,10 @@ pub(crate) mod tests {
                 .forge_record_answers(&id, &uuid, saved.revision, vec![answer.clone()])
                 .unwrap();
             if publish {
-                expect_saved(app.forge_compile(&decided.spec, Some(&id), 1));
+                let reviewed = app
+                    .forge_review_answer_definition(&id, &uuid, decided.spec.revision)
+                    .unwrap();
+                expect_saved(app.forge_compile(&reviewed.spec, Some(&id), 1));
             } else {
                 app.save_forge_spec_for_instance(&id, &uuid, &decided.spec)
                     .unwrap();

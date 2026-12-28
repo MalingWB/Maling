@@ -36,6 +36,8 @@ pub enum ForgeError {
     DependencyReviewRequired,
     #[error("forge/confirmation-required")]
     ConfirmationRequired,
+    #[error("forge/answer-review-required")]
+    AnswerReviewRequired,
     #[error("forge/draft-missing")]
     DraftMissing,
     #[error("forge/turn-unconfirmed")]
@@ -118,6 +120,7 @@ impl ForgeError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::DependencyReviewRequired => "forge/dependency-review-required",
+            Self::AnswerReviewRequired => "forge/answer-review-required",
             Self::ConfirmationRequired => "forge/confirmation-required",
             Self::DraftMissing => "forge/draft-missing",
             Self::TurnUnconfirmed => "forge/turn-unconfirmed",

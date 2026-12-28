@@ -264,6 +264,10 @@ pub(crate) struct ForgeDraft {
     /// model so it can fold the decision into the consensus.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub answers: Vec<ForgeAnswer>,
+    /// Only a human review of the displayed definition can issue this receipt. Ordinary
+    /// checkpoints advance beyond it. Publication alone carries it to its binding checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_review_checkpoint: Option<u64>,
     /// Locators of turns whose delta was successfully applied (see
     /// [`crate::app::forge_service`]). A redelivered terminal hits this set and
     /// replays the recorded outcome instead of merging the same delta twice.
@@ -279,13 +283,34 @@ pub(crate) struct ForgeDraft {
 }
 
 impl ForgeDraft {
+    pub fn answer_review_required(&self) -> bool {
+        !self.answers.is_empty() && self.answer_review_checkpoint != Some(self.spec.revision)
+    }
+
+    pub fn checkpoint_publication(&mut self, dir: &Utf8Path) -> Result<(), ForgeError> {
+        if !self.answers.is_empty() {
+            if self.answer_review_required() {
+                return Err(ForgeError::AnswerReviewRequired);
+            }
+            self.answer_review_checkpoint = self.spec.revision.checked_add(1);
+        }
+        checkpoint(dir, self)
+    }
+
     pub fn publication_checkpoint(
         spec: ForgeSpec,
         base: Option<Self>,
         workflow_id: String,
         binding: TemplateBinding,
     ) -> Self {
-        let (mut targets, settled_turns, dependencies, generation_prompts, answers) = base
+        let (
+            mut targets,
+            settled_turns,
+            dependencies,
+            generation_prompts,
+            answers,
+            answer_review_checkpoint,
+        ) = base
             .map(|d| {
                 (
                     d.targets,
@@ -293,6 +318,7 @@ impl ForgeDraft {
                     d.dependencies,
                     d.generation_prompts,
                     d.answers,
+                    d.answer_review_checkpoint,
                 )
             })
             .unwrap_or_default();
@@ -305,6 +331,7 @@ impl ForgeDraft {
             targets,
             interview: None,
             answers,
+            answer_review_checkpoint,
             settled_turns,
             generation_prompts,
         }
@@ -414,6 +441,8 @@ pub(crate) fn load_draft(task_dir: &Utf8Path) -> Result<Option<ForgeDraft>, Forg
                 #[serde(default)]
                 answers: Vec<ForgeAnswer>,
                 #[serde(default)]
+                answer_review_checkpoint: Option<u64>,
+                #[serde(default)]
                 settled_turns: BTreeSet<String>,
                 #[serde(default)]
                 generation_prompts: BTreeSet<String>,
@@ -424,6 +453,7 @@ pub(crate) fn load_draft(task_dir: &Utf8Path) -> Result<Option<ForgeDraft>, Forg
                 dependencies,
                 interview,
                 answers,
+                answer_review_checkpoint,
                 settled_turns,
                 generation_prompts,
             } = serde_json::from_slice(&data)?;
@@ -467,6 +497,7 @@ pub(crate) fn load_draft(task_dir: &Utf8Path) -> Result<Option<ForgeDraft>, Forg
                 dependencies,
                 interview,
                 answers,
+                answer_review_checkpoint,
                 settled_turns,
                 generation_prompts,
             }))
@@ -561,6 +592,7 @@ fn save_spec_archive(task_dir: &Utf8Path, spec: &ForgeSpec) -> Result<(), ForgeE
             targets: Default::default(),
             interview: None,
             answers: Vec::new(),
+            answer_review_checkpoint: None,
             settled_turns: Default::default(),
             generation_prompts: Default::default(),
         },

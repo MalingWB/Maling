@@ -18,7 +18,7 @@ export type ForgeTrialResult =
   | { status: 'failed'; error: unknown };
 
 /** 会话内互斥的操作进行态：保存、试运行、确认生成、依赖审核、改失败策略。 */
-export type ForgePreviewBusy = 'compile' | 'trial' | 'confirm' | 'dependencies' | 'stage' | 'draft-repair' | null;
+export type ForgePreviewBusy = 'compile' | 'trial' | 'confirm' | 'dependencies' | 'answer-review' | 'stage' | 'draft-repair' | null;
 
 export type ForgePreviewAdoptionState = { pending: ReadonlySet<string>; notice: 'busy' | 'unavailable' | null };
 export const NO_FORGE_ADOPTION: ForgePreviewAdoptionState = { pending: new Set(), notice: null };
@@ -92,7 +92,7 @@ export interface ForgePreviewSession {
   setChangedStageIds: Dispatch<SetStateAction<ReadonlySet<string>>>;
   adoption: ForgePreviewAdoptionState;
   setAdoption: Dispatch<SetStateAction<ForgePreviewAdoptionState>>;
-  pendingAdoption: MutableRefObject<ReadonlySet<string> | null>;
+  pendingAdoption: MutableRefObject<string | null>;
   confirmingPrompt: MutableRefObject<string | null>;
   repairDraft: (target: ForgeSpecVm) => void;
   snapshotRef: MutableRefObject<{ spec: ForgeSpecVm | null | undefined; needsPreview: boolean }>;
@@ -151,7 +151,7 @@ export function useForgePreviewSession(input: ForgePreviewSessionInput | null, s
   const keyedScope = scope.keyedScope;
   const [snapshot, setSnapshot] = useState<{ spec: ForgeSpecVm | null | undefined; needsPreview: boolean }>({ spec: undefined, needsPreview: false });
   const snapshotRef = useRef(snapshot);
-  const missingProjection = useRef({ dependencies: false, diagnostics: false });
+  const missingProjection = useRef({ dependencies: false, diagnostics: false, decisions: false });
   const draftTurn = useRef<string | null>(null);
   const settledDraftTurn = useRef<string | null>(null);
   const [loadError, setLoadError] = useState<unknown | null>(null);
@@ -194,7 +194,7 @@ export function useForgePreviewSession(input: ForgePreviewSessionInput | null, s
     questionCountRef.current = next;
     setQuestionCount(next);
   }, []);
-  const pendingAdoption = useRef<ReadonlySet<string> | null>(null);
+  const pendingAdoption = useRef<string | null>(null);
   const confirmingPrompt = useRef<string | null>(null);
   const [turnSync, setTurnSync] = useState<'connecting' | 'registered' | 'ready' | 'failed'>('connecting');
   const retryTurnSync = useCallback(() => setTurnSync('connecting'), []);
@@ -213,9 +213,13 @@ export function useForgePreviewSession(input: ForgePreviewSessionInput | null, s
     const dependencies = definitionReceipt && (missingProjection.current.dependencies || !!previous?.dependencyCandidates?.length)
       && !(next?.dependencyCandidates?.length && next.dependencyPlan?.length);
     const diagnostics = definitionReceipt && (missingProjection.current.diagnostics || previous?.diagnostics !== undefined) && next?.diagnostics === undefined;
-    const incomplete = dependencies || diagnostics;
+    // Definition-only receipts cannot attest that decisions were checked. Refresh the full
+    // projection before exposing publication or trial controls.
+    const decisions = definitionReceipt && (missingProjection.current.decisions || !!previous?.answeredQuestions?.length)
+      && next?.answerReviewRequired === undefined;
+    const incomplete = dependencies || diagnostics || decisions;
     if (incomplete && !pending && next?.revision === previous?.revision) return true;
-    missingProjection.current = { dependencies, diagnostics };
+    missingProjection.current = { dependencies, diagnostics, decisions };
     const accepted = { spec: next, needsPreview: incomplete };
     snapshotRef.current = accepted;
     setSnapshot(accepted);
@@ -234,7 +238,8 @@ export function useForgePreviewSession(input: ForgePreviewSessionInput | null, s
         setLoadError({ code: 'workflow-dependency.review-required' });
         return undefined;
       }
-      if ((missingProjection.current.diagnostics && next?.diagnostics === undefined) || !acceptSpec(next)) {
+      if ((missingProjection.current.decisions && (!next?.answeredQuestions?.length || next.answerReviewRequired === undefined))
+        || (missingProjection.current.diagnostics && next?.diagnostics === undefined) || !acceptSpec(next)) {
         setLoadError({ code: 'forge/revision-conflict' });
         return undefined;
       }
@@ -278,7 +283,7 @@ export function useForgePreviewSession(input: ForgePreviewSessionInput | null, s
       // 无会话输入时不伪造保存回执：以命令级错误拒绝，面板照常显示。
       if (!input) return Promise.reject(new Error('forge.preview.session-inactive'));
       // Candidate provenance and suggestions belong to the archive, not to the writable definition.
-      const { dependencyCandidates: _c, dependencyPlan: _p, publications: _pub, diagnostics: _d, draftRepairPrompt: _prompt, ...definition } = target;
+      const { answeredQuestions: _answers, answerReviewRequired: _review, dependencyCandidates: _c, dependencyPlan: _p, publications: _pub, diagnostics: _d, draftRepairPrompt: _prompt, ...definition } = target;
       const owner = { taskId: input.taskId, taskUuid: input.taskUuid };
       return copy
         ? forgeCompile(input.projectId, definition, owner, repairAttempt, copy)
@@ -386,7 +391,8 @@ export function useForgePreviewSession(input: ForgePreviewSessionInput | null, s
   inputRef.current = input;
   const startTrial = useCallback(async (review: ForgeTrialInfo, intent: string) => {
     const scope = inputRef.current;
-    if (!scope) return;
+    const draft = snapshotRef.current.spec;
+    if (!scope || !draft?.revision || snapshotRef.current.needsPreview || draft.answerReviewRequired) return;
     // Re-read the live flags at call time: a double click fires twice before React re-renders.
     // A trial for the same template that is already in flight is the same user action.
     if (trialPendingRef.current === review.templateId || busyRef.current !== null) return;
@@ -396,7 +402,8 @@ export function useForgePreviewSession(input: ForgePreviewSessionInput | null, s
     let result: ForgeTrialResult;
     try {
       // Creation confirms this user action even if the preview is no longer visible.
-      const trial = await forgeStartTrial(scope.projectId, review.templateId, review.revision, intent);
+      const trial = await forgeStartTrial(scope.projectId, review.templateId, review.revision, intent,
+        { taskId: scope.taskId, taskUuid: scope.taskUuid, draftRevision: draft.revision });
       const run = await forgeLaunchTrial(trial.projectId, trial.taskId, trial.taskUuid);
       result = { status: 'started', locator: { projectId: trial.projectId, taskId: trial.taskId, taskUuid: trial.taskUuid, runId: run.id } };
     } catch (error) {
@@ -461,8 +468,10 @@ export function useForgePreviewSession(input: ForgePreviewSessionInput | null, s
         return next !== undefined;
       }) : loadSummary();
       if (firstCompile.current && event.specUpdated) firstCompile.current.catchUp = refresh;
-      pendingAdoption.current = null;
-      setAdoption(NO_FORGE_ADOPTION);
+      if (event.promptId && event.promptId === pendingAdoption.current) {
+        pendingAdoption.current = null;
+        setAdoption(NO_FORGE_ADOPTION);
+      }
       if (event.outcome === 'cancelled') setDeltaNotice('turnCancelled');
       else if (event.outcome === 'failed') setDeltaNotice('turnFailed');
       else if (titlePending) setDeltaNotice('titleSyncPending');

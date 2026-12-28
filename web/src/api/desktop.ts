@@ -1104,6 +1104,9 @@ export const desktopApi: RuntimeApi = {
   forgeReviewDependencies(projectId, taskId, taskUuid, revision, decisions) {
     return invokeCommand<ForgeSpecVm>('forge_review_dependencies', { projectId, taskId, taskUuid, revision, decisions });
   },
+  forgeReviewAnswerDefinition(projectId, taskId, taskUuid, revision) {
+    return invokeCommand<ForgeSpecVm>('forge_review_answer_definition', { projectId, taskId, taskUuid, revision });
+  },
   forgeRecordAnswers(projectId, taskId, taskUuid, revision, answers) {
     return invokeCommand<ForgeSpecVm>('forge_record_answers', { projectId, taskId, taskUuid, revision, answers });
   },
@@ -1144,8 +1147,8 @@ export const desktopApi: RuntimeApi = {
   forgeLaunchTrial(projectId, taskId, taskUuid) {
     return invokeCommand('forge_launch_trial', { projectId, taskId, taskUuid });
   },
-  forgeStartTrial(projectId, templateId, revision, intent) {
-    return invokeCommand<ForgeSessionCreatedVm>('forge_start_trial', { projectId, templateId, revision, intent });
+  forgeStartTrial(projectId, templateId, revision, intent, owner) {
+    return invokeCommand<ForgeSessionCreatedVm>('forge_start_trial', { projectId, templateId, revision, intent, ...owner });
   },
   forgeSetStageFailure(projectId, taskId, stageId, onFailure, taskUuid, expected) {
     return invokeCommand<ForgeSpecVm>('forge_set_stage_failure', { projectId, taskId, stageId, onFailure, taskUuid, expected });

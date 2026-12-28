@@ -31,6 +31,7 @@ pub struct ForgePreview {
     /// `open_questions` never contains a decided one.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub answered_questions: Vec<crate::forge::archive::ForgeAnswer>,
+    pub answer_review_required: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dependency_candidates: Vec<DependencyCandidate>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -84,6 +85,7 @@ impl ForgePreview {
     ) -> Self {
         use crate::forge::archive::{MemberPublication, TemplateBinding};
         let pending = pending_receipt.unwrap_or_default();
+        let answer_review_required = draft.answer_review_required();
         let mut publications = BTreeMap::new();
         for workflow in &draft.spec.workflows {
             let (state, template_id, trial) = if !pending.is_empty()
@@ -137,7 +139,7 @@ impl ForgePreview {
                 ForgeMemberPublication {
                     state,
                     template_id,
-                    trial,
+                    trial: trial.filter(|_| !answer_review_required),
                 },
             );
         }
@@ -148,6 +150,7 @@ impl ForgePreview {
                 .as_ref()
                 .map(|review| review.consensus.clone()),
             answered_questions: draft.answers,
+            answer_review_required,
             dependency_candidates: draft.dependencies.dependency_candidates,
             dependency_plan: draft.dependencies.dependency_plan,
             publications,
@@ -293,6 +296,7 @@ impl App {
             },
             interview: Some(ForgeInterview::default()),
             answers: Vec::new(),
+            answer_review_checkpoint: None,
             targets: Default::default(),
             settled_turns: Default::default(),
             generation_prompts: Default::default(),
@@ -395,6 +399,31 @@ impl App {
         let answers = std::mem::take(&mut draft.answers);
         crate::forge::archive::drop_answered_questions(&mut draft.spec.open_questions, &answers);
         draft.answers = answers;
+        self.checkpoint_forge_draft(&dir, &mut draft)?;
+        drop(guard);
+        self.project_forge_preview(draft, None)
+    }
+
+    /// Explicitly attest to the decisions on the definition the user actually opened.
+    /// No message, acknowledgement or successful delta calls this command.
+    pub fn forge_review_answer_definition(
+        &self,
+        task_id: &str,
+        task_uuid: &str,
+        revision: u64,
+    ) -> Result<ForgePreview> {
+        let guard = self.forge_write_lock(task_id)?;
+        let dir = self.forge_instance_dir(task_id, Some(task_uuid))?;
+        let mut draft = load_authoring_checkpoint(&dir)?.ok_or(ForgeError::DraftMissing)?;
+        check_forge_revision(revision, Some(&draft))?;
+        ensure!(
+            draft.interview.is_none()
+                && !draft.answers.is_empty()
+                && !draft.spec.workflows.is_empty()
+                && draft.spec.open_questions.is_empty(),
+            ForgeError::AnswerReviewRequired
+        );
+        draft.answer_review_checkpoint = revision.checked_add(1);
         self.checkpoint_forge_draft(&dir, &mut draft)?;
         drop(guard);
         self.project_forge_preview(draft, None)

@@ -632,6 +632,7 @@ fn run() -> anyhow::Result<()> {
             commands_forge::forge_confirm_generation,
             commands_forge::forge_review_dependencies,
             commands_forge::forge_record_answers,
+            commands_forge::forge_review_answer_definition,
             commands_dependency::pick_workflow_dependency,
             commands_dependency::list_workflow_dependency_servers,
             commands_dependency::grant_workflow_dependency,

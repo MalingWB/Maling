@@ -11,6 +11,7 @@ const setStageFailure = vi.fn();
 const setGroupFailure = vi.fn();
 const forgeCompileMock = vi.fn();
 const recordAnswers = vi.fn();
+const reviewAnswerDefinition = vi.fn();
 const forgeStartTrialMock = vi.fn();
 let settledListener: ((event: ForgeTurnSettledEventVm) => void) | null = null;
 const subscribeSettled = vi.fn(async (listener: (event: ForgeTurnSettledEventVm) => void) => {
@@ -27,6 +28,7 @@ vi.mock('../src/api', async () => {
     forgeGetSpec: (...args: unknown[]) => forgeGetSpecMock(...args),
     forgeConfirmGeneration: (...args: unknown[]) => confirmGeneration(...args),
     forgeReviewDependencies: (...args: unknown[]) => reviewDependencies(...args),
+    forgeReviewAnswerDefinition: (...args: unknown[]) => reviewAnswerDefinition(...args),
     forgeRecordAnswers: (...args: unknown[]) => recordAnswers(...args),
     forgeSetStageFailure: (...args: unknown[]) => setStageFailure(...args),
     forgeSetGroupFailure: (...args: unknown[]) => setGroupFailure(...args),
@@ -84,6 +86,8 @@ const resource: ForgePreviewWorkspaceResource = {
   taskId: 'task-001',
   taskUuid: 'uuid-original',
 };
+
+const trialOwner = { taskId: resource.taskId, taskUuid: resource.taskUuid, draftRevision: 1 };
 
 const stage: ForgeStageVm = {
   id: 's1',
@@ -178,8 +182,9 @@ describe('ForgePreviewPanel', () => {
     forgeCompileMock.mockReset();
     // Mirrors the backend: decided questions leave the open list and come back as decisions.
     recordAnswers.mockReset();
+    reviewAnswerDefinition.mockReset();
     recordAnswers.mockImplementation(async (_projectId: string, _taskId: string, _taskUuid: string, revision: number, answers: Array<{ question: string; answer: string }>) => {
-      const current = await forgeGetSpecMock();
+      const current: ForgeSpecVm = await forgeGetSpecMock();
       const decided = new Set(answers.map((answer) => answer.question));
       return {
         ...current,
@@ -1040,7 +1045,7 @@ describe('ForgePreviewPanel', () => {
     expect(onTemplatesChange).toHaveBeenCalledWith(templates);
 
     await act(async () => button(host, '试运行第一步')?.click());
-    expect(forgeStartTrialMock).toHaveBeenCalledWith('project-a', 'wf-1', trial.revision, converged.intent);
+    expect(forgeStartTrialMock).toHaveBeenCalledWith('project-a', 'wf-1', trial.revision, converged.intent, trialOwner);
     expect(onTrialStarted).toHaveBeenCalledWith({ projectId: 'project-a', taskId: 'task-trial', taskUuid: 'task-trial-uuid', runId: 'fixture-run' });
 
     expect(host.querySelector('[data-forge-saved]')).not.toBeNull();
@@ -1060,7 +1065,7 @@ describe('ForgePreviewPanel', () => {
     expect(host.querySelector('[data-forge-group-trial]')?.textContent).toContain('2 个分支');
     expect(host.querySelector('[data-forge-group-trial]')?.textContent).toContain('最多同时运行 1 个');
     await act(async () => button(host, '试运行首个并行组')?.click());
-    expect(forgeStartTrialMock).toHaveBeenCalledWith('project-a', 'wf-1', trial.revision, converged.intent);
+    expect(forgeStartTrialMock).toHaveBeenCalledWith('project-a', 'wf-1', trial.revision, converged.intent, trialOwner);
   });
 
   it('refreshes a changed trial disclosure without starting until a second click', async () => {
@@ -1076,13 +1081,13 @@ describe('ForgePreviewPanel', () => {
     await act(async () => button(host, '保存为工作流')!.click());
     expect(host.querySelector('[data-forge-group-trial]')?.textContent).toContain('2 个分支');
     await act(async () => button(host, '试运行首个并行组')!.click());
-    expect(forgeStartTrialMock.mock.calls).toEqual([[resource.projectId, first.templateId, first.revision, converged.intent]]);
+    expect(forgeStartTrialMock.mock.calls).toEqual([[resource.projectId, first.templateId, first.revision, converged.intent, trialOwner]]);
     expect(started).not.toHaveBeenCalled();
     expect(host.querySelector('[data-forge-group-trial]')?.textContent).toContain('3 个分支');
     expect(host.querySelector('[data-forge-group-trial]')?.textContent).toContain('最多同时运行 2 个');
     expect(host.querySelector('[role="alert"]')?.textContent).toContain('重新确认');
     await act(async () => button(host, '试运行首个并行组')!.click());
-    expect(forgeStartTrialMock.mock.calls[1]).toEqual([resource.projectId, latest.templateId, latest.revision, converged.intent]);
+    expect(forgeStartTrialMock.mock.calls[1]).toEqual([resource.projectId, latest.templateId, latest.revision, converged.intent, trialOwner]);
     expect(started).toHaveBeenCalledExactlyOnceWith({ projectId: resource.projectId, taskId: 'trial-b', taskUuid: 'trial-b-uuid', runId: 'fixture-run' });
   });
 
@@ -1122,9 +1127,9 @@ describe('ForgePreviewPanel', () => {
       expect(host.querySelector('[role="alert"]')?.textContent).toContain('重新确认');
       expect(input()?.value).toBe(sample);
       expect(started).not.toHaveBeenCalled();
-      expect(forgeStartTrialMock.mock.calls).toEqual([[resource.projectId, trial.templateId, trial.revision, sample.trim()]]);
+      expect(forgeStartTrialMock.mock.calls).toEqual([[resource.projectId, trial.templateId, trial.revision, sample.trim(), trialOwner]]);
       await submit();
-      expect(forgeStartTrialMock.mock.calls[1]).toEqual([resource.projectId, trial.templateId, latest.revision, sample.trim()]);
+      expect(forgeStartTrialMock.mock.calls[1]).toEqual([resource.projectId, trial.templateId, latest.revision, sample.trim(), trialOwner]);
       expect(started).toHaveBeenCalledExactlyOnceWith({ projectId: resource.projectId, taskId: 'trial-b', taskUuid: 'trial-b-uuid', runId: 'fixture-run' });
       expect(input()).toBeNull();
       await openSample();
@@ -1179,8 +1184,8 @@ describe('ForgePreviewPanel', () => {
       expect(started).not.toHaveBeenCalled();
       await act(async () => finish());
       expect(forgeStartTrialMock.mock.calls).toEqual([
-        [resource.projectId, trial.templateId, trial.revision, sample.trim()],
-        [resource.projectId, replacement.templateId, replacement.revision, 'second sample'],
+        [resource.projectId, trial.templateId, trial.revision, sample.trim(), trialOwner],
+        [resource.projectId, replacement.templateId, replacement.revision, 'second sample', { ...trialOwner, draftRevision: 2 }],
       ]);
       expect(started).toHaveBeenCalledExactlyOnceWith({ projectId: resource.projectId, taskId: 'second-trial', taskUuid: 'second-trial-uuid', runId: 'fixture-run' });
     });
@@ -1236,10 +1241,49 @@ describe('ForgePreviewPanel', () => {
       input.dispatchEvent(new Event('input', { bubbles: true }));
     });
     await act(async () => submit.click());
-    expect(forgeStartTrialMock).toHaveBeenCalledWith('project-a', 'wf-1', trial.revision, '合成交付样例');
+    expect(forgeStartTrialMock).toHaveBeenCalledWith('project-a', 'wf-1', trial.revision, '合成交付样例', trialOwner);
     expect(onTrialStarted).toHaveBeenCalledWith({ projectId: 'project-a', taskId: 'task-trial', taskUuid: 'task-trial-uuid', runId: 'fixture-run' });
     // 成功启动后表单收起，不再重复收集。
     expect(host.querySelector('[data-forge-trial-sample]')).toBeNull();
+  });
+
+  it('keeps publication blocked after a failed decision send and lets the user check the actual policy', async () => {
+    const question = { question: 's1 失败后怎么办？', recommendation: '人工检查' };
+    forgeGetSpecMock.mockResolvedValue({ ...sampleSpec, openQuestions: [question] });
+    const submit = vi.fn().mockResolvedValue('unavailable');
+    await act(async () => root.render(<ForgePreviewPanel resource={resource} onSubmitPrompt={submit} />));
+    await act(async () => button(host, '采用推荐')!.click());
+    expect(host.querySelector('[data-forge-answered-question]')?.textContent).toContain('人工检查');
+    expect(host.querySelector<HTMLButtonElement>('[data-forge-save]')?.disabled).toBe(true);
+    expect(host.querySelector('[data-forge-answer-review]')?.textContent).toContain('2');
+    expect(forgeCompileMock).not.toHaveBeenCalled();
+    await act(async () => button(host, '查看第 2 版定义')!.click());
+    expect(host.querySelector('[data-forge-review-stage="s1"]')?.textContent).toContain('重试');
+    const decisions = [{ question: question.question, answer: question.recommendation }];
+    forgeGetSpecMock.mockResolvedValue({ ...converged, revision: 3, answeredQuestions: decisions, answerReviewRequired: true });
+    submit.mockResolvedValue('accepted');
+    await act(async () => { button(host, '重新发送已采纳答案')!.click(); button(host, '重新发送已采纳答案')!.click(); });
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(recordAnswers).toHaveBeenCalledTimes(1);
+    const retryId = submit.mock.calls[1][1];
+    expect(retryId).toBeTruthy();
+    expect(retryId).not.toEqual(submit.mock.calls[0][1]);
+    await act(async () => settledListener!(settled('completed', true, submit.mock.calls[0][1])));
+    expect(button(host, '重新发送已采纳答案')?.disabled).toBe(true);
+    expect(host.querySelector('[data-forge-review-stage="s1"]')).toBeNull();
+    await act(async () => settledListener!(settled('completed', true, retryId)));
+    expect(button(host, '重新发送已采纳答案')?.disabled).toBe(false);
+    expect(host.querySelector<HTMLButtonElement>('[data-forge-save]')?.disabled).toBe(true);
+    const updated = { ...converged, revision: 4, workflows: [{ ...sampleSpec.workflows![0], stages: [{ ...stage, manualCheck: true, onFailure: 'manual-check' }] }], answeredQuestions: decisions, answerReviewRequired: true };
+    forgeGetSpecMock.mockResolvedValue(updated);
+    await act(async () => settledListener!(settled('completed', true, 'corrected')));
+    await act(async () => button(host, '查看第 4 版定义')!.click());
+    expect(host.querySelector('[data-forge-review-stage="s1"]')?.textContent).toContain('人工');
+    reviewAnswerDefinition.mockResolvedValue({ ...updated, revision: 5, answerReviewRequired: false });
+    await act(async () => button(host, '我已核对，第 4 版')!.click());
+    expect(reviewAnswerDefinition).toHaveBeenCalledExactlyOnceWith(resource.projectId, resource.taskId, resource.taskUuid, 4);
+    expect(forgeCompileMock).not.toHaveBeenCalled();
+    expect(host.querySelector<HTMLButtonElement>('[data-forge-save]')?.disabled).toBe(false);
   });
 
   it('sends only the chosen recommendation once and clears the sent marker when the turn settles', async () => {
@@ -1255,12 +1299,10 @@ describe('ForgePreviewPanel', () => {
     expect(submit.mock.calls[0][0]).toContain(question.recommendation);
     expect(recordAnswers).toHaveBeenCalledTimes(1);
     expect(host.querySelector('[data-forge-adopt-pending]')).not.toBeNull();
-    // The decision is already in the archive, so the next step is offered right away instead of
-    // waiting for the model to echo the answer back.
-    expect(button(host, '保存为工作流')).toBeDefined();
+    expect(button(host, '保存为工作流')?.disabled).toBe(true);
     // The archived answer arrives as a newer revision than the recorded decision.
     forgeGetSpecMock.mockResolvedValue({ ...converged, revision: 2 });
-    await act(async () => settledListener?.(settled('completed', true)));
+    await act(async () => settledListener?.(settled('completed', true, submit.mock.calls[0][1])));
     await until(() => host.querySelector('[data-forge-open-questions]') === null);
     expect(host.querySelector('[data-forge-adopt-pending]')).toBeNull();
   });

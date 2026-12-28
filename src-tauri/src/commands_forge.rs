@@ -238,6 +238,23 @@ pub async fn forge_review_dependencies(
     .await
 }
 
+#[tauri::command]
+pub async fn forge_review_answer_definition(
+    state: State<'_, DesktopState>,
+    project_id: String,
+    task_id: String,
+    task_uuid: String,
+    revision: u64,
+) -> CommandResult<gold_band::app::forge_service::ForgePreview> {
+    let context = state.context().map_err(command_error)?;
+    spawn_blocking_command(move || {
+        let (app, _) = project_scoped_app(&context, &project_id)?;
+        app.forge_review_answer_definition(&task_id, &task_uuid, revision)
+            .map_err(command_error)
+    })
+    .await
+}
+
 /// 记录用户对未决项的决定；已决定的问题立即离开待决列表，并随下一轮基线交给模型。
 #[tauri::command]
 pub async fn forge_record_answers(
@@ -308,7 +325,9 @@ pub async fn forge_compile(
                 repair_attempt,
                 copy.map(|c| (c.workflow_id.as_str(), c.name.as_str())),
             ),
-            (None, None, None) => app.forge_compile(&spec, None, repair_attempt),
+            (None, None, None) if spec.revision == 0 => {
+                app.forge_compile(&spec, None, repair_attempt)
+            }
             _ => Err(gold_band::app::forge_service::ForgeTaskAccessError::InvalidLocator.into()),
         };
         match result.map_err(command_error)? {
@@ -593,21 +612,31 @@ pub async fn forge_start_trial(
     template_id: String,
     revision: String,
     intent: String,
+    task_id: String,
+    task_uuid: String,
+    draft_revision: u64,
 ) -> CommandResult<ForgeSessionCreatedVm> {
     let context = state.context().map_err(command_error)?;
     spawn_blocking_command(move || {
         let (app, resolved_project_id) = project_scoped_app(&context, &project_id)?;
-        let summary =
-            app.forge_trial(&template_id, &revision, &intent)
-                .map_err(|error| {
-                    match error.downcast_ref::<gold_band::app::forge_service::StaleForgeTrial>() {
-                        Some(stale) => CommandErrorVm::new(
-                            "forge/stale-trial",
-                            serde_json::json!({ "current": stale.current }),
-                        ),
-                        None => command_error(error),
-                    }
-                })?;
+        let summary = app
+            .forge_trial_for_instance(
+                &task_id,
+                &task_uuid,
+                draft_revision,
+                &template_id,
+                &revision,
+                &intent,
+            )
+            .map_err(|error| {
+                match error.downcast_ref::<gold_band::app::forge_service::StaleForgeTrial>() {
+                    Some(stale) => CommandErrorVm::new(
+                        "forge/stale-trial",
+                        serde_json::json!({ "current": stale.current }),
+                    ),
+                    None => command_error(error),
+                }
+            })?;
         Ok(ForgeSessionCreatedVm {
             project_id: resolved_project_id,
             task_uuid: summary.task.uuid.ok_or_else(|| {

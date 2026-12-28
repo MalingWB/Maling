@@ -3942,6 +3942,8 @@ export interface ForgeSpecVm {
   openQuestions?: Array<string | ForgeQuestionVm>;
   /// 用户已决定的问题（采用推荐或自定义回答），按问题最新一条；已决定的不会出现在 openQuestions。
   answeredQuestions?: ForgeAnswerVm[];
+  /** Archive projection for the current draft revision, never a writable approval. */
+  answerReviewRequired?: boolean;
   /// ForgePreview 顶层字段（serde flatten 后与 Spec 同层）：逐成员发布投影，
   /// 以草稿工作流稳定 ID 为键。旧版后端/浏览器桩不返回时按未发布兜底展示由
   /// 调用方决定，这里只声明契约。

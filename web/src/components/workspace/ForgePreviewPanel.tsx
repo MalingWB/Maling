@@ -3,7 +3,7 @@ import { flushSync } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { Check, ChevronDown, FlaskConical, Loader2, Pencil, Square, TriangleAlert } from 'lucide-react';
-import { forgeConfirmGeneration, forgeRecordAnswers, forgeReviewDependencies, forgeSetGroupFailure, forgeSetStageFailure } from '../../api';
+import { forgeConfirmGeneration, forgeRecordAnswers, forgeReviewAnswerDefinition, forgeReviewDependencies, forgeSetGroupFailure, forgeSetStageFailure } from '../../api';
 import { ForgeDependencyReview } from './ForgeDependencyReview';
 import { useForgePreviewSession, type ForgePreviewSession } from './forge-preview-session';
 import { ForgePublicationStatus } from './ForgePublicationStatus';
@@ -156,6 +156,8 @@ function ForgePreviewView({
     return groups;
   }, [spec]);
   const pendingReview = useRef(false);
+  const answerReviewPending = !!spec?.answeredQuestions?.length && spec.answerReviewRequired !== false;
+  const publicationBlocked = reviewBlocked || answerReviewPending || session.bodyLagging;
   /** 反投影草稿没有样例需求（intent 为空）时，试运行前先向用户收集一次样例。 */
   const [sampleTemplateId, setSampleTemplateId] = useState<string | null>(null);
   /** 蓝图与卡片之间联动的选中阶段。 */
@@ -222,7 +224,7 @@ function ForgePreviewView({
   const reviewedTrial = initialTrial && reconfirmedTrial?.original === initialTrial.revision ? reconfirmedTrial.current : initialTrial;
   // The host keys this panel by project/task. Within it the form and its request
   // belong to the displayed template, not the revision the user is reviewing.
-  const trialTemplateId = converged && !needsSave && !reviewBlocked ? reviewedTrial?.templateId : undefined;
+  const trialTemplateId = converged && !needsSave && !publicationBlocked ? reviewedTrial?.templateId : undefined;
   // A sample form belongs to one template. When the reviewed template changes, drop the
   // half-entered sample; it is not input for the replacement. This never touches a trial
   // request already in flight, which the session owns until it settles.
@@ -271,7 +273,7 @@ function ForgePreviewView({
   };
 
   const handleCompile = (copy?: { workflowId: string; name: string }) => {
-    if (spec && !reviewBlocked && !conversationActive) return session.save(spec, copy);
+    if (spec && !publicationBlocked && !conversationActive) return session.save(spec, copy);
   };
 
   /** 启动试运行。样例需求 = 草稿里的 intent；反投影草稿没有样例时由表单收集。 */
@@ -287,7 +289,7 @@ function ForgePreviewView({
   };
 
   /** 把待澄清项的推荐答案交给对话落实：一条消息说清采用哪几项。 */
-  const adoptRecommendations = async (items: ForgeQuestionVm[]) => {
+  const adoptRecommendations = async (items: ForgeQuestionVm[], resend = false) => {
     if (pendingAdoption.current) return;
     const current = snapshotRef.current.spec;
     const submit = submitTurn;
@@ -304,21 +306,19 @@ function ForgePreviewView({
       });
     // 用本次展示的同一个集合拦住重入；收口后到达的旧回执不能清掉新的采用请求。
     const pending = new Set(items.map((item) => item.question));
-    pendingAdoption.current = pending;
+    const promptId = createAcpPromptId();
+    pendingAdoption.current = promptId;
     setAdoption({ pending, notice: null });
     // The decision is a fact of the archive, recorded before the message goes out: the questions
     // resolve from this checkpoint on, whatever the reply does with them.
     try {
-      const decided = await forgeRecordAnswers(
-        resource.projectId,
-        resource.taskId,
-        resource.taskUuid,
-        current.revision,
-        items.map((item) => ({ question: item.question, answer: item.recommendation ?? '' })),
-      );
-      if (!ownerMounted.current || !acceptSpec(decided)) return;
+      if (!resend) {
+        const decided = await forgeRecordAnswers(resource.projectId, resource.taskId, resource.taskUuid,
+          current.revision, items.map(item => ({ question: item.question, answer: item.recommendation ?? '' })));
+        if (!ownerMounted.current || !acceptSpec(decided)) throw new Error('forge/revision-conflict');
+      }
     } catch {
-      if (pendingAdoption.current === pending) {
+      if (pendingAdoption.current === promptId) {
         pendingAdoption.current = null;
         setAdoption({ pending: new Set(), notice: 'unavailable' });
       }
@@ -326,13 +326,29 @@ function ForgePreviewView({
     }
     let result: AcpPromptSubmitResult;
     try {
-      result = await submit(prompt);
+      result = await submit(prompt, promptId);
     } catch {
       result = 'unavailable';
     }
-    if (result !== 'accepted' && pendingAdoption.current === pending) {
+    if (result !== 'accepted' && pendingAdoption.current === promptId) {
       pendingAdoption.current = null;
       setAdoption({ pending: new Set(), notice: result === 'busy' ? 'busy' : 'unavailable' });
+    }
+  };
+
+  const confirmAnswers = async (reviewed: ForgeSpecVm) => {
+    if (!reviewed.revision || reviewed !== snapshotRef.current.spec || pendingReview.current || busy || conversationActive) return;
+    pendingReview.current = true;
+    setBusy('answer-review');
+    setActionError(null);
+    try {
+      const next = await forgeReviewAnswerDefinition(resource.projectId, resource.taskId, resource.taskUuid, reviewed.revision);
+      if (ownerMounted.current) acceptSpec(next);
+    } catch (error) {
+      if (ownerMounted.current) await onStageConflict(error);
+    } finally {
+      pendingReview.current = false;
+      if (ownerMounted.current) setBusy(null);
     }
   };
 
@@ -506,7 +522,7 @@ function ForgePreviewView({
                 data-forge-save
                 size="sm"
                 className="h-6 gap-1 px-2 text-xs"
-                disabled={reviewBlocked || busy !== null || conversationActive}
+                disabled={publicationBlocked || busy !== null || conversationActive}
                 onClick={() => void handleCompile()}
               >
                 {busy === 'compile' ? <Loader2 className="size-3 animate-spin" /> : null}
@@ -556,8 +572,13 @@ function ForgePreviewView({
         ) : null}
         <div className="min-h-0 flex-1 overflow-y-auto p-3">
           {questionList}
+          {answerReviewPending && <ForgeAnswerDefinitionReview key={spec.revision} spec={spec}
+            disabled={reviewBlocked || session.bodyLagging || !!busy || !!loadError || conversationActive || repairActive}
+            sending={!!adoption.pending.size} canSend={!!submitTurn}
+            onResend={() => void adoptRecommendations(answered.map(item => ({ question: item.question, recommendation: item.answer })), true)}
+            onConfirm={() => void confirmAnswers(spec)} />}
           {dependencies}
-          {(compileResult || fullyPublished) && converged && !needsSave && !reviewBlocked ? (
+          {(compileResult || fullyPublished) && converged && !needsSave && !publicationBlocked ? (
             <section data-forge-saved className="mb-3 rounded-lg border border-border/60 bg-card px-3 py-2.5">
               <div className="flex min-w-0 items-start gap-2">
                 <Check className="mt-0.5 size-4 shrink-0 text-accent-foreground/80" aria-hidden="true" />
@@ -613,14 +634,14 @@ function ForgePreviewView({
                 </div>
                 {workflow.id && !copyTarget && converged && (memberPublications?.[workflow.id]?.templateId || compileResult?.spec?.workflows?.some(saved => saved.id === workflow.id)) && (
                   <Button type="button" variant="outline" size="sm" className="h-7 px-2 text-xs"
-                    disabled={reviewBlocked || busy !== null || repairActive || conversationActive}
+                    disabled={publicationBlocked || busy !== null || repairActive || conversationActive}
                     onClick={() => { setActionError(null); setCopyTarget(workflow.id!); }}>
                     {t('forge.preview.saveCopy')}
                   </Button>
                 )}
               </div>
               {copyTarget && copyTarget === workflow.id && <ForgeCopyForm key={copyTarget} workflowName={workflow.name}
-                disabled={reviewBlocked || busy !== null || repairActive || conversationActive}
+                disabled={publicationBlocked || busy !== null || repairActive || conversationActive}
                 onCancel={() => { setCopyTarget(null); setActionError(null); }}
                 onSave={name => void handleCompile({ workflowId: copyTarget, name })} />}
               {workflow.parallelGroups?.map(group => <section key={group.id} data-forge-group-card={group.id}
@@ -661,6 +682,35 @@ function ForgePreviewView({
       </div>
     </TooltipProvider>
   );
+}
+
+/** The confirmation is inside the opened, revision-keyed definition. A newer draft closes it. */
+function ForgeAnswerDefinitionReview({ spec, disabled, sending, canSend, onResend, onConfirm }: {
+  spec: ForgeSpecVm; disabled: boolean; sending: boolean; canSend: boolean; onResend: () => void; onConfirm: () => void;
+}) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const [details, setDetails] = useState(false);
+  return <Collapsible data-forge-answer-review open={open} onOpenChange={setOpen} className="mb-3 space-y-2 text-xs">
+    <p>{t('forge.preview.answerReviewRequired')}</p>
+    <div className="flex flex-wrap gap-2">
+      <CollapsibleTrigger asChild><Button size="sm" variant="outline">{t('forge.preview.reviewDefinition', { revision: spec.revision })}</Button></CollapsibleTrigger>
+      <Button size="sm" variant="ghost" disabled={disabled || sending || !canSend} onClick={onResend}>{t('forge.preview.resendDecisions')}</Button>
+    </div>
+    <CollapsibleContent>{open && <>
+      {spec.workflows?.map(workflow => <div key={workflow.id ?? workflow.name} className="my-2">
+        <h4 className="break-words font-medium">{workflow.name}</h4>
+        <ul>{workflow.stages.map(stage => <li key={stage.id} className="break-words" data-forge-review-stage={stage.id}>
+          {stageTitle(t, stage)} · {t('forge.preview.onFailureLabel')}: {failureLabel(t, stage, workflow)}
+        </li>)}</ul>
+      </div>)}
+      <Collapsible open={details} onOpenChange={setDetails}>
+        <CollapsibleTrigger asChild><Button size="sm" variant="link">{t('forge.preview.technicalDetails')}</Button></CollapsibleTrigger>
+        <CollapsibleContent>{details && <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-all py-2" dir="auto">{JSON.stringify({ name: spec.name, intent: spec.intent, sourceSkills: spec.sourceSkills, workflows: spec.workflows }, null, 2)}</pre>}</CollapsibleContent>
+      </Collapsible>
+      <Button size="sm" disabled={disabled || !spec.workflows?.length || !!spec.openQuestions?.length} onClick={onConfirm}>{t('forge.preview.confirmAnswerDefinition', { revision: spec.revision })}</Button>
+    </>}</CollapsibleContent>
+  </Collapsible>;
 }
 
 function DraftIssues({ errors, spec }: { errors?: ForgeErrorVm[]; spec: ForgeSpecVm }) {
@@ -829,7 +879,7 @@ function ForgeOpenQuestions({
           </ul>
         </div>
       ) : null}
-      {editing && <p className="mt-1.5 text-xs text-muted-foreground">{t('forge.preview.compileBlocked')}</p>}
+      {editing && questions.length > 0 && <p className="mt-1.5 text-xs text-muted-foreground">{t('forge.preview.compileBlocked')}</p>}
     </section>
   );
 }
