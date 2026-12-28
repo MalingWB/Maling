@@ -18,7 +18,10 @@ permissions:
 jobs:
   release-preflight:
     name: Verify release tag on Linux
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/main_1.0.0'
     runs-on: ubuntu-22.04
+    outputs:
+      sha: ${{ steps.release.outputs.sha }}
 
     env:
       GOLD_BAND_WB_BASE_URL: ${{ secrets.GOLD_BAND_WB_BASE_URL }}
@@ -26,10 +29,32 @@ jobs:
       GOLD_BAND_WB_ONBOARDING_GUIDE_URL: ${{ secrets.GOLD_BAND_WB_ONBOARDING_GUIDE_URL }}
 
     steps:
-      - name: Checkout release tag
+      - name: Checkout selected release branch and tags
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Verify and check out release tag on selected branch
+        id: release
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Release tag must look like vX.Y.Z."
+            exit 1
+          fi
+          if ! release_sha=$(git rev-parse --verify --quiet "refs/tags/${RELEASE_TAG}^{commit}"); then
+            echo "Release tag ${RELEASE_TAG} does not resolve to a commit."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "${release_sha}" "${GITHUB_SHA}"; then
+            echo "Tag ${RELEASE_TAG} is outside the selected branch history."
+            exit 1
+          fi
+          git checkout --detach "${release_sha}"
+          echo "sha=${release_sha}" >> "${GITHUB_OUTPUT}"
 
       - name: Install Linux dependencies
         run: |
@@ -82,31 +107,16 @@ jobs:
       GOLD_BAND_WB_ONBOARDING_GUIDE_URL: ${{ secrets.GOLD_BAND_WB_ONBOARDING_GUIDE_URL }}
 
     steps:
-      - name: Checkout release tag
+      - name: Checkout verified release commit
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ needs.release-preflight.outputs.sha }}
 
       - name: Checkout release tooling
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.ref }}
+          ref: ${{ github.sha }}
           path: release-tools
-
-      - name: Ensure tag is on main
-        shell: bash
-        run: |
-          if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
-            echo "Release tag must look like vX.Y.Z."
-            exit 1
-          fi
-          git fetch origin main
-          release_sha=$(git rev-list -n 1 "${RELEASE_TAG}")
-          if ! git merge-base --is-ancestor "${release_sha}" origin/main; then
-            echo "Release tags must point to commits on main."
-            exit 1
-          fi
 
       - name: Install Linux dependencies
         if: matrix.platform.runner == 'ubuntu-22.04'
@@ -196,21 +206,23 @@ jobs:
   updater-json:
     name: Generate localized updater manifests
     runs-on: ubuntu-22.04
-    needs: build
+    needs:
+      - release-preflight
+      - build
 
     env:
       RELEASE_TAG: ${{ inputs.tag }}
 
     steps:
-      - name: Checkout release tag
+      - name: Checkout verified release commit
         uses: actions/checkout@v4
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ needs.release-preflight.outputs.sha }}
 
       - name: Checkout release tooling
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.ref }}
+          ref: ${{ github.sha }}
           path: release-tools
 
       - name: Setup Node.js

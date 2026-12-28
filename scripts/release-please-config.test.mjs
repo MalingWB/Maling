@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -7,6 +9,82 @@ import { parse } from 'yaml';
 
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptsDir, '..');
+const releaseBranches = ['main', 'main_1.0.0'];
+const branchGuard = releaseBranches.map((branch) => `github.ref == 'refs/heads/${branch}'`).join(' || ');
+
+async function readWorkflow(file) {
+  return parse(await readFile(path.join(repoRoot, '.github/workflows', file), 'utf8'));
+}
+
+test('Release Please targets only the selected release branch on push or dispatch', async () => {
+  const workflow = await readWorkflow('release-please.yml');
+  assert.ok(Object.hasOwn(workflow.on, 'workflow_dispatch'));
+  assert.deepEqual(workflow.on.push.branches, releaseBranches);
+  const job = workflow.jobs['release-please'];
+  assert.equal(job.if, branchGuard);
+  const action = job.steps.find((step) => step.uses?.startsWith('googleapis/release-please-action@'));
+  assert.equal(action.with['target-branch'], '${{ github.ref_name }}');
+  assert.equal(action.with['skip-github-pull-request'],
+    "${{ github.event_name == 'push' && contains(github.event.head_commit.message, format('release-please--branches--{0}--components--', github.ref_name)) }}");
+});
+
+test('manual releases validate the selected branch before Cargo and pin all checkouts', async () => {
+  const { jobs } = await readWorkflow('release.yml');
+  const preflight = jobs['release-preflight'];
+  assert.equal(preflight.if, branchGuard);
+  const [checkout, check] = preflight.steps;
+  assert.ok(checkout.uses.startsWith('actions/checkout@'));
+  assert.equal(checkout.with.ref, '${{ github.sha }}');
+  assert.equal(checkout.with['fetch-depth'], 0);
+  assert.equal(check.shell, 'bash');
+  assert.equal(check.env.RELEASE_TAG, '${{ inputs.tag }}');
+  assert.equal(preflight.outputs.sha, '${{ steps.' + check.id + '.outputs.sha }}');
+  for (const job of [jobs.build, jobs['updater-json']]) {
+    assert.ok([job.needs].flat().includes('release-preflight'));
+    const checkouts = job.steps.filter((step) => step.uses?.startsWith('actions/checkout@'));
+    assert.deepEqual(checkouts.map((step) => step.with.ref), [
+      '${{ needs.release-preflight.outputs.sha }}', '${{ github.sha }}',
+    ]);
+    assert.equal(checkouts[1].with.path, 'release-tools');
+  }
+  assert.ok(jobs['updater-json'].needs.includes('build'));
+});
+
+test('manual preflight accepts ancestor tags only and checks out the exact tagged commit', async (t) => {
+  const { jobs } = await readWorkflow('release.yml');
+  const check = jobs['release-preflight'].steps.find((step) => step.id === 'release');
+  assert.ok(check, 'missing release tag validation in preflight');
+  const cwd = await mkdtemp(path.join(tmpdir(), 'release-preflight-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.org',
+    '-c', 'commit.gpgSign=false', '-c', 'tag.gpgSign=false', ...args], { cwd, encoding: 'utf8' }).trim();
+  const bash = process.platform === 'win32' ? path.resolve(git('--exec-path'), '../../../bin/bash.exe') : 'bash';
+  git('init', '-q', '-b', 'main');
+  git('commit', '-q', '--allow-empty', '-m', 'base');
+  const base = git('rev-parse', 'HEAD');
+  git('tag', 'v0.22.0');
+  git('switch', '-q', '-c', 'main_1.0.0');
+  git('commit', '-q', '--allow-empty', '-m', 'release');
+  const release = git('rev-parse', 'HEAD');
+  git('tag', '-a', 'v0.23.0', '-m', 'release');
+  git('branch', 'v0.24.0');
+  git('commit', '-q', '--allow-empty', '-m', 'later');
+  const tip = git('rev-parse', 'HEAD');
+  const run = (tag, sha) => spawnSync(bash, ['-eo', 'pipefail', '-c', check.run], {
+    cwd, encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: 'outputs', GITHUB_SHA: sha, RELEASE_TAG: tag },
+  });
+  for (const tag of ['v0.23.0', 'v0.24.0', 'v0.22.0~0', 'main']) {
+    assert.equal(run(tag, base).status, 1, tag);
+  }
+  assert.equal(git('rev-parse', 'HEAD'), tip);
+  for (const [tag, sha, expected] of [['v0.23.0', tip, release], ['v0.22.0', base, base]]) {
+    const result = run(tag, sha);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(git('rev-parse', 'HEAD'), expected);
+  }
+  assert.deepEqual((await readFile(path.join(cwd, 'outputs'), 'utf8')).trim().split(/\r?\n/),
+    [`sha=${release}`, `sha=${base}`]);
+});
 
 test('release-please declares the pre-1.0 breaking-change policy', async () => {
   const rawConfig = await readFile(
@@ -32,7 +110,7 @@ for (const [file, toolingRoot] of [
   ['release.yml', 'release-tools/'],
 ]) {
   test(`${file} passes WB URLs to the release preflight Cargo check`, async () => {
-    const workflow = parse(await readFile(path.join(repoRoot, '.github/workflows', file), 'utf8'));
+    const workflow = await readWorkflow(file);
     const preflight = workflow.jobs['release-preflight'];
     const check = preflight.steps.find((step) => step.run === 'cargo check --workspace --all-targets');
     assert.ok(check, 'release preflight must check the Rust workspace');
@@ -40,7 +118,7 @@ for (const [file, toolingRoot] of [
   });
 
   test(`${file} builds signed WB packages for all four release platforms`, async () => {
-    const workflow = parse(await readFile(path.join(repoRoot, '.github/workflows', file), 'utf8'));
+    const workflow = await readWorkflow(file);
     assert.equal(workflow.env.GOLD_BAND_RELEASE_CHANNEL, 'wb');
     const build = workflow.jobs.build;
     assert.deepEqual(build.strategy.matrix.platform, [
