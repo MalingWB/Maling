@@ -450,7 +450,7 @@ export class FileExplorerStore {
     if (runtime.snapshot.pendingPath !== null) return { status: 'skipped' };
     return this.runOperation(runtime, entry.relativePath, async () => {
       const deletion = await deleteWorkspaceEntry(root, entry.relativePath);
-      this.afterRemoved(runtime, deletion.entry);
+      void this.afterRemoved(runtime, deletion.entry);
       this.pushOperation(runtime, { kind: 'delete', receiptId: deletion.receiptId, entry: deletion.entry });
       return { status: 'done', entry: null };
     }, [parentRelativePath(entry.relativePath)]);
@@ -461,21 +461,19 @@ export class FileExplorerStore {
     const runtime = this.runtime(root);
     const operation = runtime.operations.at(-1);
     if (!operation || runtime.snapshot.pendingPath !== null) return { status: 'skipped' };
-    runtime.operations.pop();
     switch (operation.kind) {
       case 'create':
       case 'copy':
-        return this.runOperation(runtime, operation.entry.relativePath, async () => {
-          if (!await fileContentStore.flushWithin(root.projectId, operation.entry.canonicalPath)) {
-            this.pushOperation(runtime, operation);
-            throw { code: 'workspace-file.unsaved-changes', params: { path: operation.entry.canonicalPath } };
-          }
-          const deletion = await deleteWorkspaceEntry(root, operation.entry.relativePath);
-          this.afterRemoved(runtime, deletion.entry);
-          return { status: 'done', entry: null };
-        }, [parentRelativePath(operation.entry.relativePath)]);
+        return this.runOperation(runtime, operation.entry.relativePath, () =>
+          fileContentStore.withPathWriteProtection(root.projectId, operation.entry.canonicalPath, async () => {
+            const deletion = await deleteWorkspaceEntry(root, operation.entry.relativePath);
+            runtime.operations.pop();
+            await this.afterRemoved(runtime, deletion.entry);
+            return { status: 'done', entry: null } as const;
+          }), [parentRelativePath(operation.entry.relativePath)]);
       case 'rename':
       case 'move': {
+        runtime.operations.pop();
         const originalParent = parentRelativePath(operation.from.relativePath);
         return this.runOperation(runtime, operation.to.relativePath, async () => {
           try {
@@ -493,6 +491,7 @@ export class FileExplorerStore {
         }, operation.kind === 'rename' ? [originalParent] : [parentRelativePath(operation.to.relativePath), originalParent]);
       }
       case 'delete':
+        runtime.operations.pop();
         return this.runOperation(runtime, operation.entry.relativePath, async () => {
           const entry = await restoreWorkspaceEntry(root, operation.receiptId);
           return { status: 'done', entry };
@@ -500,41 +499,32 @@ export class FileExplorerStore {
     }
   }
 
-  /** Cut → paste across directories: same autosave flush, selection follow and release as a rename. */
-  private async moveWithContent(root: WorkspaceRootRef, entry: WorkspaceDirectoryEntryVm, targetParentRelativePath: string) {
-    if (!await fileContentStore.flushWithin(root.projectId, entry.canonicalPath)) {
-      throw { code: 'workspace-file.unsaved-changes', params: { path: entry.canonicalPath } };
-    }
-    const to = await moveWorkspaceEntry(root, entry.relativePath, targetParentRelativePath);
-    const runtime = this.runtime(root);
-    this.setSnapshot(runtime, {
-      ...runtime.snapshot,
-      expanded: new Set([...runtime.snapshot.expanded].map((path) => remapRelativePath(path, entry.relativePath, to.relativePath))),
-    });
-    await fileContentStore.releaseWithin(root.projectId, entry.canonicalPath);
-    this.emitMutation({ root, kind: 'moved', from: entry, to });
-    return to;
+  private moveWithContent(root: WorkspaceRootRef, entry: WorkspaceDirectoryEntryVm, targetParentRelativePath: string) {
+    return this.relocateWithContent(root, entry, () => moveWorkspaceEntry(root, entry.relativePath, targetParentRelativePath));
   }
 
-  private async renameWithContent(root: WorkspaceRootRef, entry: WorkspaceDirectoryEntryVm, newName: string) {
-    // Pending autosaves must land on the old path before it disappears.
-    if (!await fileContentStore.flushWithin(root.projectId, entry.canonicalPath)) {
-      throw { code: 'workspace-file.unsaved-changes', params: { path: entry.canonicalPath } };
-    }
-    const to = await renameWorkspaceEntry(root, entry.relativePath, newName);
-    const runtime = this.runtime(root);
-    const expanded = new Set([...runtime.snapshot.expanded].map((path) => remapRelativePath(path, entry.relativePath, to.relativePath)));
-    this.setSnapshot(runtime, { ...runtime.snapshot, expanded });
-    await fileContentStore.releaseWithin(root.projectId, entry.canonicalPath);
-    this.emitMutation({ root, kind: 'moved', from: entry, to });
-    return to;
+  private renameWithContent(root: WorkspaceRootRef, entry: WorkspaceDirectoryEntryVm, newName: string) {
+    return this.relocateWithContent(root, entry, () => renameWorkspaceEntry(root, entry.relativePath, newName));
+  }
+
+  private relocateWithContent(root: WorkspaceRootRef, from: WorkspaceDirectoryEntryVm, relocate: () => Promise<WorkspaceDirectoryEntryVm>) {
+    return fileContentStore.withPathWriteProtection(root.projectId, from.canonicalPath, async () => {
+      const to = await relocate();
+      const runtime = this.runtime(root);
+      const expanded = new Set([...runtime.snapshot.expanded].map((path) => remapRelativePath(path, from.relativePath, to.relativePath)));
+      this.setSnapshot(runtime, { ...runtime.snapshot, expanded });
+      await fileContentStore.releaseWithin(root.projectId, from.canonicalPath);
+      this.emitMutation({ root, kind: 'moved', from, to });
+      return to;
+    });
   }
 
   private afterRemoved(runtime: RootRuntime, entry: WorkspaceDirectoryEntryVm) {
     const expanded = new Set([...runtime.snapshot.expanded].filter((path) => remapRelativePath(path, entry.relativePath, '') === path));
     this.setSnapshot(runtime, { ...runtime.snapshot, expanded });
-    void fileContentStore.releaseWithin(runtime.snapshot.root.projectId, entry.canonicalPath);
+    const released = fileContentStore.releaseWithin(runtime.snapshot.root.projectId, entry.canonicalPath);
     this.emitMutation({ root: runtime.snapshot.root, kind: 'removed', entry });
+    return released;
   }
 
   private pushOperation(runtime: RootRuntime, operation: FileTreeOperation) {

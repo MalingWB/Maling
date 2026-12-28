@@ -26,7 +26,7 @@ import {
   type FileWorkspaceResource,
   type RightWorkspaceResource,
 } from '../right-workspace-context';
-import { fileContentStore, useFileContentEntry } from './file-content-store';
+import { fileContentStore, useFileContentEntry, usePathWriteProtected } from './file-content-store';
 import { WorkspaceImageCanvas } from './WorkspaceImageCanvas';
 import { OpenWithSystemAppButton } from './OpenWithSystemAppButton';
 import { fileExplorerStore, type FileTreeEntryMutation } from './file-explorer-store';
@@ -450,6 +450,7 @@ function FileSnapshotContent({
   };
   const markdownResourceLinkHandler = useMarkdownResourceLinkHandler();
   const entry = useFileContentEntry(resource.key);
+  const pathWriteProtected = usePathWriteProtected(resource);
   const persistEditorState = useCallback((state: unknown, viewportAnchor?: EditorViewportAnchor | null, scrollTop?: number) => {
     fileContentStore.persistEditorState(resource.key, state, entry.contentRevision, viewportAnchor, scrollTop);
   }, [entry.contentRevision, resource.key]);
@@ -572,7 +573,7 @@ function FileSnapshotContent({
           key={`${resource.key}:${entry.contentRevision}`}
           documentKey={resource.key}
           value={snapshot.content}
-          editable={snapshot.editable}
+          editable={snapshot.editable && !pathWriteProtected}
           language={snapshot.language}
           highlight={fileContentStore.shouldHighlight(snapshot.content.length)}
           contentRevision={entry.contentRevision}

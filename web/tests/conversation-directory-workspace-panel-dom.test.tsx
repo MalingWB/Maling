@@ -20,6 +20,7 @@ vi.mock('@/api', () => ({
 vi.mock('@/components/workspace/files/WorkspaceFileEditor', () => ({
   WorkspaceFileEditor: (props: {
     editable: boolean;
+    value: string;
     markdownMode?: string | null;
     onMarkdownModeChange?: (mode: 'live-preview' | 'source') => void;
     onOpenInBrowser?: () => void | Promise<void>;
@@ -30,6 +31,7 @@ vi.mock('@/components/workspace/files/WorkspaceFileEditor', () => ({
       data-markdown-mode={String(props.markdownMode)}
       data-html-open-in-browser={props.onOpenInBrowser ? 'true' : undefined}
     >
+      <span data-run-directory-source>{props.value}</span>
       <button type="button" onClick={() => props.onMarkdownModeChange?.('source')}>source</button>
     </output>
   ),
@@ -348,6 +350,25 @@ describe('conversation directory responsive tree lifecycle', () => {
       localStorage.clear();
       await act(async () => root.unmount());
     }
+  });
+
+  it.each([['report.csv', 'key,value'], ['report.tsv', 'key	value']])('displays %s through the run-scoped read-only text view', async (name, content) => {
+    const file = { ...artifact, name, relativePath: name, canonicalPath: `D:/attempt/${name}` };
+    apiMocks.listConversationDirectory.mockResolvedValue([file]);
+    apiMocks.readConversationDirectoryFile.mockResolvedValue({ kind: 'text', content, language: 'text', name, editable: false });
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(<TooltipProvider><RightWorkspaceProvider initialWidth={397}>
+        <ConversationDirectoryWorkspacePanel resource={resource} layout={layout} />
+      </RightWorkspaceProvider></TooltipProvider>));
+      const row = Array.from(host.querySelectorAll('button')).find(b => b.textContent?.includes(name));
+      expect(row).toBeDefined();
+      await act(async () => row!.click());
+      expect(apiMocks.readConversationDirectoryFile).toHaveBeenCalledWith({ ...resource.locator, relativePath: name });
+      expect(host.querySelector('[data-run-directory-source]')?.textContent).toBe(content);
+      expect(host.querySelector('[data-testid="run-directory-file-editor"]')?.getAttribute('data-editable')).toBe('false');
+    } finally { await act(async () => root.unmount()); }
   });
 
   it('opens HTML run artifacts as source with an explicit browser action', async () => {

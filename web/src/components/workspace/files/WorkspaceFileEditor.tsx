@@ -412,17 +412,33 @@ export function WorkspaceFileEditor({
   // remembered preference alone never mounts an editor that could re-serialize lossily.
   const richAdmission = Boolean(markdownMode) && editable;
   type RichSource = { documentKey: string; contentRevision: number; value: string };
-  const [checkedRich, setCheckedRich] = useState<(RichSource & { option: RichViewOption }) | null>(null);
-  const lastRichEdit = useRef<RichSource | null>(null);
-  const matchesRichSource = (s: RichSource | null) => s !== null && s.documentKey === documentKey && s.contentRevision === contentRevision && s.value === value;
-  const ownRichEdit = matchesRichSource(lastRichEdit.current);
-  const sizeAllowed = useMemo(() => value.length <= RICH_MARKDOWN_MAX_BYTES / 3 || utf8ByteLength(value) <= RICH_MARKDOWN_MAX_BYTES, [value]);
-  const richOption: RichViewOption = !richAdmission ? 'hidden' : !sizeAllowed ? 'unavailable-size' : ownRichEdit ? 'available'
-    : checkedRich && matchesRichSource(checkedRich) ? checkedRich.option : 'pending-check';
+  const source = useMemo(() => ({ documentKey, contentRevision, value }), [documentKey, contentRevision, value]);
+  const sourceRef = useRef(source);
+  sourceRef.current = source;
+  // A remembered preference requests admission once per load, not once per keystroke.
+  const openingSource = useMemo(() => sourceRef.current, [documentKey, contentRevision, richAdmission]);
   const preferredRich = useMemo(() => loadMarkdownViewPreference(quoteLabel ?? '') === 'rich', [documentKey, quoteLabel]);
-  const [richChoice, setRichChoice] = useState<{ documentKey: string; requested: boolean } | null>(null);
-  const richEditing = richOption === 'available' && (richChoice?.documentKey === documentKey ? richChoice.requested : preferredRich);
-  useEffect(() => { onRichEditingChange?.(richEditing); return () => { if (richEditing) onRichEditingChange?.(false); }; }, [onRichEditingChange, richEditing]);
+  const [richChoice, setRichChoice] = useState<{ documentKey: string; request: RichSource | null } | null>(null);
+  const request = richChoice?.documentKey === documentKey
+    ? (richChoice.request && (richChoice.request.contentRevision === contentRevision ? richChoice.request : openingSource))
+    : preferredRich ? openingSource : null;
+  const [checkedRich, setCheckedRich] = useState<{ source: RichSource; option: RichViewOption } | null>(null);
+  const lastRichEdit = useRef<RichSource | null>(null);
+  const ownRichEdit = lastRichEdit.current?.documentKey === documentKey && lastRichEdit.current.contentRevision === contentRevision && lastRichEdit.current.value === value;
+  // A source edit needs only the constant-time lower bound. Admission measures exact UTF-8
+  // bytes on demand; the active rich editor still enforces the ceiling on its own output.
+  const sizeAllowed = value.length <= RICH_MARKDOWN_MAX_BYTES && (!ownRichEdit
+    || value.length <= RICH_MARKDOWN_MAX_BYTES / 3 || utf8ByteLength(value) <= RICH_MARKDOWN_MAX_BYTES);
+  const verdict = checkedRich?.source === source ? checkedRich.option : null;
+  // An unchecked document may request a check with the button, but never mount the editor.
+  const richOption: RichViewOption = !richAdmission ? 'hidden' : !sizeAllowed ? 'unavailable-size'
+    : verdict ?? (request === source && !ownRichEdit ? 'pending-check' : 'available');
+  const richEditing = richAdmission && sizeAllowed && request !== null && (ownRichEdit || (request === source && verdict === 'available'));
+  useEffect(() => {
+    if (!richEditing) lastRichEdit.current = null;
+    onRichEditingChange?.(richEditing);
+    return () => { if (richEditing) onRichEditingChange?.(false); };
+  }, [onRichEditingChange, richEditing]);
   // Line-number gutter menu: the line under the pointer is captured when the menu opens.
   const [gutterMenuOpen, setGutterMenuOpen] = useState(false);
   const [gutterLine, setGutterLine] = useState<number | null>(null);
@@ -937,30 +953,32 @@ export function WorkspaceFileEditor({
   // Store the verdict with the exact source it describes. A new source cannot enter Tiptap
   // during the render before this effect runs; input serialized by the active editor needn't be reparsed.
   useEffect(() => {
-    if (!richAdmission || !sizeAllowed || ownRichEdit) return;
+    if (!richAdmission || !sizeAllowed || ownRichEdit || request !== source || verdict !== null) return;
     let cancelled = false;
     const check = async () => {
       const { richMarkdownEligibility } = await import('./rich-markdown/round-trip');
-      if (cancelled) return;
-      const verdict = richMarkdownEligibility(value);
-      setCheckedRich({ documentKey, contentRevision, value, option: verdict.eligible ? 'available' : verdict.reason === 'size' ? 'unavailable-size' : 'unavailable-lossless' });
+      if (cancelled || request !== sourceRef.current) return;
+      const result = richMarkdownEligibility(request.value);
+      setCheckedRich({ source: request, option: result.eligible ? 'available' : result.reason === 'size' ? 'unavailable-size' : 'unavailable-lossless' });
+      if (result.eligible && richChoice?.request === request) saveMarkdownViewPreference(quoteLabel ?? '', 'rich');
     };
     const run = () => { void check(); };
     if (window.requestIdleCallback) {
-      const handle = window.requestIdleCallback(run);
+      // A busy foreground editor may never become idle; an explicit entry request must finish.
+      const handle = window.requestIdleCallback(run, { timeout: 200 });
       return () => { cancelled = true; window.cancelIdleCallback(handle); };
     }
     const handle = window.setTimeout(run, 200);
     return () => { cancelled = true; window.clearTimeout(handle); };
-  }, [richAdmission, sizeAllowed, ownRichEdit, documentKey, contentRevision, value]);
+  }, [richAdmission, sizeAllowed, ownRichEdit, request, source, verdict, richChoice, quoteLabel]);
   const activateRichEditing = () => {
     if (richOption !== 'available') return;
-    setRichChoice({ documentKey, requested: true });
-    saveMarkdownViewPreference(quoteLabel ?? '', 'rich');
+    setRichChoice({ documentKey, request: source });
+    if (verdict === 'available') saveMarkdownViewPreference(quoteLabel ?? '', 'rich');
   };
   const leaveRichEditing = (mode: 'preview' | 'source') => {
     lastRichEdit.current = null;
-    setRichChoice({ documentKey, requested: false });
+    setRichChoice({ documentKey, request: null });
     saveMarkdownViewPreference(quoteLabel ?? '', mode);
     const editorMode = markdownEditorModeFromView(mode);
     // A mode transition only completes when the mode actually changes; returning to the mode the
@@ -1017,7 +1035,7 @@ export function WorkspaceFileEditor({
             if (mode === 'rich') void activateRichEditing();
             else if (richEditing) leaveRichEditing(mode);
             else {
-              setRichChoice({ documentKey, requested: false });
+              setRichChoice({ documentKey, request: null });
               void switchMarkdownMode(markdownEditorModeFromView(mode));
             }
           }}

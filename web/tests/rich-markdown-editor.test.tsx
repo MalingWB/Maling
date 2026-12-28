@@ -63,6 +63,24 @@ const toolbar = (host: HTMLElement, label: string) => Array.from(host.querySelec
   .find((button) => button.getAttribute('aria-label') === label);
 const tool = (host: HTMLElement, id: string) => host.querySelector<HTMLElement>(`[data-rich-markdown-toolbar="true"] [data-tool="${id}"]`);
 
+it.each(['2026. 项目总结', '# heading', '- bullet', 'A. Appendix', 'IV) Details'])('saves and reopens literal paragraph text without converting its block type: %s', async (literal) => {
+  const { instance, onChange, onSave, content, render, unmount } = await renderEditor('Text\n\n## Section\n\n3. real item\n\nEnd.');
+  try {
+    const editor = instance();
+    await act(async () => { editor.view.dispatch(editor.state.tr.insertText(literal, 1, 5)); });
+    const blocks = () => editor.getJSON().content!;
+    const before = blocks();
+    expect(before.map((node) => node.type)).toEqual(['paragraph', 'heading', 'orderedList', 'paragraph']);
+    expect(before[0].content).toEqual([{ type: 'text', text: literal }]);
+    await act(async () => { content().dispatchEvent(new FocusEvent('blur')); });
+    expect(onSave).toHaveBeenCalled();
+    const saved = onChange.mock.lastCall![0];
+    await render('different document');
+    await render(saved);
+    expect(blocks()).toEqual(before);
+  } finally { await unmount(); }
+});
+
 it.each(['docs/a b(1)100%.png', 'docs/unbalanced)100%20.png'])('reopens the inserted image with its original src: %s', async (src) => {
   const { instance, onChange, render, unmount } = await renderEditor('');
   try {

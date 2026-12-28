@@ -1,7 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import TaskList from '@tiptap/extension-task-list';
 import {
   markdownRoundTrips,
-  normalizeMarkdownForComparison,
   rendersAlike,
   restoreUndecodedEntities,
   richMarkdownEligibility,
@@ -51,22 +51,32 @@ describe('rich Markdown eligibility', () => {
     expect(richMarkdownEligibility(huge)).toEqual({ eligible: false, reason: 'size' });
   });
 
+  it('does not invoke the full task-list tokenizer on ordinary prose, but preserves nested checkboxes', () => {
+    const probe = vi.spyOn(TaskList.config.markdownTokenizer!, 'tokenize');
+    try {
+      expect(markdownRoundTrips('Field notes.\n\n_field2 is a project date.')).toBe(true);
+      expect(probe).not.toHaveBeenCalled();
+      expect(markdownRoundTrips('- [x] outer\n  - [ ] nested\n\nParagraph after.')).toBe(true);
+      expect(probe).toHaveBeenCalled();
+    } finally { probe.mockRestore(); }
+  });
+
   it('accepts the everyday Markdown vocabulary because it round-trips byte for byte', () => {
     expect(markdownRoundTrips(prose)).toBe(true);
     expect(richMarkdownEligibility(prose)).toEqual({ eligible: true, reason: null });
     expect(markdownRoundTrips('')).toBe(true);
   });
 
-  it('tolerates only what the serializer normalizes: trailing spaces, blank-line runs and emphasis delimiters', () => {
-    expect(normalizeMarkdownForComparison('a  \n\n\n\nb\n\n')).toBe('a\n\nb');
-    expect(normalizeMarkdownForComparison('a\n\n\nb')).toBe(normalizeMarkdownForComparison('a\n\nb'));
-    expect(normalizeMarkdownForComparison('a\nb')).not.toBe(normalizeMarkdownForComparison('a\n\nb'));
-    expect(normalizeMarkdownForComparison('_a_ and __b__')).toBe(normalizeMarkdownForComparison('*a* and **b**'));
-    expect(normalizeMarkdownForComparison('___both___')).toBe(normalizeMarkdownForComparison('***both***'));
-    // Intraword underscores and code are not emphasis and stay as written.
-    expect(normalizeMarkdownForComparison('snake_case_name')).toBe('snake_case_name');
-    expect(normalizeMarkdownForComparison('`a_b_c`')).toBe('`a_b_c`');
-    expect(normalizeMarkdownForComparison('_a_')).not.toBe(normalizeMarkdownForComparison('**a**'));
+  it('lets the parser distinguish emphasis spelling from literal underscores, hard breaks and verbatim code', () => {
+    expect(rendersAlike('a\n\n\nb\n', 'a\n\nb')).toBe(true);
+    expect(rendersAlike('_a_ and __b__', '*a* and **b**')).toBe(true);
+    expect(rendersAlike('___both___', '***both***')).toBe(true);
+    expect(rendersAlike('_a_', '**a**')).toBe(false);
+    expect(rendersAlike('`_a_`', '`*a*`')).toBe(false);
+    expect(rendersAlike('a  \nb', 'a\nb')).toBe(false);
+    expect(rendersAlike('```\na  \n```', '```\na\n```')).toBe(false);
+    expect(richMarkdownEligibility('unresolved[^note]')).toEqual({ eligible: false, reason: 'not-lossless' });
+    expect(markdownRoundTrips('```\n[^literal]\n```')).toBe(true);
   });
 
   it('keeps HTML, front matter, comments and linked images verbatim instead of refusing them', () => {

@@ -377,6 +377,37 @@ pub(crate) fn read_file(
     external_access_grant: Option<ExternalFileAccessGrantVm>,
     prefer_source: bool,
 ) -> CommandResult<WorkspaceFileSnapshotVm> {
+    let view = if prefer_source {
+        ReadView::WorkspaceSource
+    } else {
+        ReadView::Workspace
+    };
+    read_file_for_view(root, runtime, path, external_access_grant, view)
+}
+
+pub(super) fn read_run_directory_file(
+    root: &ResolvedWorkspaceRoot,
+    runtime: &WorkspaceFileRuntime,
+    path: &Path,
+) -> CommandResult<WorkspaceFileSnapshotVm> {
+    read_file_for_view(root, runtime, path, None, ReadView::RunDirectory)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadView {
+    Workspace,
+    WorkspaceSource,
+    RunDirectory,
+}
+
+fn read_file_for_view(
+    root: &ResolvedWorkspaceRoot,
+    runtime: &WorkspaceFileRuntime,
+    path: &Path,
+    external_access_grant: Option<ExternalFileAccessGrantVm>,
+    view: ReadView,
+) -> CommandResult<WorkspaceFileSnapshotVm> {
+    let prefer_source = view == ReadView::WorkspaceSource;
     let metadata =
         std::fs::metadata(path).map_err(|io_error| io_path_error(io_error, path, "read"))?;
     let locator = locator_for_path(root, path);
@@ -407,7 +438,13 @@ pub(crate) fn read_file(
 
     // Explicit routing for tables and documents (extension + signature) happens before the
     // generic MIME gate, only when the user opens the file.
-    if let Some(format) = super::documents::route(path, &prefix) {
+    let format = super::documents::route(path, &prefix);
+    // The run directory has a read-only text viewer, not a workspace table pager.
+    let delimited_source = view == ReadView::RunDirectory
+        && matches!(format, Some(super::documents::RoutedFormat::Csv { .. }));
+    if let Some(format) = format
+        && !delimited_source
+    {
         return super::documents::structured_snapshot(
             root,
             runtime,
@@ -451,7 +488,16 @@ pub(crate) fn read_file(
 
     let bytes = std::fs::read(path).map_err(|io_error| io_path_error(io_error, path, "read"))?;
     let revision = revision_from_bytes(&bytes, &metadata);
-    let (content, encoding) = match decode_text(&bytes) {
+    let decoded = if delimited_source
+        && !bytes.starts_with(&[0xff, 0xfe])
+        && !bytes.starts_with(&[0xfe, 0xff])
+        && looks_like_binary(&bytes)
+    {
+        Err("workspace-file.encoding-unsupported")
+    } else {
+        decode_text(&bytes)
+    };
+    let (content, encoding) = match decoded {
         Ok(decoded) => decoded,
         Err(code) => {
             return Ok(WorkspaceFileSnapshotVm::Unsupported {
@@ -464,7 +510,8 @@ pub(crate) fn read_file(
             });
         }
     };
-    let editable = metadata.len() <= root.config.text_editable_max_bytes
+    let editable = view != ReadView::RunDirectory
+        && metadata.len() <= root.config.text_editable_max_bytes
         && (locator.scope == "workspace" || external_access_grant.is_some());
     Ok(WorkspaceFileSnapshotVm::Text {
         locator,
@@ -475,7 +522,10 @@ pub(crate) fn read_file(
         content,
         encoding: encoding.to_string(),
         editable,
-        limitation_code: (!editable).then(|| "workspace-file.read-only-size-limit".to_string()),
+        limitation_code: (!editable
+            && (view != ReadView::RunDirectory
+                || metadata.len() > root.config.text_editable_max_bytes))
+            .then(|| "workspace-file.read-only-size-limit".to_string()),
         external_access_grant,
     })
 }

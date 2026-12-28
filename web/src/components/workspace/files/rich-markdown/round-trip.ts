@@ -1,48 +1,9 @@
-import { getSchema, type AnyExtension } from '@tiptap/core';
+import { getSchema } from '@tiptap/core';
 import { MarkdownManager } from '@tiptap/markdown';
 import { marked } from 'marked';
 
 import { richMarkdownExtensions } from './extensions';
 import { RICH_MARKDOWN_MAX_BYTES, utf8ByteLength } from './limits';
-
-/**
- * Comparison form for a quick answer: it tolerates exactly what the serializer normalizes on the
- * surface — trailing spaces, runs of blank lines, and the emphasis delimiter (`_x_` is `*x*` in
- * CommonMark). Code is never touched, so `snake_case` inside backticks stays meaningful.
- */
-export function normalizeMarkdownForComparison(text: string): string {
-  return normalizeEmphasisDelimiters(text)
-    .replace(/\r\n/g, '\n')
-    .split('\n')
-    .map((line) => line.replace(/[ \t]+$/u, ''))
-    .join('\n')
-    .replace(/\n{3,}/gu, '\n\n')
-    .replace(/^\n+/u, '')
-    .trimEnd();
-}
-
-function normalizeEmphasisDelimiters(text: string): string {
-  const parts = text.split(/(```[\s\S]*?(?:```|$)|`[^`\n]*`)/gu);
-  return parts
-    .map((part, index) => {
-      if (index % 2 === 1) return part;
-      // Re-run until stable so `___both___` (three marks) normalizes like the serializer writes it.
-      let normalized = part;
-      for (let pass = 0; pass < 3; pass += 1) {
-        const next = normalized.replace(
-          /(^|[^\w\\])(_{1,2})(?=\S)([\s\S]*?\S)\2(?=[^\w]|$)/gu,
-          (_match, before: string, delimiter: string, inner: string) => {
-            const marker = '*'.repeat(delimiter.length);
-            return `${before}${marker}${inner}${marker}`;
-          },
-        );
-        if (next === normalized) break;
-        normalized = next;
-      }
-      return normalized;
-    })
-    .join('');
-}
 
 const NAMED_ENTITY = /&([a-zA-Z][a-zA-Z0-9]*);/g;
 const ESCAPED_ENTITY = /&amp;([a-zA-Z][a-zA-Z0-9]*);/g;
@@ -150,12 +111,12 @@ export function normalizeRenderedHtml(html: string): string {
 }
 
 export function rendersAlike(markdown: string, source: string): boolean {
-  if (normalizeMarkdownForComparison(markdown) === normalizeMarkdownForComparison(source)) return true;
+  if (markdown === source) return true;
   return normalizeRenderedHtml(renderMarkdownForComparison(markdown)) === normalizeRenderedHtml(renderMarkdownForComparison(source));
 }
 
-// Keys are whole documents (up to 1 MiB each), so the cache stays small: the idle check and the
-// activate check for the same document are the only repeats in practice.
+// Reopening an unchanged document can reuse its codec result; the host still checks the
+// active request, source, revision and writability. Keep only a few whole-document keys.
 const roundTripCache = new Map<string, boolean>();
 const ROUND_TRIP_CACHE_ENTRIES = 4;
 
@@ -185,7 +146,9 @@ export function markdownRoundTrips(source: string): boolean {
   if (cached !== undefined) return cached;
   let result = false;
   try {
-    result = rendersAlike(parseRichMarkdown(source).markdown, source) && !hasReferenceDefinitions(source) && !hasFootnotes(source);
+    if ((!source.includes('[') || !hasReferenceDefinitions(source)) && (!source.includes('[^') || !hasFootnotes(source))) {
+      result = rendersAlike(parseRichMarkdown(source).markdown, source);
+    }
   } catch {
     result = false;
   }

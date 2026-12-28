@@ -127,7 +127,7 @@ pub(crate) fn read_file_from_directory_root(
         workspace_scope_path: None,
         config: gold_band::config::WorkspaceFilesConfig::default(),
     };
-    service::read_file(&root, &runtime, &path, None, false)
+    service::read_run_directory_file(&root, &runtime, &path)
 }
 
 #[tauri::command]
@@ -851,6 +851,82 @@ pub fn webview_origin<R: tauri::Runtime>(app: &tauri::AppHandle<R>, label: &str)
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn run_directory_delimited_files_use_the_existing_readonly_text_preview() {
+        let dir = tempdir().unwrap();
+        for (name, body) in [
+            ("report.csv", "name,value\n苹果,2\n"),
+            ("report.tsv", "name\tvalue\nitem\t3\n"),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            let snapshot = read_file_from_directory_root(
+                "project".into(),
+                dir.path().to_owned(),
+                path.clone(),
+                WorkspaceFileRuntime::default(),
+            )
+            .unwrap();
+            let WorkspaceFileSnapshotVm::Text {
+                content,
+                editable,
+                external_access_grant,
+                ..
+            } = snapshot
+            else {
+                panic!("run directories need a text snapshot for {name}");
+            };
+            assert_eq!(content, body);
+            assert!(!editable);
+            assert!(external_access_grant.is_none());
+            let root = image_test_root(dir.path());
+            assert!(matches!(
+                service::read_file(&root, &WorkspaceFileRuntime::default(), &path, None, false)
+                    .unwrap(),
+                WorkspaceFileSnapshotVm::Table { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn run_directory_delimited_preview_retains_text_and_scope_limits() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("preview.tsv");
+        let utf16: Vec<u8> = "\u{feff}name\tvalue\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        std::fs::write(&path, utf16).unwrap();
+        let read = |candidate: &Path| {
+            read_file_from_directory_root(
+                "project".into(),
+                dir.path().to_owned(),
+                candidate.to_owned(),
+                WorkspaceFileRuntime::default(),
+            )
+        };
+        assert!(
+            matches!(read(&path).unwrap(), WorkspaceFileSnapshotVm::Text { encoding, content, editable: false, .. } if encoding == "utf-16le-bom" && content == "name\tvalue\n")
+        );
+        let mut root = image_test_root(dir.path());
+        root.config.text_read_only_max_bytes = 2;
+        assert!(
+            matches!(service::read_run_directory_file(&root, &WorkspaceFileRuntime::default(), &path).unwrap(), WorkspaceFileSnapshotVm::Unsupported { limitation_code, .. } if limitation_code == "workspace-file.too-large")
+        );
+        std::fs::write(&path, [b'x', 0, b'y']).unwrap();
+        assert!(matches!(
+            read(&path).unwrap(),
+            WorkspaceFileSnapshotVm::Unsupported { .. }
+        ));
+        let other = tempdir().unwrap();
+        let outside = other.path().join("other.csv");
+        std::fs::write(&outside, b"a,b").unwrap();
+        assert_eq!(
+            read(&outside).unwrap_err().code,
+            "conversation-directory.path-outside-root"
+        );
+    }
 
     #[test]
     fn markdown_image_workspace_source_requires_no_markdown_document() {

@@ -162,6 +162,7 @@ export class FileContentStore {
   private config: WorkspaceFilesVm = FALLBACK_WORKSPACE_FILES;
   private readonly entries = new Map<string, FileContentEntry>();
   private readonly runtimes = new Map<string, SaveRuntime>();
+  private readonly writeProtectedPaths = new Set<{ projectId: string; canonicalPath: string }>();
   private readonly primedGrants = new Map<string, PrimedExternalGrant>();
   private readonly listeners = new Set<() => void>();
   private readonly changeListeners = new Set<(event: WorkspaceFileChangedEventVm) => void>();
@@ -497,7 +498,7 @@ export class FileContentStore {
   updateText(resourceKey: string, content: string) {
     const entry = this.entries.get(resourceKey);
     const runtime = this.runtimes.get(resourceKey);
-    if (!entry || !runtime || entry.snapshot?.kind !== 'text' || !entry.snapshot.editable) return;
+    if (!entry || !runtime || entry.snapshot?.kind !== 'text' || !entry.snapshot.editable || this.isPathWriteProtected(entry.resource)) return false;
     runtime.latestContent = content;
     if (runtime.markdownMode === 'live-preview' && !this.canUseMarkdownLivePreview(content.length)) {
       runtime.markdownMode = 'source';
@@ -516,9 +517,12 @@ export class FileContentStore {
     this.setEntry(resourceKey, {
       ...entry,
       snapshot: { ...entry.snapshot, content },
+      // A disk read started before this accepted edit cannot replace it (even if the save fails).
+      requestRevision: ++this.nextReadRevision,
       localRevision,
       saveState,
     });
+    return true;
   }
 
   async flush(resourceKey: string): Promise<boolean> {
@@ -555,6 +559,9 @@ export class FileContentStore {
     const runtime = this.runtimes.get(resourceKey);
     if (!runtime) return true;
     if (runtime.promise) await runtime.promise;
+    // Unlike flush, overwrite writes even a clean file. Recheck the path after the pending save.
+    const entry = this.entries.get(resourceKey);
+    if (!entry || this.runtimes.get(resourceKey) !== runtime || this.isPathWriteProtected(entry.resource)) return false;
     runtime.promise = this.runSaveLoop(resourceKey, true).finally(() => {
       const current = this.runtimes.get(resourceKey);
       if (current) current.promise = null;
@@ -656,6 +663,29 @@ export class FileContentStore {
       .map(([key]) => key);
     const results = await Promise.all(keys.map((key) => this.flush(key)));
     return results.every(Boolean);
+  }
+
+  isPathWriteProtected(resource: FileWorkspaceResource) {
+    for (const path of this.writeProtectedPaths) {
+      if (path.projectId === resource.projectId && workspacePathIsWithin(resource.locator.canonicalPath, path.canonicalPath)) return true;
+    }
+    return false;
+  }
+
+  /** Seal the source subtree before draining accepted edits, including editors opened during the IPC. */
+  async withPathWriteProtection<T>(projectId: string, canonicalPath: string, mutate: () => Promise<T>): Promise<T> {
+    const path = { projectId, canonicalPath };
+    this.writeProtectedPaths.add(path);
+    try {
+      this.emit();
+      if (!await this.flushWithin(projectId, canonicalPath)) {
+        throw { code: 'workspace-file.unsaved-changes', params: { path: canonicalPath } };
+      }
+      return await mutate();
+    } finally {
+      this.writeProtectedPaths.delete(path);
+      this.emit();
+    }
   }
 
   private keysWithin(projectId: string, canonicalPath: string) {
@@ -1092,6 +1122,11 @@ function normalizePathKey(path: string) {
 }
 
 export const fileContentStore = new FileContentStore();
+
+export function usePathWriteProtected(resource: FileWorkspaceResource) {
+  const snapshot = () => fileContentStore.isPathWriteProtected(resource);
+  return useSyncExternalStore(fileContentStore.subscribe, snapshot, snapshot);
+}
 
 export function useFileContentEntry(resourceKey: string) {
   return useSyncExternalStore(

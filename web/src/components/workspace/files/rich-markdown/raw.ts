@@ -1,5 +1,6 @@
 import { Node, mergeAttributes, type MarkdownParseHelpers } from '@tiptap/core';
 import Image from '@tiptap/extension-image';
+import { ORDERED_LIST_MARKER_PATTERN } from '@tiptap/extension-list';
 import { toMarkdown } from 'mdast-util-to-markdown';
 import Link from '@tiptap/extension-link';
 import Paragraph from '@tiptap/extension-paragraph';
@@ -138,7 +139,30 @@ export const RichCode = Code.extend({ excludes: 'code' });
  * The stock paragraph lifts an image that stands alone into the parent as a block node, which only
  * a block image may be; here images are inline and stay in their paragraph.
  */
+// Tiptap already escapes inline delimiters and encodes angle brackets, but not the
+// literal prefixes that can start a *block*. Pass only that plain-text span to mdast;
+// marks, raw HTML, image destinations and entity spellings keep their own serializers.
+const blockPrefix = new RegExp(`^[ \\t]*(?:[#+=-]+|(?:${ORDERED_LIST_MARKER_PATTERN})[.)])(?=[ \\t]|$)`, 'm');
+// The editor's dialect accepts alpha and Roman list markers as well as CommonMark numerals.
+const paragraphEscapes = { unsafe: ['.', ')'].map((character) => ({ atBreak: true, before: ORDERED_LIST_MARKER_PATTERN, character })) };
+
 export const RichParagraph = Paragraph.extend({
+  renderMarkdown(node, helpers, context) {
+    const children = node.content ?? [];
+    let from = 0;
+    let result = '';
+    for (let index = 0; index < children.length; index++) {
+      const child = children[index];
+      if (child.type !== 'text' || child.marks?.length || !blockPrefix.test(child.text ?? '')) continue;
+      result += helpers.renderChildren(children.slice(from, index));
+      const lineStart = !result || result.endsWith('\n');
+      result += helpers.renderChildren([child]).replace(new RegExp(blockPrefix, 'gm'), (prefix, at: number) => (
+        at === 0 && !lineStart ? prefix : toMarkdown({ type: 'paragraph', children: [{ type: 'text', value: prefix }] }, paragraphEscapes).trimEnd()
+      ));
+      from = index + 1;
+    }
+    return from ? result + helpers.renderChildren(children.slice(from)) : this.parent!(node, helpers, context);
+  },
   parseMarkdown(token, helpers: MarkdownParseHelpers) {
     const content = helpers.parseInline(token.tokens || []);
     const [only] = content;

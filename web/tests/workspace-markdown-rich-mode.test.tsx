@@ -77,8 +77,8 @@ it('offers 编辑 for an editable Markdown file, opens the rich editor on demand
   const root = createRoot(host);
   try {
     await act(async () => root.render(<Harness value={'# Notes\n\nHello world'} />));
-    // The option starts disabled while the lossless admission check is pending, then enables.
-    await until(() => option(host, 'rich')?.disabled === false, 'admission check passed');
+    // The button requests admission; the unchecked source has not mounted a rich editor.
+    await until(() => option(host, 'rich')?.disabled === false, 'admission can be requested');
     expect(host.querySelector('[data-rich-markdown-editor]')).toBeNull();
 
     await choose(host, 'rich');
@@ -122,7 +122,10 @@ it('keeps 编辑 visible but disabled with the reason when the file cannot round
   try {
     // Link reference definitions would be dropped; the file stays on 预览｜源码.
     await act(async () => root.render(<Harness value={'See [docs][d].\n\n[d]: https://example.com "Docs"\n'} />));
-    await until(() => option(host, 'rich')?.getAttribute('data-markdown-view-option-unavailable') === 'unavailable-lossless', 'lossless check ran');
+    await until(() => option(host, 'rich')?.disabled === false, 'admission can be requested');
+    expect(host.querySelector('[data-rich-markdown-editor]')).toBeNull();
+    await choose(host, 'rich');
+    await until(() => option(host, 'rich')?.getAttribute('data-markdown-view-option-unavailable') === 'unavailable-lossless', 'requested lossless check refused the file');
     expect(option(host, 'rich')!.disabled).toBe(true);
     await choose(host, 'rich');
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 100)); });

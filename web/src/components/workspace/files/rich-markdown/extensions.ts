@@ -13,6 +13,19 @@ export { RICH_MARKDOWN_MAX_BYTES, utf8ByteLength } from './limits';
 
 const lowlight = createLowlight(common);
 
+// The stock tokenizer splits the remaining document into lines even for a non-list.
+// Its own start predicate can reject those block probes without changing task-list parsing.
+const taskTokenizer = TaskList.config.markdownTokenizer!;
+const RichTaskList = TaskList.extend({
+  markdownTokenizer: {
+    ...taskTokenizer,
+    tokenize(source, tokens, helpers) {
+      if (typeof taskTokenizer.start === 'function' && taskTokenizer.start(source) !== 0) return;
+      return taskTokenizer.tokenize(source, tokens, helpers);
+    },
+  },
+});
+
 export interface RichMarkdownExtensionOptions {
   /** Resolves an image `src` (workspace-relative paths) to something the editor can load. */
   resolveImageSrc?: (src: string) => string | null;
@@ -45,7 +58,7 @@ export function richMarkdownExtensions(options: RichMarkdownExtensionOptions = {
     TableRow,
     TableHeader,
     TableCell,
-    TaskList,
+    RichTaskList,
     TaskItem.configure({ nested: true }),
     CodeBlockLowlight.configure({ lowlight }),
   ];
