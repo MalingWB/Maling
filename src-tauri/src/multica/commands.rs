@@ -11,9 +11,7 @@ use gold_band::frontmatter::parse_optional_frontmatter_document;
 use tauri::{AppHandle, Manager, State};
 use tracing::{info, warn};
 
-use crate::commands::{
-    CommandErrorVm, CommandResult, command_error, schedule_agent_command_catalog_refresh,
-};
+use crate::commands::{CommandErrorVm, CommandResult, command_error, notify_skills_changed};
 use crate::multica::client::MulticaClient;
 use crate::multica::config::{MulticaSettingsVm, get_pat, multica_base_url, multica_settings};
 use crate::multica::error::MulticaError;
@@ -541,7 +539,7 @@ pub async fn pull_remote_skills(
         .iter()
         .any(|item| matches!(item.outcome, "created" | "overwritten"))
     {
-        schedule_agent_command_catalog_refresh(app_handle, context.app().paths.repo_root.clone());
+        notify_skills_changed(&app_handle, None, None);
     }
     Ok(report)
 }

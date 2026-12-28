@@ -88,6 +88,9 @@ externalAccessGrantTtlSeconds = 1800
 markdownLivePreviewMaxChars = 200000
 markdownEmbeddedImageLimit = 100
 markdownEmbeddedImageMaxConcurrent = 4
+tableMaxBytes = 52428800
+tablePageRows = 500
+documentMaxBytes = 52428800
 
 [turnFiles]
 cardPreviewLimit = 3

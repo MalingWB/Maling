@@ -38,6 +38,89 @@ const MCP_SESSION_HEADER: &str = "mcp-session-id";
 /// streamable HTTP Accept 头：服务端可返回 application/json 或 text/event-stream。
 const ACCEPT_STREAMABLE: &str = "application/json, text/event-stream";
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum McpStartupPolicy {
+    #[default]
+    Required,
+    Optional,
+}
+
+// Build-channel definitions are process-wide and immutable. No runtime failures
+// or user preferences are stored here.
+static OPTIONAL_BUILTINS: std::sync::OnceLock<BTreeMap<String, McpTransportConfig>> =
+    std::sync::OnceLock::new();
+
+pub fn install_builtin_mcp_policies(
+    definitions: impl IntoIterator<Item = (McpServerConfig, McpStartupPolicy)>,
+) -> Result<()> {
+    let mut optional = BTreeMap::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (server, policy) in definitions {
+        anyhow::ensure!(seen.insert(server.id.clone()), "duplicate builtin MCP ID");
+        if server.managed && policy == McpStartupPolicy::Optional {
+            optional.insert(server.id, server.transport);
+        }
+    }
+    OPTIONAL_BUILTINS
+        .set(optional)
+        .map_err(|_| anyhow::anyhow!("MCP policies already installed"))
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AcpMcpServer {
+    pub(crate) wire: Value,
+    // Deserialized requests and dynamically added servers are always required.
+    #[serde(skip)]
+    pub(crate) optional_id: Option<String>,
+}
+
+impl AcpMcpServer {
+    pub(crate) fn configured(
+        server: &McpServerConfig,
+        optional: Option<&BTreeMap<String, McpTransportConfig>>,
+    ) -> Self {
+        let trusted = server.managed
+            && optional.and_then(|defs| defs.get(&server.id)) == Some(&server.transport);
+        Self {
+            wire: mcp_server_to_acp_json(server),
+            optional_id: trusted.then(|| server.id.clone()),
+        }
+    }
+
+    /// Bind the memory session without changing the configured server's trust metadata.
+    pub fn bind_memory_session(
+        &mut self,
+        paths: &crate::storage::GoldBandPaths,
+        task_id: &str,
+        language: crate::config::DesktopLanguage,
+    ) -> Result<()> {
+        self.wire = crate::memory::mcp::bind_session_config(&self.wire, paths, task_id, language)?;
+        Ok(())
+    }
+
+    pub fn require(&mut self) {
+        self.optional_id = None;
+    }
+}
+
+impl From<Value> for AcpMcpServer {
+    fn from(wire: Value) -> Self {
+        Self {
+            wire,
+            optional_id: None,
+        }
+    }
+}
+
+impl std::ops::Deref for AcpMcpServer {
+    type Target = Value;
+    fn deref(&self) -> &Value {
+        &self.wire
+    }
+}
+
 /// 对标 Zed ContextServerStore — MCP 服务器的中枢管理器
 pub struct McpManager {
     settings_path: Utf8PathBuf,
@@ -286,12 +369,8 @@ impl McpManager {
     ///
     /// 会话启动路径只负责传递用户配置，不执行网络请求或子进程探活；健康状态由
     /// `check_health` 等诊断入口独立维护，避免诊断生命周期阻塞会话生命周期。
-    pub fn configured_acp_mcp_servers(&self) -> Result<Vec<Value>> {
-        Ok(self
-            .enabled_servers()?
-            .into_iter()
-            .map(|server| mcp_server_to_acp_json(&server))
-            .collect())
+    pub fn configured_acp_mcp_servers(&self) -> Result<Vec<AcpMcpServer>> {
+        self.configured_acp_mcp_servers_except(&BTreeSet::new())
     }
 
     /// Like [`Self::configured_acp_mcp_servers`], but withholds the servers whose stable
@@ -301,12 +380,12 @@ impl McpManager {
     pub fn configured_acp_mcp_servers_except(
         &self,
         withheld: &BTreeSet<String>,
-    ) -> Result<Vec<Value>> {
+    ) -> Result<Vec<AcpMcpServer>> {
         Ok(self
             .enabled_servers()?
             .into_iter()
             .filter(|server| !withheld.contains(&server.id))
-            .map(|server| mcp_server_to_acp_json(&server))
+            .map(|server| AcpMcpServer::configured(&server, OPTIONAL_BUILTINS.get()))
             .collect())
     }
 
@@ -988,10 +1067,19 @@ fn fetch_stdio_tools(
         parse_tools_list_response(&tools_response)
     })();
 
-    let _ = child.terminate(PROCESS_GROUP_TERMINATION_GRACE);
-    let _ = stdout_reader.join();
-
-    result
+    // An unconfirmed shutdown may leave stdout open. The managed owner
+    // performs its bounded finalization before we return the primary error.
+    let shutdown = child.terminate(PROCESS_GROUP_TERMINATION_GRACE);
+    drop(child);
+    drop(rx);
+    let cleanup = shutdown.and_then(|()| {
+        stdout_reader
+            .join()
+            .map_err(|_| std::io::Error::other("MCP stdout reader panicked"))
+    });
+    let tools = result?;
+    cleanup?;
+    Ok(tools)
 }
 
 fn fetch_http_tools(
@@ -1585,6 +1673,24 @@ mod tests {
             "managed": true
         }))
         .unwrap();
+        let definitions = BTreeMap::from([(graph.id.clone(), graph.transport.clone())]);
+        let project =
+            |server: &McpServerConfig| super::AcpMcpServer::configured(server, Some(&definitions));
+        let trusted = project(&graph);
+        assert_eq!(trusted.optional_id.as_deref(), Some(graph.id.as_str()));
+        let wire = serde_json::to_value(&trusted).unwrap();
+        assert_eq!(wire, mcp_server_to_acp_json(&graph));
+        assert!(
+            serde_json::from_value::<super::AcpMcpServer>(wire)
+                .unwrap()
+                .optional_id
+                .is_none()
+        );
+        let mut impostor = graph.clone();
+        impostor.managed = false;
+        impostor.name = graph.id.clone();
+        assert!(project(&impostor).optional_id.is_none());
+        assert_eq!(channel["builtinMcpServers"][0]["startupPolicy"], "optional");
         let memory = crate::memory::mcp::managed_server_config("memory-server".into());
         manager
             .reconcile_managed_config(graph.clone(), true)
@@ -1600,6 +1706,7 @@ mod tests {
             url: "https://example.test/sse".into(),
             headers: BTreeMap::new(),
         };
+        assert!(project(&graph).optional_id.is_none());
         manager.reconcile_managed_config(graph, true).unwrap();
         assert_eq!(
             manager.configured_acp_mcp_servers().unwrap()[0]["name"],
@@ -1725,6 +1832,23 @@ mod tests {
         assert_eq!(
             servers[0]["command"],
             "gold-band-command-that-does-not-exist"
+        );
+    }
+
+    #[test]
+    fn stdio_tools_list_reports_an_unconfirmed_shutdown() {
+        let temp = tempfile::tempdir().unwrap();
+        let (command, args) = stdio_fixture_command(&temp);
+        crate::process::FIXTURE_OBSERVATION_ERRORS.set(1);
+        let result = fetch_stdio_tools(&command, &args, &BTreeMap::new());
+        assert_eq!(crate::process::FIXTURE_OBSERVATION_ERRORS.take(), 0);
+        assert_eq!(
+            result
+                .unwrap_err()
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
         );
     }
 

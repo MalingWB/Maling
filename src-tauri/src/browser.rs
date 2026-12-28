@@ -153,6 +153,7 @@ pub struct BrowserResolveLocalHtmlInput {
     pub project_id: String,
     #[serde(default)]
     pub workspace_path: Option<String>,
+    pub base_canonical_path: Option<String>,
     pub target: BrowserLocalDocumentInput,
 }
 
@@ -477,12 +478,16 @@ pub async fn browser_resolve_local_html(
     input: BrowserResolveLocalHtmlInput,
 ) -> CommandResult<BrowserLocalHtmlTargetVm> {
     let (href, suffix) = local_document_href(&input.target)?;
+    if let Some(path) = &input.base_canonical_path {
+        local_document_file_url(path)?;
+    }
     let locator = crate::workspace_files::resolve_file_link_locator(
         state.inner(),
         file_runtime.inner(),
         &input.project_id,
         input.workspace_path.as_deref(),
         &href,
+        input.base_canonical_path,
     )
     .await?;
     let path = PathBuf::from(&locator.canonical_path);
@@ -496,13 +501,20 @@ pub async fn browser_resolve_local_html(
     })
 }
 
+/// Literal paths, including the referring document, must be local before filesystem access.
+fn local_document_file_url(path: &str) -> CommandResult<Url> {
+    let url = Url::from_file_path(path).map_err(|_| navigation_invalid())?;
+    if path.starts_with("//") || url.host_str().is_some_and(|host| !host.is_empty()) {
+        return Err(local_html_grant_failed());
+    }
+    Ok(url)
+}
+
 /// File paths and hrefs are different inputs: only hrefs have URL delimiters.
 fn local_document_href(input: &BrowserLocalDocumentInput) -> CommandResult<(String, Url)> {
     let mut suffix = Url::parse("file:///").expect("file URL base");
     let href = match input {
-        BrowserLocalDocumentInput::Path { path } => Url::from_file_path(path)
-            .map_err(|_| navigation_invalid())?
-            .to_string(),
+        BrowserLocalDocumentInput::Path { path } => local_document_file_url(path)?.to_string(),
         BrowserLocalDocumentInput::Href { href } => {
             let (before_fragment, fragment) = href
                 .trim()
@@ -2725,10 +2737,15 @@ mod tests {
     #[test]
     fn local_html_href_separates_path_before_decoding() {
         let input: BrowserResolveLocalHtmlInput = serde_json::from_value(serde_json::json!({
-            "projectId": "project", "workspacePath": null,
+            "projectId": "project", "workspacePath": null, "baseCanonicalPath": "/repo/readme.md",
             "target": { "kind": "href", "href": "docs/index%23%25.html?ov=grid#section" }
         }))
         .unwrap();
+        assert_eq!(
+            input.base_canonical_path.as_deref(),
+            Some("/repo/readme.md")
+        );
+        assert!(local_document_file_url("//server/share/readme.md").is_err());
         let (path, suffix) = local_document_href(&input.target).unwrap();
         assert_eq!(path, "docs/index%23%25.html");
         assert_eq!(suffix.query(), Some("ov=grid"));

@@ -26,9 +26,23 @@ test('Cargo rejects an invalid final embedded catalog on an incremental build', 
   }
   if (existsSync(join(root, 'build.rs'))) copyFileSync(join(root, 'build.rs'), join(dir, 'build.rs'));
 
-  const check = () => spawnSync('cargo', ['check', '--quiet'], { cwd: dir, encoding: 'utf8' });
+  // Reuse the build script across both checks, but keep its embedded catalog local to this fixture.
+  const fixtureTarget = join(dir, 'target');
+  const env = {
+    ...process.env,
+    CARGO_TARGET_DIR: fixtureTarget,
+    CARGO_BUILD_TARGET_DIR: fixtureTarget,
+    CARGO_BUILD_BUILD_DIR: fixtureTarget,
+  };
+  const check = () => spawnSync('cargo', ['check', '--quiet'], {
+    cwd: dir,
+    env,
+    encoding: 'utf8',
+    windowsHide: true,
+  });
   const valid = check();
   assert.equal(valid.status, 0, valid.error?.message ?? valid.stderr);
+  assert.ok(existsSync(join(fixtureTarget, 'debug', 'build')), 'Cargo must build inside this fixture');
 
   const catalogPath = join(dir, 'resources/agent-catalog.json');
   const catalog = JSON.parse(readFileSync(catalogPath, 'utf8'));

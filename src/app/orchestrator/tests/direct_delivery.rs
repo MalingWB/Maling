@@ -194,8 +194,6 @@ fn run_direct_follow_ups(app: &App, run: &RunState, claim: &DeliveryTask) -> Res
         outer_node_id: None,
         outer_attempt_id: None,
     };
-    let (agent_id, config) = app.managed_agent(AGENT)?;
-    let adapter = config.executable_adapter(&agent_id)?;
     let wire_file = paths.repo_root.join("wire-prompt.json");
     let first_wire: serde_json::Value = read_json(&wire_file)?;
     let (_, first_dir) = wire_delivery(first_wire[0]["text"].as_str().unwrap());
@@ -207,6 +205,8 @@ fn run_direct_follow_ups(app: &App, run: &RunState, claim: &DeliveryTask) -> Res
         ("work", 3),
         ("lost-before-begin", 5),
     ] {
+        let launch = app.resolve_selected_agent_launch(AGENT)?;
+        let runtime_policy = app.acp_prompt_policy(AGENT, &launch)?;
         let submission = AcpPromptSubmission {
             turn_id: operation.into(),
             operation_id: format!("op-{operation}"),
@@ -301,7 +301,7 @@ fn run_direct_follow_ups(app: &App, run: &RunState, claim: &DeliveryTask) -> Res
             current.run_admitted_acp_prompt(prepared.prompt, owner.clone(), |prompt, owner| {
                 client::run_prompt(
                     AGENT,
-                    &adapter,
+                    &launch.adapter,
                     prepared.adapter_workspace_dir,
                     prepared.session_workspace_dir,
                     dir.clone(),
@@ -312,14 +312,12 @@ fn run_direct_follow_ups(app: &App, run: &RunState, claim: &DeliveryTask) -> Res
                     None,
                     BTreeMap::new(),
                     worker.continue_ref,
-                    app.config.use_local_claude,
-                    app.config.require_local_claude_executable,
+                    false,
+                    false,
                     app.config.acp_session_title_refresh_enabled,
                     app.config.acp_raw_max_size_bytes,
                     app.config.acp_raw_target_size_bytes,
-                    client::AcpRuntimePolicy::from(&app.config)
-                        .with_external_session_sync_enabled(config.external_session_sync_enabled)
-                        .with_system_prompt_support(config.supports_system_prompt()),
+                    runtime_policy,
                     owner,
                     None,
                     &prepared.mcp_servers,

@@ -563,6 +563,8 @@ export interface UpdateInfoVm {
 }
 
 export interface UpdateStatusVm {
+  /** Monotonic within the desktop process, including workspace changes. */
+  revision: number;
   status: UpdateCheckStatus;
   checkedAt?: string | null;
   update?: UpdateInfoVm | null;
@@ -644,6 +646,9 @@ export interface WorkspaceFilesVm {
   markdownLivePreviewMaxChars: number;
   markdownEmbeddedImageLimit: number;
   markdownEmbeddedImageMaxConcurrent: number;
+  tableMaxBytes: number;
+  tablePageRows: number;
+  documentMaxBytes: number;
 }
 
 export interface FileRevisionVm {
@@ -755,9 +760,82 @@ export interface UnsupportedFileSnapshotVm extends WorkspaceFileSnapshotBaseVm {
   limitationCode: string;
 }
 
+/** A typed cell of a CSV/TSV/XLSX grid (Rust `TableCellVm`). */
+export type TableCellVm =
+  | { kind: 'text'; value: string }
+  | { kind: 'number'; value: number; raw: string }
+  | { kind: 'bool'; value: boolean }
+  | { kind: 'empty' }
+  | { kind: 'error' };
+
+export interface TableSheetSummaryVm {
+  name: string;
+  columns: string[];
+  /** Known row count (XLSX dimensions); null while streaming CSV/TSV. */
+  rowCount: number | null;
+  truncated: boolean;
+}
+
+/** First page of a table plus the sheet list; later pages come from `read_table_page`. */
+export interface TableSnapshotVm {
+  sheets: TableSheetSummaryVm[];
+  activeSheet: string;
+  columns: string[];
+  rows: TableCellVm[][];
+  offset: number;
+  totalRows: number | null;
+  truncated: boolean;
+}
+
+export interface TablePageVm {
+  sheet: string;
+  columns: string[];
+  rows: TableCellVm[][];
+  offset: number;
+  totalRows: number | null;
+  truncated: boolean;
+}
+
+export interface ReadTablePageInput {
+  projectId: string;
+  workspacePath: string | null;
+  canonicalPath: string;
+  externalAccessToken: string | null;
+  sheet?: string | null;
+  offset?: number | null;
+  limit?: number | null;
+  /** Revision of the displayed snapshot; the backend rejects paging a file that changed on disk. */
+  expectedRevision?: FileRevisionVm | null;
+}
+
+export interface TableFileSnapshotVm {
+  kind: 'table';
+  locator: WorkspaceFileLocatorVm;
+  name: string;
+  revision: FileRevisionVm;
+  mimeType: string;
+  table: TableSnapshotVm;
+  externalAccessGrant: ExternalFileAccessGrantVm | null;
+}
+
+/** PDF/DOCX: the bytes are fetched through `previewGrant`, never inlined. */
+export interface DocumentFileSnapshotVm {
+  kind: 'document';
+  locator: WorkspaceFileLocatorVm;
+  name: string;
+  revision: FileRevisionVm;
+  format: 'pdf' | 'docx';
+  mimeType: string;
+  byteLength: number;
+  previewGrant: WorkspaceFilePreviewGrantVm;
+  externalAccessGrant: ExternalFileAccessGrantVm | null;
+}
+
 export type WorkspaceFileSnapshotVm =
   | TextFileSnapshotVm
   | ImageFileSnapshotVm
+  | TableFileSnapshotVm
+  | DocumentFileSnapshotVm
   | UnsupportedFileSnapshotVm;
 
 export type MarkdownImageSource =
@@ -802,6 +880,44 @@ export interface OpenFileWithSystemAppInput {
   workspacePath: string | null;
   canonicalPath: string;
   externalAccessToken: string | null;
+}
+
+/** One entry of the "打开方式" catalog with its availability on this machine (Rust `list_external_apps`). */
+export interface ExternalAppEntryVm {
+  id: string;
+  label: string;
+  /** Shipped brand mark (`web/src/assets/editors/<key>.svg`) used when the executable's own icon is unavailable; empty for custom commands. */
+  iconKey: string;
+  available: boolean;
+  executable: string | null;
+  launch: 'direct-path' | 'goto' | 'line-column' | 'jetbrains' | 'custom';
+  builtin: boolean;
+  hidden: boolean;
+}
+
+export interface CustomExternalAppVm {
+  id: string;
+  label: string;
+  executable: string;
+  /** Space-separated template with `{file}` `{line}` `{column}` `{folder}` `{project}`. */
+  argumentTemplate: string;
+}
+
+export interface ExternalAppPreferencesVm {
+  hidden: string[];
+  order: string[];
+  custom: CustomExternalAppVm[];
+}
+
+export interface OpenWithExternalAppInput {
+  appId: string;
+  projectId: string;
+  workspacePath: string | null;
+  canonicalPath: string;
+  externalAccessToken: string | null;
+  /** 1-based position to open at; omitted opens without a position. */
+  line?: number | null;
+  column?: number | null;
 }
 
 export interface WriteFileResourceInput {
@@ -870,6 +986,8 @@ export interface AppInfoVm {
 }
 
 export interface AgentRegistryVm {
+  /** Desktop snapshot order. Only a full snapshot establishes which IDs were absent. */
+  observationRevision?: number;
   agents: ManagedAgentVm[];
   catalog: AgentCatalogEntryVm[];
 }
@@ -884,6 +1002,8 @@ export interface AcpActivityImagesPage {
 }
 
 export interface ManagedAgentVm {
+  observationRevision?: number;
+  launchGeneration?: number;
   cacheRepairAvailable?: boolean;
   agentType: string;
   displayName: string;
@@ -945,10 +1065,17 @@ export interface AcpCommandItemVm {
 export interface AcpCommandCatalogVm {
   agentType: string;
   projectId: string;
-  acpCommands?: AcpCommandItemVm[] | null;
-  skillCommands?: AcpCommandItemVm[] | null;
-  commands: AcpCommandItemVm[];
-  updatedAt: string;
+  /** null means unobserved, [] is an explicit empty list from ACP. */
+  acpCommands: AcpCommandItemVm[] | null;
+  skillCommands: AcpCommandItemVm[];
+  updatedAt: string | null;
+}
+
+export type AgentProbeReason = 'menu' | 'selection' | 'management' | 'retry';
+
+export interface AgentProbeOutcome {
+  status: 'updated' | 'unchanged' | 'missing' | 'skipped' | 'superseded' | 'cancelled' | 'failed';
+  error?: AppErrorVm | null;
 }
 
 export interface AcpUsageVm {
@@ -2361,11 +2488,65 @@ export interface AcpAttemptSessionVm {
   acpSession?: AcpSessionVm | null;
 }
 
+export interface AcpAttemptWorkspaceLocator {
+  projectId: string;
+  taskId: string;
+  taskUuid?: string | null;
+  runId: string;
+  roundId: string;
+  nodeId: string;
+  attemptId: string;
+  outerNodeId?: string | null;
+  outerAttemptId?: string | null;
+  branchId: string;
+}
+
+export interface AcpReentryInput extends AcpAttemptWorkspaceLocator {
+  expected?: { turnId: string; operationId: string; revision: number };
+  refreshLifecycle?: boolean;
+}
+
+export interface AcpReentryVm {
+  notReady?: boolean;
+  changed: boolean;
+  historyOnly: boolean;
+  maintenancePending: boolean;
+  warning?: string | null;
+  rawChanged: boolean;
+  rawMaintenancePending: boolean;
+  rawWarning?: string | null;
+  lifecycle?: ConversationAttemptLifecycleVm | null;
+}
+
+export type AcpLogKind = 'timeline' | 'raw';
+export type AcpLogInspectionInput = AcpAttemptWorkspaceLocator & { kind: AcpLogKind; requestId: string };
+export type AcpLogRepairInput = AcpAttemptWorkspaceLocator & { kind: AcpLogKind; token: string };
+
+export interface AcpLogInspectionVm {
+  kind: AcpLogKind;
+  retainedRecords: number;
+  damageOffset: number;
+  damageBytes: number;
+  lastTrustedAt?: string | null;
+  latestSeq?: number | null;
+  canRepair: boolean;
+  historyOnly: boolean;
+  token?: string | null;
+}
+
+export interface AcpLogRepairVm {
+  state: 'repaired' | 'alreadyCompleted' | 'unpublished' | 'noPending';
+  historyOnly: boolean;
+  generation?: number | null;
+}
+
 export interface AcpSessionVm {
   activeRole?: UserPromptRole | null;
   branchId: string;
   parentBranchId?: string | null;
   readOnly: boolean;
+  historyOnly?: boolean;
+  maintenancePending?: boolean;
   branchExecution?: AcpAgentExecutionVm | null;
   sessionId?: string | null;
   title?: string | null;
@@ -3951,6 +4132,12 @@ export interface ForgeWorkflowVm {
   stages: ForgeStageVm[];
 }
 
+/** 一条已决定的未决项。 */
+export interface ForgeAnswerVm {
+  question: string;
+  answer: string;
+}
+
 export interface ForgeSpecVm {
   /** Preview-only, derived from this revision; absent on definition-only receipts. */
   diagnostics?: ForgeErrorVm[];
@@ -3968,6 +4155,10 @@ export interface ForgeSpecVm {
   workflows?: ForgeWorkflowVm[];
   /// 后端统一序列化为对象；字符串形态只在旧存档里出现。
   openQuestions?: Array<string | ForgeQuestionVm>;
+  /// 用户已决定的问题（采用推荐或自定义回答），按问题最新一条；已决定的不会出现在 openQuestions。
+  answeredQuestions?: ForgeAnswerVm[];
+  /** Archive projection for the current draft revision, never a writable approval. */
+  answerReviewRequired?: boolean;
   /// ForgePreview 顶层字段（serde flatten 后与 Spec 同层）：逐成员发布投影，
   /// 以草稿工作流稳定 ID 为键。旧版后端/浏览器桩不返回时按未发布兜底展示由
   /// 调用方决定，这里只声明契约。

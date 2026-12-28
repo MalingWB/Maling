@@ -20,6 +20,7 @@ import { diffReviewStore, resolveDiffReviewNavigation, shouldRetainVisibleCompar
 import {
   loadWorkspaceLanguageForPath,
   workspaceEditorTheme,
+  workspaceStructureExtensions,
   workspaceSyntaxHighlighting,
 } from './editor-extensions';
 import { isMarkdownDocumentPath } from './markdown-document';
@@ -194,6 +195,7 @@ export function TurnFileWorkspacePanel({ resource }: { resource: FileComparisonW
       EditorView.lineWrapping,
       workspaceEditorTheme,
       workspaceSyntaxHighlighting,
+      workspaceStructureExtensions,
     ];
     if (language) base.push(language);
     return base;

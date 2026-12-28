@@ -1,6 +1,12 @@
 import { getRuntimeApi } from './api/client';
 export function resolveRightWorkspaceFileTarget(source: import('./types').PromptWorkspaceFileRef) { return getRuntimeApi().resolveRightWorkspaceFileTarget(source); }
 export function revealRightWorkspaceFile(source: import('./types').PromptWorkspaceFileRef) { return getRuntimeApi().revealRightWorkspaceFile(source); }
+export function listExternalApps(forceRefresh = false) { return getRuntimeApi().listExternalApps(forceRefresh); }
+export function externalAppIcon(appId: string) { return getRuntimeApi().externalAppIcon(appId); }
+export function pickExternalAppExecutable(filterName: string) { return getRuntimeApi().pickExternalAppExecutable(filterName); }
+export function openWithExternalApp(input: import('./types').OpenWithExternalAppInput) { return getRuntimeApi().openWithExternalApp(input); }
+export function getExternalAppPreferences() { return getRuntimeApi().getExternalAppPreferences(); }
+export function saveExternalAppPreferences(input: import('./types').ExternalAppPreferencesVm) { return getRuntimeApi().saveExternalAppPreferences(input); }
 import { AGENT_MODEL_CONFIG_UPDATED_EVENT } from './lib/agent-diagnostic-update';
 import type { RuntimeApi } from './api/client';
 import type { ConversationRunLocatorVm, CreateWorkspaceEntryInput, DetachedWindowKind, DetachedWindowVm, FeishuScanMode, LocalDeliveryReviewRequest, LocalPendingQuery, RecentConnectionVm, RemoteIssueLocator, RemoteQueueLocator, RemoteSkillPullEventVm, RemoteTaskBoardQuery, RemoteTaskOptionsQuery, ResolvedColorScheme, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, LocalDeliveryFileRequest, LocalDeliveryFileExportRequest, ServerConnectionInput, ServerConnectionVm, StartRemoteTaskRequest, TerminalEventVm, TerminalHistorySnapshotVm, TerminalSessionVm, WorkspaceRootRef } from './types';
@@ -65,8 +71,20 @@ export function subscribePersonalAnalyticsUpdates(listener: Parameters<NonNullab
   return getRuntimeApi().subscribePersonalAnalyticsUpdates?.(listener) ?? Promise.resolve(() => {});
 }
 
-export function getAgentCommandCatalog(agentType: string, workspacePath: string) {
-  return getRuntimeApi().getAgentCommandCatalog(agentType, workspacePath);
+export function getAgentCommandCatalog(agentType: string, workspacePath: string, projectId?: string, includeSkills?: boolean) {
+  return getRuntimeApi().getAgentCommandCatalog(agentType, workspacePath, projectId, includeSkills);
+}
+
+export function probeAgent(...args: Parameters<ReturnType<typeof getRuntimeApi>['probeAgent']>) {
+  return getRuntimeApi().probeAgent(...args);
+}
+
+export function cancelAgentProbe(requestId: string) {
+  return getRuntimeApi().cancelAgentProbe(requestId);
+}
+
+export function startAgentDiagnostics() {
+  return getRuntimeApi().startAgentDiagnostics();
 }
 
 
@@ -91,10 +109,12 @@ export function doctorAgent(agentType: string) {
 }
 
 const pendingModelConfig = new Map<string, Promise<import('./types').ManagedAgentVm>>();
-export function fetchAgentModelConfig(agentType: string, modelId: string) {
-  const key = JSON.stringify([agentType, modelId]);
+export function fetchAgentModelConfig(...target: [agentType: string, modelId: string, launchGeneration?: number]) {
+  const key = JSON.stringify(target);
   const pending = pendingModelConfig.get(key);
   if (pending) return pending;
+  // The desktop resolves the live launch. The generation only scopes local waiters.
+  const [agentType, modelId] = target;
   const request = getRuntimeApi().fetchAgentModelConfig(agentType, modelId).then((agent) => {
     if (!Object.prototype.hasOwnProperty.call(agent.modelBoundCatalogs ?? {}, modelId)) {
       throw { code: 'acp.model-config-unavailable', params: {} };
@@ -216,6 +236,14 @@ export function forgeReviewDependencies(...args: Parameters<RuntimeApi['forgeRev
   return getRuntimeApi().forgeReviewDependencies(...args);
 }
 
+export function forgeReviewAnswerDefinition(...args: Parameters<RuntimeApi['forgeReviewAnswerDefinition']>) {
+  return getRuntimeApi().forgeReviewAnswerDefinition(...args);
+}
+
+export function forgeRecordAnswers(...args: Parameters<RuntimeApi['forgeRecordAnswers']>) {
+  return getRuntimeApi().forgeRecordAnswers(...args);
+}
+
 export function pickWorkflowDependency(...args: Parameters<RuntimeApi['pickWorkflowDependency']>) {
   return getRuntimeApi().pickWorkflowDependency(...args);
 }
@@ -260,8 +288,8 @@ export function forgeLaunchTrial(projectId: string, taskId: string, taskUuid: st
   return getRuntimeApi().forgeLaunchTrial(projectId, taskId, taskUuid);
 }
 
-export function forgeStartTrial(projectId: string, templateId: string, revision: string, intent: string) {
-  return getRuntimeApi().forgeStartTrial(projectId, templateId, revision, intent);
+export function forgeStartTrial(...args: Parameters<RuntimeApi['forgeStartTrial']>) {
+  return getRuntimeApi().forgeStartTrial(...args);
 }
 
 export function forgeSetStageFailure(projectId: string, taskId: string, stageId: string, onFailure: Parameters<RuntimeApi['forgeSetStageFailure']>[3], taskUuid: string, expected: Parameters<RuntimeApi['forgeSetStageFailure']>[5]) {
@@ -350,6 +378,22 @@ export function rerunFailedNode(request: Parameters<ReturnType<typeof getRuntime
 
 export function getLogPage(query: Parameters<ReturnType<typeof getRuntimeApi>['getLogPage']>[0]) {
   return getRuntimeApi().getLogPage(query);
+}
+
+export function reenterAcpSession(input: import('./types').AcpReentryInput) {
+  return getRuntimeApi().reenterAcpSession(input);
+}
+
+export function inspectAcpLogDamage(input: import('./types').AcpLogInspectionInput) {
+  return getRuntimeApi().inspectAcpLogDamage(input);
+}
+
+export function cancelAcpLogInspection(requestId: string) {
+  return getRuntimeApi().cancelAcpLogInspection(requestId);
+}
+
+export function repairAcpLogTail(input: import('./types').AcpLogRepairInput) {
+  return getRuntimeApi().repairAcpLogTail(input);
 }
 
 export function getAcpSession(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, query?: Parameters<ReturnType<typeof getRuntimeApi>['getAcpSession']>[6], fallback?: Parameters<ReturnType<typeof getRuntimeApi>['getAcpSession']>[7], outerNodeId?: string | null, outerAttemptId?: string | null) {
@@ -645,12 +689,12 @@ export function getConversationQueuedPrompt(projectId: string | null | undefined
   return getRuntimeApi().getConversationQueuedPrompt(projectId, taskId, runId, roundId, nodeId, attemptId, itemId, outerNodeId, outerAttemptId);
 }
 
-export function releaseConversationQueuedPromptEdit(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, itemId: string, outerNodeId?: string | null, outerAttemptId?: string | null) {
-  return getRuntimeApi().releaseConversationQueuedPromptEdit(projectId, taskId, runId, roundId, nodeId, attemptId, itemId, outerNodeId, outerAttemptId);
+export function releaseConversationQueuedPromptEdit(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, itemId: string, editRevision: number, outerNodeId?: string | null, outerAttemptId?: string | null) {
+  return getRuntimeApi().releaseConversationQueuedPromptEdit(projectId, taskId, runId, roundId, nodeId, attemptId, itemId, editRevision, outerNodeId, outerAttemptId);
 }
 
-export function deleteConversationQueuedPrompt(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, itemId: string, outerNodeId?: string | null, outerAttemptId?: string | null) {
-  return getRuntimeApi().deleteConversationQueuedPrompt(projectId, taskId, runId, roundId, nodeId, attemptId, itemId, outerNodeId, outerAttemptId);
+export function deleteConversationQueuedPrompt(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, itemId: string, intent: import('./api/client').QueuedPromptDeleteIntent, outerNodeId?: string | null, outerAttemptId?: string | null) {
+  return getRuntimeApi().deleteConversationQueuedPrompt(projectId, taskId, runId, roundId, nodeId, attemptId, itemId, intent, outerNodeId, outerAttemptId);
 }
 
 export function useConversationQueuedPrompt(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, itemId: string, interruptActive?: boolean, outerNodeId?: string | null, outerAttemptId?: string | null) {
@@ -1252,6 +1296,12 @@ export function createWorkspaceEntry(input: CreateWorkspaceEntryInput) {
 export function renameWorkspaceEntry(root: WorkspaceRootRef, relativePath: string, newName: string) {
   return getRuntimeApi().renameWorkspaceEntry(root, relativePath, newName);
 }
+export function moveWorkspaceEntry(root: WorkspaceRootRef, relativePath: string, targetParentRelativePath: string) {
+  return getRuntimeApi().moveWorkspaceEntry(root, relativePath, targetParentRelativePath);
+}
+export function copyWorkspaceEntry(root: WorkspaceRootRef, relativePath: string, targetParentRelativePath: string) {
+  return getRuntimeApi().copyWorkspaceEntry(root, relativePath, targetParentRelativePath);
+}
 
 export function deleteWorkspaceEntry(root: WorkspaceRootRef, relativePath: string) {
   return getRuntimeApi().deleteWorkspaceEntry(root, relativePath);
@@ -1273,8 +1323,12 @@ export function readConversationDirectoryFile(input: import('./api/client').Conv
   return getRuntimeApi().readConversationDirectoryFile(input);
 }
 
-export function searchWorkspaceFiles(root: WorkspaceRootRef, query: string, requestId: string, limit: number) {
-  return getRuntimeApi().searchWorkspaceFiles(root, query, requestId, limit);
+export function searchWorkspaceFiles(root: WorkspaceRootRef, query: string, requestId: string, limit: number, scopeRelativePath?: string | null) {
+  const api = getRuntimeApi();
+  // Callers without a scope keep the four-argument contract (mention search, tests).
+  return scopeRelativePath == null
+    ? api.searchWorkspaceFiles(root, query, requestId, limit)
+    : api.searchWorkspaceFiles(root, query, requestId, limit, scopeRelativePath);
 }
 
 export function resolveWorkspaceFileLink(root: WorkspaceRootRef, rawHref: string, baseCanonicalPath?: string | null) {
@@ -1351,6 +1405,7 @@ export function openExternalUrl(url: string) {
   return getRuntimeApi().openExternalUrl(url);
 }
 
+export function readTablePage(input: import('./types').ReadTablePageInput) { return getRuntimeApi().readTablePage(input); }
 export function openFileWithSystemApp(input: Parameters<ReturnType<typeof getRuntimeApi>['openFileWithSystemApp']>[0]) {
   return getRuntimeApi().openFileWithSystemApp(input);
 }

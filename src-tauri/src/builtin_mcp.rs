@@ -12,6 +12,8 @@ struct BuiltinMcpServerDef {
     name: String,
     #[serde(default = "default_enabled")]
     enabled: bool,
+    #[serde(default)]
+    startup_policy: gold_band::mcp::McpStartupPolicy,
     transport: BuiltinMcpTransportDef,
     #[serde(default)]
     help_message: Option<String>,
@@ -80,6 +82,13 @@ pub fn inject_builtin_mcp_servers(state: &crate::state::DesktopState) {
     let channel_servers: Vec<BuiltinMcpServerDef> =
         serde_json::from_str(channel_config.builtin_mcp_servers_json).unwrap_or_default();
 
+    if let Err(error) = gold_band::mcp::install_builtin_mcp_policies(
+        channel_servers
+            .iter()
+            .map(|server| (server.to_config(), server.startup_policy)),
+    ) {
+        warn!(%error, "failed to install builtin MCP policies");
+    }
     let Ok(ctx) = state.context() else { return };
     let paths = gold_band::storage::GoldBandPaths::new(ctx.repo_root);
     let mcp_mgr = gold_band::mcp::McpManager::new(paths.user_settings_file());

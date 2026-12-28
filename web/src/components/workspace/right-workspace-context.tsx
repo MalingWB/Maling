@@ -18,35 +18,16 @@ import {
   workspaceTabRootForLocation,
   type WorkspaceTabRoot,
 } from '@/lib/workspace-root';
-import type { RemoteQueueLocator, SessionWorkLocationVm, WorkspaceRootRef } from '@/types';
+import type { AcpAttemptWorkspaceLocator, RemoteQueueLocator, SessionWorkLocationVm, WorkspaceRootRef } from '@/types';
+export type { AcpAttemptWorkspaceLocator } from '@/types';
 
-export interface AgentTranscriptLocator {
-  projectId: string;
-  taskId: string;
-  taskUuid?: string | null;
-  runId: string;
-  roundId: string;
-  nodeId: string;
-  attemptId: string;
-  outerNodeId?: string | null;
-  outerAttemptId?: string | null;
-  branchId: string;
-}
+export type AgentTranscriptLocator = AcpAttemptWorkspaceLocator;
 
 export interface ConversationRunLocator {
   projectId: string;
   taskId: string;
   taskUuid?: string | null;
   runId: string;
-}
-
-export interface AcpAttemptWorkspaceLocator extends ConversationRunLocator {
-  roundId: string;
-  nodeId: string;
-  attemptId: string;
-  outerNodeId?: string | null;
-  outerAttemptId?: string | null;
-  branchId: string;
 }
 
 export interface HiddenPromptSectionWorkspaceLocator extends AcpAttemptWorkspaceLocator {
@@ -65,6 +46,8 @@ interface RightWorkspaceResourceBase {
   title: string;
   description?: string | null;
   attention: boolean;
+  /** Pinned tabs survive "关闭其他 / 关闭右侧 / 全部关闭"; the user unpins explicitly. */
+  pinned?: boolean;
 }
 
 /**
@@ -231,6 +214,8 @@ export type MermaidDiagramWorkspaceResource = RightWorkspaceResourceBase & {
 export type TerminalWorkspaceResource = RightWorkspaceResourceBase & {
   kind: 'terminal';
   selection?: { scopeKey: string | null; sessionId: string | null };
+  /** Directory for the next local session ("在此目录打开终端"); cleared once that session exists. */
+  initialCwd?: string | null;
 };
 
 export type RightWorkspaceResource =
@@ -298,6 +283,8 @@ interface RightWorkspaceContextValue extends RightWorkspaceState {
   conversationDirectoryEntry: ConversationDirectoryWorkspaceEntry | null;
   setConversationDirectoryEntry: (entry: ConversationDirectoryWorkspaceEntry | null) => void;
   rememberTerminalSelection: (resource: RightWorkspaceResource, scopeKey: string | null, sessionId: string | null) => void;
+  /** Drops a consumed "在此目录打开终端" request from the terminal resource. */
+  clearTerminalInitialCwd: (resource: RightWorkspaceResource) => void;
   registerResourceRenderer: (kind: RightWorkspaceResourceKind, renderer: RightWorkspaceResourceRenderer) => () => void;
   registerResourceCloseResolver: (kind: RightWorkspaceResourceKind, resolver: RightWorkspaceResourceCloseResolver) => () => void;
 }
@@ -308,6 +295,8 @@ export interface RightWorkspaceCommands {
   openResource: (resource: RightWorkspaceResource) => void | Promise<void>;
   closeTab: (key: string) => void | Promise<void>;
   getResource: (key: string) => RightWorkspaceResource | null;
+  /** Non-subscribing snapshot of the open tabs, read at call time (menus compute "关闭右侧" counts on open). */
+  listTabs: () => RightWorkspaceResource[];
   /**
    * Root new file operations (links, mentions, references) resolve against:
    * the file tab's root, else the session's. `null` while it is unavailable.
@@ -315,6 +304,11 @@ export interface RightWorkspaceCommands {
   currentFileRoot: () => WorkspaceRootRef | null;
   aliasOpenDraftAttachment: (attachmentId: string, previewAliasKey: string) => boolean;
   activatePreviewAlias: (previewAliasKey: string) => boolean;
+  /** Pinned tabs are skipped by every close-family command. */
+  setTabPinned: (key: string, pinned: boolean) => void;
+  closeOtherTabs: (key: string) => Promise<void>;
+  closeTabsToRight: (key: string) => Promise<void>;
+  closeAllTabs: () => Promise<void>;
 }
 
 export type RightWorkspaceResourceKind = RightWorkspaceResource['kind'];
@@ -329,7 +323,8 @@ export type RightWorkspaceAction =
   | { type: 'open'; resource: RightWorkspaceResource; standaloneFile?: boolean }
   | { type: 'synchronize'; resource: RightWorkspaceResource }
   | { type: 'activate'; key: string }
-  | { type: 'close'; key: string };
+  | { type: 'close'; key: string }
+  | { type: 'pin'; key: string; pinned: boolean };
 
 export const DEFAULT_RIGHT_WORKSPACE_WIDTH = RIGHT_WORKSPACE_DEFAULT_WIDTH;
 export const CONVERSATION_WORKSPACE_LRU_LIMIT = 24;
@@ -633,7 +628,7 @@ export function rightWorkspaceReducer(state: RightWorkspaceSessionState, action:
       const existingFileBrowser = fileProjectId
         ? state.tabs.find((tab): tab is FileBrowserWorkspaceResource => tab.kind === 'file-browser' && tab.projectId === fileProjectId)
         : null;
-      const resource = action.resource.kind === 'file' && !action.standaloneFile
+      const resource: RightWorkspaceResource = action.resource.kind === 'file' && !action.standaloneFile
         ? {
           kind: 'file-browser' as const,
           key: fileBrowserWorkspaceResourceKey(action.resource.projectId),
@@ -648,11 +643,14 @@ export function rightWorkspaceReducer(state: RightWorkspaceSessionState, action:
           selectedFile: action.resource,
         }
         : action.resource;
-      const existing = state.tabs.findIndex((tab) => tab.key === resource.key);
-      const tabs = existing < 0
-        ? [...state.tabs, resource]
-        : state.tabs.map((tab, index) => index === existing ? resource : tab);
-      return selectResource({ ...state, tabs }, resource);
+      const existing = state.tabs.find((tab) => tab.key === resource.key);
+      // Opening a resource updates its payload, not the user's pin on this tab.
+      const opened = existing?.pinned && existing.scopeKey === resource.scopeKey && resource.pinned === undefined
+        ? { ...resource, pinned: true } : resource;
+      const tabs = existing
+        ? state.tabs.map((tab) => tab === existing ? opened : tab)
+        : [...state.tabs, opened];
+      return selectResource({ ...state, tabs }, opened);
     }
     case 'synchronize': {
       const existing = state.tabs.findIndex((tab) => tab.key === action.resource.key);
@@ -665,6 +663,10 @@ export function rightWorkspaceReducer(state: RightWorkspaceSessionState, action:
     case 'activate': {
       const target = state.tabs.find(tab => tab.key === action.key);
       return target ? selectResource(state, target) : state;
+    }
+    case 'pin': {
+      if (state.tabs.every(tab => tab.key !== action.key || Boolean(tab.pinned) === action.pinned)) return state;
+      return { ...state, tabs: state.tabs.map(tab => tab.key === action.key ? { ...tab, pinned: action.pinned } : tab) };
     }
     case 'close': {
       const index = state.tabs.findIndex((tab) => tab.key === action.key);
@@ -869,6 +871,12 @@ export function RightWorkspaceProvider({
     if (!resource.selection && !sessionId) return;
     if (commit({ type: 'synchronize', resource: { ...resource, selection: { scopeKey, sessionId } } })) render();
   }, [commit, getResource]);
+  /** Drops a consumed "在此目录打开终端" request so later sessions follow the workspace selection again. */
+  const clearTerminalInitialCwd = useCallback((resource: RightWorkspaceResource) => {
+    if (resource.kind !== 'terminal' || !resource.initialCwd || getResource(resource.key) !== resource) return;
+    const { initialCwd: _dropped, ...rest } = resource;
+    if (commit({ type: 'synchronize', resource: rest as TerminalWorkspaceResource })) render();
+  }, [commit, getResource]);
   const currentFileRoot = useCallback((): WorkspaceRootRef | null => {
     const currentScope = scopeRef.current;
     if (!currentScope) return null;
@@ -938,6 +946,33 @@ export function RightWorkspaceProvider({
     void activateResource(tab.key, false, previewAliasKey);
     return true;
   }, [activateResource, effectiveStore]);
+  const setTabPinned = useCallback((key: string, pinned: boolean) => {
+    if (!scope || scopeRef.current?.key !== scope.key) return;
+    if (commit({ type: 'pin', key, pinned })) render();
+  }, [commit, scope]);
+  // Close-family commands reuse closeTab so each resource's close resolver can veto (unsaved edits).
+  const closeTabs = useCallback(async (keys: string[]) => {
+    for (const key of keys) await closeTab(key);
+  }, [closeTab]);
+  const closeOtherTabs = useCallback(async (key: string) => {
+    if (!scope) return;
+    const current = peekProjectedState(scope);
+    // A stale anchor (tab already closed) must not turn "close others" into "close everything".
+    if (!current.tabs.some(tab => tab.key === key)) return;
+    await closeTabs(current.tabs.filter(tab => tab.key !== key && !tab.pinned).map(tab => tab.key));
+  }, [closeTabs, peekProjectedState, scope]);
+  const closeTabsToRight = useCallback(async (key: string) => {
+    if (!scope) return;
+    const current = peekProjectedState(scope);
+    const index = current.tabs.findIndex(tab => tab.key === key);
+    if (index < 0) return;
+    await closeTabs(current.tabs.slice(index + 1).filter(tab => !tab.pinned).map(tab => tab.key));
+  }, [closeTabs, peekProjectedState, scope]);
+  const closeAllTabs = useCallback(async () => {
+    if (!scope) return;
+    const current = peekProjectedState(scope);
+    await closeTabs(current.tabs.filter(tab => !tab.pinned).map(tab => tab.key));
+  }, [closeTabs, peekProjectedState, scope]);
   const closeWorkspace = useCallback(async () => {
     if (!scope || scopeRef.current?.key !== scope.key) return;
     const request = ++intent.current;
@@ -987,6 +1022,7 @@ export function RightWorkspaceProvider({
     conversationDirectoryEntry: conversationDirectoryEntry?.scopeKey === scope?.key ? conversationDirectoryEntry : null,
     setConversationDirectoryEntry,
     rememberTerminalSelection,
+    clearTerminalInitialCwd,
     openResource,
     openWorkspace,
     activateTab,
@@ -997,17 +1033,22 @@ export function RightWorkspaceProvider({
     refreshResourceRenderers,
     registerResourceRenderer,
     registerResourceCloseResolver,
-  }), [activateTab, closeTab, closeWorkspace, conversationDirectoryEntry, openResource, openWorkspace, refreshResourceRenderers, registerResourceCloseResolver, registerResourceRenderer, renderResource, rendererRevision, scope?.key, scope?.projectId, sessionState, rememberTerminalSelection, setConversationDirectoryEntry, setWidth, shellState]);
+  }), [activateTab, clearTerminalInitialCwd, closeTab, closeWorkspace, conversationDirectoryEntry, openResource, openWorkspace, refreshResourceRenderers, registerResourceCloseResolver, registerResourceRenderer, renderResource, rendererRevision, scope?.key, scope?.projectId, sessionState, rememberTerminalSelection, setConversationDirectoryEntry, setWidth, shellState]);
   const commands = useMemo<RightWorkspaceCommands>(() => ({
     scopeKey: scope?.key ?? null,
     projectId: scope?.projectId ?? null,
     openResource,
     closeTab,
     getResource,
+    listTabs: () => { const current = scopeRef.current; return current ? peekProjectedState(current).tabs : []; },
     currentFileRoot,
     aliasOpenDraftAttachment,
     activatePreviewAlias,
-  }), [activatePreviewAlias, aliasOpenDraftAttachment, closeTab, currentFileRoot, getResource, openResource, scope?.key, scope?.projectId]);
+    setTabPinned,
+    closeOtherTabs,
+    closeTabsToRight,
+    closeAllTabs,
+  }), [activatePreviewAlias, aliasOpenDraftAttachment, closeOtherTabs, closeTab, closeTabsToRight, closeAllTabs, currentFileRoot, getResource, openResource, peekProjectedState, scope?.key, scope?.projectId, setTabPinned]);
   return (
     <WorkspaceFileReferenceBridgeProvider
       bridge={workspaceFileReferenceBridge.bridge}

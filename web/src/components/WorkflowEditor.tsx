@@ -30,6 +30,7 @@ import { validNodeDependencies } from '@/lib/workflow-dependency';
 import { WorkerDependencies, type DependencyScope } from './WorkerDependencies';
 import { looksLikeJsonSchema } from '@/lib/output-schema';
 import { agentDiagnosticShortReason } from '@/lib/agent-diagnostic';
+import { useProbeSelectedAgent } from '@/hooks/useAgentHealth';
 import type { AgentRegistryVm, DynamicAgentRefDsl, DynamicControlDsl, ManagedAgentVm, ProfileVm, WorkerModelBinding, WorkflowAiDynamicDynamicAgentStrategyDsl, WorkflowAiDynamicFixedAgentStrategyDsl, WorkflowAiDynamicNodeDsl, WorkflowControlDsl, WorkflowDsl, WorkflowEdgeDsl, WorkflowJsonConditionDsl, WorkflowModelBindings, WorkflowNodeDsl, WorkflowOutputContractDsl, WorkflowTemplate, WorkflowTemplateStore, WorkflowWorkerNodeDsl } from '../types';
 import {
   END_NODE,
@@ -1670,6 +1671,7 @@ function WorkerNodeInspector({ node, binding, modelBindings, agents, profiles, w
   const [nodeIdDraft, setNodeIdDraft] = useState(node.id);
   const [nodeIdComposing, setNodeIdComposing] = useState(false);
   const [schemaDraft, setSchemaDraft] = useState('');
+  const probeSelection = useProbeSelectedAgent(node.id);
   const [schemaError, setSchemaError] = useState<string | null>(null);
   const [schemaDirty, setSchemaDirty] = useState(false);
   const [syncDialogOpen, setSyncDialogOpen] = useState(false);
@@ -1790,7 +1792,10 @@ function WorkerNodeInspector({ node, binding, modelBindings, agents, profiles, w
         </Button>
       </div>
       <Field label={t('workflowEditor.agent')} required errors={errorsFor('provider')}>
-        <Select value={binding?.agentId ?? ''} onValueChange={(agentId) => updateBinding({ agentId, modelId: undefined, permissionModeId: undefined, autoAccept: undefined, configOptions: undefined, modelBoundOverrides: undefined })}>
+        <Select value={binding?.agentId ?? ''} onValueChange={(agentId) => {
+          probeSelection(agentId);
+          updateBinding({ agentId, modelId: undefined, permissionModeId: undefined, autoAccept: undefined, configOptions: undefined, modelBoundOverrides: undefined });
+        }}>
           <SelectTrigger className={errorClass(errorsFor('provider'))}><SelectValue placeholder={t('workflowEditor.selectAgent')} /></SelectTrigger>
           <SelectContent>{agents.map((agent) => (
             <SelectItem value={agent.agentType} key={agent.agentType} disabled={!isWorkflowAgentDoctorReady(agent)} textValue={agent.displayName}>
@@ -1806,6 +1811,7 @@ function WorkerNodeInspector({ node, binding, modelBindings, agents, profiles, w
             models={modelOptions}
             modelValue={binding?.modelId}
             agentType={selectedAgent?.agentType}
+            launchGeneration={selectedAgent?.launchGeneration}
             configOptions={selectedAgent?.configOptions}
             modelBoundCatalogs={selectedAgent?.modelBoundCatalogs}
             configOptionValues={binding?.configOptions}
@@ -1998,6 +2004,7 @@ function AiDynamicNodeInspector({ node, agents, profiles, workflowTemplates, fie
   const [nodeIdDraft, setNodeIdDraft] = useState(node.id);
   const [nodeIdComposing, setNodeIdComposing] = useState(false);
   const control = { ...defaultDynamicControl(), ...(node.control ?? {}) };
+  const probeSelection = useProbeSelectedAgent(node.id);
   const templates = workflowTemplates?.templates ?? [];
   const errorsFor = (field: string) => fieldErrors[`node:${node.id}:${field}`] ?? [];
   const updateDynamic = (patch: Partial<WorkflowAiDynamicNodeDsl>) => onUpdate(node.id, patch as Partial<WorkflowNodeDsl>);
@@ -2104,10 +2111,13 @@ function AiDynamicNodeInspector({ node, agents, profiles, workflowTemplates, fie
       {node.agentStrategy.mode === 'fixed' ? (
         <>
           <Field label={<HelpLabel label={t('workflowEditor.agent')} help={t('workflowEditor.dynamicFixedAgentHelp')} />} required errors={errorsFor('agentStrategy.provider')}>
-            <Select value={node.agentStrategy.provider} onValueChange={(provider) => updateDynamic({
-              configOptions: {},
-              agentStrategy: { mode: 'fixed', provider, model: undefined, permissionMode: undefined },
-            })}>
+            <Select value={node.agentStrategy.provider} onValueChange={(provider) => {
+              probeSelection(provider);
+              updateDynamic({
+                configOptions: {},
+                agentStrategy: { mode: 'fixed', provider, model: undefined, permissionMode: undefined },
+              });
+            }}>
               <SelectTrigger className={errorClass(errorsFor('agentStrategy.provider'))}><SelectValue placeholder={t('workflowEditor.selectAgent')} /></SelectTrigger>
               <SelectContent>{agents.map((agent) => (
                 <SelectItem value={agent.agentType} key={agent.agentType} disabled={!isWorkflowAgentDoctorReady(agent)} textValue={agent.displayName}>
@@ -2129,6 +2139,7 @@ function AiDynamicNodeInspector({ node, agents, profiles, workflowTemplates, fie
                       models={fixedModels}
                       modelValue={fixedStrategy.model}
                       agentType={fixedAgent?.agentType}
+                      launchGeneration={fixedAgent?.launchGeneration}
                       configOptions={fixedAgent?.configOptions}
                       modelBoundCatalogs={fixedAgent?.modelBoundCatalogs}
                       configOptionValues={node.configOptions}
@@ -2182,19 +2193,22 @@ function AiDynamicNodeInspector({ node, agents, profiles, workflowTemplates, fie
       ) : (
         <>
           <Field label={<HelpLabel label={t('workflowEditor.dynamicBootstrapAgent')} help={t('workflowEditor.dynamicBootstrapAgentHelp')} />} required errors={errorsFor('agentStrategy.bootstrapProvider')}>
-            <Select value={node.agentStrategy.bootstrapProvider} onValueChange={(bootstrapProvider) => updateDynamic({
-              configOptions: {},
-              agentStrategy: {
-                ...(node.agentStrategy as WorkflowAiDynamicDynamicAgentStrategyDsl),
-                bootstrapProvider,
-                bootstrapModel: undefined,
-                permissionMode: undefined,
-                autoAccept: undefined,
-                bootstrapConfigOptions: {},
-                acceptanceModel: undefined,
-                acceptanceConfigOptions: {},
-              },
-            })}>
+            <Select value={node.agentStrategy.bootstrapProvider} onValueChange={(bootstrapProvider) => {
+              probeSelection(bootstrapProvider);
+              updateDynamic({
+                configOptions: {},
+                agentStrategy: {
+                  ...(node.agentStrategy as WorkflowAiDynamicDynamicAgentStrategyDsl),
+                  bootstrapProvider,
+                  bootstrapModel: undefined,
+                  permissionMode: undefined,
+                  autoAccept: undefined,
+                  bootstrapConfigOptions: {},
+                  acceptanceModel: undefined,
+                  acceptanceConfigOptions: {},
+                },
+              });
+            }}>
               <SelectTrigger className={errorClass(errorsFor('agentStrategy.bootstrapProvider'))}><SelectValue placeholder={t('workflowEditor.selectAgent')} /></SelectTrigger>
               <SelectContent>{agents.map((agent) => (
                 <SelectItem value={agent.agentType} key={agent.agentType} disabled={!isWorkflowAgentDoctorReady(agent)} textValue={agent.displayName}>
@@ -2214,6 +2228,7 @@ function AiDynamicNodeInspector({ node, agents, profiles, workflowTemplates, fie
                   models={bootstrapModels}
                   modelValue={dynamicStrategy.bootstrapModel}
                   agentType={bootstrapAgent?.agentType}
+                  launchGeneration={bootstrapAgent?.launchGeneration}
                   configOptions={bootstrapAgent?.configOptions}
                   modelBoundCatalogs={bootstrapAgent?.modelBoundCatalogs}
                   configOptionValues={dynamicStrategy.bootstrapConfigOptions}
@@ -2261,6 +2276,7 @@ function AiDynamicNodeInspector({ node, agents, profiles, workflowTemplates, fie
                   models={acceptanceModels}
                   modelValue={dynamicStrategy.acceptanceModel}
                   agentType={acceptanceAgent?.agentType}
+                  launchGeneration={acceptanceAgent?.launchGeneration}
                   configOptions={acceptanceAgent?.configOptions}
                   modelBoundCatalogs={acceptanceAgent?.modelBoundCatalogs}
                   configOptionValues={dynamicStrategy.acceptanceConfigOptions}
@@ -2340,6 +2356,7 @@ function AiDynamicNodeInspector({ node, agents, profiles, workflowTemplates, fie
                     models={agentModels}
                     modelValue={agentRef.model}
                     agentType={agentObj.agentType}
+                    launchGeneration={agentObj.launchGeneration}
                     configOptions={agentObj.configOptions}
                     modelBoundCatalogs={agentObj.modelBoundCatalogs}
                     configOptionValues={agentRef.configOptions}
@@ -2541,6 +2558,7 @@ function AgentMultiSelect({ agents, selectedAgents, invalid, onChange, t }: { ag
     () => new Map(selectedAgents.map((a) => [a.provider, a])),
     [selectedAgents],
   );
+  const probeSelection = useProbeSelectedAgent();
   const toggleAgent = useCallback(
     (agentType: string) => {
       const next = new Map(selectedMap);
@@ -2549,11 +2567,12 @@ function AgentMultiSelect({ agents, selectedAgents, invalid, onChange, t }: { ag
       } else {
         const agent = agents.find((item) => item.agentType === agentType);
         if (!agent || !isWorkflowAgentDoctorReady(agent)) return;
+        probeSelection(agentType);
         next.set(agentType, { provider: agentType });
       }
       onChange(Array.from(next.values()));
     },
-    [agents, selectedMap, onChange],
+    [agents, selectedMap, onChange, probeSelection],
   );
   const getItemId = useCallback((a: ManagedAgentVm) => a.agentType, []);
   const filterFn = useCallback(

@@ -7,7 +7,7 @@ use tauri::{
     WindowEvent,
 };
 use tokio::{sync::oneshot, time::Instant};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::commands::{CommandErrorVm, CommandResult, prepare_app_exit_inner};
@@ -17,6 +17,7 @@ use crate::state::DesktopState;
 pub const APP_EXIT_REQUESTED_EVENT: &str = "gold-band://app-exit-requested";
 const APP_EXIT_CANCELLED_EVENT: &str = "gold-band://app-exit-cancelled";
 pub const APP_EXIT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
+const PROCESS_EXIT_RESERVE: Duration = Duration::from_secs(2);
 const APP_EXIT_SAVE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAIN_WINDOW_LABEL: &str = "main";
 const WINDOW_FOCUS_TIMEOUT: Duration = Duration::from_secs(15);
@@ -36,8 +37,10 @@ pub enum DesktopLifecycleState {
 
 #[derive(Debug)]
 struct LifecycleInner {
+    close_admission: fn(),
     state: DesktopLifecycleState,
     pending_exit: Option<PendingExit>,
+    cleanup_deadline: Option<Instant>,
     completion_action: ExitCompletionAction,
 }
 
@@ -80,8 +83,13 @@ impl PendingExit {
 impl Default for LifecycleInner {
     fn default() -> Self {
         Self {
+            close_admission: || {
+                gold_band::process::close_managed_process_admission();
+                gold_band::acp::client::begin_connection_shutdown();
+            },
             state: DesktopLifecycleState::Running,
             pending_exit: None,
+            cleanup_deadline: None,
             completion_action: ExitCompletionAction::Exit,
         }
     }
@@ -168,6 +176,16 @@ enum ExitRequestedAction {
 
 impl DesktopLifecycleCoordinator {
     #[cfg(test)]
+    fn isolated() -> Self {
+        Self {
+            inner: Mutex::new(LifecycleInner {
+                close_admission: || {},
+                ..LifecycleInner::default()
+            }),
+        }
+    }
+
+    #[cfg(test)]
     fn state(&self) -> DesktopLifecycleState {
         self.inner
             .lock()
@@ -214,7 +232,7 @@ impl DesktopLifecycleCoordinator {
                 return Err(lifecycle_error("close-not-allowed"));
             }
         }
-        inner.state = DesktopLifecycleState::Cleaning;
+        inner.enter_cleaning();
         inner.completion_action = completion_action;
         Ok(true)
     }
@@ -228,7 +246,10 @@ impl DesktopLifecycleCoordinator {
             return ExitRequestedAction::Prevent;
         };
         match inner.state {
-            DesktopLifecycleState::ReadyToExit => ExitRequestedAction::Allow,
+            DesktopLifecycleState::ReadyToExit => match completion_action {
+                ExitCompletionAction::Exit => ExitRequestedAction::Allow,
+                ExitCompletionAction::Restart => ExitRequestedAction::Prevent,
+            },
             DesktopLifecycleState::ClosingMainWindow => {
                 inner.state = DesktopLifecycleState::Running;
                 ExitRequestedAction::Prevent
@@ -250,7 +271,7 @@ impl DesktopLifecycleCoordinator {
                 ExitRequestedAction::RequestFrontend(AppExitRequestPayload { request_id }, timeout)
             }
             DesktopLifecycleState::Running => {
-                inner.state = DesktopLifecycleState::Cleaning;
+                inner.enter_cleaning();
                 inner.completion_action = completion_action;
                 ExitRequestedAction::Cleanup
             }
@@ -340,7 +361,7 @@ impl DesktopLifecycleCoordinator {
             .expect("matched current exit request");
         match input.decision {
             AppExitDecision::Proceed => {
-                inner.state = DesktopLifecycleState::Cleaning;
+                inner.enter_cleaning();
                 Ok(ResolvedAppExit::Proceed)
             }
             AppExitDecision::Cancel => Ok(ResolvedAppExit::Cancel(inner.cancel_exit(request))),
@@ -370,12 +391,32 @@ impl DesktopLifecycleCoordinator {
         })
     }
 
-    fn mark_ready_to_exit(&self) -> ExitCompletionAction {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.state = DesktopLifecycleState::ReadyToExit;
-            return inner.completion_action;
-        }
-        ExitCompletionAction::Exit
+    fn pending_frontend_request(&self) -> CommandResult<Option<AppExitRequestPayload>> {
+        let inner = self
+            .inner
+            .lock()
+            .map_err(|_| lifecycle_error("state-poisoned"))?;
+        Ok(inner
+            .pending_exit
+            .as_ref()
+            .filter(|request| request.close_id.is_none() && request.may_advance())
+            .map(|request| AppExitRequestPayload {
+                request_id: request.request_id.clone(),
+            }))
+    }
+
+    fn cleanup_deadline(&self) -> Option<Instant> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cleanup_deadline
+    }
+
+    fn mark_ready_to_exit(&self) -> Option<ExitCompletionAction> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.cleanup_deadline.take()?;
+        inner.state = DesktopLifecycleState::ReadyToExit;
+        Some(inner.completion_action)
     }
 
     #[cfg(target_os = "macos")]
@@ -389,6 +430,14 @@ impl DesktopLifecycleCoordinator {
 }
 
 impl LifecycleInner {
+    fn enter_cleaning(&mut self) {
+        self.cleanup_deadline = Some(Instant::now() + APP_EXIT_CLEANUP_TIMEOUT);
+        // The transition is the publication barrier. Neither a queued cleanup
+        // nor the watchdog can exclude spawn between this state and their start.
+        (self.close_admission)();
+        self.state = DesktopLifecycleState::Cleaning;
+    }
+
     fn cancel_exit(&mut self, request: PendingExit) -> CancelledExit {
         self.state = DesktopLifecycleState::Running;
         self.completion_action = ExitCompletionAction::Exit;
@@ -441,6 +490,18 @@ pub fn complete_main_window_close(
         }
         Ok(MainWindowCloseOutcome::AppExiting)
     }
+}
+
+/// Reconcile a request emitted before the main WebView attached its event listener.
+#[tauri::command]
+pub fn get_pending_app_exit(
+    webview: Webview,
+    lifecycle: tauri::State<'_, DesktopLifecycleCoordinator>,
+) -> CommandResult<Option<AppExitRequestPayload>> {
+    if webview.label() != MAIN_WINDOW_LABEL {
+        return Err(lifecycle_error("exit-request-stale"));
+    }
+    lifecycle.pending_frontend_request()
 }
 
 #[tauri::command]
@@ -563,10 +624,7 @@ pub fn request_app_restart(app_handle: &AppHandle) -> CommandResult<()> {
             Ok(())
         }
         ExitRequestedAction::Prevent => Err(lifecycle_error("exit-already-in-progress")),
-        ExitRequestedAction::Allow => {
-            app_handle.request_restart();
-            Ok(())
-        }
+        ExitRequestedAction::Allow => Err(lifecycle_error("exit-already-in-progress")),
     }
 }
 
@@ -697,40 +755,185 @@ fn publish_cancelled_exit<R: Runtime>(app_handle: &AppHandle<R>, cancelled: Canc
     }
 }
 
+// The same owner receives normal completion and the absolute deadline.
+// A blocked runtime worker cannot prevent this thread from escalating.
+fn start_exit_watchdog<T: Send + 'static>(
+    until: Instant,
+    finish: impl FnOnce(Option<T>) + Send + 'static,
+) -> std::io::Result<std::sync::mpsc::Sender<Option<T>>> {
+    let (finished, completion) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("desktop-exit".into())
+        .spawn(move || {
+            let update = completion
+                .recv_timeout(until.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|reason| {
+                    warn!(
+                        ?reason,
+                        "desktop cleanup did not finish before process shutdown"
+                    );
+                    None
+                });
+            drop(completion);
+            finish(update);
+        })?;
+    Ok(finished)
+}
+
 fn spawn_cleanup(app_handle: AppHandle) {
+    let Some(deadline) = app_handle
+        .state::<DesktopLifecycleCoordinator>()
+        .cleanup_deadline()
+    else {
+        return;
+    };
+    let work_until = deadline - PROCESS_EXIT_RESERVE;
+    let started = deadline - APP_EXIT_CLEANUP_TIMEOUT;
+    let watchdog = app_handle.clone();
+    let registered = start_exit_watchdog(work_until, move |update| {
+        finish_exit(&watchdog, started, deadline, update)
+    });
+
+    let state = app_handle.state::<DesktopState>();
+    state.stop_diagnostics();
+    let candidates = state.runtime_recovery().begin_shutdown();
     app_handle
         .state::<crate::onboarding::SetupController>()
         .cancel_all();
+    info!(
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "desktop cleanup started"
+    );
+    if let Err(error) = &registered {
+        warn!(?error, "independent exit watchdog unavailable");
+    }
     tauri::async_runtime::spawn(async move {
-        // Detached windows are lifecycle children; close them before the app's
-        // own cleanup so no OS window outlives the main one.
-        crate::detached_window::terminal::close_all_detached(&app_handle);
-        let cleanup =
-            prepare_app_exit_inner(&app_handle, app_handle.state::<DesktopState>().inner());
-        match tokio::time::timeout(APP_EXIT_CLEANUP_TIMEOUT, cleanup).await {
-            Ok(result) => {
-                for warning in result.warnings {
-                    warn!(warning_code = %warning.code, "application exit completed with warning");
-                }
+        let work = async {
+            crate::detached_window::terminal::close_all_detached(&app_handle);
+            let (result, prepared) = prepare_app_exit_inner(
+                &app_handle,
+                app_handle.state::<DesktopState>().inner(),
+                candidates,
+                work_until,
+            )
+            .await;
+            for warning in result.warnings {
+                warn!(warning_code = %warning.code, "application exit completed with warning");
             }
-            Err(_) => {
-                warn!("application exit cleanup timed out; forcing managed process groups to stop");
-                gold_band::process::force_terminate_all_managed_process_groups();
+            prepared
+        };
+        let prepared = tokio::time::timeout_at(work_until, work)
+            .await
+            .unwrap_or_else(|_| {
+                warn!("desktop cleanup exhausted normal exit budget");
+                None
+            });
+        match registered {
+            Ok(finished) => {
+                let _ = finished.send(prepared);
             }
-        }
-        let completion_action = app_handle
-            .state::<DesktopLifecycleCoordinator>()
-            .mark_ready_to_exit();
-        debug!("application exit cleanup complete");
-        match completion_action {
-            ExitCompletionAction::Exit => app_handle.exit(0),
-            ExitCompletionAction::Restart => app_handle.request_restart(),
+            Err(_) => finish_exit(&app_handle, started, deadline, prepared),
         }
     });
 }
 
+fn finish_exit(
+    app_handle: &AppHandle,
+    started: Instant,
+    deadline: Instant,
+    prepared: Option<crate::updater::PreparedUpdate>,
+) {
+    let stopped =
+        gold_band::process::force_terminate_all_managed_process_groups(deadline.into_std());
+    if let Err(error) = &stopped {
+        warn!(kind = ?error.kind(), "managed process shutdown unconfirmed");
+    }
+    let Some(action) = app_handle
+        .state::<DesktopLifecycleCoordinator>()
+        .mark_ready_to_exit()
+    else {
+        return;
+    };
+    info!(
+        ?action,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        confirmed = stopped.is_ok(),
+        "desktop exit decision"
+    );
+    if let Some(update) = prepared {
+        if stopped.is_err() || Instant::now() >= deadline {
+            warn!("pending installation deferred until startup");
+        } else if let Err(error) = crate::updater::install_prepared_update(update) {
+            warn!(
+                code = error.code(),
+                "pending installation failed after cleanup"
+            );
+        }
+    }
+    match action {
+        ExitCompletionAction::Exit => app_handle.exit(0),
+        ExitCompletionAction::Restart => app_handle.request_restart(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[tokio::test(start_paused = true)]
+    async fn late_subscription_only_recovers_an_unclaimed_current_exit_request() {
+        let lifecycle = DesktopLifecycleCoordinator::isolated();
+        let replay = || {
+            lifecycle
+                .pending_frontend_request()
+                .unwrap()
+                .map(|request| request.request_id)
+        };
+        assert_eq!(replay(), None);
+        let issue = || {
+            let ExitRequestedAction::RequestFrontend(request, _) =
+                lifecycle.on_exit_requested(true, ExitCompletionAction::Restart)
+            else {
+                panic!("expected frontend request");
+            };
+            request.request_id
+        };
+        let id = issue();
+        assert_eq!(replay().as_ref(), Some(&id));
+        lifecycle
+            .resolve_exit(&ResolveAppExitInput {
+                request_id: id,
+                decision: AppExitDecision::Cancel,
+            })
+            .unwrap();
+        assert_eq!(replay(), None);
+        let id = issue();
+        update_preparation(&lifecycle, &id, "saved", AppExitPreparationPhase::Saving).unwrap();
+        assert_eq!(replay(), None);
+        lifecycle.cancel_exit_if(|_| true).unwrap();
+        let _id = issue();
+        tokio::time::advance(APP_EXIT_SAVE_TIMEOUT).await;
+        assert_eq!(replay(), None);
+    }
+
+    #[test]
+    fn cleanup_closes_admission_before_returning_to_the_event_loop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CLOSED: AtomicUsize = AtomicUsize::new(0);
+        let coordinator = DesktopLifecycleCoordinator::isolated();
+        coordinator.inner.lock().unwrap().close_admission = || {
+            CLOSED.fetch_add(1, Ordering::SeqCst);
+        };
+        assert!(matches!(
+            coordinator.on_exit_requested(false, ExitCompletionAction::Restart),
+            ExitRequestedAction::Cleanup
+        ));
+        assert_eq!(CLOSED.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            coordinator.on_exit_requested(false, ExitCompletionAction::Exit),
+            ExitRequestedAction::Prevent
+        ));
+        assert_eq!(CLOSED.load(Ordering::SeqCst), 1);
+    }
+
     use super::*;
     use tauri::WebviewUrl;
 
@@ -748,8 +951,110 @@ mod tests {
     }
 
     #[test]
+    fn lifecycle_tests_only_one_exit_decision_can_claim_a_cleaning_request() {
+        let lifecycle = DesktopLifecycleCoordinator::isolated();
+        assert!(
+            lifecycle
+                .begin_cleanup(ExitCompletionAction::Restart)
+                .unwrap()
+        );
+        let first = lifecycle.mark_ready_to_exit();
+        let late = lifecycle.mark_ready_to_exit();
+        assert_eq!(first, Some(ExitCompletionAction::Restart));
+        assert_eq!(late, None, "late cleanup must not issue a second restart");
+        assert_eq!(lifecycle.state(), DesktopLifecycleState::ReadyToExit);
+        assert!(matches!(
+            lifecycle.on_exit_requested(false, ExitCompletionAction::Restart),
+            ExitRequestedAction::Prevent
+        ));
+        assert!(matches!(
+            lifecycle.on_exit_requested(false, ExitCompletionAction::Exit),
+            ExitRequestedAction::Allow
+        ));
+    }
+
+    #[test]
+    fn lifecycle_tests_deadline_is_not_queued_behind_blocked_cleanup() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (stalled, ready) = std::sync::mpsc::channel();
+        let (release, waiting) = std::sync::mpsc::channel::<()>();
+        let blocker = rt.spawn_blocking(move || {
+            stalled.send(()).unwrap();
+            let _ = waiting.recv();
+        });
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (decision, observed) = std::sync::mpsc::channel();
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let sender = start_exit_watchdog::<()>(deadline, move |received| {
+            assert!(received.is_none());
+            decision.send(Instant::now()).unwrap();
+        })
+        .unwrap();
+        let queued = rt.spawn_blocking(move || sender.send(Some(())));
+        // Always unblock before asserting, even if the watchdog regresses.
+        let result = observed.recv_timeout(Duration::from_secs(2));
+        let was_blocked = !blocker.is_finished();
+        drop(release);
+        rt.block_on(blocker).unwrap();
+        assert!(was_blocked);
+        assert!(result.unwrap() >= deadline);
+        assert!(rt.block_on(queued).unwrap().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lifecycle_tests_budget_starts_at_cleaning_and_cannot_be_reopened() {
+        for groups in [1, 4, 32] {
+            let coordinator = DesktopLifecycleCoordinator::isolated();
+            let ExitRequestedAction::RequestFrontend(request, _) =
+                coordinator.on_exit_requested(true, ExitCompletionAction::Restart)
+            else {
+                panic!("expected frontend request")
+            };
+            assert!(coordinator.cleanup_deadline().is_none());
+            update_preparation(
+                &coordinator,
+                &request.request_id,
+                "saved",
+                AppExitPreparationPhase::AwaitingDecision,
+            )
+            .unwrap();
+            tokio::time::advance(APP_EXIT_SAVE_TIMEOUT * 2).await;
+            let entered = Instant::now();
+            coordinator
+                .resolve_exit(&ResolveAppExitInput {
+                    request_id: request.request_id,
+                    decision: AppExitDecision::Proceed,
+                })
+                .unwrap();
+            let deadline = coordinator.cleanup_deadline().unwrap();
+            let normal = deadline - PROCESS_EXIT_RESERVE;
+            assert_eq!(deadline - entered, Duration::from_secs(15));
+            for _ in 0..groups {
+                assert!(
+                    !coordinator
+                        .begin_cleanup(ExitCompletionAction::Exit)
+                        .unwrap()
+                );
+                assert_eq!(coordinator.cleanup_deadline(), Some(deadline));
+            }
+            let blocked = std::future::pending::<()>();
+            assert!(tokio::time::timeout_at(normal, blocked).await.is_err());
+            assert_eq!(deadline - Instant::now(), PROCESS_EXIT_RESERVE);
+            assert_eq!(
+                coordinator.mark_ready_to_exit(),
+                Some(ExitCompletionAction::Restart)
+            );
+            assert!(coordinator.cleanup_deadline().is_none());
+            assert!(coordinator.mark_ready_to_exit().is_none());
+        }
+    }
+
+    #[test]
     fn window_only_close_prevents_last_window_exit() {
-        let lifecycle = DesktopLifecycleCoordinator::default();
+        let lifecycle = DesktopLifecycleCoordinator::isolated();
         lifecycle.begin_main_window_close().unwrap();
         assert!(matches!(
             lifecycle.on_exit_requested(false, ExitCompletionAction::Exit),
@@ -760,7 +1065,7 @@ mod tests {
 
     #[test]
     fn native_quit_waits_for_frontend_and_cleans_once() {
-        let lifecycle = DesktopLifecycleCoordinator::default();
+        let lifecycle = DesktopLifecycleCoordinator::isolated();
         let ExitRequestedAction::RequestFrontend(request, _) =
             lifecycle.on_exit_requested(true, ExitCompletionAction::Exit)
         else {
@@ -791,7 +1096,7 @@ mod tests {
 
     #[test]
     fn cancelling_native_quit_returns_to_running() {
-        let lifecycle = DesktopLifecycleCoordinator::default();
+        let lifecycle = DesktopLifecycleCoordinator::isolated();
         let ExitRequestedAction::RequestFrontend(request, _) =
             lifecycle.on_exit_requested(true, ExitCompletionAction::Exit)
         else {
@@ -811,7 +1116,7 @@ mod tests {
 
     #[test]
     fn updater_restart_is_preserved_until_cleanup_finishes() {
-        let lifecycle = DesktopLifecycleCoordinator::default();
+        let lifecycle = DesktopLifecycleCoordinator::isolated();
         let ExitRequestedAction::RequestFrontend(request, _) =
             lifecycle.on_exit_requested(true, ExitCompletionAction::Restart)
         else {
@@ -850,13 +1155,13 @@ mod tests {
         );
         assert_eq!(
             lifecycle.mark_ready_to_exit(),
-            ExitCompletionAction::Restart
+            Some(ExitCompletionAction::Restart)
         );
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_visible_exit_decision_remains_valid_past_the_save_deadline() {
-        let lifecycle = DesktopLifecycleCoordinator::default();
+        let lifecycle = DesktopLifecycleCoordinator::isolated();
         let ExitRequestedAction::RequestFrontend(request, timer) =
             lifecycle.on_exit_requested(true, ExitCompletionAction::Exit)
         else {
@@ -895,7 +1200,7 @@ mod tests {
         let app = tauri::test::mock_app();
         app.manage(WorkspaceWindows::default());
         let windows = app.state::<WorkspaceWindows>();
-        let lifecycle = DesktopLifecycleCoordinator::default();
+        let lifecycle = DesktopLifecycleCoordinator::isolated();
         let ExitRequestedAction::RequestFrontend(request, first) =
             lifecycle.on_exit_requested(true, ExitCompletionAction::Exit)
         else {

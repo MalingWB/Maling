@@ -305,9 +305,7 @@ fn run_with_child(
                 let result = prepare_run_snapshot(
                     &branch,
                     &task_id,
-                    workflow,
-                    None,
-                    Default::default(),
+                    RunWorkflowInput::Snapshot(workflow),
                     None,
                     RunSnapshotScope::Task(None),
                 )

@@ -19,6 +19,7 @@ pub(in crate::acp) fn commit_interaction_response(
     reserve: impl Fn() -> Result<bool>,
     project: impl Fn(AcpUiEvent, u64) -> AcpUiEvent,
 ) -> Result<bool> {
+    let _lease = super::begin_timeline_write(path)?;
     let index_path = timeline_index_path(path);
     with_locator_recovery(path, |_| {
         let (mut index, _) = load_or_rebuild_index_unlocked(path, &index_path, Default::default())?;

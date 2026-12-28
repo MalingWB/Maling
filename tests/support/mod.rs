@@ -8,40 +8,55 @@ use gold_band::provider::{
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-pub fn with_available_claude_diagnostics(app: App) -> App {
-    app.with_provider_diagnostics_source(Arc::new(|| {
+/// A permit may only rely on a diagnostic that belongs to the launch
+/// fingerprint of the configured adapter, so tests that mutate the Agent must
+/// re-register the diagnostic with the mutated configuration's fingerprint.
+pub fn app_with_claude_diagnostic_fingerprint(app: App, fingerprint: String) -> App {
+    app.with_provider_diagnostics_source(Arc::new(move || {
         Ok(BTreeMap::from([(
             "claude-acp".to_string(),
-            ProviderDiagnosticSnapshot {
-                config_fingerprint: None,
-                available: true,
-                error: None,
-                checked_at: "2026-08-17T00:00:00Z".to_string(),
-                capabilities: Some(serde_json::json!({
-                    "configOptions": [
-                        {
-                            "id": "model",
-                            "category": "model",
-                            "type": "select",
-                            "options": [
-                                { "value": "deepseek" },
-                                { "value": "gpt-5.4" }
-                            ]
-                        },
-                        {
-                            "id": "mode",
-                            "category": "mode",
-                            "type": "select",
-                            "options": [
-                                { "value": "ask" },
-                                { "value": "bypassPermissions" }
-                            ]
-                        }
-                    ]
-                })),
-            },
+            available_claude_diagnostic(fingerprint.clone()),
         )]))
     }))
+}
+
+pub fn available_claude_diagnostic(fingerprint: String) -> ProviderDiagnosticSnapshot {
+    ProviderDiagnosticSnapshot {
+        config_fingerprint: Some(fingerprint),
+        available: true,
+        error: None,
+        checked_at: "2026-08-17T00:00:00Z".to_string(),
+        capabilities: Some(serde_json::json!({
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "type": "select",
+                    "options": [
+                        { "value": "deepseek" },
+                        { "value": "gpt-5.4" }
+                    ]
+                },
+                {
+                    "id": "mode",
+                    "category": "mode",
+                    "type": "select",
+                    "options": [
+                        { "value": "ask" },
+                        { "value": "bypassPermissions" }
+                    ]
+                }
+            ]
+        })),
+    }
+}
+
+pub fn with_available_claude_diagnostics(app: App) -> App {
+    let fingerprint = gold_band::config::catalog_agent_default_config("claude-acp")
+        .unwrap()
+        .diagnostic_fingerprint(&"claude-acp".parse().unwrap())
+        .unwrap();
+    app_with_claude_diagnostic_fingerprint(app, fingerprint)
 }
 
 struct PromptAcceptingProvider {

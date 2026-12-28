@@ -72,10 +72,11 @@ fn isolated_home() -> Option<Utf8PathBuf> {
     None
 }
 
-fn offline_adapter(home: &camino::Utf8Path) -> AcpAdapterConfig {
+fn offline_adapter(_home: &camino::Utf8Path) -> AcpAdapterConfig {
+    // Binding needs a resolvable launch. If reached, libtest exits without running tests or ACP.
     AcpAdapterConfig {
-        command: home.join("not-an-executable").to_string(),
-        args: vec![],
+        command: std::env::current_exe().unwrap().to_str().unwrap().into(),
+        args: vec!["--list".into(), "--exact".into(), AGENT.into()],
         display_name: AGENT.into(),
         env: Default::default(),
     }
@@ -100,6 +101,9 @@ fn configured_desktop(
 ) -> (tauri::App<MockRuntime>, String, Target) {
     let repo_root = home.join("repo");
     std::fs::create_dir_all(&repo_root).unwrap();
+    let agent_id = AGENT.parse().unwrap();
+    let agent = ManagedAgentConfig::new(adapter, ".fixture", vec![]);
+    let fingerprint = agent.diagnostic_fingerprint(&agent_id).unwrap();
     let mut config = RuntimeConfig {
         desktop_language: gold_band::config::DesktopLanguage::En,
         desktop_multica_enabled: true,
@@ -117,17 +121,13 @@ fn configured_desktop(
             provider: "fixture".into(),
         }],
         use_local_claude: false,
-        agents: [(
-            AGENT.parse().unwrap(),
-            ManagedAgentConfig::new(adapter, ".fixture", vec![]),
-        )]
-        .into(),
+        agents: [(agent_id, agent)].into(),
         ..Default::default()
     };
     config.provider_diagnostics.insert(
         AGENT.into(),
         ProviderDiagnosticSnapshot {
-            config_fingerprint: None,
+            config_fingerprint: Some(fingerprint),
             available: true,
             error: None,
             checked_at: "2026-12-22T00:00:00Z".into(),

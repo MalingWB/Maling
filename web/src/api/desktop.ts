@@ -1,4 +1,4 @@
-import type { AcpSessionVm, AppBootstrapVm, AppExitRequestVm, AppearancePreference, AutoTemplate, ConnectionRefVm, ConversationAutoConfigVm, ConversationCreateResultVm, ConversationPinnedTaskPageVm, ConversationRecentTaskPageVm, ConversationRunModeVm, ConversationRunSummaryPageVm, ConversationRunVm, ConversationSearchResultVm, ConversationSidebarBootstrapVm, ConversationTaskPageVm, ConversationTaskRowVm, ConversationTerminalResultVm, ConversationValidationResultVm, ConversationWorkspaceVm, CreateTaskInput, DeleteImChannelResultVm, DesktopLanguage, ForgeCompileOutcomeVm, ForgeSessionCreatedVm, ForgeSourceDigestVm, ForgeSourceSummaryVm, ForgeSpecVm, GitOperationVm, GitStateChangedEventVm, ImChannelSnapshotVm, ImSettingsVm, ImportProfilesResult, InstalledPluginVm, LocalPendingPageVm, LocalDeliveryDraftVm, LocalDeliveryReviewRequest, LocalDeliveryFileRequest, LocalDeliveryFileExportRequest, ContentVm, ManagedAgentInput, MulticaSettingsVm, PersonalAnalyticsSnapshotVm, PersonalizationPreference, PreferencesVm, ProfileInput, RemoteExecutionSummaryVm, RemoteImageTrustVm, RemoteIssueProgressVm, LocalRunDeliveryVm, RemoteQueuePreviewVm, RemoteTaskBoardPageVm, RemoteTaskOptionsPageVm, RemoteSkillDetailVm, RemoteSkillListItemVm, RemoteSkillPullEventVm, RemoteSkillPullReportVm, ResolveAppExitInput, RoundSelection, RunScheduledTaskResultVm, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, ScheduledNativeNotificationInputVm, ScheduledNotificationEventVm, ScheduledTaskDiagnosticsVm, StartRemoteTaskVm, WorkflowDsl, WorkflowModelBindings, WorkspaceFileChangedEventVm } from '../types';
+import type { AcpSessionVm, AppBootstrapVm, AppExitRequestVm, AppearancePreference, AutoTemplate, ConnectionRefVm, ConversationAutoConfigVm, ConversationCreateResultVm, ConversationPinnedTaskPageVm, ConversationRecentTaskPageVm, ConversationRunModeVm, ConversationRunSummaryPageVm, ConversationRunVm, ConversationSearchResultVm, ConversationSidebarBootstrapVm, ConversationTaskPageVm, ConversationTaskRowVm, ConversationTerminalResultVm, ConversationValidationResultVm, ConversationWorkspaceVm, CreateTaskInput, DeleteImChannelResultVm, DesktopLanguage, ForgeCompileOutcomeVm, ForgeSessionCreatedVm, ForgeSourceDigestVm, ForgeSourceSummaryVm, ForgeSpecVm, GitOperationVm, GitStateChangedEventVm, ImChannelSnapshotVm, ImSettingsVm, ImportProfilesResult, InstalledPluginVm, LocalPendingPageVm, LocalDeliveryDraftVm, LocalDeliveryReviewRequest, LocalDeliveryFileRequest, LocalDeliveryFileExportRequest, ContentVm, ManagedAgentInput, MulticaSettingsVm, PersonalAnalyticsSnapshotVm, PersonalizationPreference, PreferencesVm, ProfileInput, RemoteExecutionSummaryVm, RemoteImageTrustVm, RemoteIssueProgressVm, LocalRunDeliveryVm, RemoteQueuePreviewVm, RemoteTaskBoardPageVm, RemoteTaskOptionsPageVm, RemoteSkillDetailVm, RemoteSkillListItemVm, RemoteSkillPullEventVm, RemoteSkillPullReportVm, ResolveAppExitInput, RoundSelection, RunScheduledTaskResultVm, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, ScheduledNativeNotificationInputVm, ScheduledNotificationEventVm, ScheduledTaskDiagnosticsVm, StartRemoteTaskVm, WorkflowDsl, WorkflowModelBindings, WorkspaceFileChangedEventVm, ExternalAppEntryVm, ExternalAppPreferencesVm, ReadTablePageInput, TablePageVm, OpenWithExternalAppInput } from '../types';
 import type { AcpSessionUpdatedEventVm, ConversationRunStateUpdatedEventVm, ConversationTerminalResultUpdatedEventVm, ForgeSpecSummaryVm, ForgeTurnSettledEventVm, RuntimeApi, ScheduledOccurrenceUpdatedEventVm, ScheduledTaskUpdatedEventVm } from './client';
 import type { RetryCurrentNodeRequest } from '../types';
 import { BROWSER_ADDRESS_SUGGESTION_ACTION_EVENT } from './client';
@@ -260,9 +260,20 @@ export const desktopApi: RuntimeApi = {
   },
   async subscribeAppExitRequested(listener) {
     if (!isTauriRuntime()) return noopUnlisten;
+    let lastRequestId: string | undefined;
+    const deliver = (request: AppExitRequestVm) => {
+      if (request.requestId === lastRequestId) return;
+      lastRequestId = request.requestId;
+      listener(request);
+    };
     const unlisten: UnlistenFn = await listen<AppExitRequestVm>(APP_EXIT_REQUESTED_EVENT, (event) => {
-      if (event.payload) listener(event.payload);
+      if (event.payload) deliver(event.payload);
     });
+    // A startup restart can precede the listener. A live event during the
+    // read takes precedence over the snapshot, including a newer request.
+    const pending = await invokeCommand<AppExitRequestVm | null>('get_pending_app_exit')
+      .catch(() => null);
+    if (pending && !lastRequestId) deliver(pending);
     return () => unlisten();
   },
   async subscribeAppExitCancelled(listener) {
@@ -347,8 +358,17 @@ export const desktopApi: RuntimeApi = {
     });
     return () => unlisten();
   },
-  getAgentCommandCatalog(agentType: string, workspacePath: string) {
-    return invokeCommand('get_agent_command_catalog', { agentType, workspacePath });
+  getAgentCommandCatalog(agentType, workspacePath, projectId, includeSkills) {
+    return invokeCommand('get_agent_command_catalog', { agentType, workspacePath, projectId, includeSkills });
+  },
+  probeAgent(agentType, requestId, reason, projectId, workspacePath) {
+    return invokeCommand('probe_agent', { agentType, requestId, reason, projectId, workspacePath });
+  },
+  cancelAgentProbe(requestId) {
+    return invokeCommand('cancel_agent_probe', { requestId });
+  },
+  startAgentDiagnostics() {
+    return invokeCommand('start_agent_diagnostics');
   },
   createAgent(agentType: string, input: ManagedAgentInput) {
     return invokeCommand('create_agent', { agentType, input });
@@ -587,6 +607,18 @@ export const desktopApi: RuntimeApi = {
   getLogPage(query) {
     return invokeCommand('get_log_page', { query });
   },
+  reenterAcpSession(input) {
+    return invokeCommand<import('../types').AcpReentryVm>('reenter_acp_session', { input });
+  },
+  inspectAcpLogDamage(input) {
+    return invokeCommand<import('../types').AcpLogInspectionVm>('inspect_acp_log_damage', { input });
+  },
+  cancelAcpLogInspection(requestId) {
+    return invokeCommand<void>('cancel_acp_log_inspection', { requestId });
+  },
+  repairAcpLogTail(input) {
+    return invokeCommand<import('../types').AcpLogRepairVm>('repair_acp_log_tail', { input });
+  },
   getAcpSession(projectId, taskId, runId, roundId, nodeId, attemptId, query, _fallback, outerNodeId, outerAttemptId) {
     return invokeCommand<AcpSessionVm | null>('get_acp_session', { projectId, taskId, runId, roundId, nodeId, attemptId, query, outerNodeId, outerAttemptId });
   },
@@ -629,11 +661,11 @@ export const desktopApi: RuntimeApi = {
   getConversationQueuedPrompt(projectId, taskId, runId, roundId, nodeId, attemptId, itemId, outerNodeId, outerAttemptId) {
     return invokeCommand('get_conversation_queued_prompt', { projectId, taskId, runId, roundId, nodeId, attemptId, itemId, outerNodeId, outerAttemptId });
   },
-  releaseConversationQueuedPromptEdit(projectId, taskId, runId, roundId, nodeId, attemptId, itemId, outerNodeId, outerAttemptId) {
-    return invokeCommand('release_conversation_queued_prompt_edit', { projectId, taskId, runId, roundId, nodeId, attemptId, itemId, outerNodeId, outerAttemptId });
+  releaseConversationQueuedPromptEdit(projectId, taskId, runId, roundId, nodeId, attemptId, itemId, editRevision, outerNodeId, outerAttemptId) {
+    return invokeCommand('release_conversation_queued_prompt_edit', { projectId, taskId, runId, roundId, nodeId, attemptId, itemId, editRevision, outerNodeId, outerAttemptId });
   },
-  deleteConversationQueuedPrompt(projectId, taskId, runId, roundId, nodeId, attemptId, itemId, outerNodeId, outerAttemptId) {
-    return invokeCommand('delete_conversation_queued_prompt', { projectId, taskId, runId, roundId, nodeId, attemptId, itemId, outerNodeId, outerAttemptId });
+  deleteConversationQueuedPrompt(projectId, taskId, runId, roundId, nodeId, attemptId, itemId, intent, outerNodeId, outerAttemptId) {
+    return invokeCommand('delete_conversation_queued_prompt', { projectId, taskId, runId, roundId, nodeId, attemptId, itemId, intent, outerNodeId, outerAttemptId });
   },
   useConversationQueuedPrompt(projectId, taskId, runId, roundId, nodeId, attemptId, itemId, interruptActive, outerNodeId, outerAttemptId) {
     return invokeCommand('use_conversation_queued_prompt', { projectId, taskId, runId, roundId, nodeId, attemptId, itemId, interruptActive: interruptActive ?? false, outerNodeId, outerAttemptId });
@@ -1082,6 +1114,12 @@ export const desktopApi: RuntimeApi = {
   forgeReviewDependencies(projectId, taskId, taskUuid, revision, decisions) {
     return invokeCommand<ForgeSpecVm>('forge_review_dependencies', { projectId, taskId, taskUuid, revision, decisions });
   },
+  forgeReviewAnswerDefinition(projectId, taskId, taskUuid, revision) {
+    return invokeCommand<ForgeSpecVm>('forge_review_answer_definition', { projectId, taskId, taskUuid, revision });
+  },
+  forgeRecordAnswers(projectId, taskId, taskUuid, revision, answers) {
+    return invokeCommand<ForgeSpecVm>('forge_record_answers', { projectId, taskId, taskUuid, revision, answers });
+  },
   pickWorkflowDependency(projectId, kind) {
     return invokeCommand<import('../types').WorkflowDependency | null>('pick_workflow_dependency', { projectId, kind });
   },
@@ -1119,8 +1157,8 @@ export const desktopApi: RuntimeApi = {
   forgeLaunchTrial(projectId, taskId, taskUuid) {
     return invokeCommand('forge_launch_trial', { projectId, taskId, taskUuid });
   },
-  forgeStartTrial(projectId, templateId, revision, intent) {
-    return invokeCommand<ForgeSessionCreatedVm>('forge_start_trial', { projectId, templateId, revision, intent });
+  forgeStartTrial(projectId, templateId, revision, intent, owner) {
+    return invokeCommand<ForgeSessionCreatedVm>('forge_start_trial', { projectId, templateId, revision, intent, ...owner });
   },
   forgeSetStageFailure(projectId, taskId, stageId, onFailure, taskUuid, expected) {
     return invokeCommand<ForgeSpecVm>('forge_set_stage_failure', { projectId, taskId, stageId, onFailure, taskUuid, expected });
@@ -1193,6 +1231,12 @@ export const desktopApi: RuntimeApi = {
   renameWorkspaceEntry(root, relativePath, newName) {
     return invokeCommand('rename_workspace_entry', { input: { ...root, relativePath, newName } });
   },
+  moveWorkspaceEntry(root, relativePath, targetParentRelativePath) {
+    return invokeCommand('move_workspace_entry', { input: { ...root, relativePath, targetParentRelativePath } });
+  },
+  copyWorkspaceEntry(root, relativePath, targetParentRelativePath) {
+    return invokeCommand('copy_workspace_entry', { input: { ...root, relativePath, targetParentRelativePath } });
+  },
   deleteWorkspaceEntry(root, relativePath) {
     return invokeCommand('delete_workspace_entry', { input: { ...root, relativePath } });
   },
@@ -1206,8 +1250,8 @@ export const desktopApi: RuntimeApi = {
     return invokeCommand('open_conversation_directory_path_in_file_manager', { input });
   },
   readConversationDirectoryFile(input) { return invokeCommand('read_conversation_directory_file', { input }); },
-  searchWorkspaceFiles(root, query, requestId, limit) {
-    return invokeCommand('search_workspace_files', { input: { ...root, query, requestId, limit } });
+  searchWorkspaceFiles(root, query, requestId, limit, scopeRelativePath = null) {
+    return invokeCommand('search_workspace_files', { input: { ...root, query, requestId, limit, scopeRelativePath } });
   },
   resolveWorkspaceFileLink(root, rawHref, baseCanonicalPath = null) {
     return invokeCommand('resolve_workspace_file_link', { input: { ...root, rawHref, baseCanonicalPath } });
@@ -1338,6 +1382,36 @@ export const desktopApi: RuntimeApi = {
   },
   openFileWithSystemApp(input) {
     return invokeCommand('open_file_with_system_app', { input });
+  },
+  readTablePage(input: ReadTablePageInput) {
+    return invokeCommand<TablePageVm>('read_table_page', { input });
+  },
+  listExternalApps(forceRefresh = false) {
+    return invokeCommand<ExternalAppEntryVm[]>('list_external_apps', { forceRefresh });
+  },
+  externalAppIcon(appId: string) {
+    return invokeCommand<string | null>('external_app_icon', { appId });
+  },
+  async pickExternalAppExecutable(filterName: string) {
+    const { open } = await import('@tauri-apps/plugin-dialog');
+    // Start where shortcuts live instead of the system directory a bare dialog opens in.
+    const defaultPath = await invokeCommand<string | null>('external_app_picker_directory').catch(() => null) ?? undefined;
+    const picked = await open({ multiple: false, directory: false, defaultPath, filters: [{ name: filterName, extensions: ['exe', 'bat', 'cmd', 'lnk', 'app', 'sh'] }] });
+    if (typeof picked !== 'string') return null;
+    // The version resource names the program the way its publisher does ("Visual Studio Code");
+    // a program without one is named by its file.
+    const description = await invokeCommand<string | null>('describe_executable', { path: picked }).catch(() => null);
+    const label = description?.trim() || picked.replace(/\\/g, '/').split('/').pop()?.replace(/\.(?:exe|bat|cmd|lnk)$/i, '') || picked;
+    return { path: picked, label };
+  },
+  openWithExternalApp(input: OpenWithExternalAppInput) {
+    return invokeCommand('open_with_external_app', { input });
+  },
+  getExternalAppPreferences() {
+    return invokeCommand<ExternalAppPreferencesVm>('get_external_app_preferences');
+  },
+  saveExternalAppPreferences(input: ExternalAppPreferencesVm) {
+    return invokeCommand<ExternalAppPreferencesVm>('save_external_app_preferences', { input });
   },
   copyImageToClipboard(input) {
     return invokeCommand('copy_image_to_clipboard', { source: input.source });

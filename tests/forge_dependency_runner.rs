@@ -3,7 +3,6 @@ use camino::Utf8PathBuf;
 use gold_band::app::App;
 use gold_band::dsl::WorkflowDsl;
 use gold_band::{
-    config::ProviderDiagnosticSnapshot,
     dsl::{NodeDsl, WorkerNode},
     workflow_dependency::{
         DependencyError, DependencyKind, DependencyUsage, WorkflowDependency, resources,
@@ -12,31 +11,20 @@ use gold_band::{
     workflow_model_binding::{WorkerModelBinding, WorkflowModelBindings, validate_and_inject},
 };
 use serde_json::json;
-use std::{collections::BTreeMap, fs, sync::Arc};
+use std::fs;
 
 #[path = "support/cli_fixture.rs"]
 mod cli_fixture;
 use cli_fixture::executable;
 #[path = "support/mcp_fixture.rs"]
 mod mcp_fixture;
+mod support;
 use mcp_fixture::CallReply;
 
 fn app() -> (tempfile::TempDir, App) {
     let temp = tempfile::tempdir().unwrap();
-    let app = App::new(Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap())
-        .with_provider_diagnostics_source(Arc::new(|| {
-            Ok(BTreeMap::from([(
-                "claude-acp".into(),
-                ProviderDiagnosticSnapshot {
-                    config_fingerprint: None,
-                    available: true,
-                    error: None,
-                    checked_at: "2026-08-14T00:00:00Z".into(),
-                    capabilities: None,
-                },
-            )]))
-        }));
-    (temp, app)
+    let app = App::new(Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap());
+    (temp, support::with_available_claude_diagnostics(app))
 }
 
 fn external(kind: DependencyKind) -> WorkflowDependency {

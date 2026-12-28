@@ -22,6 +22,7 @@ interface ExecutionPlanSaveBarProps<T> {
   onReload: () => void;
   onRecover?: () => void;
   dirty?: boolean;
+  currentUnavailable?: boolean;
   onRevert?: () => void;
   onViewIssues?: () => void;
 }
@@ -39,6 +40,7 @@ export function ExecutionPlanSaveBar<T>({
   onReload,
   onRecover,
   dirty = false,
+  currentUnavailable = false,
   onRevert,
   onViewIssues,
 }: ExecutionPlanSaveBarProps<T>) {
@@ -53,11 +55,13 @@ export function ExecutionPlanSaveBar<T>({
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             <Tabs value={session.activeSide} onValueChange={(value) => onSelectSide(value as ExecutionPlanSide)}>
               <TabsList className="h-8">
-                <TabsTrigger value="current">{t('executionPlan.currentRun')}</TabsTrigger>
+                <TabsTrigger value="current" disabled={currentUnavailable}>{t('executionPlan.currentRun')}</TabsTrigger>
                 <TabsTrigger value="next">{t('executionPlan.nextRun')}</TabsTrigger>
               </TabsList>
             </Tabs>
-            <Button type="button" variant="ghost" size="sm" className="shrink-0" onClick={onOpenUnsplit}>{t('executionPlan.unsplit')}</Button>
+            {!currentUnavailable && (
+              <Button type="button" variant="ghost" size="sm" className="shrink-0" onClick={onOpenUnsplit}>{t('executionPlan.unsplit')}</Button>
+            )}
           </div>
         ) : session.diverged ? (
           <p className="min-w-0 text-xs leading-5 text-muted-foreground">{t('executionPlan.diverged')}</p>

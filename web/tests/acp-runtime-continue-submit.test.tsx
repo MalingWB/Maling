@@ -11,6 +11,7 @@ const apiMocks = vi.hoisted(() => ({
   getAcpSession: vi.fn(),
   listServerConnections: vi.fn(),
   submitConversationPrompt: vi.fn(),
+  materializeConversationAttachments: vi.fn(),
   stopActiveSession: vi.fn(),
   showConversationMessageAttachment: vi.fn(),
   listConversationComposerDrafts: vi.fn(),
@@ -257,6 +258,7 @@ async function renderPausedDialog(options: {
   runtimeErrorFallback?: string | null;
   sessionStatus?: string;
   session?: Partial<AcpSessionVm>;
+  inlineContentMaxBytes?: number;
   showAttachmentWorkspace?: boolean;
 } = {}) {
   fixtureIndex += 1;
@@ -305,6 +307,7 @@ async function renderPausedDialog(options: {
           roleSelectionEnabled={options.isOrchestrated === false}
           connectionBinding={options.connectionBinding}
           session={nextSession}
+          inlineContentMaxBytes={options.inlineContentMaxBytes}
           projectId={`project-${id}`}
           taskId={`task-${id}`}
           runId={`run-${id}`}
@@ -476,6 +479,7 @@ beforeEach(() => {
   apiMocks.continueConversationRuntime.mockReset();
   apiMocks.recoverConversationRuntime.mockReset();
   apiMocks.getAcpSession.mockReset().mockResolvedValue(null);
+  apiMocks.materializeConversationAttachments.mockReset();
   apiMocks.submitConversationPrompt.mockReset().mockResolvedValue({
     kind: 'rejected',
     session: null,
@@ -877,9 +881,9 @@ describe('ACP runtime continue submission', () => {
     mockHistory();
     const skill = { name: 'review', description: 'Local review' };
     const native = { name: 'review', description: 'Native review' };
-    vi.spyOn(getRuntimeApi(), 'getAgentCommandCatalog').mockResolvedValue({
-      projectId: 'project', agentType: 'test', updatedAt: '', commands: [native], acpCommands: [native], skillCommands: [skill],
-    });
+    vi.spyOn(getRuntimeApi(), 'getAgentCommandCatalog').mockImplementation(async (agentType, _path, projectId, includeSkills) => ({
+      projectId: projectId!, agentType, updatedAt: '', acpCommands: [native], skillCommands: includeSkills ? [skill] : [],
+    }));
     const { container, root } = await renderPausedDialog({ initialDraft: contextDraft(), session: { cwd: '/project' } });
     try {
       const textarea = container.querySelector('textarea')!;
@@ -908,10 +912,10 @@ describe('ACP runtime continue submission', () => {
 
   it('offers both sources, suppresses duplicate picks and submits each selected skill once', async () => {
     const sources = ['./.claude/skills/aaa', '~/.claude/skills/zzz'];
-    vi.spyOn(getRuntimeApi(), 'getAgentCommandCatalog').mockResolvedValue({
-      projectId: 'project', agentType: 'test', updatedAt: '', commands: [], acpCommands: [],
-      skillCommands: sources.map(skillSource => ({ name: 'review', description: 'Review', skillSource })),
-    });
+    vi.spyOn(getRuntimeApi(), 'getAgentCommandCatalog').mockImplementation(async (agentType, _path, projectId, includeSkills) => ({
+      projectId: projectId!, agentType, updatedAt: '', acpCommands: [],
+      skillCommands: includeSkills ? sources.map(skillSource => ({ name: 'review', description: 'Review', skillSource })) : [],
+    }));
     const { container, root } = await renderPausedDialog({ session: { cwd: '/project' } });
     try {
       const textarea = container.querySelector('textarea')!;
@@ -984,7 +988,7 @@ describe('ACP runtime continue submission', () => {
     } finally { await unmount(root); }
   });
 
-  it('opens three same-name persisted images by canonical path and reuses only the selected image tab', async () => {
+  async function renderSameNamePersistedImages() {
     const images = [
       'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC',
       'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg+M8AAAICAQB7CYF4AAAAAElFTkSuQmCC',
@@ -1002,10 +1006,15 @@ describe('ACP runtime continue submission', () => {
       kind: 'userTextDelta', content: '', status: 'completed',
       raw: { attachments: [{ name: 'image.png', path, type: 'image/png', size: 69 }] },
     }));
-    const { container, root, id, session, render } = await renderPausedDialog({
+    const dialog = await renderPausedDialog({
       showAttachmentWorkspace: true,
-      session: { events },
+      session: { events, eventPage: { ...readySessionHistory().eventPage, loadedCount: events.length, total: events.length, newestSeq: events.length, newestCursor: String(events.length) } },
     });
+    return { ...dialog, images, paths };
+  }
+
+  it('opens three same-name persisted images by canonical path and reuses only the selected image tab', async () => {
+    const { container, root, id, session, images, paths } = await renderSameNamePersistedImages();
     try {
       const thumbnails = Array.from(container.querySelectorAll<HTMLButtonElement>('[data-acp-attachment-row="images"] button[aria-label="image.png"]'));
       expect(thumbnails).toHaveLength(3);
@@ -1037,6 +1046,17 @@ describe('ACP runtime continue submission', () => {
         expect(container.querySelector('[data-workspace-image-canvas] img')?.getAttribute('src')).toBe(images[index]);
         expect(container.querySelector('[data-attachment-workspace-count]')?.getAttribute('data-attachment-workspace-count')).toBe('3');
       }
+    } finally { await unmount(root); }
+  });
+
+  it('keeps the same image locator distinct across attempts and branches and reuses the original on return', async () => {
+    const { container, root, id, session, render, images, paths } = await renderSameNamePersistedImages();
+    try {
+      // Establish the same three already-open resources as the normal navigation case.
+      const thumbnails = container.querySelectorAll<HTMLButtonElement>('[data-acp-attachment-row="images"] button[aria-label="image.png"]');
+      expect(thumbnails).toHaveLength(3);
+      for (const thumbnail of thumbnails) await flushInteraction(() => thumbnail.click());
+      expect(container.querySelector('[data-attachment-workspace-count]')?.getAttribute('data-attachment-workspace-count')).toBe('3');
       // The same canonical relative path in another attempt or branch is a
       // different workspace resource, never an alias of the original tab.
       const otherAttempt = { ...session, attemptId: `${session.attemptId}-other` };
@@ -1604,6 +1624,43 @@ describe('ACP runtime continue submission', () => {
     }
   });
 
+  it('keeps the ACP command and typed suffix inline and sends only the oversized paste as an attachment', async () => {
+    const { container, root } = await renderPausedDialog({
+      isOrchestrated: false,
+      inlineContentMaxBytes: 10,
+      session: { availableCommands: [{ name: 'status', description: 'Show status' }] },
+    });
+    try {
+      const textarea = container.querySelector('textarea')!;
+      await setTextareaValue(textarea, '/status ');
+      expect(textarea.value).toBe(' ');
+      await setTextareaValue(textarea, `${textarea.value}check the project`);
+      expect(container.querySelector('[data-composer-attachment-chip]')).toBeNull();
+      const text = 'oversized paste';
+      const paste = new Event('paste', { bubbles: true, cancelable: true });
+      Object.defineProperty(paste, 'clipboardData', { value: { getData: () => text } });
+      await act(async () => { textarea.dispatchEvent(paste); });
+      expect(paste.defaultPrevented).toBe(true);
+      expect(textarea.value).toBe(' check the project');
+      expect(container.querySelectorAll('[data-composer-attachment-chip]')).toHaveLength(1);
+
+      apiMocks.materializeConversationAttachments.mockResolvedValue([{ path: 'C:/project/paste.txt' }]);
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('[data-acp-send="true"]')!.click();
+        await vi.waitFor(() => expect(apiMocks.submitConversationPrompt).toHaveBeenCalledTimes(1));
+      });
+      expect(apiMocks.materializeConversationAttachments).toHaveBeenCalledWith([
+        expect.objectContaining({ dataBase64: btoa(text) }),
+      ]);
+      const args = apiMocks.submitConversationPrompt.mock.calls[0];
+      expect(args[6]).toEqual({ displayText: '/status check the project', quotes: [], workspaceFiles: [] });
+      expect(args[11]).toEqual(['C:/project/paste.txt']);
+      expect(apiMocks.continueConversationRuntime).not.toHaveBeenCalled();
+    } finally {
+      await unmount(root);
+    }
+  });
+
   it('keeps the send button and Enter on the ordinary conversation path', async () => {
     const { container, root } = await renderPausedDialog();
     try {
@@ -1620,6 +1677,8 @@ describe('ACP runtime continue submission', () => {
         container.querySelector<HTMLButtonElement>('[data-acp-send="true"]')?.click();
       });
       expect(apiMocks.submitConversationPrompt).toHaveBeenCalledTimes(1);
+      expect(apiMocks.submitConversationPrompt.mock.calls[0][6].displayText).toBe('普通发送');
+      expect(apiMocks.submitConversationPrompt.mock.calls[0][11]).toBeUndefined();
       expect(apiMocks.continueConversationRuntime).not.toHaveBeenCalled();
 
       apiMocks.submitConversationPrompt.mockClear();
@@ -2382,6 +2441,7 @@ describe('ACP Direct queue submission', () => {
       );
     });
     apiMocks.getConversationQueuedPrompt.mockResolvedValue({
+      editRevision: 9,
       draft: {
         content: '排队中的这条要完整回到输入框',
         quotes: [],
@@ -2407,6 +2467,7 @@ describe('ACP Direct queue submission', () => {
       // The composer accepted the payload, so the durable item is consumed now.
       expect(apiMocks.deleteConversationQueuedPrompt).toHaveBeenCalledTimes(1);
       expect(apiMocks.deleteConversationQueuedPrompt.mock.calls[0][6]).toBe('queue-item-1');
+      expect(apiMocks.deleteConversationQueuedPrompt.mock.calls[0][7]).toEqual({ confirmEdit: 9 });
       expect(apiMocks.releaseConversationQueuedPromptEdit).not.toHaveBeenCalled();
       const textarea = container.querySelector<HTMLTextAreaElement>('textarea');
       expect(textarea?.value).toBe('排队中的这条要完整回到输入框');
@@ -2486,6 +2547,7 @@ describe('ACP Direct queue submission', () => {
         seedRoot.render(<LateDraftSeeder />);
       });
       return {
+        editRevision: 11,
         draft: {
           content: '这条排队内容不能因为恢复冲突而丢失',
           quotes: [],
@@ -2504,6 +2566,7 @@ describe('ACP Direct queue submission', () => {
       // Read/consume separation: a rejected handoff must not consume the item.
       expect(apiMocks.getConversationQueuedPrompt).toHaveBeenCalledTimes(1);
       expect(apiMocks.releaseConversationQueuedPromptEdit).toHaveBeenCalledTimes(1);
+      expect(apiMocks.releaseConversationQueuedPromptEdit.mock.calls[0][7]).toBe(11);
       expect(apiMocks.deleteConversationQueuedPrompt).not.toHaveBeenCalled();
       expect(container.querySelector('[data-queue-item-id="queue-item-1"]')).toBeTruthy();
       expect(container.textContent).toContain('输入框状态已变化，无法恢复这条待发送内容。');

@@ -7,6 +7,7 @@ import { useTranslation } from 'react-i18next';
 import {
   loadWorkspaceLanguageForPath,
   workspaceEditorTheme,
+  workspaceStructureExtensions,
   workspaceSyntaxHighlighting,
 } from './editor-extensions';
 import { EditorSelectionQuote } from './EditorSelectionQuote';
@@ -52,11 +53,12 @@ export function ReadonlyTextWorkspaceViewer({
     EditorView.lineWrapping,
     workspaceEditorTheme,
     workspaceSyntaxHighlighting,
+    workspaceStructureExtensions,
     ...(language ? [language] : []),
   ], [language]);
 
   if (markdown) {
-    return <ReadonlyMarkdownWorkspaceViewer documentKey={documentKey} value={value} quoteLabel={quoteLabel} />;
+    return <ReadonlyMarkdownWorkspaceViewer documentKey={documentKey} value={value} quoteLabel={quoteLabel} documentPath={name} />;
   }
 
   return (

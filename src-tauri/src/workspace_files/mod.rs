@@ -1,3 +1,6 @@
+pub mod documents;
+pub mod external_app_executable;
+pub mod external_apps;
 mod models;
 mod mutations;
 mod paths;
@@ -29,12 +32,19 @@ pub(crate) async fn resolve_file_link_locator(
     project_id: &str,
     workspace_path: Option<&str>,
     raw_href: &str,
+    base_canonical_path: Option<String>,
 ) -> CommandResult<WorkspaceFileLocatorVm> {
     let root = resolve_workspace_root(state, runtime, project_id, workspace_path).await?;
     let parse_root = root.clone();
     let raw_href = raw_href.to_string();
-    let (path, _) =
-        spawn_blocking_command(move || parse_file_link_from(&parse_root, &raw_href, None)).await?;
+    let (path, _) = spawn_blocking_command(move || {
+        parse_file_link_from(
+            &parse_root,
+            &raw_href,
+            base_canonical_path.as_deref().map(Path::new),
+        )
+    })
+    .await?;
     Ok(locator_for_path(&root, &path))
 }
 
@@ -117,7 +127,7 @@ pub(crate) fn read_file_from_directory_root(
         workspace_scope_path: None,
         config: gold_band::config::WorkspaceFilesConfig::default(),
     };
-    service::read_file(&root, &runtime, &path, None, false)
+    service::read_run_directory_file(&root, &runtime, &path)
 }
 
 #[tauri::command]
@@ -134,7 +144,13 @@ pub async fn search_workspace_files(
     )
     .await?;
     spawn_blocking_command(move || {
-        service::search_files(&root, &input.query, input.request_id, input.limit)
+        service::search_files_scoped(
+            &root,
+            &input.query,
+            input.request_id,
+            input.limit,
+            input.scope_relative_path.as_deref(),
+        )
     })
     .await
 }
@@ -284,6 +300,49 @@ pub async fn read_file_resource(
     Ok(snapshot)
 }
 
+/// One page of a table file (CSV/TSV/XLSX). Same root / external-grant authorization as reading;
+/// the page is parsed in the blocking pool and bounded by `tablePageRows`.
+#[tauri::command]
+pub async fn read_table_page(
+    state: State<'_, DesktopState>,
+    runtime: State<'_, WorkspaceFileRuntime>,
+    input: documents::ReadTablePageInput,
+) -> CommandResult<models::TablePageVm> {
+    let root = resolve_workspace_root(
+        state.inner(),
+        runtime.inner(),
+        &input.project_id,
+        input.workspace_path.as_deref(),
+    )
+    .await?;
+    let path = canonicalize_file(Path::new(&input.canonical_path), "read")?;
+    authorize_external_if_needed(
+        runtime.inner(),
+        &root.project_id,
+        &root.path,
+        &path,
+        input.external_access_token.as_deref(),
+        "read",
+    )?;
+    let (sheet, offset, limit, expected_revision) = (
+        input.sheet,
+        input.offset.unwrap_or(0),
+        input.limit,
+        input.expected_revision,
+    );
+    spawn_blocking_command(move || {
+        documents::read_table_page(
+            &root,
+            &path,
+            sheet.as_deref(),
+            offset,
+            limit,
+            expected_revision.as_ref(),
+        )
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn resolve_markdown_image(
     state: State<'_, DesktopState>,
@@ -376,7 +435,9 @@ fn resolve_markdown_image_from_root(
         WorkspaceFileSnapshotVm::Unsupported {
             limitation_code, ..
         } => MarkdownImagePreviewVm::Unsupported { limitation_code },
-        WorkspaceFileSnapshotVm::Text { .. } => MarkdownImagePreviewVm::Unsupported {
+        WorkspaceFileSnapshotVm::Text { .. }
+        | WorkspaceFileSnapshotVm::Table { .. }
+        | WorkspaceFileSnapshotVm::Document { .. } => MarkdownImagePreviewVm::Unsupported {
             limitation_code: "workspace-file.format-unsupported".to_owned(),
         },
     })
@@ -517,6 +578,54 @@ pub async fn rename_workspace_entry(
         let source = resolve_workspace_entry_path(&root, &input.relative_path)?;
         let _reservation = windows.reserve_file_rename(&source)?;
         mutations::rename_entry(&root, &source, &input.new_name)
+    })
+    .await
+}
+
+/// Cut → paste: moves an entry into another directory of the same root. The detached-window
+/// reservation of the source path is held for the whole move, like a rename.
+#[tauri::command]
+pub async fn move_workspace_entry(
+    state: State<'_, DesktopState>,
+    runtime: State<'_, WorkspaceFileRuntime>,
+    windows: State<'_, WorkspaceWindows>,
+    input: TransferWorkspaceEntryInput,
+) -> CommandResult<WorkspaceDirectoryEntryVm> {
+    let root = resolve_workspace_root(
+        state.inner(),
+        runtime.inner(),
+        &input.project_id,
+        input.workspace_path.as_deref(),
+    )
+    .await?;
+    let windows = windows.inner().clone();
+    spawn_blocking_command(move || {
+        let source = resolve_workspace_entry_path(&root, &input.relative_path)?;
+        let target_parent = resolve_workspace_directory(&root, &input.target_parent_relative_path)?;
+        let _reservation = windows.reserve_file_rename(&source)?;
+        mutations::move_entry(&root, &source, &target_parent, None)
+    })
+    .await
+}
+
+/// Copy → paste: copies a file or directory; an occupied name gets the next free Explorer-style name.
+#[tauri::command]
+pub async fn copy_workspace_entry(
+    state: State<'_, DesktopState>,
+    runtime: State<'_, WorkspaceFileRuntime>,
+    input: TransferWorkspaceEntryInput,
+) -> CommandResult<WorkspaceDirectoryEntryVm> {
+    let root = resolve_workspace_root(
+        state.inner(),
+        runtime.inner(),
+        &input.project_id,
+        input.workspace_path.as_deref(),
+    )
+    .await?;
+    spawn_blocking_command(move || {
+        let source = resolve_workspace_entry_path(&root, &input.relative_path)?;
+        let target_parent = resolve_workspace_directory(&root, &input.target_parent_relative_path)?;
+        mutations::copy_entry(&root, &source, &target_parent)
     })
     .await
 }
@@ -701,22 +810,123 @@ fn authorize_external_if_needed(
         .map(Some)
 }
 
+/// `request_origin` is the origin of the webview that asked for the preview. Document viewers read
+/// the bytes with `fetch`, which is cross-origin from the app (`tauri.localhost`) to this scheme
+/// (`gold-band-preview.localhost`), so — exactly like Tauri's asset protocol — the response names
+/// that origin in `Access-Control-Allow-Origin`, failures included; otherwise the browser hides the
+/// response and the viewer can only report a generic failure.
 pub fn preview_protocol_response(
     runtime: &WorkspaceFileRuntime,
     request_path: &str,
+    request_origin: Option<&str>,
 ) -> tauri::http::Response<Vec<u8>> {
     let path = request_path.trim_matches('/');
     let (token, static_frame) = path
         .strip_suffix("/static")
         .map(|token| (token, true))
         .unwrap_or((path, false));
-    runtime.preview_protocol_response(token, static_frame)
+    let mut response = runtime.preview_protocol_response(token, static_frame);
+    if let Some(origin) = request_origin.and_then(|origin| origin.parse().ok()) {
+        response
+            .headers_mut()
+            .insert(tauri::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+    }
+    response
+}
+
+/// The origin of the webview identified by `label`, in the serialized form a browser compares
+/// against `Access-Control-Allow-Origin` (`http://tauri.localhost` in a packaged Windows build,
+/// `http://localhost:1420` in dev). `None` when the webview or its origin is unknown, which leaves
+/// the response opaque to `fetch` instead of naming an origin nobody asked with.
+pub fn webview_origin<R: tauri::Runtime>(app: &tauri::AppHandle<R>, label: &str) -> Option<String> {
+    use tauri::Manager;
+    let url = app.get_webview(label)?.url().ok()?;
+    match url.origin() {
+        url::Origin::Tuple(..) => Some(url.origin().ascii_serialization()),
+        url::Origin::Opaque(_) => None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn run_directory_delimited_files_use_the_existing_readonly_text_preview() {
+        let dir = tempdir().unwrap();
+        for (name, body) in [
+            ("report.csv", "name,value\n苹果,2\n"),
+            ("report.tsv", "name\tvalue\nitem\t3\n"),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            let snapshot = read_file_from_directory_root(
+                "project".into(),
+                dir.path().to_owned(),
+                path.clone(),
+                WorkspaceFileRuntime::default(),
+            )
+            .unwrap();
+            let WorkspaceFileSnapshotVm::Text {
+                content,
+                editable,
+                external_access_grant,
+                ..
+            } = snapshot
+            else {
+                panic!("run directories need a text snapshot for {name}");
+            };
+            assert_eq!(content, body);
+            assert!(!editable);
+            assert!(external_access_grant.is_none());
+            let root = image_test_root(dir.path());
+            assert!(matches!(
+                service::read_file(&root, &WorkspaceFileRuntime::default(), &path, None, false)
+                    .unwrap(),
+                WorkspaceFileSnapshotVm::Table { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn run_directory_delimited_preview_retains_text_and_scope_limits() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("preview.tsv");
+        let utf16: Vec<u8> = "\u{feff}name\tvalue\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        std::fs::write(&path, utf16).unwrap();
+        let read = |candidate: &Path| {
+            read_file_from_directory_root(
+                "project".into(),
+                dir.path().to_owned(),
+                candidate.to_owned(),
+                WorkspaceFileRuntime::default(),
+            )
+        };
+        assert!(
+            matches!(read(&path).unwrap(), WorkspaceFileSnapshotVm::Text { encoding, content, editable: false, .. } if encoding == "utf-16le-bom" && content == "name\tvalue\n")
+        );
+        let mut root = image_test_root(dir.path());
+        root.config.text_read_only_max_bytes = 2;
+        assert!(
+            matches!(service::read_run_directory_file(&root, &WorkspaceFileRuntime::default(), &path).unwrap(), WorkspaceFileSnapshotVm::Unsupported { limitation_code, .. } if limitation_code == "workspace-file.too-large")
+        );
+        std::fs::write(&path, [b'x', 0, b'y']).unwrap();
+        assert!(matches!(
+            read(&path).unwrap(),
+            WorkspaceFileSnapshotVm::Unsupported { .. }
+        ));
+        let other = tempdir().unwrap();
+        let outside = other.path().join("other.csv");
+        std::fs::write(&outside, b"a,b").unwrap();
+        assert_eq!(
+            read(&outside).unwrap_err().code,
+            "conversation-directory.path-outside-root"
+        );
+    }
 
     #[test]
     fn markdown_image_workspace_source_requires_no_markdown_document() {
@@ -754,14 +964,68 @@ mod tests {
         );
         assert_eq!((width, height, mime_type.as_str()), (3, 2, "image/png"));
         assert_eq!(
-            preview_protocol_response(&runtime, &preview_grant.token).body(),
+            preview_protocol_response(&runtime, &preview_grant.token, None).body(),
             &std::fs::read(image_path).unwrap()
         );
         runtime.release_preview(&preview_grant.token).unwrap();
         assert!(
-            !preview_protocol_response(&runtime, &preview_grant.token)
+            !preview_protocol_response(&runtime, &preview_grant.token, None)
                 .status()
                 .is_success()
+        );
+    }
+
+    #[test]
+    fn preview_protocol_names_the_requesting_webview_origin_for_fetch() {
+        let dir = tempdir().unwrap();
+        let root = image_test_root(dir.path());
+        let image_path = root.path.join("docs/overview.png");
+        std::fs::create_dir(image_path.parent().unwrap()).unwrap();
+        write_test_png(&image_path);
+        let runtime = WorkspaceFileRuntime::default();
+        let revision = service::revision_for_path(&image_path).unwrap();
+        let grant = runtime
+            .issue_preview(
+                root.project_id.clone(),
+                image_path.clone(),
+                revision,
+                "image/png".to_string(),
+                60,
+            )
+            .unwrap();
+        let app_origin = tauri::http::header::HeaderValue::from_static("http://tauri.localhost");
+
+        // Document viewers read the bytes with `fetch` from the app webview, which is a
+        // different origin than this scheme on Windows; the response must name it.
+        let response =
+            preview_protocol_response(&runtime, &grant.token, Some("http://tauri.localhost"));
+        assert!(response.status().is_success());
+        assert_eq!(
+            response
+                .headers()
+                .get(tauri::http::header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            Some(&app_origin)
+        );
+
+        // Without a known webview origin the bytes stay opaque to fetch; <img> sources still work.
+        let response = preview_protocol_response(&runtime, &grant.token, None);
+        assert!(response.status().is_success());
+        assert!(
+            !response
+                .headers()
+                .contains_key(tauri::http::header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        );
+
+        // Failures are readable too, so the viewer reports the real status instead of a CORS error.
+        runtime.release_preview(&grant.token).unwrap();
+        let response =
+            preview_protocol_response(&runtime, &grant.token, Some("http://tauri.localhost"));
+        assert_eq!(response.status(), tauri::http::StatusCode::GONE);
+        assert_eq!(
+            response
+                .headers()
+                .get(tauri::http::header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            Some(&app_origin)
         );
     }
 

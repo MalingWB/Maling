@@ -49,6 +49,25 @@ export const semanticThemeTokensSchema = z.object({
   scrollbarThumb: z.string(), scrollbarThumbHover: z.string(),
 }).strict();
 
+// Syntax palette shared by the CodeMirror editor and the chat Shiki code blocks (`--gb-code-*`).
+// Mirrors `theme-sdk/src/contract.mjs`; the SDK enforces contrast against `semantic.editor`.
+export const CODE_TOKEN_NAMES = [
+  'comment', 'keyword', 'controlKeyword', 'string', 'number', 'constant', 'type', 'function',
+  'variable', 'property', 'operator', 'punctuation', 'tagName', 'attributeName', 'regexp',
+  'annotation', 'invalid', 'heading', 'link',
+] as const;
+export type CodeTokenName = (typeof CODE_TOKEN_NAMES)[number];
+export const codeTokensSchema = z.object({
+  comment: z.string(), keyword: z.string(), controlKeyword: z.string(), string: z.string(),
+  number: z.string(), constant: z.string(), type: z.string(), function: z.string(), variable: z.string(),
+  property: z.string(), operator: z.string(), punctuation: z.string(), tagName: z.string(),
+  attributeName: z.string(), regexp: z.string(), annotation: z.string(), invalid: z.string(),
+  heading: z.string(), link: z.string(),
+}).strict();
+export type CodeTokens = z.infer<typeof codeTokensSchema>;
+export function codeCssVariable(name: CodeTokenName): string {
+  return `--gb-code-${name.replace(/[A-Z]/gu, (letter) => `-${letter.toLowerCase()}`)}`;
+}
 export const materialTokensSchema = z.object({
   model: z.enum(['solid', 'frosted', 'liquid']), surfaceOpacity: z.number().min(0).max(1), borderHighlight: z.string(),
   surfaceOverlay: z.string(), blur: z.number().min(0).max(60), saturate: z.number().min(100).max(200),
@@ -131,7 +150,7 @@ const wallpaperDescriptorSchema = z.object({
 const wallpaperSlotMapSchema = z.partialRecord(themeWallpaperSlotSchema, wallpaperDescriptorSchema);
 const wallpaperMapSchema = z.object({ light: wallpaperSlotMapSchema, dark: wallpaperSlotMapSchema }).strict();
 const themeSchemeSchema = z.object({
-  windowSurface: z.string(), preview: previewPaletteSchema, semantic: semanticThemeTokensSchema, material: materialTokensSchema,
+  windowSurface: z.string(), preview: previewPaletteSchema, semantic: semanticThemeTokensSchema, code: codeTokensSchema, material: materialTokensSchema,
   shape: shapeTokensSchema, elevation: elevationTokensSchema, motion: motionTokensSchema, scrollbar: scrollbarTokensSchema,
   typography: typographyPresetSchema, avatars: avatarPresetSchema,
 }).strict();

@@ -13,6 +13,7 @@ vi.mock('@/components/workspace/files/editor-extensions', () => ({
   loadWorkspaceLanguageForPath: async () => null,
   workspaceEditorTheme: [],
   workspaceSyntaxHighlighting: [],
+  workspaceStructureExtensions: [],
 }));
 
 vi.mock('@/components/workspace/files/ReadonlyMarkdownWorkspaceViewer', () => ({

@@ -1,6 +1,9 @@
 pub mod configuration;
 pub mod core_state;
+mod publish;
 pub mod sqlite;
+pub use publish::publish_noreplace;
+pub(crate) use publish::rename_at;
 
 use crate::config::{
     ManagedAgentId, ProjectIdentityConfig, SettingsConfig, project_identity_config,
@@ -450,6 +453,14 @@ impl GoldBandPaths {
 
     pub fn conversation_worktrees_dir(&self) -> Utf8PathBuf {
         self.runtime_root.join("worktrees")
+    }
+
+    /// The working directory of workflow-generation ("Forge") agent sessions: an app-owned,
+    /// project-less directory under this project's runtime root. The agent never runs in the
+    /// project itself, so it cannot auto-load the project's `CLAUDE.md`, `.claude/` or `.mcp.json`;
+    /// materials reach it as absolute paths under the task directory instead.
+    pub fn forge_workspace_dir(&self) -> Utf8PathBuf {
+        self.runtime_root.join("forge-workspace")
     }
 
     pub fn scheduled_tasks_dir(&self) -> Utf8PathBuf {
@@ -1204,9 +1215,33 @@ pub fn write_json<T: Serialize>(path: &Utf8Path, value: &T) -> Result<()> {
     write_json_unlocked(path, value)
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_JSON_WRITE: std::cell::RefCell<Option<(Utf8PathBuf, Option<&'static str>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn fail_json_write_once(path: Utf8PathBuf, phase: Option<&'static str>) {
+    FAIL_JSON_WRITE.with(|failure| failure.replace(Some((path, phase))));
+}
+
 fn write_json_unlocked<T: Serialize>(path: &Utf8Path, value: &T) -> Result<()> {
     ensure_parent_dir(path)?;
     let content = serde_json::to_vec_pretty(value)?;
+    #[cfg(test)]
+    if FAIL_JSON_WRITE.with(|failure| {
+        let mut failure = failure.borrow_mut();
+        let matches = failure.as_ref().is_some_and(|(target, phase)| {
+            target.as_path() == path
+                && phase.is_none_or(|phase| {
+                    serde_json::from_slice::<serde_json::Value>(&content).unwrap()["phase"] == phase
+                })
+        });
+        matches && failure.take().is_some()
+    }) {
+        anyhow::bail!("injected-json-write");
+    }
     atomic_write_file(path.as_std_path(), |file| -> Result<()> {
         file.write_all(&content)?;
         Ok(())

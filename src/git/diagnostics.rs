@@ -119,7 +119,9 @@ pub(crate) fn command_output(
     args: &[&str],
     prepare: impl FnOnce() -> anyhow::Result<Command>,
 ) -> anyhow::Result<Output> {
-    command_output_with(args, prepare, |mut command| Ok(command.output()?))
+    command_output_with(args, prepare, |mut command| {
+        Ok(crate::process::admitted_output(&mut command)?)
+    })
 }
 
 pub(crate) fn command_output_with(

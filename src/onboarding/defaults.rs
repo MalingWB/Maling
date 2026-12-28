@@ -63,10 +63,7 @@ fn ready_agent<'a>(
         .as_ref()
         .and_then(|agents| agents.get(&profile.agent_id))
         .ok_or_else(|| SetupError::new("setup.agent-unavailable"))?;
-    if !diagnostic.available
-        || diagnostic.config_fingerprint.as_deref()
-            != Some(config.diagnostic_fingerprint()?.as_str())
-    {
+    if !diagnostic.available {
         return Err(SetupError::new("setup.agent-unavailable").into());
     }
     Ok(config)
@@ -175,7 +172,11 @@ fn project(
     store: &WorkflowTemplateStore,
     selection: &DefaultSetupSelection,
 ) -> Result<(DefaultSetupPreview, WorkflowTemplateStore)> {
-    let diagnostics = app.provider_diagnostics();
+    let agents = settings
+        .agents
+        .as_ref()
+        .ok_or_else(|| SetupError::new("setup.agent-unavailable"))?;
+    let diagnostics = app.provider_diagnostics_for(agents, [selection.profile.agent_id.as_str()]);
     let diagnostic = diagnostics
         .get(selection.profile.agent_id.as_str())
         .ok_or_else(|| SetupError::new("setup.agent-unavailable"))?;
@@ -252,7 +253,7 @@ fn project(
         let executable = validate_and_inject(
             &template.workflow,
             &template.model_bindings,
-            settings.agents.as_ref().expect("ready agent validated"),
+            agents,
             &diagnostics,
         )?;
         validate_workflow_snapshot(executable)?;

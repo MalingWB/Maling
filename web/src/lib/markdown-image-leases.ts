@@ -1,5 +1,5 @@
 import { releaseWorkspaceFilePreview, resolveMarkdownImage } from '@/api';
-import type { MarkdownImagePreviewVm, WorkspaceFilesVm, WorkspaceRootRef } from '@/types';
+import type { MarkdownImagePreviewVm, MarkdownImageSource, WorkspaceFilesVm, WorkspaceRootRef } from '@/types';
 
 export type LocalImageState =
   | { kind: 'loading' }
@@ -39,6 +39,8 @@ export class MarkdownImageLeases {
       resolve: input => resolveMarkdownImage(input),
       release: token => releaseWorkspaceFilePreview(token),
     },
+    /** Resolution base: the workspace root for chat, or the owning document for rendered files. */
+    private readonly source: MarkdownImageSource = { kind: 'workspace' },
   ) {}
 
   acquire(source: string, listener: Listener): LocalImageLease {
@@ -110,7 +112,7 @@ export class MarkdownImageLeases {
   private async read(entry: Entry) {
     let next: LocalImageState;
     try {
-      const result = await this.io.resolve({ ...this.root, source: { kind: 'workspace' }, rawSrc: entry.source });
+      const result = await this.io.resolve({ ...this.root, source: this.source, rawSrc: entry.source });
       next = result.kind === 'ready' ? result : {
         kind: 'error',
         code: result.kind === 'unsupported' ? result.limitationCode : 'workspace-file.path-outside-workspace',

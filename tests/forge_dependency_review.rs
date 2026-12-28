@@ -91,12 +91,19 @@ fn approval_reserves_space_for_revocation_even_without_files() {
     for revision in 2..=6 {
         assert!(turn(&app, &id, &format!("step-{revision}"), clarify()).spec_updated);
     }
-    let mut projection = json!(app.forge_spec_for_instance(&id, &uuid).unwrap().unwrap());
-    projection["generationConfirmed"] = json!(false);
-    projection["consensus"] = json!("");
+    // Calibrate against the authoring payload, not the UI preview. Each ASCII 'x'
+    // takes one JSON byte, so removing the reported excess fills revision 7 exactly.
+    const BUDGET: usize = 96 * 1024;
     let mut plan = clarify();
-    plan["consensus"] =
-        json!("x".repeat(96 * 1024 - serde_json::to_vec(&projection).unwrap().len()));
+    plan["consensus"] = json!("x".repeat(BUDGET));
+    let probe = turn(&app, &id, "measure-baseline", plan.clone());
+    assert!(!probe.spec_updated);
+    let Some(ForgeError::BaselineTooLarge { bytes, budget, .. }) = probe.error else {
+        panic!("expected the oversized baseline to report its byte count");
+    };
+    assert_eq!(budget, BUDGET);
+    assert_eq!(app.forge_spec(&id).unwrap().unwrap().revision, 6);
+    plan["consensus"] = json!("x".repeat(BUDGET - (bytes - budget)));
     assert!(turn(&app, &id, "at-limit", plan).spec_updated);
     let revision = app.forge_spec(&id).unwrap().unwrap().revision;
     assert_eq!(revision, 7);
@@ -104,9 +111,9 @@ fn approval_reserves_space_for_revocation_even_without_files() {
     assert!(
         matches!(
             result.unwrap_err().downcast_ref::<ForgeError>(),
-            Some(ForgeError::BaselineTooLarge { .. })
+            Some(ForgeError::BaselineTooLarge { bytes, budget, .. }) if *budget == BUDGET && *bytes == BUDGET + 1
         ),
-        "must reserve revision 10 for cancellation"
+        "must reserve the extra revision digit at revision 10 for cancellation"
     );
     assert_eq!(app.forge_spec(&id).unwrap().unwrap().revision, revision);
     assert!(turn(&app, &id, "shorter", clarify()).spec_updated);

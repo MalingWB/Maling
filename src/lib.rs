@@ -1,3 +1,9 @@
+#[cfg(test)]
+extern crate self as gold_band;
+#[cfg(test)]
+#[path = "../tests/fixtures/git_environment.rs"]
+mod git_environment;
+
 pub mod acp;
 pub mod agent_catalog;
 pub mod app;
@@ -11,6 +17,7 @@ pub mod dsl;
 pub mod dynamic;
 pub mod dynamic_store;
 pub mod execution_plan;
+pub mod external_apps;
 pub mod forge;
 pub mod frontmatter;
 pub mod git;

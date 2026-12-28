@@ -4,12 +4,12 @@
     "officialRegistry": {
       "url": "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json",
       "registryVersion": "1.0.0",
-      "fetchedAt": "2026-12-16T09:06:23.923Z"
+      "fetchedAt": "2026-12-24T07:24:32.664Z"
     },
     "localSupplement": {
       "path": "resources/acp-registry-local.json",
       "sha256": "d70b263121be8c4e3d68e080bb947b5b100bc0b477c1c85ac3e3a831a7beb55a",
-      "fetchedAt": "2026-12-16T09:06:23.923Z"
+      "fetchedAt": "2026-12-24T07:24:32.664Z"
     }
   },
   "agents": [
@@ -48,7 +48,7 @@
     {
       "id": "codebuddy-code",
       "label": "CodeBuddy Code",
-      "version": "2.191.3",
+      "version": "2.191.6",
       "provenance": {
         "sourceKind": "official-registry",
         "integrationOrigin": "official",
@@ -62,7 +62,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "@tencent-ai/codebuddy-code@2.191.3",
+        "@tencent-ai/codebuddy-code@2.191.6",
         "--acp"
       ],
       "localLaunch": {
@@ -289,7 +289,7 @@
     {
       "id": "cursor",
       "label": "Cursor",
-      "version": "2026.12.14",
+      "version": "2026.12.15",
       "provenance": {
         "sourceKind": "official-registry",
         "integrationOrigin": "official",
@@ -319,7 +319,7 @@
     {
       "id": "gemini",
       "label": "Gemini",
-      "version": "0.74.0",
+      "version": "0.74.1",
       "provenance": {
         "sourceKind": "official-registry",
         "integrationOrigin": "official",
@@ -333,7 +333,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "@google/gemini-cli@0.74.0",
+        "@google/gemini-cli@0.74.1",
         "--acp"
       ],
       "localLaunch": {
@@ -356,7 +356,7 @@
     {
       "id": "goose",
       "label": "Goose",
-      "version": "1.63.0",
+      "version": "1.64.0",
       "provenance": {
         "sourceKind": "official-registry",
         "integrationOrigin": "official",
@@ -384,7 +384,7 @@
     {
       "id": "qwen-code",
       "label": "Qwen Code",
-      "version": "0.30.3",
+      "version": "0.31.0",
       "provenance": {
         "sourceKind": "official-registry",
         "integrationOrigin": "official",
@@ -398,15 +398,13 @@
       "command": "npx",
       "args": [
         "-y",
-        "@qwen-code/qwen-code@0.30.3",
-        "--acp",
-        "--experimental-skills"
+        "@qwen-code/qwen-code@0.31.0",
+        "--acp"
       ],
       "localLaunch": {
         "command": "qwen",
         "args": [
-          "--acp",
-          "--experimental-skills"
+          "--acp"
         ]
       },
       "installedCommand": null,
@@ -421,7 +419,7 @@
     {
       "id": "opencode",
       "label": "OpenCode",
-      "version": "2.5.1",
+      "version": "2.6.7",
       "provenance": {
         "sourceKind": "official-registry",
         "integrationOrigin": "official",

@@ -18,6 +18,7 @@ import type {
   ConversationCreateResultVm,
   ConversationCreateInput,
   InstalledPluginVm,
+  ForgeAnswerVm,
   ForgeCompileOutcomeVm,
   ForgeSessionCreatedVm,
   ForgeOnFailureVm,
@@ -195,6 +196,11 @@ import type {
   MarkdownImagePreviewVm,
   WriteFileResourceInput,
   OpenFileWithSystemAppInput,
+  ReadTablePageInput,
+  TablePageVm,
+  OpenWithExternalAppInput,
+  ExternalAppEntryVm,
+  ExternalAppPreferencesVm,
   TurnFileLocatorVm,
   TurnFileChangeSetVm,
   FileComparisonVm,
@@ -326,9 +332,12 @@ export interface ConversationPromptQueueMutationVm {
 }
 
 export interface ConversationPromptQueueReadVm {
+  editRevision: number;
   draft: ConversationQueuedPromptDraftVm;
   lifecycle?: ConversationAttemptLifecycleVm | null;
 }
+
+export type QueuedPromptDeleteIntent = 'user' | { confirmEdit: number };
 
 export interface AttachmentFileRef {
   path: string;
@@ -336,6 +345,12 @@ export interface AttachmentFileRef {
   size: number;
   previewUrl?: string | null;
   contentUrl?: string | null;
+}
+
+/** An executable the user picked for a custom "打开方式" command, named the way its publisher calls it. */
+export interface PickedExternalAppExecutable {
+  path: string;
+  label: string;
 }
 
 export interface MaterializeAttachmentFileInput {
@@ -389,6 +404,7 @@ export interface BrowserAllowLocalAccessInput extends BrowserPageIdInput {
 export interface BrowserResolveLocalHtmlInput {
   projectId: string;
   workspacePath: string | null;
+  baseCanonicalPath?: string | null;
   target: { kind: 'href'; href: string } | { kind: 'path'; path: string };
 }
 
@@ -531,7 +547,10 @@ export interface RuntimeApi {
   cancelPersonalAnalyticsInsights(operationId: string): Promise<AgentInsightOperationVm>;
   cancelPersonalAnalytics(operationId: string): Promise<PersonalAnalyticsSnapshotVm>;
   subscribePersonalAnalyticsUpdates?(listener: (snapshot: PersonalAnalyticsSnapshotVm) => void): Promise<() => void>;
-  getAgentCommandCatalog(agentType: string, workspacePath: string): Promise<import('../types').AcpCommandCatalogVm | null>;
+  getAgentCommandCatalog(agentType: string, workspacePath: string, projectId?: string, includeSkills?: boolean): Promise<import('../types').AcpCommandCatalogVm>;
+  probeAgent(agentType: string, requestId: string, reason: import('../types').AgentProbeReason, projectId?: string, workspacePath?: string): Promise<import('../types').AgentProbeOutcome>;
+  cancelAgentProbe(requestId: string): Promise<void>;
+  startAgentDiagnostics(): Promise<void>;
   createAgent(agentType: string, input: ManagedAgentInput): Promise<AgentRegistryVm>;
   updateAgent(agentType: string, input: ManagedAgentInput): Promise<AgentRegistryVm>;
   deleteAgent(agentType: string): Promise<AgentRegistryVm>;
@@ -598,6 +617,10 @@ export interface RuntimeApi {
   retryCurrentNode(request: import('../types').RetryCurrentNodeRequest): Promise<import('../types').RetryCurrentNodeAcceptedVm>;
   rerunFailedNode(request: import('../types').RetryCurrentNodeRequest): Promise<import('../types').RetryCurrentNodeAcceptedVm>;
   getLogPage(query: LogQueryInput): Promise<LogPageVm>;
+  reenterAcpSession(input: import('../types').AcpReentryInput): Promise<import('../types').AcpReentryVm>;
+  inspectAcpLogDamage(input: import('../types').AcpLogInspectionInput): Promise<import('../types').AcpLogInspectionVm>;
+  cancelAcpLogInspection(requestId: string): Promise<void>;
+  repairAcpLogTail(input: import('../types').AcpLogRepairInput): Promise<import('../types').AcpLogRepairVm>;
   getAcpSession(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, query?: AcpSessionQueryInput, fallback?: AcpSessionVm | null, outerNodeId?: string | null, outerAttemptId?: string | null): Promise<AcpSessionVm | null>;
   getConversationTurnIndex(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, branchId?: string | null, afterSeq?: number | null, outerNodeId?: string | null, outerAttemptId?: string | null): Promise<import('../types').ConversationTurnIndexEntryVm[]>;
   getAcpActivityDetail(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, query: import('../types').AcpActivityDetailQueryInput, outerNodeId?: string | null, outerAttemptId?: string | null): Promise<import('../types').AcpActivityDetailVm>;
@@ -642,8 +665,8 @@ export interface RuntimeApi {
   submitConversationPrompt(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, input: import('../types').ConversationPromptInput, promptId?: string | null, fallback?: AcpSessionVm | null, outerNodeId?: string | null, outerAttemptId?: string | null, attachmentPaths?: string[]): Promise<ConversationPromptSubmitVm>;
   reorderConversationQueuedPrompts(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, expectedRevision: number, orderedItemIds: string[], outerNodeId?: string | null, outerAttemptId?: string | null): Promise<ConversationPromptQueueMutationVm>;
   getConversationQueuedPrompt(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, itemId: string, outerNodeId?: string | null, outerAttemptId?: string | null): Promise<ConversationPromptQueueReadVm>;
-  releaseConversationQueuedPromptEdit(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, itemId: string, outerNodeId?: string | null, outerAttemptId?: string | null): Promise<ConversationPromptQueueMutationVm>;
-  deleteConversationQueuedPrompt(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, itemId: string, outerNodeId?: string | null, outerAttemptId?: string | null): Promise<ConversationPromptQueueMutationVm>;
+  releaseConversationQueuedPromptEdit(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, itemId: string, editRevision: number, outerNodeId?: string | null, outerAttemptId?: string | null): Promise<ConversationPromptQueueMutationVm>;
+  deleteConversationQueuedPrompt(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, itemId: string, intent: QueuedPromptDeleteIntent, outerNodeId?: string | null, outerAttemptId?: string | null): Promise<ConversationPromptQueueMutationVm>;
   useConversationQueuedPrompt(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, itemId: string, interruptActive?: boolean, outerNodeId?: string | null, outerAttemptId?: string | null): Promise<ConversationPromptSubmitVm>;
   setConversationPromptQueueMode(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, mode: 'auto' | 'manual', outerNodeId?: string | null, outerAttemptId?: string | null): Promise<ConversationPromptQueueMutationVm>;
   clearConversationQueuedPrompts(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, outerNodeId?: string | null, outerAttemptId?: string | null): Promise<ConversationPromptQueueMutationVm>;
@@ -779,6 +802,9 @@ export interface RuntimeApi {
   forgeGetSpecSummary(projectId: string, taskId: string, taskUuid: string): Promise<import('./client').ForgeSpecSummaryVm | null>;
   forgeConfirmGeneration(projectId: string, taskId: string, taskUuid: string, revision: number, promptId: string, decisions?: DependencyDecision[]): Promise<ForgeSpecVm>;
   forgeReviewDependencies(projectId: string, taskId: string, taskUuid: string, revision: number, decisions: DependencyDecision[]): Promise<ForgeSpecVm>;
+  /** Records the user's decisions on open questions; returns the preview with them resolved. */
+  forgeReviewAnswerDefinition(projectId: string, taskId: string, taskUuid: string, revision: number): Promise<ForgeSpecVm>;
+  forgeRecordAnswers(projectId: string, taskId: string, taskUuid: string, revision: number, answers: ForgeAnswerVm[]): Promise<ForgeSpecVm>;
   pickWorkflowDependency(projectId: string, kind: DependencyKind): Promise<WorkflowDependency | null>;
   listWorkflowDependencyServers(projectId: string): Promise<Array<{ id: string; name: string }>>;
   checkWorkflowDependency(projectId: string, target: DependencyTarget): Promise<void>;
@@ -793,7 +819,7 @@ export interface RuntimeApi {
   listInstalledPlugins(projectId?: string | null): Promise<InstalledPluginVm[]>;
   forgeFromWorkflow(templateId: string): Promise<ForgeSpecVm>;
   forgeLaunchTrial(projectId: string, taskId: string, taskUuid: string): Promise<RunSummaryVm>;
-  forgeStartTrial(projectId: string, templateId: string, revision: string, intent: string): Promise<ForgeSessionCreatedVm>;
+  forgeStartTrial(projectId: string, templateId: string, revision: string, intent: string, owner: { taskId: string; taskUuid: string; draftRevision: number }): Promise<ForgeSessionCreatedVm>;
   /** 在预览里直接改某个阶段的失败策略；返回合并后的 Spec，目标无效时以 `forge/unknown-failure-target` 拒绝。 */
   forgeSetStageFailure(projectId: string, taskId: string, stageId: string, onFailure: ForgeOnFailureVm, taskUuid: string, expected: { revision: number; onFailure: ForgeOnFailureVm; manualCheck: boolean }): Promise<ForgeSpecVm>;
   /** 在预览里改某个并行组自身的失败策略；返回合并后的 Spec，路由破坏以结构化错误拒绝。 */
@@ -818,12 +844,14 @@ export interface RuntimeApi {
   openWorkspacePathInFileManager(root: WorkspaceRootRef, relativePath?: string): Promise<void>;
   createWorkspaceEntry(input: CreateWorkspaceEntryInput): Promise<WorkspaceDirectoryEntryVm>;
   renameWorkspaceEntry(root: WorkspaceRootRef, relativePath: string, newName: string): Promise<WorkspaceDirectoryEntryVm>;
+  moveWorkspaceEntry(root: WorkspaceRootRef, relativePath: string, targetParentRelativePath: string): Promise<WorkspaceDirectoryEntryVm>;
+  copyWorkspaceEntry(root: WorkspaceRootRef, relativePath: string, targetParentRelativePath: string): Promise<WorkspaceDirectoryEntryVm>;
   deleteWorkspaceEntry(root: WorkspaceRootRef, relativePath: string): Promise<WorkspaceEntryDeletionVm>;
   restoreWorkspaceEntry(root: WorkspaceRootRef, receiptId: string): Promise<WorkspaceDirectoryEntryVm>;
   listConversationDirectory(input: ConversationDirectoryInput): Promise<WorkspaceDirectoryEntryVm[]>;
   openConversationDirectoryPathInFileManager(input: ConversationDirectoryInput): Promise<void>;
   readConversationDirectoryFile(input: ConversationDirectoryInput): Promise<WorkspaceFileSnapshotVm>;
-  searchWorkspaceFiles(root: WorkspaceRootRef, query: string, requestId: string, limit: number): Promise<WorkspaceFileSearchVm>;
+  searchWorkspaceFiles(root: WorkspaceRootRef, query: string, requestId: string, limit: number, scopeRelativePath?: string | null): Promise<WorkspaceFileSearchVm>;
   resolveWorkspaceFileLink(root: WorkspaceRootRef, rawHref: string, baseCanonicalPath?: string | null): Promise<ResolvedWorkspaceFileLinkVm>;
   readFileResource(root: WorkspaceRootRef, canonicalPath: string, externalAccessToken?: string | null, preferSource?: boolean): Promise<WorkspaceFileSnapshotVm>;
   resolveMarkdownImage(input: ResolveMarkdownImageInput): Promise<MarkdownImagePreviewVm>;
@@ -872,6 +900,13 @@ export interface RuntimeApi {
   subscribeBrowserPageEvents?(listener: (event: BrowserPageNativeEventVm) => void): Promise<() => void>;
   subscribeBrowserAddressSuggestionActions?(listener: (event: BrowserAddressSuggestionActionVm) => void): Promise<() => void>;
   openFileWithSystemApp(input: OpenFileWithSystemAppInput): Promise<void>;
+  readTablePage(input: ReadTablePageInput): Promise<TablePageVm>;
+  listExternalApps(forceRefresh?: boolean): Promise<ExternalAppEntryVm[]>;
+  externalAppIcon(appId: string): Promise<string | null>;
+  pickExternalAppExecutable(filterName: string): Promise<PickedExternalAppExecutable | null>;
+  openWithExternalApp(input: OpenWithExternalAppInput): Promise<void>;
+  getExternalAppPreferences(): Promise<ExternalAppPreferencesVm>;
+  saveExternalAppPreferences(input: ExternalAppPreferencesVm): Promise<ExternalAppPreferencesVm>;
   copyImageToClipboard(input: ImageActionInput): Promise<void>;
   saveImageAs(input: ImageActionInput): Promise<boolean>;
   pickAttachmentFiles(): Promise<AttachmentFileRef[]>;

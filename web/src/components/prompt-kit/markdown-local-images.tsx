@@ -11,20 +11,22 @@ export function MarkdownLocalImageConfigProvider({ config, children }: { config:
   return <ConfigContext.Provider value={config}>{children}</ConfigContext.Provider>;
 }
 
-export function MarkdownLocalImageProvider({ scopeKey, root, children }: {
+export function MarkdownLocalImageProvider({ scopeKey, root, documentPath = null, children }: {
   scopeKey: string;
   root: WorkspaceRootRef | null;
+  /** When set, relative images resolve against this document instead of the workspace root. */
+  documentPath?: string | null;
   children: ReactNode;
 }) {
   const config = useContext(ConfigContext);
   const projectId = root?.projectId;
   const workspacePath = normalizeWorkspacePath(root?.workspacePath);
   const owner = useMemo(() => projectId
-    ? new MarkdownImageLeases({ projectId, workspacePath: root?.workspacePath ?? null }, config)
+    ? new MarkdownImageLeases({ projectId, workspacePath: root?.workspacePath ?? null }, config, undefined, documentPath ? { kind: 'document', canonicalPath: documentPath } : { kind: 'workspace' })
     : null,
   // Only semantic scope/root and low-frequency limits own this lease lifetime.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  [scopeKey, projectId, workspacePath, config.markdownEmbeddedImageLimit, config.markdownEmbeddedImageMaxConcurrent, config.imagePreviewMaxPixels]);
+  [scopeKey, projectId, workspacePath, documentPath, config.markdownEmbeddedImageLimit, config.markdownEmbeddedImageMaxConcurrent, config.imagePreviewMaxPixels]);
   useEffect(() => () => owner?.clear(), [owner]);
   return <ImageScopeContext.Provider value={owner}>{children}</ImageScopeContext.Provider>;
 }

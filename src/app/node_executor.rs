@@ -21,7 +21,7 @@ use crate::provider::{
 };
 use crate::runtime::{
     NodeState, RoundState, RoundTraceStep, WorkerRefState, validate_node_state,
-    validate_worker_ref_state, write_node_state,
+    validate_worker_ref_state,
 };
 use crate::runtime_error::runtime_error;
 use crate::storage::sqlite::{AttemptIndexContext, index_attempt_with_retry};
@@ -872,8 +872,22 @@ pub(crate) fn build_worker_invocation(
         capabilities,
     );
     // Validate child-to-graph ownership before following its cross-run input locator.
-    let workspace_dir =
-        super::orchestrator::workspace_dir_for_run(app, task_id, run_id, run.worktree.as_ref())?;
+    // Workflow-generation sessions work in an app-owned directory so the agent cannot load the
+    // project's CLAUDE.md, .claude/ or .mcp.json; everything the host resolves on its behalf
+    // (quoted workspace files, 〔✦skill〕 references) stays rooted at the project.
+    let forge_generation = super::orchestrator::is_forge_generation_task(app, task_id)?;
+    let workspace_dir = super::orchestrator::workspace_dir_for_run(
+        app,
+        task_id,
+        run_id,
+        run.worktree.as_ref(),
+        forge_generation,
+    )?;
+    let workspace_resolution_dir = if forge_generation && run.worktree.is_none() {
+        app.paths.repo_root.clone()
+    } else {
+        workspace_dir.clone()
+    };
     let local = build_predecessor_contexts(app, task_id, run, round, node_id, attempt_id, workflow);
     let owner = run
         .worktree
@@ -935,7 +949,16 @@ pub(crate) fn build_worker_invocation(
             warn!(%e, "failed to load MCP servers for ACP session, falling back to empty list");
             Vec::new()
         });
-    mcp_servers.extend(app.connection_mcp_server_for_run(task_id, run_id));
+    mcp_servers.extend(
+        app.connection_mcp_server_for_run(task_id, run_id)
+            .map(crate::mcp::AcpMcpServer::from),
+    );
+    if forge_generation {
+        // Generation turns only ever produce the spec; the profile forbids invoking external
+        // capabilities, and ambient servers (memory, connections) would widen the context beyond
+        // the user's selected materials. Generated workflows run with the full set as before.
+        mcp_servers.clear();
+    }
     info!(
         target: "gold_band::perf",
         task_id,
@@ -964,7 +987,7 @@ pub(crate) fn build_worker_invocation(
             .as_ref()
             .is_some_and(|input| !input.workspace_files.is_empty())
     {
-        app.prompt_workspace_roots(&workspace_dir)
+        app.prompt_workspace_roots(&workspace_resolution_dir)
     } else {
         Vec::new()
     };
@@ -974,7 +997,7 @@ pub(crate) fn build_worker_invocation(
         &task_prompt_input,
         prompt_display.as_ref(),
         configured_provider.as_deref(),
-        &workspace_dir,
+        &workspace_resolution_dir,
         &app.config.agents,
     )?);
     Ok(WorkerInvocation {
@@ -997,6 +1020,7 @@ pub(crate) fn build_worker_invocation(
         requirement_text: None,
         adapter_workspace_dir: app.paths.repo_root.clone(),
         workspace_dir,
+        workspace_resolution_dir,
         attempt_dir: runtime_context.attempt_dir.clone(),
         output_contract,
         runtime_context,
@@ -1587,59 +1611,37 @@ fn annotate_runtime_control_output_best_effort(
     }
 }
 
+/// Inspect a corrected artifact without publishing it. Only the continuation
+/// owner can commit this result with the corresponding Run transition.
 pub(crate) fn re_evaluate_attempt(
     app: &App,
-    workflow: &ValidatedWorkflow,
-    run: &crate::runtime::RunState,
-    round: &RoundState,
-    mut node: NodeState,
-) -> Result<NodeState> {
-    crate::workflow_dependency::execution::verify(app, workflow, run, round, &node)?;
-    let task_id = run.task_id.as_str();
-    let run_id = run.id.as_str();
-    let round_id = round.id.as_str();
-    let artifact_name = node
+    task_id: &str,
+    run_id: &str,
+    round_id: &str,
+    node: &NodeState,
+) -> Result<NodeOutcome> {
+    let Some(artifact_name) = node
         .resolved_config
         .get("outputArtifact")
         .and_then(|value| value.as_str())
-        .map(str::to_string);
-
-    if let Some(artifact_name) = artifact_name {
-        let path = app.paths.artifact_file(
-            task_id,
-            run_id,
-            round_id,
-            &node.node_id,
-            &node.attempt_id,
-            &artifact_name,
-        );
-        if !path.exists() {
-            node.status = RunStatus::Completed;
-            node.outcome = Some(NodeOutcome::Invalid);
-            validate_node_state(&node)?;
-            write_node_state(
-                &app.paths
-                    .node_file(task_id, run_id, round_id, &node.node_id, &node.attempt_id),
-                &node,
-            )?;
-            return Ok(node);
-        }
-
-        node.outcome = Some(
-            evaluate_json_success_condition(app, task_id, run_id, round_id, &node, &artifact_name)?
-                .unwrap_or(NodeOutcome::Success),
-        );
+    else {
+        return Ok(NodeOutcome::Invalid);
+    };
+    let path = app.paths.artifact_file(
+        task_id,
+        run_id,
+        round_id,
+        &node.node_id,
+        &node.attempt_id,
+        artifact_name,
+    );
+    if !path.try_exists()? {
+        return Ok(NodeOutcome::Invalid);
     }
-
-    node.status = RunStatus::Completed;
-    node.finished_at = Some(now_rfc3339_like());
-    validate_node_state(&node)?;
-    write_node_state(
-        &app.paths
-            .node_file(task_id, run_id, round_id, &node.node_id, &node.attempt_id),
-        &node,
-    )?;
-    Ok(node)
+    Ok(
+        evaluate_json_success_condition(app, task_id, run_id, round_id, node, artifact_name)?
+            .unwrap_or(NodeOutcome::Success),
+    )
 }
 
 #[cfg(test)]
@@ -1946,6 +1948,8 @@ mod tests {
     }
 
     fn write_attachment_test_run(app: &App) {
+        let task = crate::runtime::TaskState::new("task-001");
+        crate::storage::write_json(&app.paths.task_file(&task.id), &task).unwrap();
         let run = crate::runtime::RunState {
             connection_specs: Vec::new(),
             version: VERSION.to_string(),
@@ -2773,6 +2777,99 @@ mod tests {
             crate::forge::archive::spec_archive_path(&app.paths.task_dir(&ordinary_state.id));
         crate::storage::write_json(&unrelated, &large).unwrap();
         assert!(!follow_up(&ordinary_state.id).contains("当前基线 Spec"));
+    }
+
+    #[test]
+    fn forge_sessions_work_in_an_app_owned_workspace_while_the_project_stays_the_resolution_root() {
+        use crate::app::forge_service::CreateForgeTaskInput;
+
+        // The generation agent must not run inside the project: there it would auto-load the
+        // project's CLAUDE.md, .claude/ and .mcp.json. Its session cwd is an app-owned directory
+        // holding nothing but a README; everything the host resolves for it (quoted workspace
+        // files, skills) still resolves against the project, and no ambient MCP server reaches it.
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo_root =
+            Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).expect("utf8 temp path");
+        let app = App::with_config(repo_root, crate::config::RuntimeConfig::default());
+        let forge = app
+            .create_forge_task(CreateForgeTaskInput {
+                title: Some("铸造会话".to_string()),
+                requirement_content: "把这个流程铸造成工作流".to_string(),
+                agent_type: "claude-acp".to_string(),
+                workflow: None,
+                initial_spec: None,
+            })
+            .expect("forge task")
+            .task
+            .id;
+        // Same shape, different origin: an ordinary task and a trial of a generated workflow
+        // both keep working in the project with the ordinary MCP set.
+        let mut trial_state = app.task_show(&forge).expect("forge task state");
+        trial_state.id = "task-trial".to_string();
+        trial_state.origin = Some(crate::runtime::TaskOrigin::ForgeTrial);
+        let trial = trial_state.id.clone();
+        crate::storage::write_json(&app.paths.task_file(&trial), &trial_state).unwrap();
+        let mut ordinary_state = app.task_show(&forge).expect("forge task state");
+        ordinary_state.id = "task-ordinary".to_string();
+        ordinary_state.origin = None;
+        let ordinary = ordinary_state.id.clone();
+        crate::storage::write_json(&app.paths.task_file(&ordinary), &ordinary_state).unwrap();
+        for task_id in [&forge, &trial, &ordinary] {
+            seed_started_attempt(&app, task_id);
+        }
+
+        let prepared = app
+            .prepare_acp_prompt_for_attempt(
+                &forge,
+                "run-001",
+                "round-001",
+                "dev",
+                "attempt-001",
+                "继续".to_string(),
+                None,
+                None,
+            )
+            .expect("forge follow-up prompt should build");
+        let forge_workspace = app.paths.forge_workspace_dir();
+        assert_eq!(prepared.session_workspace_dir, forge_workspace);
+        assert!(
+            forge_workspace.is_dir(),
+            "the workspace is created on first use"
+        );
+        assert!(
+            forge_workspace.join("README.md").is_file(),
+            "a README is the workspace's only content"
+        );
+        assert!(!forge_workspace.join(".claude").exists());
+        assert_eq!(prepared.adapter_workspace_dir, app.paths.repo_root);
+        assert_eq!(prepared.workspace_resolution_dir, app.paths.repo_root);
+        assert!(
+            prepared.mcp_servers.is_empty(),
+            "generation turns carry no MCP servers"
+        );
+
+        for task_id in [&trial, &ordinary] {
+            let prepared = app
+                .prepare_acp_prompt_for_attempt(
+                    task_id,
+                    "run-001",
+                    "round-001",
+                    "dev",
+                    "attempt-001",
+                    "继续".to_string(),
+                    None,
+                    None,
+                )
+                .expect("follow-up prompt should build");
+            assert_eq!(
+                prepared.session_workspace_dir, app.paths.repo_root,
+                "{task_id}"
+            );
+            assert_eq!(
+                prepared.workspace_resolution_dir, app.paths.repo_root,
+                "{task_id}"
+            );
+        }
     }
 
     fn mode_session(mode: SessionMode) -> Option<serde_json::Value> {

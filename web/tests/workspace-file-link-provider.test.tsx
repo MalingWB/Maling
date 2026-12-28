@@ -3,7 +3,9 @@
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { resolveWorkspaceFileLink } from '@/api';
+import { browserResolveLocalHtml, resolveWorkspaceFileLink } from '@/api';
+import { TooltipProvider } from '@/components/ui/tooltip';
+import { ReadonlyMarkdownWorkspaceViewer } from '@/components/workspace/files/ReadonlyMarkdownWorkspaceViewer';
 import { Markdown, useMarkdownResourceLinkHandler } from '@/components/prompt-kit/markdown';
 import {
   ConversationWorkspaceStore,
@@ -18,7 +20,7 @@ import type { SessionWorkLocationVm } from '@/types';
 
 vi.mock('@/api', async () => {
   const actual = await vi.importActual<typeof import('@/api')>('@/api');
-  return { ...actual, resolveWorkspaceFileLink: vi.fn() };
+  return { ...actual, resolveWorkspaceFileLink: vi.fn(), browserResolveLocalHtml: vi.fn() };
 });
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -53,6 +55,35 @@ function FailingFileLinkHarness() {
 }
 
 describe('workspace file link target lifecycle', () => {
+  it.each(['click', 'menu', 'html'] as const)('passes the full source document to the %s resolver for a read-only Markdown link', async (action) => {
+    const documentPath = 'D:/repo/docs/nested/notes.md';
+    const href = action === 'html' ? './article.html?q=1#summary' : './article.txt';
+    const workspace = { projectId: 'project-1', workspacePath: null };
+    const failure = { code: 'workspace-file.path-invalid', params: {} };
+    vi.mocked(resolveWorkspaceFileLink).mockRejectedValue(failure);
+    vi.mocked(browserResolveLocalHtml).mockRejectedValue(failure);
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(
+        <TooltipProvider><RightWorkspaceProvider scope={createDraftConversationWorkspaceScope('project-1')} store={new ConversationWorkspaceStore()}>
+          <WorkspaceFileLinkProvider>
+            <ReadonlyMarkdownWorkspaceViewer documentKey={documentPath} documentPath={documentPath} value={`[Article](${href})`} />
+          </WorkspaceFileLinkProvider>
+        </RightWorkspaceProvider></TooltipProvider>,
+      ));
+      const link = container.querySelector('a')!;
+      await act(async () => {
+        if (action === 'menu') link.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 }));
+        else link.click();
+      });
+      if (action === 'html') {
+        expect(browserResolveLocalHtml).toHaveBeenCalledWith({ ...workspace, baseCanonicalPath: documentPath, target: { kind: 'href', href } });
+        expect(resolveWorkspaceFileLink).not.toHaveBeenCalled();
+      } else expect(resolveWorkspaceFileLink).toHaveBeenCalledWith(workspace, href, documentPath);
+    } finally { await act(async () => root.unmount()); }
+  });
+
   it('creates a new positioning intent when the same line link is clicked again', async () => {
     vi.mocked(resolveWorkspaceFileLink).mockResolvedValue({
       locator: {

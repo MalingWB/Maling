@@ -97,6 +97,7 @@ impl TurnFileWorker {
         publish: bool,
         retain: bool,
     ) -> Result<Self> {
+        let lease = store.writer()?;
         let config = store.config;
         let checkpoint_path = store
             .change_set_path(&change_set_id(&turn, ROOT_BRANCH_ID))
@@ -121,6 +122,7 @@ impl TurnFileWorker {
         let thread = std::thread::Builder::new()
             .name("turn-file-diff".into())
             .spawn(move || {
+                let _lease = lease;
                 run_worker(
                     store,
                     workspace,

@@ -1,21 +1,14 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::sync::Arc;
 use std::time::Duration;
 
 use camino::{Utf8Path, Utf8PathBuf};
-use gold_band::acp::connection::{AdapterConnection, AdapterShutdownReason};
+use gold_band::acp::connection::{AdapterConnection, AdapterConnectionUse};
 use gold_band::config::{AcpAdapterConfig, catalog_agent_default_config};
 use serde_json::{Value, json};
 
-struct Connection(Arc<AdapterConnection>);
-
-impl Drop for Connection {
-    fn drop(&mut self) {
-        self.0.shutdown(AdapterShutdownReason::StandaloneRelease);
-    }
-}
+struct Connection(AdapterConnectionUse);
 
 impl Connection {
     fn open(config: &AcpAdapterConfig, workspace: &Utf8Path) -> Self {

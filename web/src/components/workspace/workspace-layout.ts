@@ -44,6 +44,9 @@ export const FALLBACK_WORKSPACE_FILES: WorkspaceFilesVm = {
   markdownLivePreviewMaxChars: 200_000,
   markdownEmbeddedImageLimit: 100,
   markdownEmbeddedImageMaxConcurrent: 4,
+  tableMaxBytes: 50 * 1024 * 1024,
+  tablePageRows: 500,
+  documentMaxBytes: 50 * 1024 * 1024,
 };
 export const WORKSPACE_SIDEBAR_MIN_WIDTH = 176;
 export const WORKSPACE_SIDEBAR_MAX_WIDTH = 420;

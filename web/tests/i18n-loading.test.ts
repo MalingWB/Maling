@@ -20,6 +20,8 @@ const localeCatalogs = {
   es,
 };
 
+const catalogLocales = Object.keys(localeCatalogs) as Array<keyof typeof localeCatalogs>;
+
 async function restoreTestCatalogs() {
   for (const [locale, catalog] of Object.entries(localeCatalogs)) {
     i18n.addResourceBundle(locale, 'translation', catalog, true, true);
@@ -37,6 +39,40 @@ function leafKeys(value: unknown, prefix = ''): string[] {
 
 describe('UI locale loading contract', () => {
   afterEach(restoreTestCatalogs);
+
+  it('renders the model discovery failure with the matching ACP translation in all seven locales', async () => {
+    for (const locale of catalogLocales) {
+      await loadI18nLanguage(locale);
+      const message = displayAppError(i18n.getFixedT(locale), { code: 'acp.model-config-unavailable', params: {} });
+      expect(message, locale).toBe(localeCatalogs[locale].errors.acp['model-config-unavailable']);
+    }
+  });
+
+  it('explains ACP ownership, evidence, publication and continuation errors in every locale', async () => {
+    for (const locale of catalogLocales) {
+      await loadI18nLanguage(locale);
+      const t = i18n.getFixedT(locale);
+      const reasons = [
+        'attempt-busy', 'attempt-owner-unverified', 'control-unavailable', 'log-invalid-scope',
+        'log-invalid-evidence', 'log-unsupported-damage', 'log-index-conflict', 'log-recheck-required',
+        'log-maintenance-pending', 'log-history-only', 'log-backup-failed', 'log-insufficient-space',
+        'log-publish-failed', 'log-io-failed', 'log-cancelled',
+      ];
+      const messages = reasons.map(reason => {
+        const code = 'acp.' + reason;
+        const label = displayAppError(t, { code, params: {} });
+        expect(label, locale + ' ' + code).not.toBe(t('errors.app.unexpected', { message: '' }));
+        expect(label).not.toMatch(/\{\{|^errors\./);
+        return label;
+      });
+      expect(new Set(messages).size, locale).toBe(reasons.length);
+      const summary = t('acp.logMaintenance.summary', { records: 510, offset: 2300802, bytes: 48501 });
+      for (const expected of ['510', '2300802', '48501']) expect(summary, locale).toContain(expected);
+      expect(t('acp.logMaintenance.lastTrusted', { time: '08:35' }), locale).toContain('08:35');
+      expect(t('acp.logMaintenance.title.timeline')).not.toBe(t('acp.logMaintenance.title.raw'));
+      expect(t('acp.logMaintenance.inspect.timeline')).not.toBe(t('acp.logMaintenance.inspect.raw'));
+    }
+  });
 
   it('distinguishes a busy local history from unavailable remote settings in every locale', async () => {
     for (const [locale, catalog] of Object.entries(localeCatalogs)) {
@@ -74,7 +110,7 @@ describe('UI locale loading contract', () => {
     );
 
     expect(source).not.toMatch(/import\s+\w+\s+from\s+['"]\.\/locales\//);
-    for (const locale of Object.keys(localeCatalogs)) {
+    for (const locale of catalogLocales) {
       expect(source).toContain(`import(\"./locales/${locale}.json\")`);
     }
   });
@@ -87,7 +123,7 @@ describe('UI locale loading contract', () => {
     const bootstrapLoad = source.indexOf(
       'const tag = await loadI18nLanguage(bootstrap.preferences.language);',
     );
-    const bootstrapPublish = source.indexOf('setBootstrap(bootstrap);', bootstrapLoad);
+    const bootstrapPublish = source.indexOf('applyBootstrap(bootstrap);', bootstrapLoad);
     const savedLoad = source.indexOf(
       'const tag = await loadI18nLanguage(saved.language);',
       bootstrapPublish,
@@ -104,14 +140,14 @@ describe('UI locale loading contract', () => {
   });
 
   it('registers only the requested locale when the resource store is empty', async () => {
-    for (const locale of Object.keys(localeCatalogs)) {
+    for (const locale of catalogLocales) {
       i18n.removeResourceBundle(locale, 'translation');
     }
 
     await loadI18nLanguage('ja-jp');
 
     expect(i18n.language).toBe('ja-JP');
-    for (const locale of Object.keys(localeCatalogs)) {
+    for (const locale of catalogLocales) {
       expect(i18n.hasResourceBundle(locale, 'translation'), locale).toBe(locale === 'ja-JP');
     }
   });

@@ -35,19 +35,19 @@ pub(super) fn fixture_app(temp: &tempfile::TempDir, fixture: &str, remote: bool)
         display_name: AGENT.into(),
         env: BTreeMap::from([("GOLD_BAND_DOCTOR_FIXTURE".into(), fixture.into())]),
     };
+    let agent_id = AGENT.parse().unwrap();
+    let agent = ManagedAgentConfig::new(adapter, ".fixture", vec![]);
+    let fingerprint = agent.diagnostic_fingerprint(&agent_id).unwrap();
     let mut config = RuntimeConfig {
         desktop_language: crate::config::DesktopLanguage::En,
         use_local_claude: false,
-        agents: BTreeMap::from([(
-            AGENT.parse().unwrap(),
-            ManagedAgentConfig::new(adapter, ".fixture", vec![]),
-        )]),
+        agents: BTreeMap::from([(agent_id, agent)]),
         ..RuntimeConfig::default()
     };
     config.provider_diagnostics.insert(
         AGENT.into(),
         ProviderDiagnosticSnapshot {
-            config_fingerprint: None,
+            config_fingerprint: Some(fingerprint),
             available: true,
             error: None,
             checked_at: now_rfc3339_like(),

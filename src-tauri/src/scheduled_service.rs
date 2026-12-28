@@ -1569,7 +1569,12 @@ mod tests {
             let config = RuntimeConfig::default().with_provider_diagnostics(BTreeMap::from([(
                 "claude-acp".to_string(),
                 ProviderDiagnosticSnapshot {
-                    config_fingerprint: None,
+                    config_fingerprint: Some(
+                        gold_band::config::catalog_agent_default_config("claude-acp")
+                            .unwrap()
+                            .diagnostic_fingerprint(&"claude-acp".parse().unwrap())
+                            .unwrap(),
+                    ),
                     available: true,
                     error: None,
                     checked_at: "2026-08-14T00:00:00Z".to_string(),
@@ -1748,6 +1753,7 @@ mod tests {
             attempt_id: Some("attempt-1".to_string()),
         };
         let snapshot = ScheduledExecutionSnapshot {
+            target: gold_band::scheduler::execution::ScheduledExecutionTarget::Run,
             accepted_at,
             definition_revision: record.revision,
             content_fingerprint: definition.content_fingerprint.clone(),
@@ -1946,6 +1952,7 @@ mod tests {
             attempt_id: Some("attempt-1".to_string()),
         };
         let snapshot = ScheduledExecutionSnapshot {
+            target: gold_band::scheduler::execution::ScheduledExecutionTarget::Run,
             accepted_at: now,
             definition_revision: record.revision,
             content_fingerprint: definition.content_fingerprint.clone(),

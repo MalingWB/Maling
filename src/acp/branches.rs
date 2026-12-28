@@ -17,7 +17,8 @@ use crate::acp::events::{
     extract_agent_transcript_relation, load_timeline_items, load_verified_timeline_items,
     write_timeline_items,
 };
-use crate::acp::timeline::{TimelineRecordCorruption, visit_verified_timeline_records_unlocked};
+use crate::acp::timeline::TimelineRecordCorruption;
+use crate::acp::timeline::maintenance::begin_timeline_write;
 use crate::runtime::{CURRENT_ACP_STORAGE_SCHEMA_VERSION, advance_node_acp_storage_schema_version};
 #[cfg(test)]
 use crate::storage::atomic_write_file;
@@ -700,6 +701,7 @@ pub fn branch_snapshot_path(attempt_dir: &Utf8Path, branch_id: &str) -> Utf8Path
 /// development conversations accessible.
 pub fn migrate_legacy_events_timeline(attempt_dir: &Utf8Path) -> Result<bool> {
     let root_path = branch_timeline_path(attempt_dir, ROOT_BRANCH_ID);
+    let _lease = begin_timeline_write(&root_path)?;
     if root_path
         .metadata()
         .map(|metadata| metadata.len() > 0)
@@ -909,8 +911,9 @@ fn merge_legacy_raw(existing: Option<Value>, incoming: Option<Value>) -> Option<
 }
 
 pub fn migrate_legacy_agent_timeline(attempt_dir: &Utf8Path) -> Result<bool> {
-    migrate_legacy_events_timeline(attempt_dir)?;
     let root_path = branch_timeline_path(attempt_dir, ROOT_BRANCH_ID);
+    let _lease = begin_timeline_write(&root_path)?;
+    migrate_legacy_events_timeline(attempt_dir)?;
     let mut events = load_verified_timeline_items(&root_path)?;
     let mut identity_changed = false;
     for event in &mut events {
@@ -968,6 +971,15 @@ fn normalize_legacy_timeline_identity(event: &mut AcpUiEvent) -> bool {
     true
 }
 
+/// Inspections and admission checks cannot silently trigger a migration.
+pub fn ensure_timeline_storage_current(attempt_dir: &Utf8Path) -> Result<()> {
+    let version = attempt_storage_schema_version(&attempt_storage_state_path(attempt_dir)?)?;
+    if version != CURRENT_ACP_STORAGE_SCHEMA_VERSION {
+        anyhow::bail!("acp.storage-schema-version-unsupported");
+    }
+    Ok(())
+}
+
 /// Establishes the branch/index storage boundary once per legacy attempt.
 /// New attempts declare the current schema in node.json and never scan history.
 pub fn prepare_agent_timeline_storage(attempt_dir: &Utf8Path) -> Result<bool> {
@@ -979,6 +991,7 @@ pub fn prepare_agent_timeline_storage(attempt_dir: &Utf8Path) -> Result<bool> {
     if initial == CURRENT_ACP_STORAGE_SCHEMA_VERSION {
         return Ok(false);
     }
+    let _lease = begin_timeline_write(&branch_timeline_path(attempt_dir, ROOT_BRANCH_ID))?;
     let _guard = branch_timeline_migration_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -993,7 +1006,7 @@ pub fn prepare_agent_timeline_storage(attempt_dir: &Utf8Path) -> Result<bool> {
     // before the first rewrite or schema advancement.
     for path in migration_timeline_paths(attempt_dir)? {
         crate::storage::with_jsonl_file_lock(&path, || {
-            visit_verified_timeline_records_unlocked(&path, |_, _, _| {}).map(|_| ())
+            crate::acp::timeline::maintenance::verify_replacement_unlocked(&path)
         })
         .map_err(|error| {
             if error.is::<TimelineRecordCorruption>() {
@@ -1053,7 +1066,7 @@ pub fn prepare_agent_timeline_history(
 /// Declares the ACP-owned storage schema for an attempt that is not backed by
 /// a workflow or dynamic-node lifecycle state file.
 pub fn initialize_standalone_agent_timeline_storage(attempt_dir: &Utf8Path) -> Result<()> {
-    std::fs::create_dir_all(attempt_dir)?;
+    let _lease = begin_timeline_write(&branch_timeline_path(attempt_dir, ROOT_BRANCH_ID))?;
     let path = attempt_dir.join(STANDALONE_ACP_STORAGE_STATE_FILE);
     if path.exists() {
         let current = attempt_storage_schema_version(&path)?;
@@ -1147,6 +1160,7 @@ fn migration_timeline_paths(attempt_dir: &Utf8Path) -> Result<Vec<Utf8PathBuf>> 
 /// One-time repair for conversations written before Agent launch prompts and
 /// valid foreground results were materialized in the launched branch.
 fn migrate_legacy_agent_results(attempt_dir: &Utf8Path) -> Result<bool> {
+    let _lease = begin_timeline_write(&branch_timeline_path(attempt_dir, ROOT_BRANCH_ID))?;
     let timeline_paths = migration_timeline_paths(attempt_dir)?;
     let mut background_branches = HashSet::<String>::new();
     for path in &timeline_paths {

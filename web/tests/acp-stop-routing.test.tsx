@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const apiMocks = vi.hoisted(() => ({
   stopActiveSession: vi.fn(),
+  reenterAcpSession: vi.fn(async () => ({ changed: false, historyOnly: false, maintenancePending: false })),
 }));
 
 vi.mock('@/api', async () => {
@@ -324,7 +325,43 @@ describe('ACP stop routing for session-owned interactions', () => {
     }
   });
 
+  it.each(['projects', 'turns'])('discards a late Stop response after switching %s with the same local IDs', async change => {
+    const session = sessionWithPendingBackgroundQuestion('shared-id');
+    markHistoryDamaged(session);
+    const { roundId, nodeId, attemptId } = session;
+    if (!roundId || !nodeId || !attemptId) throw new Error('Expected a complete ACP attempt locator');
+    const active = idleDirectLifecycleWithBackground();
+    active.acp = { ...active.acp, turnId: 't', operationId: 'op', revision: 12, liveTurnActivity: 'running', latestTurnStatus: 'none' };
+    let finish!: (value: unknown) => void;
+    apiMocks.stopActiveSession.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    const updated = vi.fn();
+    const render = (projectId: string, lifecycle = active) => <TestProviders>
+      <ACPChatDialog
+        session={session} projectId={projectId} taskId="task" taskUuid={projectId} runId="run"
+        roundId={roundId} nodeId={nodeId} attemptId={attemptId}
+        onLifecycleSnapshot={updated}
+        runtimeComposerContext={{ isOrchestrated: false, lifecycle, workflowValid: true }}
+        showSystemPromptAction={false} showRawFramesAction={false} usageCompact
+      />
+    </TestProviders>;
+    try {
+      await act(async () => root.render(render('first')));
+      await act(async () => container.querySelector('svg.lucide-circle-stop')!.closest('button')!.click());
+      const next = { ...active, acp: { ...active.acp, turnId: 't2', operationId: 'op2', revision: 14 } };
+      await act(async () => root.render(change === 'projects' ? render('second') : render('first', next)));
+      const closed = idleDirectLifecycleWithBackground();
+      closed.acp = { ...closed.acp, turnId: 't', operationId: 'op', revision: 13 };
+      await act(async () => finish({ status: 'accepted', lifecycle: closed }));
+      expect(updated).not.toHaveBeenCalled();
+      expect(container.querySelector('svg.lucide-circle-stop')?.closest('button')?.disabled).toBe(false);
+    } finally { await act(async () => root.unmount()); }
+  });
+
   it.each(['idle', 'Agent branch', 'read-only panel', 'read-only demo'])('keeps Stop hidden in a damaged %s view', async (mode) => {
+    apiMocks.reenterAcpSession.mockClear();
     const session = sessionWithPendingBackgroundQuestion(`session-${mode}`);
     markHistoryDamaged(session);
     const lifecycle = idleDirectLifecycleWithBackground();
@@ -358,6 +395,10 @@ describe('ACP stop routing for session-owned interactions', () => {
       });
       expect(container.querySelector('[data-acp-history-diagnostic]')).not.toBeNull();
       expect(container.querySelector('textarea, [data-acp-send], svg.lucide-circle-stop')).toBeNull();
+      if (mode === 'read-only demo') {
+        expect(container.querySelector('[data-acp-inspect]')).toBeNull();
+        expect(apiMocks.reenterAcpSession).not.toHaveBeenCalled();
+      }
     } finally {
       await act(async () => root.unmount());
     }

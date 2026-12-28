@@ -14,6 +14,8 @@ import {
 export interface OpenWebTargetContext {
   /** File root local documents resolve against; `null` when none is available. */
   root: WorkspaceRootRef | null;
+  /** Source document of a relative local href (absent for workspace-root links). */
+  baseCanonicalPath?: string | null;
   scopeKey: string | null;
   openResource: RightWorkspaceCommands['openResource'];
   browserTitle: string;
@@ -78,6 +80,7 @@ async function openResolvedLocalDocument(
   try {
     const resolved = await (context.resolveLocalHtml ?? browserResolveLocalHtml)({
       ...context.root,
+      ...(target.kind === 'href' && context.baseCanonicalPath ? { baseCanonicalPath: context.baseCanonicalPath } : {}),
       target,
     });
     url = resolved.url;

@@ -170,7 +170,7 @@ pub(super) async fn preflight<R: Runtime>(app: AppHandle<R>, entry: Project) -> 
             .validate_project_manifest()
             .map_err(|_| invalid())?;
         worker
-            .executable_agent_adapter(&entry.direct.agent_type)
+            .resolve_agent_launch(&entry.direct.agent_type)
             .map_err(|_| invalid())?;
         let snapshot = GitSourceControlService::default()
             .branch_picker_snapshot(&worker.paths.repo_root)

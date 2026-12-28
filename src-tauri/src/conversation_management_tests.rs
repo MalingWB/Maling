@@ -282,7 +282,7 @@ fn public_task_management_lifecycle() {
     .unwrap();
     assert_eq!(compiled["status"], "saved", "{compiled}");
     let review = &compiled["trial"];
-    let created_trial = ipc(&view,"forge_start_trial",json!({"projectId":pid,"templateId":review["templateId"],"revision":review["revision"],"intent":"Synthetic trial"})).unwrap();
+    let created_trial = ipc(&view,"forge_start_trial",json!({"projectId":pid,"templateId":review["templateId"],"revision":review["revision"],"intent":"Synthetic trial","taskId":forge,"taskUuid":forge_uuid,"draftRevision":compiled["spec"]["revision"]})).unwrap();
     let trial = created_trial["taskId"].as_str().unwrap().to_owned();
     let trial_uuid = created_trial["taskUuid"].as_str().unwrap().to_owned();
     assert_eq!(
@@ -301,7 +301,11 @@ fn public_task_management_lifecycle() {
             .config
             .agents
             .keys()
-            .map(|id| id.as_str().to_owned())
+            .filter_map(|id| {
+                app.resolve_agent_launch(id.as_str())
+                    .ok()
+                    .map(|launch| (id.as_str().to_owned(), launch.fingerprint))
+            })
             .collect();
         let prepared_app = owner
             .app()
@@ -309,11 +313,11 @@ fn public_task_management_lifecycle() {
                 Ok(ids
                     .iter()
                     .cloned()
-                    .map(|id| {
+                    .map(|(id, fingerprint)| {
                         (
                             id,
                             gold_band::config::ProviderDiagnosticSnapshot {
-                                config_fingerprint: None,
+                                config_fingerprint: Some(fingerprint),
                                 available: true,
                                 error: None,
                                 checked_at: "2026-01-01T00:00:00Z".into(),

@@ -364,12 +364,15 @@ fn review_permit_background_agent_cannot_outlive_agents_key() {
 
 fn check_agent_removed(remove_file: bool) {
     let (_dir, mut app, _) = fixture(false);
-    let agent = app
-        .config
-        .agents
-        .get_mut(&"claude-acp".parse().unwrap())
-        .unwrap();
-    agent.adapter.env.insert("FIXTURE".into(), "custom".into());
+    let agent_id: gold_band::config::ManagedAgentId = "claude-acp".parse().unwrap();
+    let fingerprint = {
+        let agent = app.config.agents.get_mut(&agent_id).unwrap();
+        agent.adapter.env.insert("FIXTURE".into(), "custom".into());
+        agent.diagnostic_fingerprint(&agent_id).unwrap()
+    };
+    // A permit may only rely on a diagnostic that belongs to the mutated
+    // launch fingerprint, so re-fake the diagnostic after the edit.
+    app = support::app_with_claude_diagnostic_fingerprint(app, fingerprint);
     let mut settings = app.load_settings().unwrap();
     settings.agents = Some(app.config.agents.clone());
     app.save_settings(&settings).unwrap();

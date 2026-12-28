@@ -12,7 +12,7 @@ use gold_band::scheduler::db::{
 };
 use gold_band::scheduler::execution::{
     SCHEDULED_INSTRUCTION_SUMMARY_MAX_CHARS, ScheduledAutomaticTriggerContext,
-    ScheduledExecutionSnapshot, instruction_summary,
+    ScheduledExecutionSnapshot, ScheduledExecutionTarget, instruction_summary,
 };
 use gold_band::scheduler::occurrence::{
     ClaimResult, LeaseConfig, OccurrenceLinks, OccurrenceStatus, OccurrenceTriggerKind,
@@ -38,8 +38,14 @@ use uuid::Uuid;
 use crate::commands::configure_conversation_runtime_callbacks;
 use crate::scheduled_service::{ManualRunResult, ScheduledServiceError, ScheduledServiceResult};
 use crate::state::{DesktopState, provision_project_manifest_for_desktop};
-use crate::view_models_conversation::ConversationCreateInputVm;
+use crate::view_models_conversation::{
+    ConversationAutoConfigVm, ConversationCreateInputVm, auto_config_from_vm,
+};
 
+#[cfg(test)]
+mod auto_tests;
+#[cfg(test)]
+pub(crate) mod direct_turn_tests;
 mod execution;
 mod lease;
 mod notification;
@@ -100,6 +106,7 @@ pub enum SchedulerCommand {
         reply: oneshot::Sender<ScheduledServiceResult<Option<String>>>,
     },
     SettingsChanged,
+    Terminal(Box<RuntimeLifecycleEvent>),
     CleanupWorkspace {
         workspace_path: Utf8PathBuf,
     },
@@ -426,7 +433,7 @@ fn emit_scheduled_missed_notification(
 #[derive(Debug, Clone)]
 struct ActiveOccurrenceMetadata {
     database: ScheduledTaskDatabase,
-    workspace_path: Utf8PathBuf,
+    paths: GoldBandPaths,
     owner_id: String,
     project_id: String,
     scheduled_task_id: String,
@@ -702,15 +709,14 @@ pub fn start(app_handle: AppHandle, blocked_project_ids: &HashSet<String>) -> an
         active: Arc::new(Mutex::new(HashMap::new())),
         pending_guard_joins: Arc::new(Mutex::new(Vec::new())),
     });
-    let runtime_for_events = runtime.clone();
+    let (sender, receiver) = mpsc::unbounded_channel();
+    let handle = SchedulerCoordinatorHandle::new(sender.clone());
+    let terminal_sender = sender.clone();
     runtime_app.lifecycle_bus.subscribe_named_with_mode(
         SCHEDULER_SUBSCRIBER_NAME,
         gold_band::app::observability::SubscriberMode::Inline,
-        Arc::new(move |event| runtime_for_events.handle_lifecycle_event(event)),
+        Arc::new(move |event| enqueue_scheduled_terminal(&terminal_sender, event)),
     );
-
-    let (sender, receiver) = mpsc::unbounded_channel();
-    let handle = SchedulerCoordinatorHandle::new(sender.clone());
     state.install_scheduler_coordinator(handle.clone())?;
     let coordinator = SchedulerCoordinator::new_with_sender(runtime, sender, receiver);
     let task = tauri::async_runtime::spawn(async move {
@@ -785,7 +791,7 @@ impl ScheduledRuntime {
             &claimed,
             &definition,
             &database,
-            &app.paths.repo_root,
+            &app.paths,
             expected_revision,
         )?;
         let active_execution = active_execution_for_task(app, definition.task_id.as_deref())?;
@@ -921,7 +927,7 @@ impl ScheduledRuntime {
             &claimed,
             &definition,
             database,
-            &app.paths.repo_root,
+            &app.paths,
             expected_revision,
         )?;
 
@@ -1085,7 +1091,7 @@ impl ScheduledRuntime {
                 &self.app_handle,
                 ActiveOccurrenceMetadata {
                     database: database.clone(),
-                    workspace_path: app.paths.repo_root.clone(),
+                    paths: app.paths.clone(),
                     owner_id: self.owner_id.clone(),
                     project_id: job.definition.project_id.clone(),
                     scheduled_task_id: job.definition.id.clone(),
@@ -1165,7 +1171,7 @@ impl ScheduledRuntime {
         occurrence: &ScheduledOccurrence,
         definition: &ScheduledTaskDefinition,
         database: &ScheduledTaskDatabase,
-        workspace_path: &Utf8Path,
+        paths: &GoldBandPaths,
         expected_revision: Option<i64>,
     ) -> anyhow::Result<ClaimToHandoffGuard> {
         ClaimToHandoffGuard::new_with_pending(
@@ -1174,7 +1180,7 @@ impl ScheduledRuntime {
             occurrence.id.clone(),
             ActiveOccurrenceMetadata {
                 database: database.clone(),
-                workspace_path: workspace_path.to_path_buf(),
+                paths: paths.clone(),
                 owner_id: self.owner_id.clone(),
                 project_id: definition.project_id.clone(),
                 scheduled_task_id: definition.id.clone(),
@@ -1190,26 +1196,20 @@ impl ScheduledRuntime {
         definition: &mut ScheduledTaskDefinition,
         expected_revision: &mut Option<i64>,
     ) -> anyhow::Result<()> {
-        let Some(revision) = *expected_revision else {
-            return Ok(());
-        };
-        let updated = persist_runtime_projection(database, definition, revision, |record| {
-            emit_scheduled_task_updated(&self.app_handle, &record.definition, record.next_run_at);
-        })?;
-        match updated {
-            Some(updated) => {
-                *definition = updated.definition;
-                *expected_revision = Some(updated.revision);
-            }
-            None => *expected_revision = None,
-        }
-        let key = ActiveOccurrenceKey::new(&definition.project_id, occurrence_id);
-        if let Ok(mut active) = self.active.lock()
-            && let Some(active) = active.get_mut(&key)
-        {
-            active.metadata.expected_revision = *expected_revision;
-        }
-        Ok(())
+        persist_active_revision(
+            &self.active,
+            occurrence_id,
+            database,
+            definition,
+            expected_revision,
+            |record| {
+                emit_scheduled_task_updated(
+                    &self.app_handle,
+                    &record.definition,
+                    record.next_run_at,
+                );
+            },
+        )
     }
 
     async fn shutdown_active_leases(&self, now: DateTime<Utc>) -> anyhow::Result<()> {
@@ -1235,6 +1235,9 @@ impl ScheduledRuntime {
         else {
             return Ok(None);
         };
+        if !attention_matches_turn(&app.paths, &attention) {
+            return Ok(None);
+        }
         let Some(mut job) =
             database.get_job_definition(&app.paths.project_id, &attention.job_id)?
         else {
@@ -1259,7 +1262,7 @@ impl ScheduledRuntime {
             &claimed,
             &job.definition,
             database,
-            &app.paths.repo_root,
+            &app.paths,
             Some(job.revision),
         )?;
         project_resumed_attention(&mut job.definition, &claimed, Utc::now());
@@ -1279,60 +1282,46 @@ impl ScheduledRuntime {
         );
         Ok(Some(claimed.id))
     }
+}
 
-    fn handle_lifecycle_event(&self, event: RuntimeLifecycleEvent) {
-        let occurrence_key = scheduled_occurrence_key(&event);
-        // Only scheduled executions carry an occurrence id (App injects it); every other run's
-        // terminal events legitimately have none. A scheduled terminal event that is lost is
-        // finished and reported by reconcile_running_occurrences.
-        if event_finishes_occurrence(&event)
-            && let Some(key) = occurrence_key
-        {
-            if let Some(entry) = take_active_occurrence(&self.active, &key) {
-                let occurrence_id = key.occurrence_id;
-                let app_handle = self.app_handle.clone();
-                let pending_guard_joins = self.pending_guard_joins.clone();
-                let join = tauri::async_runtime::spawn(async move {
-                    entry.guard.stop().await;
-                    finish_lifecycle_occurrence(app_handle, occurrence_id, entry.metadata, event);
-                });
-                if let Ok(mut pending) = pending_guard_joins.lock() {
-                    pending.push(join);
-                }
-                return;
-            }
-            warn!(
-                project_id = %key.project_id,
-                occurrence_id = %key.occurrence_id,
-                "scheduled lifecycle terminal event arrived but no active occurrence registered (lease lost or already finished)"
-            );
-        }
+// The coordinator processes this after the launch command has published its
+// running revision. An inline subscriber must neither take the guard early nor
+// do SQLite I/O on the provider thread.
+fn enqueue_scheduled_terminal(
+    sender: &mpsc::UnboundedSender<SchedulerCommand>,
+    event: RuntimeLifecycleEvent,
+) {
+    if scheduled_occurrence_key(&event).is_some() {
+        let _ = sender.send(SchedulerCommand::Terminal(Box::new(event)));
     }
 }
 
-fn finish_lifecycle_occurrence(
-    app_handle: AppHandle,
-    occurrence_id: String,
-    active: ActiveOccurrenceMetadata,
-    event: RuntimeLifecycleEvent,
-) -> bool {
-    match finish_occurrence_for_event(
-        &active.database,
-        &active.project_id,
-        &occurrence_id,
-        &active.owner_id,
-        &event,
-    ) {
-        Ok(Some(occurrence)) => {
-            apply_terminal_occurrence_side_effects(&app_handle, active, &occurrence);
-            true
+fn persist_active_revision(
+    registry: &ActiveOccurrenceRegistry,
+    occurrence_id: &str,
+    database: &ScheduledTaskDatabase,
+    definition: &mut ScheduledTaskDefinition,
+    expected_revision: &mut Option<i64>,
+    notify: impl FnOnce(&ScheduledJobRecord),
+) -> anyhow::Result<()> {
+    let Some(revision) = *expected_revision else {
+        return Ok(());
+    };
+    let updated = persist_runtime_projection(database, definition, revision, notify)?;
+    match updated {
+        Some(updated) => {
+            *definition = updated.definition;
+            *expected_revision = Some(updated.revision);
         }
-        Ok(None) => false,
-        Err(error) => {
-            warn!(%error, %occurrence_id, "failed to finish scheduled occurrence");
-            false
-        }
+        None => *expected_revision = None,
     }
+    let key = ActiveOccurrenceKey::new(&definition.project_id, occurrence_id);
+    if let Ok(mut active) = registry.lock()
+        && let Some(active) = active.get_mut(&key)
+    {
+        active.metadata.expected_revision = *expected_revision;
+    }
+    Ok(())
 }
 
 fn project_resumed_attention(
@@ -1348,45 +1337,41 @@ fn project_resumed_attention(
     definition.updated_at = now;
 }
 
+fn persist_terminal_projection(
+    active: &ActiveOccurrenceMetadata,
+    occurrence: &ScheduledOccurrence,
+    notify: impl FnOnce(&ScheduledJobRecord),
+) -> anyhow::Result<()> {
+    let Some(expected_revision) = active.expected_revision else {
+        return Ok(());
+    };
+    let Some(current) = active
+        .database
+        .get_job_definition(&active.project_id, &active.scheduled_task_id)?
+    else {
+        return Ok(());
+    };
+    let mut definition = current.definition;
+    definition.last_trigger_at = Some(occurrence.scheduled_at);
+    definition.last_trigger_status = Some(occurrence.status.to_string());
+    definition.last_error = occurrence.error_code.map(|value| value.to_string());
+    if occurrence.task_id.is_some() {
+        definition.task_id = occurrence.task_id.clone();
+    }
+    definition.updated_at = Utc::now();
+    persist_runtime_projection(&active.database, &definition, expected_revision, notify)?;
+    Ok(())
+}
+
 fn apply_terminal_occurrence_side_effects(
     app_handle: &AppHandle,
     active: ActiveOccurrenceMetadata,
     occurrence: &ScheduledOccurrence,
 ) {
-    if let Some(expected_revision) = active.expected_revision {
-        match active
-            .database
-            .get_job_definition(&active.project_id, &active.scheduled_task_id)
-        {
-            Ok(Some(current)) => {
-                let mut definition = current.definition;
-                definition.last_trigger_at = Some(occurrence.scheduled_at);
-                definition.last_trigger_status = Some(occurrence.status.to_string());
-                definition.last_error = occurrence.error_code.map(|value| value.to_string());
-                if occurrence.task_id.is_some() {
-                    definition.task_id = occurrence.task_id.clone();
-                }
-                definition.updated_at = Utc::now();
-                if let Err(error) = persist_runtime_projection(
-                    &active.database,
-                    &definition,
-                    expected_revision,
-                    |record| {
-                        emit_scheduled_task_updated(
-                            app_handle,
-                            &record.definition,
-                            record.next_run_at,
-                        )
-                    },
-                ) {
-                    warn!(%error, occurrence_id = %occurrence.id, "failed to persist scheduled terminal projection");
-                }
-            }
-            Ok(None) => {}
-            Err(error) => {
-                warn!(%error, occurrence_id = %occurrence.id, "failed to load scheduled terminal projection")
-            }
-        }
+    if let Err(error) = persist_terminal_projection(&active, occurrence, |record| {
+        emit_scheduled_task_updated(app_handle, &record.definition, record.next_run_at)
+    }) {
+        warn!(%error, occurrence_id = %occurrence.id, "failed to persist scheduled terminal projection");
     }
     emit_scheduled_occurrence_notification(app_handle, &active.project_id, occurrence);
     emit_scheduled_occurrence_updated(
@@ -1397,7 +1382,7 @@ fn apply_terminal_occurrence_side_effects(
     );
     if let Ok(coordinator) = app_handle.state::<DesktopState>().scheduler_coordinator() {
         let _ = coordinator.send(SchedulerCommand::CleanupWorkspace {
-            workspace_path: active.workspace_path,
+            workspace_path: active.paths.repo_root,
         });
     }
 }
@@ -1453,6 +1438,10 @@ trait CoordinatorRuntimeDriver: Send + Sync + 'static {
     fn notify_occurrence(&self, _project_id: &str, _occurrence: &ScheduledOccurrence) {}
 
     fn notify_missed(&self, _project_id: &str, _scheduled_task_id: &str, _missed_count: u32) {}
+
+    async fn settle_terminal(&self, _event: RuntimeLifecycleEvent) -> anyhow::Result<()> {
+        Ok(())
+    }
 
     async fn shutdown_active_leases(&self, _now: DateTime<Utc>) -> anyhow::Result<()> {
         Ok(())
@@ -1553,6 +1542,13 @@ impl CoordinatorRuntimeDriver for ScheduledRuntime {
             scheduled_task_id,
             missed_count,
         );
+    }
+
+    async fn settle_terminal(&self, event: RuntimeLifecycleEvent) -> anyhow::Result<()> {
+        if let Some((metadata, finished)) = settle_active_occurrence(&self.active, &event).await? {
+            apply_terminal_occurrence_side_effects(&self.app_handle, metadata, &finished);
+        }
+        Ok(())
     }
 
     async fn shutdown_active_leases(&self, now: DateTime<Utc>) -> anyhow::Result<()> {
@@ -1749,6 +1745,7 @@ impl<R: CoordinatorRuntimeDriver> SchedulerCoordinator<R> {
                 self.refresh_registered_workspaces(ReconcileReason::Explicit)
                     .await
             }
+            SchedulerCommand::Terminal(event) => self.runtime.settle_terminal(*event).await,
             SchedulerCommand::CleanupWorkspace { workspace_path } => {
                 self.run_retention_for_workspace(&workspace_path).await
             }
@@ -2639,12 +2636,11 @@ pub(crate) fn create_manual_occurrence(
 
 fn scheduled_occurrence_key(event: &RuntimeLifecycleEvent) -> Option<ActiveOccurrenceKey> {
     match event {
-        RuntimeLifecycleEvent::RunPaused {
-            project_id,
-            scheduled_occurrence_id,
+        RuntimeLifecycleEvent::InterventionRequested {
+            kind: RuntimeInterventionKind::RuntimeResumeRequired,
             ..
-        }
-        | RuntimeLifecycleEvent::InterventionRequested {
+        } => None,
+        RuntimeLifecycleEvent::InterventionRequested {
             project_id,
             scheduled_occurrence_id,
             ..
@@ -2660,26 +2656,115 @@ fn scheduled_occurrence_key(event: &RuntimeLifecycleEvent) -> Option<ActiveOccur
             ..
         } => scheduled_occurrence_id
             .as_ref()
-            .map(|occurrence_id| ActiveOccurrenceKey::new(project_id, occurrence_id)),
-        RuntimeLifecycleEvent::ApplicationStarted
-        | RuntimeLifecycleEvent::UserActivityObserved
-        | RuntimeLifecycleEvent::ConversationRunStarted { .. }
-        | RuntimeLifecycleEvent::ScheduledTaskCreated { .. }
-        | RuntimeLifecycleEvent::DirectTurnLifecycle(_)
-        | RuntimeLifecycleEvent::MetricsInterventionSource(_)
-        | RuntimeLifecycleEvent::NodeStarted { .. }
-        | RuntimeLifecycleEvent::NodeCompleted { .. }
-        | RuntimeLifecycleEvent::PendingMetricsFact(_) => None,
+            .map(|id| ActiveOccurrenceKey::new(project_id, id)),
+        _ => None,
     }
 }
 
-fn event_finishes_occurrence(event: &RuntimeLifecycleEvent) -> bool {
-    matches!(
+fn matches_execution(
+    paths: &GoldBandPaths,
+    occurrence: &ScheduledOccurrence,
+    event: &RuntimeLifecycleEvent,
+) -> bool {
+    let Some(target) = accepted_target(occurrence) else {
+        return false;
+    };
+    let same_run = |task: &str, run: &str| {
+        occurrence.task_id.as_deref() == Some(task) && occurrence.run_id.as_deref() == Some(run)
+    };
+    let same_attempt = |round: &str, node: &str, attempt: &str| {
+        occurrence.round_id.as_deref() == Some(round)
+            && occurrence.node_id.as_deref() == Some(node)
+            && occurrence.attempt_id.as_deref() == Some(attempt)
+    };
+    match (target, event) {
+        (
+            ScheduledExecutionTarget::Run,
+            RuntimeLifecycleEvent::RunCompleted {
+                task_id, run_id, ..
+            }
+            | RuntimeLifecycleEvent::InterventionRequested {
+                task_id, run_id, ..
+            },
+        ) => same_run(task_id, run_id),
+        (
+            ScheduledExecutionTarget::DirectTurn { turn_id: expected },
+            RuntimeLifecycleEvent::AcpTurnFinished {
+                task_id,
+                run_id,
+                round_id,
+                node_id,
+                attempt_id,
+                turn_id,
+                outer_node_id: None,
+                outer_attempt_id: None,
+                ..
+            },
+        ) => {
+            expected == turn_id
+                && same_run(task_id, run_id)
+                && same_attempt(round_id, node_id, attempt_id)
+        }
+        (
+            ScheduledExecutionTarget::DirectTurn { .. },
+            RuntimeLifecycleEvent::InterventionRequested {
+                task_id,
+                run_id,
+                round_id,
+                node_id,
+                attempt_id,
+                outer_node_id: None,
+                outer_attempt_id: None,
+                ..
+            },
+        ) => {
+            same_run(task_id, run_id)
+                && same_attempt(round_id, node_id, attempt_id)
+                && attention_matches_turn(paths, occurrence)
+        }
+        _ => false,
+    }
+}
+
+async fn settle_active_occurrence(
+    active: &ActiveOccurrenceRegistry,
+    event: &RuntimeLifecycleEvent,
+) -> anyhow::Result<Option<(ActiveOccurrenceMetadata, ScheduledOccurrence)>> {
+    let Some(key) = scheduled_occurrence_key(event) else {
+        return Ok(None);
+    };
+    let Some(metadata) = active
+        .lock()
+        .map_err(|_| anyhow::anyhow!("scheduler active state lock poisoned"))?
+        .get(&key)
+        .map(|entry| entry.metadata.clone())
+    else {
+        return Ok(None);
+    };
+    let Some(occurrence) = metadata
+        .database
+        .get_occurrence(&key.project_id, &key.occurrence_id)?
+    else {
+        return Ok(None);
+    };
+    if occurrence.status != OccurrenceStatus::Running
+        || occurrence.owner_id.as_ref() != Some(&metadata.owner_id)
+        || !matches_execution(&metadata.paths, &occurrence, event)
+    {
+        return Ok(None);
+    }
+    let Some(entry) = take_active_occurrence(active, &key) else {
+        return Ok(None);
+    };
+    entry.guard.stop().await;
+    let finished = finish_occurrence_for_event(
+        &metadata.database,
+        &key.project_id,
+        &key.occurrence_id,
+        &metadata.owner_id,
         event,
-        RuntimeLifecycleEvent::InterventionRequested { .. }
-            | RuntimeLifecycleEvent::RunCompleted { .. }
-            | RuntimeLifecycleEvent::AcpTurnFinished { .. }
-    )
+    )?;
+    Ok(finished.map(|row| (metadata, row)))
 }
 
 async fn finish_reconciled_occurrence(
@@ -2701,7 +2786,7 @@ async fn finish_reconciled_occurrence(
     Ok(database.get_occurrence(project_id, occurrence_id)?)
 }
 
-pub(crate) fn finish_occurrence_for_event(
+fn finish_occurrence_for_event(
     database: &ScheduledTaskDatabase,
     project_id: &str,
     occurrence_id: &str,
@@ -2836,6 +2921,16 @@ pub(super) struct ScheduledExecutionAuthority {
     pub(super) snapshot: ScheduledExecutionSnapshot,
 }
 
+impl ScheduledExecutionAuthority {
+    // Only the actual reuse branch knows it will keep a completed Run. Task
+    // IDs can be reused after deletion and cannot identify that branch.
+    fn bind_continuation(&mut self, occurrence: &ScheduledOccurrence) {
+        self.snapshot.target = ScheduledExecutionTarget::DirectTurn {
+            turn_id: format!("turn-{}", occurrence.id),
+        };
+    }
+}
+
 #[derive(Debug)]
 struct ExecutionAuthorityChanged;
 
@@ -2893,6 +2988,7 @@ fn reload_execution_authority(
         OccurrenceTriggerKind::Manual => None,
     };
     let snapshot = ScheduledExecutionSnapshot {
+        target: ScheduledExecutionTarget::Run,
         accepted_at,
         definition_revision: record.revision,
         content_fingerprint: record.definition.content_fingerprint.clone(),
@@ -3012,7 +3108,103 @@ fn recover_accepted_occurrence(
     Ok(database.get_occurrence(&app.paths.project_id, &occurrence.id)?)
 }
 
+fn accepted_target(occurrence: &ScheduledOccurrence) -> Option<&ScheduledExecutionTarget> {
+    let snapshot = occurrence.accepted_execution.as_ref()?;
+    // Only Direct could have reused an old Run in snapshots without a target.
+    match &snapshot.target {
+        ScheduledExecutionTarget::Unverified if snapshot.content.mode != ScheduledMode::Direct => {
+            Some(&ScheduledExecutionTarget::Run)
+        }
+        target => Some(target),
+    }
+}
+
+fn direct_turn_header(
+    paths: &GoldBandPaths,
+    occurrence: &ScheduledOccurrence,
+    turn_id: &str,
+) -> Option<gold_band::acp::events::AcpLifecycleHeader> {
+    use gold_band::acp::events::{AcpAttemptPaths, read_lifecycle_header_snapshot};
+    let attempt = paths.attempt_dir(
+        occurrence.task_id.as_deref()?,
+        occurrence.run_id.as_deref()?,
+        occurrence.round_id.as_deref()?,
+        occurrence.node_id.as_deref()?,
+        occurrence.attempt_id.as_deref()?,
+    );
+    let snapshot = AcpAttemptPaths::from_attempt_dir(attempt).snapshot;
+    match read_lifecycle_header_snapshot(&snapshot) {
+        Ok(header) => header.filter(|h| h.turn_id.as_deref() == Some(turn_id)),
+        Err(error) => {
+            warn!(%error, occurrence_id = %occurrence.id, "cannot verify scheduled turn");
+            None
+        }
+    }
+}
+
+pub(crate) fn attention_matches_turn(
+    paths: &GoldBandPaths,
+    occurrence: &ScheduledOccurrence,
+) -> bool {
+    use gold_band::acp::events::AcpLiveTurnActivity;
+    match accepted_target(occurrence) {
+        Some(ScheduledExecutionTarget::DirectTurn { turn_id }) => {
+            direct_turn_header(paths, occurrence, turn_id).is_some_and(|header| {
+                matches!(
+                    header.live_turn_activity,
+                    AcpLiveTurnActivity::Accepted | AcpLiveTurnActivity::Running
+                )
+            })
+        }
+        Some(ScheduledExecutionTarget::Unverified) => false,
+        _ => true,
+    }
+}
+
+fn direct_turn_outcome(
+    app: &App,
+    occurrence: &ScheduledOccurrence,
+    turn_id: &str,
+) -> Option<(OccurrenceStatus, Option<ScheduledError>)> {
+    use gold_band::acp::events::{AcpLatestTurnStatus, AcpLiveTurnActivity};
+    let header = direct_turn_header(&app.paths, occurrence, turn_id)?;
+    if header.live_turn_activity != AcpLiveTurnActivity::Idle {
+        return None;
+    }
+    match header.latest_turn_status {
+        AcpLatestTurnStatus::None => None,
+        AcpLatestTurnStatus::Completed => Some((OccurrenceStatus::Succeeded, None)),
+        AcpLatestTurnStatus::Failed | AcpLatestTurnStatus::Cancelled => Some((
+            OccurrenceStatus::Failed,
+            Some(ScheduledError::new(ScheduledErrorCode::ExecutionFailed)),
+        )),
+    }
+}
+
 fn recovery_outcome_for_accepted_occurrence(
+    app: &App,
+    occurrence: &ScheduledOccurrence,
+) -> anyhow::Result<Option<(OccurrenceStatus, Option<ScheduledError>)>> {
+    if let Some(target) = accepted_target(occurrence) {
+        let outcome = match target {
+            ScheduledExecutionTarget::DirectTurn { turn_id } => {
+                direct_turn_outcome(app, occurrence, turn_id)
+            }
+            ScheduledExecutionTarget::Unverified => None,
+            ScheduledExecutionTarget::Run => return recover_accepted_run(app, occurrence),
+        };
+        // None here would mean "launch again" to process_occurrence.
+        return Ok(Some(outcome.unwrap_or_else(|| {
+            (
+                OccurrenceStatus::Failed,
+                Some(ScheduledError::new(ScheduledErrorCode::LeaseLost)),
+            )
+        })));
+    }
+    recover_accepted_run(app, occurrence)
+}
+
+fn recover_accepted_run(
     app: &App,
     occurrence: &ScheduledOccurrence,
 ) -> anyhow::Result<Option<(OccurrenceStatus, Option<ScheduledError>)>> {
@@ -3063,6 +3255,13 @@ fn reconcile_running_occurrence_outcome(
     app: &App,
     occurrence: &ScheduledOccurrence,
 ) -> anyhow::Result<Option<(OccurrenceStatus, Option<ScheduledError>)>> {
+    match accepted_target(occurrence) {
+        Some(ScheduledExecutionTarget::DirectTurn { turn_id }) => {
+            return Ok(direct_turn_outcome(app, occurrence, turn_id));
+        }
+        Some(ScheduledExecutionTarget::Unverified) => return Ok(None),
+        _ => {}
+    }
     let (Some(task_id), Some(run_id)) =
         (occurrence.task_id.as_deref(), occurrence.run_id.as_deref())
     else {
@@ -3292,7 +3491,7 @@ fn execute_definition(
     occurrence: &ScheduledOccurrence,
 ) -> anyhow::Result<ExecutionResult> {
     for preparation_attempt in 0..2 {
-        let authority =
+        let mut authority =
             reload_execution_authority(database, &definition.project_id, occurrence, Utc::now())?;
         *definition = authority.record.definition.clone();
         ensure_definition_workspace(app, definition)?;
@@ -3309,7 +3508,7 @@ fn execute_definition(
             owner_id,
             definition,
             occurrence,
-            authority: &authority,
+            authority: &mut authority,
         }) {
             Ok(binding) => {
                 return Ok(ExecutionResult {
@@ -3339,7 +3538,7 @@ pub(super) fn execute_definition_with_action(
     owner_id: &str,
     definition: &mut ScheduledTaskDefinition,
     occurrence: &ScheduledOccurrence,
-    authority: &ScheduledExecutionAuthority,
+    authority: &mut ScheduledExecutionAuthority,
     action: ScheduledExecutionAction,
 ) -> anyhow::Result<ExecutionResult> {
     ensure_definition_workspace(app, definition)?;
@@ -3347,6 +3546,7 @@ pub(super) fn execute_definition_with_action(
     match action {
         ScheduledExecutionAction::ContinueSession { task_id } => {
             if let Some((run_id, round_id, node_id, attempt_id)) = latest_attempt(app, &task_id)? {
+                authority.bind_continuation(occurrence);
                 let input = scheduled_create_input(app, definition)?;
                 let handle = app_handle.clone();
                 let project_id = Some(definition.project_id.clone());
@@ -3372,6 +3572,12 @@ pub(super) fn execute_definition_with_action(
                     occurrence,
                     &links,
                     |accepted| {
+                        let Some(ScheduledExecutionTarget::DirectTurn { turn_id }) =
+                            accepted_target(accepted)
+                        else {
+                            anyhow::bail!("scheduled continuation has no accepted turn");
+                        };
+                        let turn_id = turn_id.clone();
                         let scheduled_app = scheduled_app_source
                             .with_scheduled_occurrence_id(Some(scheduled_occurrence_id))
                             .with_scheduled_task_context(Some(scheduled_task_context_info(
@@ -3399,7 +3605,7 @@ pub(super) fn execute_definition_with_action(
                                         node_id_for_thread,
                                         attempt_id_for_thread,
                                         prompt_input,
-                                        None,
+                                        Some(turn_id),
                                         None,
                                         None,
                                         attachment_paths,
@@ -3420,18 +3626,7 @@ pub(super) fn execute_definition_with_action(
         }
         ScheduledExecutionAction::StartNewRun { task_id } => {
             let preparation_app = app.clone_for_background();
-            let prepared_run = match definition.mode {
-                ScheduledMode::Workflow => {
-                    let authoring = scheduled_workflow_authoring(definition)?.ok_or_else(|| {
-                        anyhow::anyhow!("scheduled workflow authoring snapshot is missing")
-                    })?;
-                    preparation_app.prepare_run_with_authoring(&task_id, &authoring)?
-                }
-                ScheduledMode::Auto => preparation_app.prepare_run(&task_id, None)?,
-                ScheduledMode::Direct => {
-                    anyhow::bail!("direct mode cannot use the start-new-run action")
-                }
-            };
+            let prepared_run = prepare_scheduled_run(&preparation_app, &task_id, definition, None)?;
             let run = prepared_run.run().clone();
             let links = OccurrenceLinks {
                 task_id: Some(task_id.clone()),
@@ -3479,7 +3674,7 @@ pub(super) fn execute_definition_with_action(
     let prepared_task =
         crate::view_models_conversation::prepare_conversation_task_vm(&run_app, &input)?;
     let task_id = prepared_task.task_id().to_string();
-    let prepared_run = run_app.prepare_run(&task_id, None)?;
+    let prepared_run = prepare_scheduled_run(&run_app, &task_id, definition, Some(&input))?;
     let run = prepared_run.run().clone();
     let links = OccurrenceLinks {
         task_id: Some(task_id.clone()),
@@ -3519,6 +3714,38 @@ pub(super) fn execute_definition_with_action(
     })
 }
 
+fn prepare_scheduled_run(
+    app: &App,
+    task_id: &str,
+    definition: &ScheduledTaskDefinition,
+    initial_input: Option<&ConversationCreateInputVm>,
+) -> anyhow::Result<gold_band::app::PreparedRun> {
+    match (definition.mode, initial_input) {
+        (ScheduledMode::Auto, input) => {
+            // The task fingerprint deliberately excludes model and permission settings.
+            // Reuse the decoded input on creation. On reuse, read only this job's AUTO config.
+            let config = match input {
+                Some(input) => input.auto_config.as_ref().map(auto_config_from_vm),
+                None => scheduled_auto_config(definition)?
+                    .as_ref()
+                    .map(auto_config_from_vm),
+            }
+            .ok_or_else(|| anyhow::anyhow!("scheduled AUTO configuration is missing"))?;
+            app.prepare_scheduled_auto_run(task_id, config)
+        }
+        (_, Some(_)) => app.prepare_run(task_id, None),
+        (ScheduledMode::Workflow, None) => {
+            let authoring = scheduled_workflow_authoring(definition)?.ok_or_else(|| {
+                anyhow::anyhow!("scheduled workflow authoring snapshot is missing")
+            })?;
+            app.prepare_run_with_authoring(task_id, &authoring)
+        }
+        (ScheduledMode::Direct, None) => {
+            anyhow::bail!("direct mode cannot use the start-new-run action")
+        }
+    }
+}
+
 fn latest_attempt(
     app: &App,
     task_id: &str,
@@ -3548,6 +3775,17 @@ fn scheduled_continue_prompt_input(
     }
 }
 
+fn scheduled_auto_config(
+    definition: &ScheduledTaskDefinition,
+) -> anyhow::Result<Option<ConversationAutoConfigVm>> {
+    Ok(definition
+        .execution_config
+        .get("autoConfig")
+        .filter(|value| !value.is_null())
+        .map(serde::Deserialize::deserialize)
+        .transpose()?)
+}
+
 fn scheduled_create_input(
     app: &App,
     definition: &ScheduledTaskDefinition,
@@ -3559,12 +3797,7 @@ fn scheduled_create_input(
         .filter(|value| !value.is_null())
         .map(serde_json::from_value)
         .transpose()?;
-    let auto_config = config
-        .get("autoConfig")
-        .cloned()
-        .filter(|value| !value.is_null())
-        .map(serde_json::from_value)
-        .transpose()?;
+    let auto_config = scheduled_auto_config(definition)?;
     let workflow_template_id = config
         .get("workflowTemplateId")
         .and_then(|value| value.as_str())
@@ -3688,7 +3921,7 @@ mod tests {
         let pending_stops = Arc::new(Mutex::new(Vec::new()));
         let lease = ActiveOccurrenceMetadata {
             database: database.clone(),
-            workspace_path: camino::Utf8PathBuf::from("C:/workspace"),
+            paths: gold_band::storage::GoldBandPaths::new("C:/workspace"),
             owner_id: owner_id.clone(),
             project_id: "project-1".to_string(),
             scheduled_task_id: "job-1".to_string(),
@@ -4840,7 +5073,7 @@ mod tests {
         let pending_stops = Arc::new(Mutex::new(Vec::new()));
         let lease = ActiveOccurrenceMetadata {
             database: database.clone(),
-            workspace_path: camino::Utf8PathBuf::from("C:/workspace"),
+            paths: gold_band::storage::GoldBandPaths::new("C:/workspace"),
             owner_id: owner_id.clone(),
             project_id: "project-1".to_string(),
             scheduled_task_id: "job-1".to_string(),
@@ -5241,7 +5474,7 @@ mod tests {
             };
             let lease = ActiveOccurrenceMetadata {
                 database: database.clone(),
-                workspace_path: app.paths.repo_root.clone(),
+                paths: app.paths.clone(),
                 owner_id: owner_id.clone(),
                 project_id: definition.project_id.clone(),
                 scheduled_task_id: definition.id.clone(),
@@ -5287,7 +5520,7 @@ mod tests {
         let pending_stops = Arc::new(Mutex::new(Vec::new()));
         let lease = ActiveOccurrenceMetadata {
             database,
-            workspace_path: camino::Utf8PathBuf::from("C:/workspace"),
+            paths: gold_band::storage::GoldBandPaths::new("C:/workspace"),
             owner_id,
             project_id: "project-1".to_string(),
             scheduled_task_id: "job-1".to_string(),
@@ -5335,7 +5568,7 @@ mod tests {
         let pending_stops = Arc::new(Mutex::new(Vec::new()));
         let lease = ActiveOccurrenceMetadata {
             database: database.clone(),
-            workspace_path: camino::Utf8PathBuf::from("C:/workspace"),
+            paths: gold_band::storage::GoldBandPaths::new("C:/workspace"),
             owner_id,
             project_id: "project-1".to_string(),
             scheduled_task_id: "job-1".to_string(),
@@ -7320,7 +7553,7 @@ mod tests {
         let pending_stops = Arc::new(Mutex::new(Vec::new()));
         let lease = ActiveOccurrenceMetadata {
             database: database.clone(),
-            workspace_path: camino::Utf8PathBuf::from("C:/workspace"),
+            paths: gold_band::storage::GoldBandPaths::new("C:/workspace"),
             owner_id: owner_id.clone(),
             project_id: "project-1".to_string(),
             scheduled_task_id: "job-1".to_string(),
