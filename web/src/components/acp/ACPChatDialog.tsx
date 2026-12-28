@@ -6346,10 +6346,9 @@ export function ACPChatDialog(
       }
       const authoritativeAdmission = acceptedPromptAdmission();
       confirmedId = result.turnId ?? promptIdFromEvent(authoritativeAdmission);
-      if (target === "runtime-continue" && result.kind === "runtime-continue-started") {
-        submissionAccepted = true;
-        setActiveTurnStartedAt(optimisticEvent.timestamp);
-      } else if (isAcceptedAcpPromptSubmitKind(result.kind)) {
+      const continuationStarted = result.kind === "runtime-continue-started"
+        && (target === "runtime-continue" || (promptId !== null && result.turnId === promptId));
+      if (continuationStarted || isAcceptedAcpPromptSubmitKind(result.kind)) {
         submissionAccepted = true;
         setActiveTurnStartedAt(optimisticEvent.timestamp);
       } else if (authoritativeAdmission) {

@@ -1,6 +1,22 @@
+import type { TFunction } from 'i18next';
 import type {
   RemoteBoardTaskVm, RemoteDeliveryOutcomeVm, RemoteQueueLocator, RemoteQueuePreviewVm, RemoteTaskGroupVm,
 } from '@/types';
+
+/** The board source may supply the issue key or ID in place of an absent title. */
+export function remoteIssueTitle(group: RemoteTaskGroupVm) {
+  const title = group.issueTitle.trim();
+  return title === group.issueId || title === group.issueKey ? '' : title;
+}
+
+/** A display name is never evidence that a task can be executed. */
+export function remoteTaskName(t: TFunction, task: RemoteBoardTaskVm, issueTitle: string) {
+  const node = task.nodeName.trim();
+  if (task.isNodeTask !== false && node) return node;
+  const title = task.taskTitle?.trim();
+  if (title && title !== task.remoteTaskId) return title;
+  return task.isNodeTask ? t('workflowEditor.unnamedNode') : issueTitle || t('remote.board.plainTask');
+}
 
 /** A task the user chose to execute, with what the board knows about it. */
 export interface RemoteTaskExecuteTarget {

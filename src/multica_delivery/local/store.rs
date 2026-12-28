@@ -47,16 +47,45 @@ const SCHEMA: &str = "CREATE TABLE deliveries (
     INSERT INTO quota VALUES (0);
     PRAGMA user_version = 100;";
 
+fn delivery_root(user_dir: &Path) -> Result<PathBuf, StoreError> {
+    let home = user_dir.symlink_metadata()?;
+    if !home.is_dir() || files::is_link(&home) {
+        return Err(StoreError::UntrustedRoot);
+    }
+    Ok(dunce::canonicalize(user_dir)?.join("multica-delivery"))
+}
+
+/// Optional board enrichment must never provision, reset, index or clean a store.
+pub(super) fn read_only(user_dir: &Path) -> Result<Option<Connection>, StoreError> {
+    if !user_dir.is_absolute() {
+        return Err(StoreError::UntrustedRoot);
+    }
+    if !user_dir.try_exists()? {
+        return Ok(None);
+    }
+    let root = delivery_root(user_dir)?;
+    if !root.try_exists()? {
+        return Ok(None);
+    }
+    check_root(&root)?;
+    if !check_database_files(&root)? {
+        return Ok(None);
+    }
+    let db = Connection::open_with_flags(
+        root.join(DB_NAME),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.busy_timeout(Duration::ZERO)?;
+    let version = db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
+    Ok((version == USER_VERSION).then_some(db))
+}
+
 pub(super) fn private_root(user_dir: &Path) -> Result<PathBuf, StoreError> {
     if !user_dir.is_absolute() {
         return Err(StoreError::UntrustedRoot);
     }
     fs::create_dir_all(user_dir)?;
-    let home = user_dir.symlink_metadata()?;
-    if !home.is_dir() || files::is_link(&home) {
-        return Err(StoreError::UntrustedRoot);
-    }
-    let root = dunce::canonicalize(user_dir)?.join("multica-delivery");
+    let root = delivery_root(user_dir)?;
     #[cfg(unix)]
     let created = {
         use std::os::unix::fs::DirBuilderExt;

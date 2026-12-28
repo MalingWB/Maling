@@ -3698,6 +3698,7 @@
       "optionsFailed": "选项加载失败",
       "preview": "预览",
       "execute": "执行",
+      "plainTask": "普通任务",
       "openRun": "查看会话",
       "local": "本机执行",
       "history": "本机执行历史",

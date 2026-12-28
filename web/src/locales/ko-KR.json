@@ -3698,6 +3698,7 @@
       "optionsFailed": "옵션을 불러오지 못했습니다.",
       "preview": "미리 보기",
       "execute": "실행",
+      "plainTask": "일반 작업",
       "openRun": "세션 보기",
       "local": "이 기기에서 실행",
       "history": "이 기기의 실행 기록",

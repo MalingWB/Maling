@@ -3604,15 +3604,18 @@ pub(crate) fn run_continue_background(
     model_override: Option<String>,
     permission_mode_override: Option<String>,
 ) -> Result<RunState> {
-    run_continue_background_checked(
+    run_continue_checked(
         app,
         task_id,
         run_id,
-        prompt_id,
-        input,
-        attachment_paths,
-        model_override,
-        permission_mode_override,
+        super::runtime_resume::RuntimeResumeInput {
+            prompt_id,
+            input,
+            attachment_paths,
+            model_override,
+            permission_mode_override,
+        },
+        None,
         None,
     )
 }
@@ -3639,17 +3642,23 @@ impl App {
     }
 }
 
-pub(crate) fn run_continue_background_checked(
+/// A caller that already owns an execution worker can drive it in place and
+/// receive the same launch acknowledgement as the background entry.
+pub(super) fn run_continue_checked(
     app: &App,
     task_id: &str,
     run_id: &str,
-    prompt_id: Option<String>,
-    input: Option<ConversationPromptInput>,
-    attachment_paths: Vec<String>,
-    model_override: Option<String>,
-    permission_mode_override: Option<String>,
+    resume: super::runtime_resume::RuntimeResumeInput,
     expected: Option<&super::runtime_resume::RuntimeResumeAdmission>,
+    foreground_ack: Option<mpsc::Sender<FixedRunAcknowledgement>>,
 ) -> Result<RunState> {
+    let super::runtime_resume::RuntimeResumeInput {
+        prompt_id,
+        input,
+        attachment_paths,
+        model_override,
+        permission_mode_override,
+    } = resume;
     let continue_lease = FixedRunContinueLease::acquire(app, task_id, run_id)?;
     let initial_run = app.run_for_continue(task_id, run_id)?;
     let (round, mut node) = current_attempt_state(app, task_id, &initial_run)?;
@@ -3672,6 +3681,23 @@ pub(crate) fn run_continue_background_checked(
                 resolve_workflow_profiles(&app.paths, &validated.raw, app.config.desktop_language)?;
         }
         check_resume_dependencies(app, &validated, &initial_run, &round, &node)?;
+    }
+    // A stop can precede the first ACP session. Do not consume that pause or
+    // advertise a launch until the existing worker has a session to continue.
+    if foreground_ack.is_some() {
+        let reference =
+            app.paths
+                .worker_ref_file(task_id, run_id, &round.id, &node.node_id, &node.attempt_id);
+        ensure!(
+            node.node_type == crate::domain::NodeType::Worker
+                && read_json::<WorkerRefState>(&reference).is_ok_and(|r| r.continue_ref.is_some()),
+            runtime_error(manual_runtime_error_info(
+                RuntimeErrorDomain::Workflow,
+                "runtime.continue-not-available",
+                "no resumable worker session",
+                serde_json::json!({}),
+            ))
+        );
     }
     let execution_id = resume_execution_id(&node);
     let resume_metrics_context = commit_fixed_run_continue(
@@ -3705,76 +3731,84 @@ pub(crate) fn run_continue_background_checked(
     let log_node_id = node_id.clone();
     let log_attempt_id = attempt_id.clone();
     let log_execution_id = execution_id.clone();
+    // Both drivers share launch acknowledgement and failure convergence.
+    let drive = move |launch_sender: mpsc::Sender<FixedRunAcknowledgement>| {
+        let launch_failure_sender = launch_sender.clone();
+        let app = background_app;
+        let result = run_continue_with_launch_signal(
+            &app,
+            &task_id,
+            &run_id,
+            prompt_id,
+            input,
+            attachment_paths,
+            model_override,
+            permission_mode_override,
+            Some(launch_sender),
+            Some(background_execution_id.clone()),
+            Some(resume_metrics_context),
+        );
+        if let Err(err) = &result {
+            let info = runtime_continue_launch_error(err);
+            tracing::warn!(
+                project_id = %app.paths.project_id,
+                %task_id,
+                %run_id,
+                %round_id,
+                %node_id,
+                %attempt_id,
+                execution_id = %background_execution_id,
+                error_code = %info.code.code,
+                error_domain = ?info.domain,
+                error = %err,
+                "accepted conversation runtime continue failed in background"
+            );
+            let convergence = app.pause_attempt_runtime_state_if_active_driver(
+                &task_id,
+                &run_id,
+                &round_id,
+                &node_id,
+                &attempt_id,
+                Some(&background_execution_id),
+                completed_revision,
+                info.pause_reason_after_retry_boundary(),
+            );
+            if !matches!(&convergence, Ok(AttemptRuntimePauseResult::Superseded)) {
+                let _ = app.emit_acp_session_update(AcpLiveEventContext {
+                    task_id: task_id.clone(),
+                    task_uuid: task_uuid.clone(),
+                    run_id: run_id.clone(),
+                    round_id: round_id.clone(),
+                    node_id: node_id.clone(),
+                    attempt_id: attempt_id.clone(),
+                    outer_node_id: None,
+                    outer_attempt_id: None,
+                });
+            }
+            let _ = launch_failure_sender.send(Err(info.clone()));
+            let _ = std::fs::create_dir_all(app.paths.runs_dir(&task_id).as_std_path());
+            let convergence_details = convergence
+                .err()
+                .map(|error| format!("; runtime failure convergence also failed: {error:#}"))
+                .unwrap_or_default();
+            let _ = std::fs::write(
+                app.paths
+                    .runs_dir(&task_id)
+                    .join("desktop-continue-error.txt")
+                    .as_std_path(),
+                format!("{err:#}{convergence_details}"),
+            );
+        }
+        result
+    };
+    if let Some(launch) = foreground_ack {
+        return drive(launch);
+    }
     let (launch_sender, launch_receiver) = mpsc::channel();
-    let launch_failure_sender = launch_sender.clone();
-
     let spawn_result = thread::Builder::new()
         .name("gold-band-runtime-continue".to_string())
         .spawn(move || {
-            let app = background_app;
-            if let Err(err) = run_continue_with_launch_signal(
-                &app,
-                &task_id,
-                &run_id,
-                prompt_id,
-                input,
-                attachment_paths,
-                model_override,
-                permission_mode_override,
-                Some(launch_sender),
-                Some(background_execution_id.clone()),
-                Some(resume_metrics_context),
-            ) {
-                let info = runtime_continue_launch_error(&err);
-                tracing::warn!(
-                    project_id = %app.paths.project_id,
-                    %task_id,
-                    %run_id,
-                    %round_id,
-                    %node_id,
-                    %attempt_id,
-                    execution_id = %background_execution_id,
-                    error_code = %info.code.code,
-                    error_domain = ?info.domain,
-                    error = %err,
-                    "accepted conversation runtime continue failed in background"
-                );
-                let convergence = app.pause_attempt_runtime_state_if_active_driver(
-                    &task_id,
-                    &run_id,
-                    &round_id,
-                    &node_id,
-                    &attempt_id,
-                    Some(&background_execution_id),
-                    completed_revision,
-                    info.pause_reason_after_retry_boundary(),
-                );
-                if !matches!(&convergence, Ok(AttemptRuntimePauseResult::Superseded)) {
-                    let _ = app.emit_acp_session_update(AcpLiveEventContext {
-                        task_id: task_id.clone(),
-                        task_uuid: task_uuid.clone(),
-                        run_id: run_id.clone(),
-                        round_id: round_id.clone(),
-                        node_id: node_id.clone(),
-                        attempt_id: attempt_id.clone(),
-                        outer_node_id: None,
-                        outer_attempt_id: None,
-                    });
-                }
-                let _ = launch_failure_sender.send(Err(info.clone()));
-                let _ = std::fs::create_dir_all(app.paths.runs_dir(&task_id).as_std_path());
-                let convergence_details = convergence
-                    .err()
-                    .map(|error| format!("; runtime failure convergence also failed: {error:#}"))
-                    .unwrap_or_default();
-                let _ = std::fs::write(
-                    app.paths
-                        .runs_dir(&task_id)
-                        .join("desktop-continue-error.txt")
-                        .as_std_path(),
-                    format!("{err:#}{convergence_details}"),
-                );
-            }
+            let _ = drive(launch_sender);
         });
     if let Err(error) = spawn_result {
         let error: anyhow::Error = error.into();

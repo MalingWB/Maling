@@ -14,6 +14,26 @@ const result: RemoteIssueProgressVm = { ...locator, nodes: [
 const read = reads.getRemoteIssueProgress;
 const toggle = () => click(byId(`remote-progress-${group.issueId}`));
 
+it('keeps the same right-aligned toggle beside the heading and expands details on their own line', async () => {
+  read.mockResolvedValue(result);
+  await renderPage();
+  const button = byId(`remote-progress-${group.issueId}`);
+  const heading = byId(`remote-group-${group.issueId}`).querySelector('header')!;
+  function checkPosition(state: 'closed' | 'open') {
+    expect(byId(`remote-progress-${group.issueId}`)).toBe(button);
+    expect(button.getAttribute('data-state')).toBe(state);
+    expect(button.classList.contains('ml-auto')).toBe(true);
+    expect(button.parentElement?.classList.contains('contents')).toBe(true);
+    expect(button.parentElement?.parentElement).toBe(heading.parentElement);
+    expect(button.nextElementSibling?.classList.contains('basis-full')).toBe(true);
+  }
+  checkPosition('closed');
+  await toggle();
+  checkPosition('open');
+  await toggle();
+  checkPosition('closed');
+});
+
 it('reads one expanded issue, not every task, and keeps future nodes read-only', async () => {
   const request = deferred<RemoteIssueProgressVm>();
   read.mockReturnValueOnce(request.promise);

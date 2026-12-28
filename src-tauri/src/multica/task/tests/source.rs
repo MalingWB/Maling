@@ -49,6 +49,29 @@ fn board_query(filter: RemoteBoardFilter) -> RemoteTaskBoardQuery {
     }
 }
 
+#[test]
+fn ordinary_board_titles_are_display_only_and_wire_cannot_supply_a_local_run() {
+    let wire = serde_json::from_value(json!({"issues":[{
+        "issue_id":"issue", "title":"Requirement", "tasks":[
+            {"task_id":"ordinary", "status":"queued", "thread_name":"Topic", "title":"Other",
+             "localRun":{"projectId":"forged"}, "local_run":{"projectId":"forged"}},
+            {"task_id":"finished", "status":"completed", "thread_name":"  ", "title":"Work"},
+            {"task_id":"untitled", "status":"completed"}
+        ]
+    }]}))
+    .unwrap();
+    let page = map_board_page(&binding(), &board_query(RemoteBoardFilter::All), wire).unwrap();
+    let tasks = json!(page.groups[0].tasks);
+    assert_eq!(tasks[0]["taskTitle"], "Topic");
+    assert_eq!(tasks[1]["taskTitle"], "Work");
+    assert!(tasks[2].get("taskTitle").is_none());
+    for task in tasks.as_array().unwrap() {
+        assert!(task.get("localRun").is_none());
+        assert!(task.get("isNodeTask").is_none());
+        assert_eq!(task["nodeName"], "");
+    }
+}
+
 fn options_query() -> RemoteTaskOptionsQuery {
     RemoteTaskOptionsQuery {
         workspace_id: "ws".into(),

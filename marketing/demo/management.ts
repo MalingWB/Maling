@@ -237,6 +237,7 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
           issueTitle: demoTitle(reviewTaskId, language()), projectId: platform.id, projectName: platform.name,
           planId: platform.plan.id, planName: platform.plan.name },
         item: { autoExecute: null, status: 'completed', remoteTaskId: structureReviewId, round: 2,
+          localRun: { projectId: DEMO_PROJECT_ID, taskId: reviewTaskId, runId: DEMO_RUN_ID, taskUuid: `demo-${reviewTaskId}` },
           nodeName: en ? 'Review project structure' : '审阅项目结构', agentName: en ? 'Project reviewer' : '项目审阅员' },
       },
       {

@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { useStableCallbacks } from '@/hooks/use-stable-callbacks';
 import { useTranslation } from 'react-i18next';
-import { ChevronDown, Loader2 } from 'lucide-react';
+import { ChevronDown, Loader2, Repeat2, UserRound } from 'lucide-react';
 import { getRemoteIssueProgress } from '@/api';
 import { Button } from '@/components/ui/button';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
@@ -15,10 +15,14 @@ function NodeDetails({ node }: { node: RemoteFlowNodeVm }) {
   const { t } = useTranslation();
   const state = node.held ? 'held' : node.blockedCategory ? 'blocked' : STATES.find(s => s === node.state) ?? 'unknown';
   const title = <>
-    <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{node.name}</span>
-    {node.round > 0 && <span className="text-xs text-muted-foreground">{t('remote.queue.round', { round: node.round })}</span>}
-    {node.executor && <span className="min-w-0 text-xs text-muted-foreground [overflow-wrap:anywhere]">{node.executor}</span>}
-    <span className="text-xs font-medium">{t(`remote.flow.${state}`)}</span>
+    <span className="flex min-w-0 flex-[1_1_14rem] flex-wrap items-center gap-x-3 gap-y-1 [overflow-wrap:anywhere]">
+      <span className="min-w-0 font-medium">{node.name.trim() || t('workflowEditor.unnamedNode')}</span>
+      {node.round > 0 && <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+        <Repeat2 className="size-3.5" />{t('remote.queue.round', { round: node.round })}</span>}
+      {node.executor && <span className="inline-flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
+        <UserRound className="size-3.5" />{node.executor}</span>}
+    </span>
+    <span className="ml-auto text-xs font-medium">{t(`remote.flow.${state}`)}</span>
   </>;
   const row = 'flex h-auto min-w-0 w-full flex-wrap items-center justify-start gap-x-3 gap-y-1 px-2 py-1.5 text-left text-sm font-normal whitespace-normal';
   if (!node.instructions && !node.reason && !node.requireOutput && !node.outputFields.length) return <li className={row}>{title}</li>;
@@ -59,14 +63,14 @@ export function RemoteIssueProgress({ locator, onAccessLost, completedRead, open
   useEffect(() => {
     if (!open && (state?.status === 'ready' || state?.status === 'error')) invalidate();
   }, [open, state?.status, invalidate]);
-  return <Collapsible className={open ? 'w-full min-w-0' : 'shrink-0'} open={open} onOpenChange={next => onSelect(next ? locator.issueId : null)}>
+  return <Collapsible className="contents" open={open} onOpenChange={next => onSelect(next ? locator.issueId : null)}>
     <CollapsibleTrigger asChild>
       <Button type="button" variant="ghost" size="sm" data-testid={`remote-progress-${locator.issueId}`}
-        className="h-7 px-2 text-xs text-muted-foreground">
+        className="ml-auto h-7 px-2 text-xs text-muted-foreground">
         {t('remote.flow.title')}<ChevronDown className={open ? 'rotate-180' : ''} />
       </Button>
     </CollapsibleTrigger>
-    <CollapsibleContent className="min-w-0 py-1">
+    <CollapsibleContent className="min-w-0 basis-full py-1">
       {state?.status === 'loading' && <p role="status" className="flex items-center gap-2 px-2 text-xs text-muted-foreground">
         <Loader2 className="size-3.5 animate-spin" />{t('remote.flow.loading')}
       </p>}

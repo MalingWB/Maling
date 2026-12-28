@@ -3698,6 +3698,7 @@
       "optionsFailed": "Não foi possível carregar as opções.",
       "preview": "Visualizar",
       "execute": "Executar",
+      "plainTask": "Tarefa padrão",
       "openRun": "Ver sessão",
       "local": "Execução local",
       "history": "Histórico de execuções deste dispositivo",

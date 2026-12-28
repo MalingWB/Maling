@@ -379,11 +379,13 @@ impl App {
                 .join("authoring/conversation.json"),
         )
         .map_err(|error| read_failure("conversation-unavailable", error))?;
-        if !matches!(
-            metadata.get("runMode").and_then(serde_json::Value::as_str),
-            Some("workflow" | "auto")
-        ) {
-            return Err(unavailable("not-orchestrated"));
+        // A managed Direct pause still has its original execution owner. An
+        // offer identifies that pause; run_for_continue still requires live authority.
+        let managed = run.execution.remote_managed == Some(true);
+        match metadata.get("runMode").and_then(serde_json::Value::as_str) {
+            Some("workflow" | "auto") => {}
+            Some("direct") if managed && graph.is_none() && super::is_run_continuable(run) => {}
+            _ => return Err(unavailable("not-orchestrated")),
         }
         let owner_node = locator.outer_node_id.as_deref().unwrap_or(&locator.node_id);
         let owner_attempt = locator
@@ -444,6 +446,9 @@ impl App {
             .map_err(|error| read_failure("attempt-unavailable", error))?;
             if node.node_type == crate::domain::NodeType::AiDynamic {
                 return Err(unavailable("dynamic-leaf-required"));
+            }
+            if managed && node.node_type != crate::domain::NodeType::Worker {
+                return Err(unavailable("worker-required"));
             }
             if node.manual_check_pending {
                 return Err(unavailable("manual-check-pending"));
@@ -577,16 +582,13 @@ impl App {
                 )
             }
             (None, None, RuntimeResumeKind::ContinueCurrentAttempt) => {
-                super::orchestrator::run_continue_background_checked(
+                super::orchestrator::run_continue_checked(
                     self,
                     &l.task_id,
                     &l.run_id,
-                    input.prompt_id,
-                    input.input,
-                    input.attachment_paths,
-                    input.model_override,
-                    input.permission_mode_override,
+                    input,
                     Some(&admission),
+                    None,
                 )
             }
             (None, None, RuntimeResumeKind::RecoverCompletedAttempt) => {

@@ -409,6 +409,8 @@ fn map_group(issue: DaemonTaskBoardIssue) -> RemoteTaskGroupVm {
                 is_node_task: (node_name.is_some() || non_empty(row.node_id).is_some())
                     .then_some(true),
                 remote_task_id: row.task_id,
+                task_title: non_empty(row.thread_name).or_else(|| non_empty(row.title)),
+                local_run: None,
                 node_name: node_name.unwrap_or_default(),
                 round: row.round.unwrap_or(0),
                 agent_name: non_empty(row.agent_name)

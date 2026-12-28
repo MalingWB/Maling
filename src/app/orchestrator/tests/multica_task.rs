@@ -8,7 +8,8 @@ use super::workflow_auto_delivery::single_worker_command;
 use super::*;
 use crate::app::CreateConversationTaskCommand;
 use crate::app::multica_task::{
-    Claim, Gateway, InputFile, LaunchMode, Outcome, Target, close_unfinished, failure_reason, run,
+    Claim, Gateway, InputFile, LaunchMode, Outcome, ResumeRequest, Target, close_unfinished,
+    failure_reason, run,
 };
 use crate::config::RemoteTranscriptOrigin;
 use crate::multica_delivery::{
@@ -62,6 +63,7 @@ struct Remote {
     automatic_claims: Mutex<usize>,
     cancel_after: Option<&'static str>,
     lose_on_resume: bool,
+    resume_requests: Mutex<Vec<ResumeRequest>>,
     refuse_claim: bool,
     refuse_register: bool,
     refuse_start: bool,
@@ -124,6 +126,7 @@ impl Remote {
             automatic_claims: Mutex::new(0),
             cancel_after: None,
             lose_on_resume: false,
+            resume_requests: Mutex::new(Vec::new()),
             refuse_claim: false,
             refuse_register: false,
             refuse_start: false,
@@ -251,7 +254,7 @@ impl Gateway for Remote {
         task: &DeliveryTask,
         run: &RunState,
         mode: LaunchMode,
-    ) -> bool {
+    ) -> Option<ResumeRequest> {
         self.check_target(target);
         assert_eq!(task, self.task());
         assert_eq!(run.uuid.as_ref(), Some(&task.owner.run_uuid));
@@ -260,7 +263,11 @@ impl Gateway for Remote {
             mode == LaunchMode::Manual || run.pause_reason == Some(PauseReason::ProcessInterrupted)
         );
         self.calls.lock().unwrap().push("wait");
-        self.lose_on_resume
+        self.resume_requests
+            .lock()
+            .unwrap()
+            .pop()
+            .or_else(|| self.lose_on_resume.then_some(ResumeRequest::Continue))
     }
 
     fn may_report(&self, target: &Target) -> bool {
@@ -561,6 +568,190 @@ fn recoverable_pauses_wait_and_never_fail_a_stopped_or_revoked_task() {
         assert_eq!(remote.trail(), "ready claim register start live wait");
         assert_eq!(remote.release_count(), 0);
         assert!(remote.failures.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn stopped_managed_direct_can_identify_the_exact_attempt_for_composer_resume() {
+    let (_temp, app, command, remote) =
+        configured_remote("direct-delivery", direct_command(), |_| {});
+    let outcome = run(
+        &app,
+        remote.claim.target.clone(),
+        LaunchMode::Manual,
+        &command,
+        &command.content,
+        remote.clone(),
+        |worker, initial, _, _, _| {
+            worker
+                .run_pause(
+                    &initial.task_id,
+                    &initial.id,
+                    PauseReason::ProcessInterrupted,
+                )
+                .unwrap();
+            (worker, ())
+        },
+    )
+    .unwrap();
+    let stopped = &outcome.run;
+    assert_eq!(stopped.status, RunStatus::Paused);
+    assert_eq!(stopped.execution.remote_managed, Some(true));
+    let offer = app
+        .runtime_resume_offer_for_run(stopped)
+        .expect("the managed Direct attempt must be addressable");
+    assert_eq!(offer.source_identity.run_uuid, outcome.task.owner.run_uuid);
+    assert_eq!(
+        offer.source_identity.task_uuid,
+        outcome.task.owner.task_uuid
+    );
+    assert_eq!(
+        offer.locator.attempt_id,
+        *stopped.current_attempt.as_ref().unwrap()
+    );
+    let mut local = stopped.clone();
+    local.execution.remote_managed = Some(false);
+    assert!(app.runtime_resume_offer_for_run(&local).is_none());
+    // The offer identifies a pause but does not itself confer remote authority.
+    assert!(app.run_for_continue(&stopped.task_id, &stopped.id).is_err());
+    close_fixture(&app.paths, &stopped.task_id).unwrap();
+}
+
+#[test]
+fn stopped_before_acp_reference_rejects_input_without_losing_the_pause() {
+    let (_temp, app, command, remote) =
+        configured_remote("direct-delivery", direct_command(), |_| {});
+    let (started, ack) = std::sync::mpsc::channel();
+    let result = run(
+        &app,
+        remote.claim.target.clone(),
+        LaunchMode::Manual,
+        &command,
+        &command.content,
+        remote.clone(),
+        |worker, initial, _, _, _| {
+            let paused = worker
+                .run_pause(
+                    &initial.task_id,
+                    &initial.id,
+                    PauseReason::ProcessInterrupted,
+                )
+                .unwrap();
+            let offer = worker.runtime_resume_offer_for_run(&paused).unwrap();
+            remote
+                .resume_requests
+                .lock()
+                .unwrap()
+                .push(ResumeRequest::WithInput {
+                    offer,
+                    input: crate::app::runtime_resume::RuntimeResumeInput {
+                        prompt_id: Some("resume-before-session".into()),
+                        input: Some("继续".to_string().into()),
+                        ..Default::default()
+                    },
+                    started,
+                });
+            (worker, ())
+        },
+    );
+    assert!(ack.try_recv().unwrap().is_err());
+    let (task, run_id, _) = remote.registered.get().unwrap();
+    assert_eq!(
+        app.run_status(task, run_id).unwrap().status,
+        RunStatus::Paused
+    );
+    assert!(remote.failures.lock().unwrap().is_empty());
+    assert_eq!(result.unwrap().run.status, RunStatus::Paused);
+    assert!(!app.paths.repo_root.join("wire-prompt.json").exists());
+}
+
+#[test]
+fn stopped_direct_resumes_with_the_composer_message_and_keeps_submission_mode() {
+    use crate::app::runtime_resume::{RuntimeResumeBoundary, RuntimeResumeInput};
+    for mode in [LaunchMode::Manual, LaunchMode::Automatic] {
+        let (_temp, app, command, remote) =
+            configured_remote("direct-delivery-follow-up", direct_command(), |r| {
+                r.claim.node_rules.require_output = true
+            });
+        let (started, ack) = std::sync::mpsc::channel();
+        let (rejected, refusal) = std::sync::mpsc::channel();
+        let message = "继续，补充测试后再提交";
+        let outcome = run(
+            &app,
+            remote.claim.target.clone(),
+            mode,
+            &command,
+            &command.content,
+            remote.clone(),
+            |worker, initial, _, _, _| {
+                let paused = worker
+                    .run_pause(
+                        &initial.task_id,
+                        &initial.id,
+                        PauseReason::ProcessInterrupted,
+                    )
+                    .unwrap();
+                super::delivery_support::prepare_paused_worker(&worker, &paused);
+                let offer = worker.runtime_resume_offer_for_run(&paused).unwrap();
+                let mut stale = offer.clone();
+                stale.boundary = RuntimeResumeBoundary::RunExecution {
+                    revision: paused.execution.revision + 1,
+                };
+                let request = |offer, text: &str, started| ResumeRequest::WithInput {
+                    offer,
+                    input: RuntimeResumeInput {
+                        prompt_id: Some("resume-input".into()),
+                        input: Some(text.to_owned().into()),
+                        ..Default::default()
+                    },
+                    started,
+                };
+                // pop() observes the stale send first. It must not consume the live pause.
+                remote.resume_requests.lock().unwrap().extend([
+                    request(offer, message, started),
+                    request(stale, "outdated instruction", rejected),
+                ]);
+                (worker, ())
+            },
+        )
+        .unwrap();
+        close_fixture(&app.paths, &outcome.run.task_id).unwrap();
+        assert!(refusal.try_recv().unwrap().is_err());
+        let launched = ack
+            .try_recv()
+            .expect("worker launch acknowledgement")
+            .unwrap();
+        assert_eq!(launched.status, RunStatus::Running);
+        assert_eq!(launched.uuid, outcome.run.uuid);
+        assert_eq!(
+            outcome.run.outcome,
+            Some(RunOutcome::Success),
+            "{:?}",
+            outcome.run.pause_reason
+        );
+        let wire = std::fs::read_to_string(app.paths.repo_root.join("wire-prompt.json")).unwrap();
+        assert!(wire.contains(message) && wire.contains(SECTION));
+        assert!(!wire.contains("outdated instruction"));
+        let record = outcome.record.expect("delivery from the resumed prompt");
+        assert!(record.draft.is_some());
+        assert_eq!(record.source.prompt_id, "resume-input");
+        assert_eq!(
+            record.submission.state,
+            if mode == LaunchMode::Automatic {
+                SubmissionState::Accepted
+            } else {
+                SubmissionState::None
+            }
+        );
+        assert!(remote.failures.lock().unwrap().is_empty());
+        assert_eq!(
+            remote
+                .trail()
+                .split_whitespace()
+                .filter(|step| *step == "claim")
+                .count(),
+            1
+        );
     }
 }
 
@@ -1374,4 +1565,70 @@ fn inputs_that_cannot_be_prepared_release_the_claimed_task() {
         assert_eq!(remote.release_count(), 1);
         assert!(remote.registered.get().is_none());
     }
+}
+
+#[test]
+fn managed_resume_delivery_failed_direct_turn_finishes_without_a_frozen_draft() {
+    let (_temp, app, command, remote) =
+        configured_remote("direct-delivery", direct_command(), |_| {});
+    let (events, received) = std::sync::mpsc::channel();
+    let app = app.with_inline_lifecycle_subscriber(Arc::new(move |event| {
+        if let RuntimeLifecycleEvent::AcpTurnFinished {
+            turn_id, outcome, ..
+        } = event
+        {
+            events.send((turn_id, outcome)).unwrap();
+        }
+    }));
+    let outcome = run(
+        &app,
+        remote.claim.target.clone(),
+        LaunchMode::Manual,
+        &command,
+        &command.content,
+        remote.clone(),
+        |worker, initial, _, _, _| {
+            let paused = worker
+                .run_pause(
+                    &initial.task_id,
+                    &initial.id,
+                    PauseReason::ProcessInterrupted,
+                )
+                .unwrap();
+            let cursor = paused.current_execution_locator().unwrap();
+            let scope = worker
+                .arm_remote_resume_delivery(&paused, "resume-input")
+                .unwrap();
+            // The Run's logical finish is independent of whether a draft could freeze.
+            worker
+                .notify_prompt_turn_finished(
+                    AcpLiveEventContext {
+                        task_id: paused.task_id.clone(),
+                        task_uuid: paused.task_uuid.clone(),
+                        run_id: paused.id.clone(),
+                        round_id: cursor.round_id,
+                        node_id: cursor.node_id,
+                        attempt_id: cursor.attempt_id,
+                        outer_node_id: None,
+                        outer_attempt_id: None,
+                    },
+                    Some(crate::app::INITIAL_DIRECT_TURN_ID.into()),
+                    crate::app::AcpTurnOutcome::Failed,
+                )
+                .unwrap();
+            assert!(worker.published_delivery(&paused).is_none());
+            drop(scope);
+            (worker, ())
+        },
+    )
+    .unwrap();
+    close_fixture(&app.paths, &outcome.run.task_id).unwrap();
+    assert!(outcome.record.is_none());
+    assert_eq!(
+        received.try_iter().collect::<Vec<_>>(),
+        [(
+            "resume-input".to_string(),
+            crate::app::AcpTurnOutcome::Failed
+        )]
+    );
 }

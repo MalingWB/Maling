@@ -1132,7 +1132,13 @@ pub(crate) fn execute_ai_node(
         model_override,
         permission_mode_override,
     )?;
-    invocation.runtime_control_intent = runtime_control_intent;
+    invocation.runtime_control_intent = if run.execution.remote_managed == Some(true)
+        && runtime_control_intent == RuntimeControlIntent::Resume
+    {
+        super::delivery::resume_intent(invocation.turn_control_mode)
+    } else {
+        runtime_control_intent
+    };
     invocation.acp_execution = Some(acp_execution);
 
     progress(&format!(

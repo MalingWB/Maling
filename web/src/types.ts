@@ -206,6 +206,8 @@ export interface RemoteTaskBoardQuery {
 
 export interface RemoteBoardTaskVm {
   remoteTaskId: string;
+  taskTitle?: string;
+  localRun?: ConversationRunLocatorVm & { taskUuid: string };
   autoExecute: boolean | null;
   needsAttention?: boolean;
   isNodeTask?: boolean;

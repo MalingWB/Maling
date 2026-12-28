@@ -34,6 +34,35 @@ const unsubmitted = (id: string, missingResult = false, overrides: Partial<Submi
 const refresh = () => act(async () => reads.subscribeRemoteTaskUpdates.mock.calls.at(-1)![0]());
 
 describe('local pending submissions', () => {
+  it('marks only actionable rows and distinguishes attention, drafts and confirmed errors with one icon badge each', async () => {
+    const flagged = { ...group.tasks[0], status: 'running', needsAttention: true };
+    reads.getRemoteTaskBoard.mockResolvedValue({ ...page, groups: [{ ...group, tasks: [
+      flagged, { ...flagged, remoteTaskId: 'auto' }, { ...flagged, remoteTaskId: 'draft' },
+      { ...group.tasks[1], status: 'running' }, { ...group.tasks[0], remoteTaskId: 'queued' },
+    ] }] });
+    listing({ attention: [uploadUnknown('one'), failed('failure'), corrupt('broken')], draft: [unsubmitted('draft')] });
+    await renderPage();
+    const check = (id: string, key: string, color: string) => {
+      const labels = byId(id).querySelectorAll<HTMLElement>('[data-slot="badge"] svg');
+      expect(labels, id).toHaveLength(1);
+      const badge = labels[0].closest('[data-slot="badge"]')!;
+      expect(badge.textContent).toBe(i18n.t(key));
+      expect(badge.className).toContain(`bg-gold-${color}/`);
+      expect(badge.className).toContain(`text-gold-${color}`);
+    };
+    check('remote-task-auto', 'remote.auto.attention', 'warning');
+    check('remote-task-one', 'remote.pending.tab.attention', 'warning');
+    check('remote-task-draft', 'remote.pending.tab.draft', 'attention');
+    check('local-pending-item-failure', 'remote.pending.tab.attention', 'danger');
+    check('local-pending-item-broken', 'remote.pending.corrupt', 'danger');
+    for (const id of ['one', 'draft', 'two', 'queued']) {
+      expect(byId(`remote-task-${id}`).textContent).not.toContain(i18n.t('remote.auto.attention'));
+    }
+    for (const id of ['two', 'queued']) {
+      expect(byId(`remote-task-${id}`).querySelector('[data-slot="badge"] svg')).toBeNull();
+    }
+  });
+
   it('keeps local deliveries actionable on a failed first board read and reuses the recovered registration', async () => {
     reads.getRemoteTaskBoard.mockRejectedValueOnce({ code: 'multica.network-failed' });
     attentionOnly(q => q.cursor ? respond(q, [submission('other')]) : respond(q, [submission('one')], { nextCursor: 'next' }));

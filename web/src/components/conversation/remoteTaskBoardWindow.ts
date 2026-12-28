@@ -21,13 +21,19 @@ function mergeGroup(group: RemoteTaskGroupVm, next: RemoteTaskGroupVm) {
 // Listing every field is required: a field missing here would stop updating a row or header.
 const TASK_FIELDS = {
   remoteTaskId: true, nodeName: true, round: true, agentName: true, status: true, isNodeTask: true,
-  autoExecute: true, needsAttention: true,
-} as const satisfies Record<keyof RemoteBoardTaskVm, true>;
+  autoExecute: true, needsAttention: true, taskTitle: true,
+} as const satisfies Record<keyof Omit<RemoteBoardTaskVm, 'localRun'>, true>;
+
+function sameRun(a: RemoteBoardTaskVm['localRun'], b: RemoteBoardTaskVm['localRun']) {
+  return a === b || (!!a && !!b && a.projectId === b.projectId && a.taskId === b.taskId
+    && a.taskUuid === b.taskUuid && a.runId === b.runId);
+}
+
 const GROUP_FIELDS = {
   issueId: true, issueKey: true, issueTitle: true, issueStatus: true, issueStatusName: true,
   projectId: true, autoExecutable: true, projectName: true, planName: true,
 } as const satisfies Record<keyof Omit<RemoteTaskGroupVm, 'tasks' | 'nextCursor'>, true>;
-const TASK_KEYS = Object.keys(TASK_FIELDS) as (keyof RemoteBoardTaskVm)[];
+const TASK_KEYS = Object.keys(TASK_FIELDS) as (keyof typeof TASK_FIELDS)[];
 const GROUP_KEYS = Object.keys(GROUP_FIELDS) as (keyof RemoteTaskGroupVm)[];
 
 /** Keep the object of every row and group the server reports unchanged, so a
@@ -41,7 +47,7 @@ function reconcile(previous: RemoteTaskGroupVm | undefined, next: RemoteTaskGrou
   const source = order ? order.map(task => fresh.get(task.remoteTaskId) ?? task) : next.tasks;
   const tasks = source.map(task => {
     const kept = before.get(task.remoteTaskId);
-    return kept && TASK_KEYS.every(field => kept[field] === task[field]) ? kept : task;
+    return kept && sameRun(kept.localRun, task.localRun) && TASK_KEYS.every(field => kept[field] === task[field]) ? kept : task;
   });
   if (!previous) return { ...next, tasks };
   // Membership, order, header or cursor: any difference yields a new group.

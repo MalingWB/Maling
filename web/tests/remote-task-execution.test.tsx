@@ -30,6 +30,60 @@ describe('queued task execution through conversation home', () => {
     }
   });
 
+  it('keeps the same preview and read when a task is renamed or linked to a local run', async () => {
+    const task = { ...group.tasks[1], nodeName: '', taskTitle: 'Initial name' };
+    const renamed = { ...task, taskTitle: 'Revised name' };
+    const linked = { ...renamed, localRun: { projectId: 'p', taskId: 't', taskUuid: 'uuid', runId: 'r' } };
+    for (const row of [task, renamed, linked]) {
+      reads.getRemoteTaskBoard.mockResolvedValueOnce({ ...page, groups: [{ ...group, tasks: [row] }] });
+    }
+    const { onExecuteTask } = await renderPage();
+    await click(byId('remote-preview-two'));
+    const sheet = byId('remote-queue-sheet');
+    expect(sheet.textContent).toContain('Initial name');
+    await refresh();
+    expect(byId('remote-queue-sheet')).toBe(sheet);
+    expect(sheet.textContent).toContain('Revised name');
+    await refresh();
+    expect(byId('remote-queue-sheet')).toBe(sheet);
+    expect(preview).toHaveBeenCalledExactlyOnceWith(locator);
+    expect(onExecuteTask).not.toHaveBeenCalled();
+  });
+
+  it('keeps the execute spinner and hands off the latest row after display-only updates', async () => {
+    const request = deferred<RemoteQueuePreviewVm>();
+    preview.mockReturnValue(request.promise);
+    const { onExecuteTask } = await renderPage();
+    await execute();
+    const button = byId('remote-execute-two');
+    const task = { ...group.tasks[1], nodeName: 'Revised review', localRun: { projectId: 'p', taskId: 't', taskUuid: 'uuid', runId: 'r' } };
+    const updated = { ...group, tasks: [task] };
+    reads.getRemoteTaskBoard.mockResolvedValue({ ...page, groups: [updated] });
+    await refresh();
+    expect(byId('remote-execute-two')).toBe(button);
+    expect(button.getAttribute('aria-busy')).toBe('true');
+    expect(button.matches(':disabled')).toBe(true);
+    await act(async () => request.resolve(readyPreview));
+    expect(onExecuteTask).toHaveBeenCalledExactlyOnceWith({ preview: readyPreview, group: updated, task });
+    expect(preview).toHaveBeenCalledExactlyOnceWith(locator);
+  });
+
+  it('uses a B1 title without inferring execution permission when only the preview knows the task is not a node', async () => {
+    const task = { ...group.tasks[1], nodeName: '', taskTitle: 'Verify refund requests' };
+    reads.getRemoteTaskBoard.mockResolvedValue({ ...page, groups: [{ ...group, tasks: [task] }] });
+    preview.mockResolvedValue({ ...readyPreview, execution: 'node' });
+    const { onExecuteTask } = await renderPage();
+    expect(byId('remote-task-two').querySelector('h3')?.textContent).toBe(task.taskTitle);
+    expect(byId('remote-execute-two').matches(':disabled')).toBe(false);
+    await execute();
+    expect(preview).toHaveBeenCalledExactlyOnceWith(locator);
+    expect(byId('remote-queue-sheet').textContent).toContain(task.taskTitle);
+    expect(byId('remote-queue-unavailable').textContent).toBe(i18n.t('remote.queue.execution.node'));
+    expect(absent('remote-queue-execute')).toBe(true);
+    expect(onExecuteTask).not.toHaveBeenCalled();
+    expect(reads.startRemoteQueuedTask).not.toHaveBeenCalled();
+  });
+
   it('uses the already loaded preview when choosing execute inside it', async () => {
     const { onExecuteTask } = await renderPage();
     await click(byId('remote-preview-two'));
@@ -130,6 +184,24 @@ describe('queued task execution through conversation home', () => {
       expect(absent('remote-queue-sheet')).toBe(true);
       expect(reads.startRemoteQueuedTask).not.toHaveBeenCalled();
     });
+
+  it.each([
+    ['issue', { ...page, groups: [{ ...group, issueId: 'different' }] }],
+    ['round', { ...page, groups: [{ ...group, tasks: [{ ...group.tasks[1], round: 3 }] }] }],
+    ['node gate', { ...page, groups: [{ ...group, tasks: [{ ...group.tasks[1], isNodeTask: false }] }] }],
+    ['runtime gate', { ...page, execution: 'capability' }],
+  ] satisfies [string, typeof page][])('retires an execution when its %s changes even with the same remote task ID', async (_, changed) => {
+    const request = deferred<RemoteQueuePreviewVm>();
+    preview.mockReturnValue(request.promise);
+    const { onExecuteTask } = await renderPage();
+    await execute();
+    reads.getRemoteTaskBoard.mockResolvedValue(changed);
+    await refresh();
+    expect(byId('remote-execute-two').getAttribute('aria-busy')).toBe('false');
+    await act(async () => request.resolve(readyPreview));
+    expect(onExecuteTask).not.toHaveBeenCalled();
+    expect(absent('remote-queue-sheet')).toBe(true);
+  });
 
   it('drops the old execution intent if a different task is previewed', async () => {
     const stale = deferred<RemoteQueuePreviewVm>();

@@ -414,6 +414,32 @@ fn direct_requires_terminal_turn_and_empty_queue_even_after_run_success() {
 }
 
 #[test]
+fn managed_resume_delivery_requires_its_visible_turn_and_terminal_queue() {
+    let mut f = DirectFixture::new(&owner(), "resume-input", 1);
+    let running = f.running();
+    let call = DeliveryInvocation {
+        run: &running,
+        ..f.invocation(ConversationRunMode::Direct)
+    };
+    assert!(DeliverySource::direct(&call, DirectDeliveryTurn::Conversation).is_none());
+    let source = DeliverySource::direct(&call, DirectDeliveryTurn::ContinueRemoteWork)
+        .expect("the managed continuation authors a delivery while its original Run is running");
+    assert!(source.can_freeze(&call, &f.lifecycle, None));
+    assert!(!source.accepts(&f.finish()), "stale first-turn finish");
+    if let RuntimeLifecycleEvent::AcpTurnFinished { turn_id, .. } = &mut f.event {
+        turn_id.clone_from(&f.prompt.prompt_id);
+    }
+    assert!(source.accepts(&f.finish()));
+    f.prompt.hidden_from_chat = true;
+    assert!(!source.accepts(&f.finish()));
+    f.prompt.hidden_from_chat = false;
+    if let RuntimeLifecycleEvent::AcpTurnFinished { batch_progress, .. } = &mut f.event {
+        batch_progress.continues = true;
+    }
+    assert!(!source.accepts(&f.finish()));
+}
+
+#[test]
 fn only_an_explicit_direct_business_follow_up_can_finish_without_another_run_event() {
     let mut f = DirectFixture::new(&owner(), "follow-up", 0);
     let call = f.invocation(ConversationRunMode::Direct);

@@ -2,12 +2,18 @@
 
 use std::{collections::HashSet, sync::Arc};
 
-use gold_band::{app::multica_task::Target, multica_delivery::local::PendingScope};
+use gold_band::{
+    app::multica_task::Target,
+    multica_delivery::local::{DeliveryStore, PendingScope},
+    storage::GoldBandPaths,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use tauri::{AppHandle, Manager, Runtime};
 
 use super::{Access, MulticaError, bridge, with_registration};
 use crate::commands::{CommandErrorVm, CommandResult};
+use crate::state::DesktopState;
+use crate::view_models_conversation::ConversationRunLocatorVm;
 
 pub(crate) mod progress;
 
@@ -120,6 +126,10 @@ pub(crate) struct RemoteBoardTaskVm {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_node_task: Option<bool>,
     pub remote_task_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_run: Option<ConversationRunLocatorVm>,
     pub node_name: String,
     pub round: u32,
     pub agent_name: String,
@@ -372,6 +382,47 @@ fn advances(next: Option<&str>, current: Option<&str>, empty: bool) -> bool {
 }
 
 impl BoardPage {
+    /// Called on the board's blocking worker, after page validation and before
+    /// registration recheck. Local history is optional, not a remote read gate.
+    fn link_local_runs<R: Runtime>(&mut self, app: &AppHandle<R>, scope: &PendingScope) {
+        let mut tasks = self
+            .groups
+            .iter()
+            .flat_map(|group| {
+                group
+                    .tasks
+                    .iter()
+                    .filter(|task| task.status != "queued")
+                    .map(move |task| (task.remote_task_id.as_str(), group.issue_id.as_str()))
+            })
+            .peekable();
+        if tasks.peek().is_none() {
+            return;
+        }
+        let Some(context) = app
+            .try_state::<DesktopState>()
+            .and_then(|state| state.context().ok())
+        else {
+            return;
+        };
+        let paths = GoldBandPaths::new(context.repo_root);
+        let Ok(mut links) = DeliveryStore::board_run_locators(&paths, scope, tasks) else {
+            tracing::debug!(code = "multica.board_links_unavailable");
+            return;
+        };
+        for task in self.groups.iter_mut().flat_map(|group| &mut group.tasks) {
+            task.local_run =
+                links
+                    .remove(&task.remote_task_id)
+                    .map(|locator| ConversationRunLocatorVm {
+                        project_id: locator.project_id,
+                        task_id: locator.task_id,
+                        task_uuid: locator.task_uuid,
+                        run_id: locator.run_id,
+                    });
+        }
+    }
+
     fn valid(&self, query: &RemoteTaskBoardQuery) -> bool {
         let cursor = query.cursor.as_deref();
         if self.groups.len() > GROUP_LIMIT
@@ -453,6 +504,7 @@ pub(crate) async fn get_remote_task_board<R: Runtime>(
                 return Err(MulticaError::NetworkFailed(String::new()));
             }
             page.retain_identifiable_tasks();
+            page.link_local_runs(&snapshot_app, &binding.scope);
             let enabled = if matches!(execution, Execution::Ready) {
                 super::auto::board_projects(&snapshot_app, binding)
             } else {

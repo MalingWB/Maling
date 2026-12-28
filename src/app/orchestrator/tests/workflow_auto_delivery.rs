@@ -419,6 +419,92 @@ fn workflow_final_worker_publishes_its_delivery() {
 }
 
 #[test]
+fn managed_resume_delivery_only_the_armed_workflow_prompt_publishes() {
+    use crate::app::runtime_resume::RuntimeResumeInput;
+
+    for (armed, raw) in [
+        (None, false),
+        (Some("other-turn"), false),
+        (Some("resume-input"), false),
+        (Some("resume-input"), true),
+    ] {
+        let temp = tempdir().unwrap();
+        git_repository(&temp);
+        let app = fixture_app(&temp, "direct-delivery-follow-up", true);
+        let mut node = worker("dev", None);
+        if raw {
+            node["prompt_envelope"] = serde_json::json!("raw-agent");
+            node.as_object_mut().unwrap().remove("profile");
+        }
+        let command = workflow_command(
+            serde_json::json!([node]),
+            serde_json::json!([{ "from": "dev", "to": "$end", "on": "success" }]),
+        );
+        let (task, prepared) = app.prepare_conversation_run(&command).unwrap();
+        let claim = delivery_claim(&app.paths, prepared.run());
+        let app = bind(app, prepared.run(), claim.clone());
+        let accepted = prepared.accept();
+        let (task_id, _, _) = task.accept();
+        app.run_pause(
+            &task_id,
+            &accepted.run().id,
+            PauseReason::ProcessInterrupted,
+        )
+        .unwrap();
+        let paused = run_prepared_run_foreground(&app, &task_id, accepted).unwrap();
+        assert!(is_run_continuable(&paused));
+        super::delivery_support::prepare_paused_worker(&app, &paused);
+        // A rejected preflight must neither leak authority nor block the next input.
+        drop(
+            app.arm_remote_resume_delivery(&paused, "resume-input")
+                .unwrap(),
+        );
+        let (ack, started) = mpsc::channel();
+        let result = {
+            let _delivery = armed.map(|id| app.arm_remote_resume_delivery(&paused, id).unwrap());
+            run_continue_checked(
+                &app,
+                &task_id,
+                &paused.id,
+                RuntimeResumeInput {
+                    prompt_id: Some("resume-input".into()),
+                    input: Some("finish the report".to_string().into()),
+                    ..Default::default()
+                },
+                None,
+                Some(ack),
+            )
+        };
+        let cleanup = close_fixture(&app.paths, &task_id);
+        let run = result.unwrap();
+        cleanup.unwrap();
+        assert_eq!(started.try_recv().unwrap().unwrap().uuid, paused.uuid);
+        assert_eq!(run.outcome, Some(RunOutcome::Success));
+        let row = DeliveryStore::open(&app.paths)
+            .unwrap()
+            .load(&claim.owner, &claim.remote_task_id)
+            .unwrap();
+        if armed == Some("resume-input") {
+            let row = row.unwrap();
+            assert_eq!(row.source.prompt_id, "resume-input");
+            assert_eq!(row.source.locator.node_id, "dev");
+            assert_eq!(
+                row.source.locator.attempt_id,
+                paused.current_attempt.unwrap()
+            );
+            assert!(matches!(row.draft, Some(Delivery::Pass { .. })));
+            assert_eq!(
+                app.published_delivery(&run),
+                Some((row.source, row.revision))
+            );
+        } else {
+            assert!(row.is_none());
+            assert!(app.published_delivery(&run).is_none());
+        }
+    }
+}
+
+#[test]
 fn workflow_output_finalize_turn_carries_no_delivery_section() {
     let temp = tempdir().unwrap();
     let command = single_worker_command(Some(serde_json::json!({

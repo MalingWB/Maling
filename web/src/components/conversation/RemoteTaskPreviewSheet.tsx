@@ -7,6 +7,7 @@ import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from '@/com
 import type {
   RemoteBoardTaskVm, RemoteOutputFieldVm, RemoteQueueExecution, RemoteQueueLocator, RemoteQueuePreviewVm, RemoteTaskGroupVm,
 } from '@/types';
+import { remoteIssueTitle, remoteTaskName } from './remoteTaskDraft';
 import { checkBoardScope, useTaskRead, type AccessLost } from './remoteTaskReads';
 
 interface PreviewProps {
@@ -71,8 +72,8 @@ export function RemoteTaskPreviewSheet({ locator, group, task, intent, gate, onC
         </SheetHeader>
         <div className="min-h-0 min-w-0 flex-1 space-y-5 overflow-x-hidden overflow-y-auto px-4 pb-4 text-sm [overflow-wrap:anywhere]">
           <div className="space-y-1">
-            <h3 className="font-medium"><span className="mr-2 break-all text-xs text-muted-foreground">{group.issueKey ?? group.issueId}</span>{group.issueTitle}</h3>
-            <p>{task.nodeName}</p>
+            <h3 className="font-medium">{group.issueKey && <span className="mr-2 break-all text-xs text-muted-foreground">{group.issueKey}</span>}{remoteIssueTitle(group)}</h3>
+            <p>{remoteTaskName(t, task, remoteIssueTitle(group))}</p>
             <p className="flex flex-wrap gap-x-3 text-xs text-muted-foreground">
               {task.round > 0 && <span>{t('remote.queue.round', { round: task.round })}</span>}
               <span>{task.agentName}</span>

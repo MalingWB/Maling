@@ -23,6 +23,10 @@ use gold_band::{
             InterventionRequestIdentity,
         },
         is_run_continuable,
+        multica_task::ResumeRequest,
+        runtime_resume::{
+            RuntimeResumeInput, RuntimeResumeKind, RuntimeResumeOffer, RuntimeResumeReadiness,
+        },
     },
     domain::PauseReason,
     multica_delivery::local::DeliveryStore,
@@ -47,7 +51,8 @@ pub(super) struct Control {
     pub task: OnceLock<DeliveryTask>,
     pub follow_up: bool,
     stopped: AtomicBool,
-    resume: Mutex<Option<mpsc::SyncSender<()>>>,
+    // Fence a delayed status check against a later pause of the same worker.
+    resume: Mutex<Option<(u64, mpsc::SyncSender<ResumeRequest>)>>,
     interaction: Mutex<Option<Arc<Interaction>>>,
 }
 
@@ -309,44 +314,44 @@ pub(super) fn wait<R: Runtime>(
     task: &DeliveryTask,
     run: &RunState,
     mode: LaunchMode,
-) -> bool {
+) -> Option<ResumeRequest> {
     let b = &worker.binding;
     if !is_run_continuable(run)
         || b.target != *target
         || b.control.task.get() != Some(task)
         || !b.active(&worker.app, &worker.shared)
     {
-        return false;
+        return None;
     }
     if let Ok(mut pending) = b.control.interaction.lock() {
         pending.take();
     }
     let (tx, rx) = mpsc::sync_channel(1);
     {
-        let Ok(mut pending) = b.control.resume.lock() else {
-            return false;
-        };
+        let mut pending = b.control.resume.lock().ok()?;
         if b.control.stopped() || pending.is_some() {
-            return false;
+            return None;
         }
         if mode == LaunchMode::Automatic {
             auto::set_waiting(&worker.app, &target.remote_task_id, true);
         }
-        *pending = Some(tx);
+        *pending = Some((run.execution.revision, tx));
     }
     bridge::emit_remote_tasks_updated(&worker.app);
     loop {
         match rx.recv_timeout(CHECK_INTERVAL) {
-            Ok(()) => {
-                return b.active(&worker.app, &worker.shared) && worker.gateway.holds_claim(target);
+            Ok(request) => {
+                return (b.active(&worker.app, &worker.shared)
+                    && worker.gateway.holds_claim(target))
+                .then_some(request);
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 // The runtime can outlive the task credential. Check the token
                 // table independently, never under the shared registration lock.
                 if worker.gateway.claim_lost(target) {
                     b.control.stop();
-                    return false;
+                    return None;
                 }
                 // A settings writer holding a lock is not cancellation.
                 if let Ok(state) = worker.shared.try_lock() {
@@ -361,7 +366,7 @@ pub(super) fn wait<R: Runtime>(
                             .get(&target.scope.workspace_id)
                             .is_some_and(|r| Arc::ptr_eq(r, &b.registration));
                     if !same {
-                        return false;
+                        return None;
                     }
                 }
             }
@@ -369,42 +374,92 @@ pub(super) fn wait<R: Runtime>(
     }
 }
 
+/// One wake-up slot for the delivery notice and the conversation composer.
+fn dispatch_resume<R: Runtime>(
+    app: &AppHandle<R>,
+    run: &ConversationRunLocatorVm,
+    request: ResumeRequest,
+) -> CommandResult<()> {
+    let managed = resolve_run(app, run)?.ok_or_else(unavailable)?;
+    let b = managed
+        .active()
+        .filter(|b| b.control.waiting() && is_run_continuable(&managed.snapshot))
+        .ok_or_else(pending::conflict)?;
+    if let ResumeRequest::WithInput { offer, .. } = &request {
+        let l = &offer.locator;
+        if offer.kind != RuntimeResumeKind::ContinueCurrentAttempt
+            || l.outer_node_id.is_some()
+            || l.outer_attempt_id.is_some()
+        {
+            return Err(unavailable());
+        }
+        let inspected = managed
+            .local
+            .inspect_runtime_resume_with_state(l.clone(), &managed.snapshot, None)
+            .map_err(crate::commands::runtime_resume_error)?;
+        if inspected.offer != *offer || inspected.readiness != RuntimeResumeReadiness::Ready {
+            return Err(pending::conflict());
+        }
+    }
+    if managed.gateway.task_live(&b.target) != Some(true)
+        || !managed.gateway.holds_claim(&b.target)
+        || !b.active(app, &managed.pinned.shared)
+    {
+        return Err(unavailable());
+    }
+    {
+        let mut pending = b.control.resume.lock().map_err(|_| unavailable())?;
+        if b.control.stopped()
+            || pending
+                .as_ref()
+                .is_none_or(|(revision, _)| *revision != managed.snapshot.execution.revision)
+        {
+            return Err(pending::conflict());
+        }
+        if b.auto_target.is_some() && !auto::set_waiting(app, &b.target.remote_task_id, false) {
+            return Err(pending::conflict());
+        }
+        let (_, sender) = pending.take().ok_or_else(pending::conflict)?;
+        sender.send(request).map_err(|_| pending::conflict())?;
+    }
+    bridge::emit_remote_tasks_updated(app);
+    Ok(())
+}
+
+/// Called on the command blocking pool. Only await the worker's launch ACK,
+/// never the execution or delivery, and never while holding the binding lock.
+pub(crate) fn resume_with_input<R: Runtime>(
+    app: &AppHandle<R>,
+    offer: RuntimeResumeOffer,
+    input: RuntimeResumeInput,
+) -> CommandResult<RunState> {
+    let run = ConversationRunLocatorVm {
+        project_id: offer.locator.project_id.clone(),
+        task_id: offer.locator.task_id.clone(),
+        task_uuid: Some(offer.source_identity.task_uuid.clone()),
+        run_id: offer.locator.run_id.clone(),
+    };
+    let (started, ack) = mpsc::channel();
+    dispatch_resume(
+        app,
+        &run,
+        ResumeRequest::WithInput {
+            offer,
+            input,
+            started,
+        },
+    )?;
+    ack.recv().map_err(|_| unavailable())?.map_err(|info| {
+        crate::commands::command_error(gold_band::runtime_error::runtime_error(info))
+    })
+}
+
 #[tauri::command]
 pub(crate) async fn continue_remote_task<R: Runtime>(
     app: AppHandle<R>,
     run: ConversationRunLocatorVm,
 ) -> CommandResult<()> {
-    blocking(move || {
-        let managed = resolve_run(&app, &run)?.ok_or_else(unavailable)?;
-        let b = managed
-            .active()
-            .filter(|b| b.control.waiting() && is_run_continuable(&managed.snapshot))
-            .ok_or_else(pending::conflict)?;
-        if managed.gateway.task_live(&b.target) != Some(true)
-            || !managed.gateway.holds_claim(&b.target)
-            || !b.active(&app, &managed.pinned.shared)
-        {
-            return Err(unavailable());
-        }
-        {
-            let mut pending = b.control.resume.lock().map_err(|_| unavailable())?;
-            if pending.is_none() || b.control.stopped() {
-                return Err(pending::conflict());
-            }
-            if b.auto_target.is_some() && !auto::set_waiting(&app, &b.target.remote_task_id, false)
-            {
-                return Err(pending::conflict());
-            }
-            pending
-                .take()
-                .ok_or_else(pending::conflict)?
-                .send(())
-                .map_err(|_| pending::conflict())?;
-        }
-        bridge::emit_remote_tasks_updated(&app);
-        Ok(())
-    })
-    .await
+    blocking(move || dispatch_resume(&app, &run, ResumeRequest::Continue)).await
 }
 
 /// A confirmed remote end retires a still editable row. Never overwrite the

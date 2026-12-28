@@ -25,7 +25,7 @@ const MEMBERSHIP_INTERVAL_MS = 10_000;
 const WAKE_COALESCE_MS = 1_000;
 
 interface RemoteTaskManagementPageProps {
-  onSelectRun: (projectId: string, taskId: string, runId: string) => void;
+  onSelectRun: (projectId: string, taskId: string, runId: string, taskUuid?: string) => void;
   /** The user chose to execute a task: it becomes the home composer's draft. */
   onExecuteTask: (target: RemoteTaskExecuteTarget) => void;
 }

@@ -87,6 +87,27 @@ describe('remote board window keeps row identity across background refreshes', (
     expect(next.groups[1]).toBe(previous.groups[1]);
   });
 
+  it.each([false, true])('shares equal local locators but retires changed or removed locators (continued: %s)', continued => {
+    const previous = { ...firstPage(), continued };
+    const localRun = { projectId: 'p', taskId: 't', taskUuid: 'uuid', runId: 'r' };
+    previous.groups[0].tasks[0].localRun = localRun;
+    expect(mergeBoardPage(query(), structuredClone(previous), previous)).toBe(previous);
+    for (const field of ['projectId', 'taskId', 'taskUuid', 'runId'] as const) {
+      const changed = structuredClone(previous);
+      changed.groups[0].tasks[0].localRun![field] = 'changed';
+      const next = mergeBoardPage(query(), changed, previous);
+      expect(next.groups[0].tasks[0].localRun?.[field]).toBe('changed');
+      expect(next.groups[0].tasks[1]).toBe(previous.groups[0].tasks[1]);
+    }
+    const removed = mergeBoardPage(query(), { ...firstPage(), continued: false }, previous);
+    expect(removed.groups[0].tasks[0].localRun).toBeUndefined();
+    const renamed = structuredClone(previous);
+    renamed.groups[0].tasks[0].taskTitle = 'New name';
+    expect(mergeBoardPage(query(), renamed, previous).groups[0].tasks[0].taskTitle).toBe('New name');
+    const replaced = { ...firstPage(), registrationId: 'replacement', continued: false };
+    expect(mergeBoardPage(query(), replaced, previous)).toBe(replaced);
+  });
+
   it('follows a new order the server reports inside a group', () => {
     const previous = mergeBoardPage(query(), { ...firstPage(), continued: false });
     const reordered = firstPage();

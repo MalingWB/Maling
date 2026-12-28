@@ -55,6 +55,37 @@ describe('remote auto-run settings', () => {
     expect(reads.changeGitBranch).not.toHaveBeenCalled();
   });
 
+  it('bounds the local workspace menu to its trigger so long paths wrap inside the sheet', async () => {
+    const workspacePath = 'E:\\projects\\' + 'long-workspace-directory\\'.repeat(6) + 'Gold-Band';
+    reads.getMulticaAutoExecuteSettings.mockResolvedValue({ concurrency: 2, projects: [] });
+    reads.getConversationWorkspaces.mockResolvedValue([{ projectId: 'local', name: 'Gold-Band', workspacePath }]);
+    await renderPage();
+    await click(byId('remote-auto-settings'));
+    await select('remote-auto-project', 'Billing');
+    const [option] = await options('remote-auto-local');
+    expect(option.textContent).toContain(workspacePath);
+    const menu = option.closest('[role="listbox"]');
+    expect(byId('remote-auto-sheet').contains(menu)).toBe(true);
+    expect(menu?.classList).toContain('w-[var(--radix-select-trigger-width)]');
+    await click(option);
+    expect(byId('remote-auto-local').textContent).toBe('Gold-Band');
+    expect(reads.getGitBranchPickerSnapshot).toHaveBeenCalledExactlyOnceWith('local', workspacePath);
+  });
+
+  it('keeps long baseline branches inside the sheet without changing the selected branch name', async () => {
+    const name = 'feature/' + 'long-branch-name-'.repeat(8);
+    reads.getGitBranchPickerSnapshot.mockResolvedValue({ ...snapshot, branches: [{ ...snapshot.branches[0], name }] });
+    await renderPage();
+    await click(byId('remote-auto-settings'));
+    await select('remote-auto-project', 'Billing');
+    const [option] = await options('remote-auto-branch');
+    expect(option.textContent).toBe(name);
+    expect(option.closest('[role="listbox"]')?.classList).toContain('w-[var(--radix-select-trigger-width)]');
+    await click(option);
+    expect(byId('remote-auto-branch').textContent).toBe(name);
+    expect(reads.changeGitBranch).not.toHaveBeenCalled();
+  });
+
   it('saves a non-current baseline without checkout or expanding permissions, and retries a rejected save once', async () => {
     const request = deferred<MulticaAutoExecuteSettingsVm>();
     reads.saveMulticaAutoExecuteProject.mockReturnValueOnce(request.promise).mockResolvedValueOnce(settings);

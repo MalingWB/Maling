@@ -3698,6 +3698,7 @@
       "optionsFailed": "選択肢を読み込めませんでした。",
       "preview": "プレビュー",
       "execute": "実行",
+      "plainTask": "通常のタスク",
       "openRun": "セッションを見る",
       "local": "この端末での実行",
       "history": "この端末の実行履歴",

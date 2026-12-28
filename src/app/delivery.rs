@@ -71,6 +71,24 @@ struct Candidate {
     revision: u64,
     frozen: Option<AuthorOutput>,
     control: Option<ControlTurn>,
+    resume: Option<ResumeTurn>,
+}
+
+struct ResumeTurn {
+    locator: PromptFileAttemptLocator,
+    prompt_id: String,
+}
+
+/// Only the foreground drive (including provider retries) owns this permission.
+#[must_use]
+pub(super) struct ResumeDeliveryScope<'a>(&'a Binding);
+
+impl Drop for ResumeDeliveryScope<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut candidate) = self.0.candidate.lock() {
+            candidate.resume = None;
+        }
+    }
 }
 
 // Keep the exact return of this binding's publication, not a later revision
@@ -115,6 +133,8 @@ pub struct DeliveryHandle {
     binding: Arc<Binding>,
     locator: PromptFileAttemptLocator,
     access: DeliveryAccess,
+    // Present only on explicitly admitted continuations, not workflow transitions.
+    owner: Option<AcpLifecycleOwner>,
 }
 
 #[derive(Clone)]
@@ -396,9 +416,81 @@ impl App {
                 revision: expected_revision,
                 frozen: None,
                 control: None,
+                resume: None,
             }),
         }));
         Ok(self)
+    }
+
+    /// Arm only the visible input of this exact pause, never ordinary chat or a
+    /// completed Run's manual follow-up. Release on every foreground return.
+    pub(super) fn arm_remote_resume_delivery(
+        &self,
+        run: &RunState,
+        prompt_id: &str,
+    ) -> Result<ResumeDeliveryScope<'_>> {
+        let binding = self.delivery.as_deref().ok_or(StoreError::InvalidClaim)?;
+        let cursor = run
+            .current_execution_locator()
+            .ok_or(StoreError::InvalidSource)?;
+        let locator = PromptFileAttemptLocator {
+            round_id: cursor.round_id,
+            node_id: cursor.node_id,
+            attempt_id: cursor.attempt_id,
+            ..binding.initial_locator.clone()
+        };
+        ensure!(
+            binding.follow_up.is_none()
+                && !prompt_id.trim().is_empty()
+                && prompt_id != INITIAL_DIRECT_TURN_ID
+                && super::is_run_continuable(run)
+                && run.uuid.as_ref() == Some(&binding.task.owner.run_uuid)
+                && matches_locator(run, &locator)
+                && (binding.mode != ConversationRunMode::Direct
+                    || locator == binding.initial_locator),
+            StoreError::InvalidSource
+        );
+        let live = binding.owned_run(&locator)?;
+        ensure!(
+            super::is_run_continuable(&live) && live.execution == run.execution,
+            StoreError::InvalidSource
+        );
+        let mut candidate = binding
+            .candidate
+            .lock()
+            .map_err(|_| StoreError::Unavailable)?;
+        ensure!(candidate.resume.is_none(), StoreError::Conflict);
+        candidate.resume = Some(ResumeTurn {
+            locator,
+            prompt_id: prompt_id.to_owned(),
+        });
+        Ok(ResumeDeliveryScope(binding))
+    }
+
+    /// A resumed Direct turn must finish even if it failed before freezing a
+    /// draft. Settlement separately checks the frozen author against this ID.
+    pub(super) fn direct_completion_prompt(
+        &self,
+        context: &super::AcpLiveEventContext,
+    ) -> Option<String> {
+        let binding = self.delivery.as_ref()?;
+        let locator = &binding.initial_locator;
+        if context.task_id != locator.task_id
+            || context.task_uuid != locator.task_uuid
+            || context.run_id != locator.run_id
+            || context.round_id != locator.round_id
+            || context.node_id != locator.node_id
+            || context.attempt_id != locator.attempt_id
+            || context.outer_node_id.is_some()
+            || context.outer_attempt_id.is_some()
+        {
+            return None;
+        }
+        let candidate = binding.candidate.lock().ok()?;
+        let Some(resume) = &candidate.resume else {
+            return Some(INITIAL_DIRECT_TURN_ID.to_owned());
+        };
+        (resume.locator == *locator).then(|| resume.prompt_id.clone())
     }
 
     /// A bound Direct conversation drives the desktop prompt queue from its own
@@ -552,17 +644,32 @@ impl App {
                 binding: Arc::clone(binding),
                 locator,
                 access: DeliveryAccess::Control { revision },
+                owner: None,
             }));
         }
         // A Workflow successor can start its own business turn in a reused session.
-        if mode != UserPromptRenderMode::RequirementTask
+        // A user message needs both this pause's locator and (at admission) its exact prompt.
+        let resume = mode == UserPromptRenderMode::UserMessage;
+        if resume {
+            let candidate = binding
+                .candidate
+                .lock()
+                .map_err(|_| StoreError::Unavailable)?;
+            if candidate
+                .resume
+                .as_ref()
+                .is_none_or(|turn| turn.locator != locator)
+            {
+                return Ok(None);
+            }
+        } else if mode != UserPromptRenderMode::RequirementTask
             && !(mode == UserPromptRenderMode::WorkflowResume
                 && binding.mode == ConversationRunMode::Workflow)
         {
             return Ok(None);
         }
         let author = match binding.mode {
-            ConversationRunMode::Direct if node.direct_first_turn => true,
+            ConversationRunMode::Direct if node.direct_first_turn || resume => true,
             ConversationRunMode::Workflow => {
                 let Some(NodeDsl::Worker(_)) = node.workflow.get_node(&locator.node_id) else {
                     return Ok(None);
@@ -683,6 +790,7 @@ impl Binding {
         .then(|| DeliveryHandle {
             binding: Arc::clone(self),
             locator: locator.clone(),
+            owner: self.follow_up.clone(),
             access: if author {
                 DeliveryAccess::Author {
                     slot: Arc::new(Mutex::new(None)),
@@ -757,17 +865,11 @@ impl Binding {
         run: &RunState,
         l: &PromptFileAttemptLocator,
         prompt: &AcpPromptRetryState,
+        turn: DirectDeliveryTurn,
     ) -> Result<DeliverySource> {
         let call = self.call(run, l, prompt);
         let source = match call.mode {
-            ConversationRunMode::Direct => DeliverySource::direct(
-                &call,
-                if self.follow_up.is_some() {
-                    DirectDeliveryTurn::ContinueRemoteWork
-                } else {
-                    DirectDeliveryTurn::Initial
-                },
-            ),
+            ConversationRunMode::Direct => DeliverySource::direct(&call, turn),
             ConversationRunMode::Workflow => DeliverySource::dispatched_workflow(&call),
             // No binding exists for AUTO: bind_delivery refuses it.
             ConversationRunMode::Auto => None,
@@ -900,6 +1002,18 @@ impl Binding {
     }
 }
 
+/// A Workflow can also use a RawAgent worker. ACP ownership follows the actual
+/// turn mode, not the mode of the conversation containing it.
+pub(super) fn resume_intent(
+    mode: crate::domain::TurnControlMode,
+) -> crate::provider::RuntimeControlIntent {
+    use crate::{domain::TurnControlMode, provider::RuntimeControlIntent};
+    match mode {
+        TurnControlMode::RuntimeControlled => RuntimeControlIntent::Resume,
+        TurnControlMode::NonRuntimeControlled => RuntimeControlIntent::ManualFollowUp,
+    }
+}
+
 impl DeliveryHandle {
     /// Only an admitted visible business turn passes a capability on to the ACP send.
     /// A hidden control records the claimed ID, not the scheduler's logical ID.
@@ -921,7 +1035,22 @@ impl DeliveryHandle {
             (
                 DeliveryAccess::Author { .. } | DeliveryAccess::SharedFiles,
                 PromptVisibility::Visible,
-            ) => Some(self.clone()),
+            ) => {
+                let mut handle = self.clone();
+                if req.user_prompt_render_mode == UserPromptRenderMode::UserMessage {
+                    let candidate = self.binding.candidate.lock().ok()?;
+                    let resume = candidate.resume.as_ref()?;
+                    if req.runtime_control_intent != resume_intent(req.turn_control_mode)
+                        || resume.locator != self.locator
+                        || req.resume_prompt_id.as_ref() != Some(&resume.prompt_id)
+                        || owner.turn_id != resume.prompt_id
+                    {
+                        return None;
+                    }
+                    handle.owner = Some(owner.clone());
+                }
+                Some(handle)
+            }
             (DeliveryAccess::Control { revision }, PromptVisibility::Hidden) => {
                 let mut candidate = self.binding.candidate.lock().ok()?;
                 if candidate.frozen_revision(&self.locator) == Some(*revision) {
@@ -953,7 +1082,7 @@ impl DeliveryHandle {
                     && header.live_turn_activity == AcpLiveTurnActivity::Running,
                 StoreError::InvalidSource
             );
-            if let Some(owner) = &self.binding.follow_up {
+            if let Some(owner) = &self.owner {
                 check_acp_owner(owner, &header, AcpLiveTurnActivity::Running)?;
             }
             let live = self.binding.owned_run(&self.locator)?;
@@ -982,15 +1111,20 @@ impl DeliveryHandle {
             attempt_dir == binding.attempt_dir(locator),
             StoreError::InvalidSource
         );
-        if binding.mode == ConversationRunMode::Direct || binding.follow_up.is_some() {
-            let turn = binding
-                .follow_up
-                .as_ref()
-                .map_or(INITIAL_DIRECT_TURN_ID, |owner| owner.turn_id.as_str());
-            ensure!(prompt.prompt_id == turn, StoreError::InvalidSource);
-        }
+        let turn = if let Some(owner) = &self.owner {
+            ensure!(prompt.prompt_id == owner.turn_id, StoreError::InvalidSource);
+            DirectDeliveryTurn::ContinueRemoteWork
+        } else {
+            if binding.mode == ConversationRunMode::Direct {
+                ensure!(
+                    prompt.prompt_id == INITIAL_DIRECT_TURN_ID,
+                    StoreError::InvalidSource
+                );
+            }
+            DirectDeliveryTurn::Initial
+        };
         let run = binding.owned_run(locator)?;
-        let source = binding.source(&run, locator, prompt)?;
+        let source = binding.source(&run, locator, prompt, turn)?;
         let slot = match &self.access {
             DeliveryAccess::SharedFiles => {
                 let shared = binding
@@ -1065,7 +1199,7 @@ impl DeliveryHandle {
         let (prompt, header) = with_prompt_snapshot(&snapshot(&attempt_dir), |prompt, header| {
             Ok((prompt, header))
         })?;
-        if let Some(owner) = &binding.follow_up {
+        if let Some(owner) = &self.owner {
             check_acp_owner(owner, &header, AcpLiveTurnActivity::Idle)?;
         }
         ensure_no_pending(&attempt_dir)?;

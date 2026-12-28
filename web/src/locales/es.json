@@ -3698,6 +3698,7 @@
       "optionsFailed": "No se pudieron cargar las opciones.",
       "preview": "Vista previa",
       "execute": "Ejecutar",
+      "plainTask": "Tarea estándar",
       "openRun": "Ver sesión",
       "local": "Ejecución local",
       "history": "Historial de ejecuciones de este equipo",

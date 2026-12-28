@@ -3698,6 +3698,7 @@
       "optionsFailed": "無法載入選項",
       "preview": "預覽",
       "execute": "執行",
+      "plainTask": "一般任務",
       "openRun": "查看工作階段",
       "local": "本機執行",
       "history": "本機執行記錄",

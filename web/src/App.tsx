@@ -3693,8 +3693,8 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     if (conversationPage.kind === 'remote-tasks') {
       return (
         <RemoteTaskManagementPage
-          onSelectRun={(projectId, taskId, runId) => {
-            onSelectConversation({ kind: 'conversation-run', projectId, taskId, runId });
+          onSelectRun={(projectId, taskId, runId, taskUuid) => {
+            onSelectConversation({ kind: 'conversation-run', projectId, taskId, runId, taskUuid });
           }}
           onExecuteTask={executeRemoteTask}
         />

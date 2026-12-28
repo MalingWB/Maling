@@ -132,6 +132,11 @@ impl TaskBoardSource for Source {
                 more_tasks = Some("tasks".into());
                 next_cursor = Some("groups".into());
             }
+            ("history", ..) => {
+                group_start = 1;
+                group_count = 2;
+                task_count = 4;
+            }
             ("oversized-groups", ..) => group_count = 21,
             ("oversized-tasks", ..) => task_count = 21,
             ("wrong-group", ..) => group_start = 1,
@@ -163,6 +168,8 @@ impl TaskBoardSource for Source {
                 tasks: (task_start..task_start + task_count)
                     .map(|j| RemoteBoardTaskVm {
                         auto_execute: None,
+                        task_title: None,
+                        local_run: None,
                         needs_attention: false,
                         is_node_task: Some(true),
                         remote_task_id: match (query.search.as_str(), i, j) {
@@ -174,7 +181,11 @@ impl TaskBoardSource for Source {
                         node_name: "node".into(),
                         round: 2,
                         agent_name: "agent".into(),
-                        status: "queued".into(),
+                        status: if query.search == "history" {
+                            "completed".into()
+                        } else {
+                            "queued".into()
+                        },
                     })
                     .collect(),
                 next_cursor: if i == 0 { more_tasks.clone() } else { None },
@@ -372,6 +383,83 @@ async fn auto_settings_persist_and_only_a_negotiated_registration_discovers_task
     assert!(requests[0].starts_with(
         "GET /api/daemon/runtimes/negotiated/tasks/auto-pending?project_id=project&limit=1 HTTP/"
     ));
+}
+
+#[tokio::test]
+async fn task_board_links_only_bound_local_runs_after_acceptance_without_active_claims() {
+    use super::pending::{Seed, database, seed};
+    let Some(home) = isolated_home() else {
+        return;
+    };
+    let (app, _, target) = desktop(home);
+    let source = Source::new(target.clone());
+    app.manage::<Arc<dyn TaskBoardSource>>(source.clone());
+    let directory = app
+        .state::<crate::state::DesktopState>()
+        .app()
+        .unwrap()
+        .paths
+        .user_gold_band_dir()
+        .join("multica-delivery");
+    let read = || board(app.handle().clone(), query("history"));
+    let empty = json!(read().await.unwrap());
+    assert!(empty["groups"][0]["tasks"][0].get("localRun").is_none());
+    assert!(!directory.exists());
+
+    let origin = &target.scope.origin;
+    let mut other = origin.clone();
+    other.account = "other@example.invalid".into();
+    seed(&app, &other, &[Seed::new("task-1-1", "accepted", None, 1)]);
+    seed(
+        &app,
+        origin,
+        &[
+            Seed::new("task-1-0", "accepted", None, 1),
+            Seed::new("task-1-2", "accepted", None, 2),
+            Seed::new("task-1-3", "accepted", None, 3),
+            Seed::new("task-2-0", "accepted", None, 4),
+        ],
+    );
+    let db = database(&app);
+    db.execute_batch(
+        "UPDATE deliveries SET source=X'FF' WHERE json_extract(CAST(task AS TEXT),'$.remote_task_id')='task-1-2';
+         UPDATE deliveries SET source=CAST(json_set(CAST(source AS TEXT),'$.runUuid','foreign') AS BLOB)
+         WHERE json_extract(CAST(task AS TEXT),'$.remote_task_id')='task-1-3';",
+    )
+    .unwrap();
+    let page = json!(read().await.unwrap());
+    assert_eq!(source.reads.load(SeqCst), 2);
+    assert_eq!(
+        page["groups"][0]["tasks"][0]["localRun"],
+        json!({
+            "projectId":"project-1", "taskId":"task-1", "runId":"run-1",
+            "taskUuid":"59c66833-4ebf-46b0-8baf-2566a0649b15"
+        })
+    );
+    for group in page["groups"].as_array().unwrap() {
+        for task in group["tasks"].as_array().unwrap() {
+            if task["remoteTaskId"] != "task-1-0" {
+                assert!(task.get("localRun").is_none(), "{task}");
+            }
+        }
+    }
+    // A locked local database cannot fail the remote page.
+    db.execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE;")
+        .unwrap();
+    let busy = json!(read().await.unwrap());
+    db.execute_batch("ROLLBACK;").unwrap();
+    assert_eq!(busy["groups"][0]["tasks"][0]["remoteTaskId"], "task-1-0");
+    assert!(busy["groups"][0]["tasks"][0].get("localRun").is_none());
+
+    // An incompatible store must not be reset or upgraded by a board read.
+    db.pragma_update(None, "user_version", 99).unwrap();
+    let old = json!(read().await.unwrap());
+    assert!(old["groups"][0]["tasks"][0].get("localRun").is_none());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        99
+    );
 }
 
 #[tokio::test]

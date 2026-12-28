@@ -3698,6 +3698,7 @@
       "optionsFailed": "Could not load options.",
       "preview": "Preview",
       "execute": "Execute",
+      "plainTask": "Standard task",
       "openRun": "View session",
       "local": "Local execution",
       "history": "Local execution history",

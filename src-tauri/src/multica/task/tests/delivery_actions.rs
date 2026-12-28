@@ -1934,6 +1934,8 @@ async fn acknowledgement_hides_only_unsettled_irreversible_rows() {
 #[derive(Clone, Copy, PartialEq)]
 enum Intervention {
     Continue,
+    Composer,
+    Direct,
     Abandon,
     Cancel,
     Expired,
@@ -1979,11 +1981,24 @@ async fn paused_worker(action: Intervention) {
         .unwrap()
         .with_remote_execution();
     let (_task, prepared) = local.prepare_conversation_run(&command()).unwrap();
-    let mut run = prepared.run().clone();
-    run.status = RunStatus::Paused;
-    run.outcome = None;
-    run.pause_reason = Some(PauseReason::ProcessInterrupted);
-    write_json(&local.paths.run_file(&run.task_id, &run.id), &run).unwrap();
+    let initial = prepared.run();
+    if action == Intervention::Composer {
+        write_json(
+            &local
+                .paths
+                .task_dir(&initial.task_id)
+                .join("authoring/conversation.json"),
+            &json!({"runMode":"workflow"}),
+        )
+        .unwrap();
+    }
+    let run = local
+        .run_pause(
+            &initial.task_id,
+            &initial.id,
+            PauseReason::ProcessInterrupted,
+        )
+        .unwrap();
     let task = DeliveryTask {
         owner: RemoteRetryOwner {
             origin: target.scope.origin.clone(),
@@ -2070,8 +2085,38 @@ async fn paused_worker(action: Intervention) {
                 LaunchMode::Manual
             },
         );
-        let _ = ended.send(());
-        resumed
+        use gold_band::app::multica_task::ResumeRequest;
+        match resumed {
+            Some(ResumeRequest::WithInput {
+                offer,
+                input,
+                started,
+            }) => {
+                assert_eq!(
+                    offer.source_identity.run_uuid,
+                    wait_run.uuid.clone().unwrap()
+                );
+                assert_eq!(input.prompt_id.as_deref(), Some("resume-1"));
+                assert_eq!(input.input.unwrap().display_text, "继续，补充测试");
+                if action == Intervention::Composer {
+                    assert_eq!(input.attachment_paths, ["resume.txt"]);
+                    assert_eq!(input.model_override.as_deref(), Some("model"));
+                    assert_eq!(input.permission_mode_override.as_deref(), Some("mode"));
+                }
+                let mut ack = wait_run;
+                ack.status = RunStatus::Running;
+                ack.pause_reason = None;
+                ack.execution.revision += 1;
+                ack.execution.phase = gold_band::runtime::RuntimeExecutionPhase::RunningNode;
+                started.send(Ok(ack)).unwrap();
+            }
+            Some(ResumeRequest::Continue) => assert!(action == Intervention::Continue),
+            None => {
+                let _ = ended.send(());
+                return false;
+            }
+        }
+        true
     });
     tokio::time::timeout(WAIT, ready.recv())
         .await
@@ -2096,6 +2141,110 @@ async fn paused_worker(action: Intervention) {
     assert!(abandon_remote_task(handle.clone(), other()).await.is_err());
     assert!(needs_attention(&handle, REMOTE));
     match action {
+        Intervention::Composer => {
+            use gold_band::app::{
+                intervention::InterventionLocator, runtime_resume::RuntimeResumeInput,
+            };
+            let offer = local
+                .inspect_runtime_resume(InterventionLocator {
+                    project_id: project.clone(),
+                    task_id: run.task_id.clone(),
+                    run_id: run.id.clone(),
+                    round_id: run.current_round.clone().unwrap(),
+                    node_id: run.current_node.clone().unwrap(),
+                    attempt_id: run.current_attempt.clone().unwrap(),
+                    outer_node_id: None,
+                    outer_attempt_id: None,
+                })
+                .unwrap()
+                .offer;
+            let input = RuntimeResumeInput {
+                prompt_id: Some("resume-1".into()),
+                input: Some("继续，补充测试".to_string().into()),
+                attachment_paths: vec!["resume.txt".into()],
+                model_override: Some("model".into()),
+                permission_mode_override: Some("mode".into()),
+            };
+            let execute = |offer, input| {
+                crate::multica::commands::resume::execute(
+                    &handle,
+                    app.state::<DesktopState>().app().unwrap(),
+                    offer,
+                    input,
+                )
+            };
+            let mut stale = offer.clone();
+            stale.boundary = gold_band::app::runtime_resume::RuntimeResumeBoundary::RunExecution {
+                revision: run.execution.revision + 1,
+            };
+            assert!(execute(stale, RuntimeResumeInput::default()).await.is_err());
+            let mut child = offer.clone();
+            child.locator.outer_node_id = Some("outer".into());
+            child.locator.outer_attempt_id = Some("attempt-001".into());
+            assert!(execute(child, RuntimeResumeInput::default()).await.is_err());
+            *gateway.task_live.lock().unwrap() = None;
+            assert!(
+                execute(offer.clone(), RuntimeResumeInput::default())
+                    .await
+                    .is_err()
+            );
+            *gateway.task_live.lock().unwrap() = Some(true);
+            assert!(needs_attention(&handle, REMOTE));
+            let (result, started) = tokio::time::timeout(WAIT, execute(offer.clone(), input))
+                .await
+                .unwrap()
+                .expect("the original waiting worker should accept the composer input");
+            assert_eq!(started.uuid, run.uuid);
+            assert_eq!(result.revision, run.execution.revision + 1);
+            assert!(execute(offer, RuntimeResumeInput::default()).await.is_err());
+            assert!(
+                continue_remote_task(handle.clone(), locator())
+                    .await
+                    .is_err()
+            );
+            assert!(gateway.calls().is_empty());
+        }
+        Intervention::Direct => {
+            let cursor = run.current_execution_locator().unwrap();
+            let attempt = crate::commands::AttemptLocator::new(
+                run.task_id.clone(),
+                run.id.clone(),
+                cursor.round_id,
+                cursor.node_id,
+                cursor.attempt_id,
+                None,
+                None,
+            );
+            let submit = |attempt| {
+                crate::commands::resume_managed_prompt(
+                    &handle,
+                    app.state::<DesktopState>().app().unwrap(),
+                    run.clone(),
+                    attempt,
+                    "继续，补充测试".to_string().into(),
+                    Some("resume-1".into()),
+                    None,
+                )
+            };
+            let historical = crate::commands::AttemptLocator::new(
+                run.task_id.clone(),
+                run.id.clone(),
+                run.current_round.clone().unwrap(),
+                run.current_node.clone().unwrap(),
+                "different-attempt".into(),
+                None,
+                None,
+            );
+            assert!(submit(historical).await.is_err());
+            assert!(needs_attention(&handle, REMOTE));
+            let result = tokio::time::timeout(WAIT, submit(attempt))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.kind, "runtime-continue-started");
+            assert_eq!(result.turn_id.as_deref(), Some("resume-1"));
+            assert!(gateway.calls().is_empty());
+        }
         Intervention::Continue => {
             *gateway.task_live.lock().unwrap() = None;
             assert!(
@@ -2174,8 +2323,12 @@ async fn paused_worker(action: Intervention) {
             assert!(gateway.calls().is_empty());
         }
     }
-    assert_eq!(waiting.join().unwrap(), action == Intervention::Continue);
-    assert_eq!(worker.may_report(&target), action == Intervention::Continue);
+    let continued = matches!(
+        action,
+        Intervention::Continue | Intervention::Composer | Intervention::Direct
+    );
+    assert_eq!(waiting.join().unwrap(), continued);
+    assert_eq!(worker.may_report(&target), continued);
     assert!(!needs_attention(&handle, REMOTE));
     let requests = server.join().unwrap();
     if action == Intervention::Cancel {
@@ -2184,6 +2337,16 @@ async fn paused_worker(action: Intervention) {
         assert!(requests[1].starts_with("POST /api/daemon/tasks/remote-task/cancel-ack "));
         assert!(!gateway.holds_claim(&target));
     }
+}
+
+#[tokio::test]
+async fn composer_resumes_the_original_registered_worker() {
+    paused_worker(Intervention::Composer).await;
+}
+
+#[tokio::test]
+async fn direct_composer_resumes_the_original_registered_worker_with_turn_id() {
+    paused_worker(Intervention::Direct).await;
 }
 
 #[tokio::test]

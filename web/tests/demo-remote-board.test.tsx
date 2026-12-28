@@ -45,8 +45,8 @@ it('opens a read-only inline preview and navigates from a paged task to its save
     expect(button('queue-sheet')).toBeNull();
     await act(async () => button('more-groups')!.click());
     expect(history).not.toHaveBeenCalled();
-    await act(async () => button('local-history')!.click());
     await act(async () => button('open-demo-structure-review')!.click());
+    expect(history).not.toHaveBeenCalled();
     expect(location.hash).toBe('#demo-review?project=default&run=run-052');
     expect(host.querySelector('[data-opened-run]')?.getAttribute('data-opened-run')).toBe('run-052');
   } finally { await act(async () => root.unmount()); host.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); }

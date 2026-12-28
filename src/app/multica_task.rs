@@ -8,6 +8,9 @@ use std::sync::Arc;
 
 use anyhow::{Result, ensure};
 
+use super::runtime_resume::{
+    RuntimeResumeAdmission, RuntimeResumeInput, RuntimeResumeKind, RuntimeResumeOffer,
+};
 use super::{
     AcpPromptLifecycleEvent, AcpTurnBatchProgress, App, ConversationWorkLocation,
     CreateConversationTaskCommand, INITIAL_DIRECT_TURN_ID, direct_conversation_agent_label,
@@ -36,6 +39,17 @@ use crate::{
 pub enum LaunchMode {
     Manual,
     Automatic,
+}
+
+/// A single wake-up of the existing worker. The sender acknowledges launch,
+/// not completion; the owner of the claim still handles the final outcome.
+pub enum ResumeRequest {
+    Continue,
+    WithInput {
+        offer: RuntimeResumeOffer,
+        input: RuntimeResumeInput,
+        started: std::sync::mpsc::Sender<Result<RunState, crate::runtime_error::RuntimeErrorInfo>>,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -106,15 +120,15 @@ pub trait Gateway: Send + Sync + 'static {
     }
     /// Drop the local authority of a task that has ended remotely.
     fn forget_claim(&self, _target: &Target) {}
-    /// Only the owning blocking worker waits. False means stop, not failure.
+    /// Only the owning blocking worker waits. None means stop, not failure.
     fn wait_for_resume(
         &self,
         _target: &Target,
         _task: &DeliveryTask,
         _run: &RunState,
         _mode: LaunchMode,
-    ) -> bool {
-        false
+    ) -> Option<ResumeRequest> {
+        None
     }
     /// Local stop fence for cancellation and abandonment, independent of token lifetime.
     fn may_report(&self, _target: &Target) -> bool {
@@ -526,17 +540,18 @@ pub fn run<Guard>(
         {
             break current;
         }
-        if !still_live()
-            || !gateway.wait_for_resume(&target, &task, &current, launch_mode)
-            || !still_live()
-        {
+        let request = still_live()
+            .then(|| gateway.wait_for_resume(&target, &task, &current, launch_mode))
+            .flatten()
+            .filter(|_| still_live());
+        let Some(request) = request else {
             return Ok(Outcome {
                 task,
                 run: current,
                 record: None,
             });
-        }
-        result = worker.run_continue_foreground(&task_id, &current.id, false);
+        };
+        result = resume_worker(&worker, current, request);
     };
     drop(observer);
     let succeeded = run.status == RunStatus::Completed && run.outcome == Some(RunOutcome::Success);
@@ -631,23 +646,72 @@ pub fn run<Guard>(
     Ok(Outcome { task, run, record })
 }
 
+fn resume_worker(worker: &App, current: RunState, request: ResumeRequest) -> Result<RunState> {
+    let ResumeRequest::WithInput {
+        offer,
+        mut input,
+        started,
+    } = request
+    else {
+        return worker.run_continue_foreground(&current.task_id, &current.id, false);
+    };
+    let admission = RuntimeResumeAdmission::new(offer);
+    let result = (|| {
+        // Use the exact root attempt that paused. The ordinary continuation
+        // checks this offer again under the attempt lock before publishing Running.
+        ensure!(
+            admission.kind == RuntimeResumeKind::ContinueCurrentAttempt
+                && admission.locator.outer_node_id.is_none()
+                && admission.locator.outer_attempt_id.is_none(),
+            StoreError::InvalidSource
+        );
+        worker.validate_runtime_resume_source(&admission, &current, None)?;
+        let _delivery = if input.input.is_some() {
+            let id = input
+                .prompt_id
+                .get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
+            Some(worker.arm_remote_resume_delivery(&current, id)?)
+        } else {
+            None
+        };
+        super::orchestrator::run_continue_checked(
+            worker,
+            &current.task_id,
+            &current.id,
+            input,
+            Some(&admission),
+            Some(started.clone()),
+        )
+    })();
+    if let Err(error) = &result {
+        // Before admission the driver has not taken over the acknowledgement.
+        if admission.committed_revision().is_none() {
+            let _ = started.send(Err(crate::runtime_error::normalize_runtime_error(error)));
+            return Ok(current);
+        }
+        // The admitted driver owns error reporting and has already converged
+        // its own attempt. Apply the same pause policy as for the first drive.
+        if let Ok(paused) = worker.run_for_continue(&current.task_id, &current.id)
+            && is_run_continuable(&paused)
+        {
+            return Ok(paused);
+        }
+    }
+    result
+}
+
 fn with_direct_completion(worker: App, run: &RunState) -> Result<App> {
     let completion = worker.clone_for_background();
     let label =
         direct_conversation_agent_label(&worker, &run.task_id).ok_or(StoreError::InvalidSource)?;
-    let task_id = run.task_id.clone();
-    let task_uuid = run.task_uuid.clone();
-    let run_id = run.id.clone();
     Ok(
         worker.with_prompt_turn_lifecycle(Arc::new(move |context, event| {
             if let AcpPromptLifecycleEvent::Finished {
-                prompt_id: Some(id),
+                prompt_id: Some(logical_id),
                 outcome,
             } = event
-                && id == INITIAL_DIRECT_TURN_ID
-                && context.task_id == task_id
-                && context.task_uuid == task_uuid
-                && context.run_id == run_id
+                && logical_id == INITIAL_DIRECT_TURN_ID
+                && let Some(id) = completion.direct_completion_prompt(&context)
             {
                 let dir = completion.paths.attempt_dir(
                     &context.task_id,
@@ -656,8 +720,7 @@ fn with_direct_completion(worker: App, run: &RunState) -> Result<App> {
                     &context.node_id,
                     &context.attempt_id,
                 );
-                // This worker handles only the first reply. Leave queued work intact;
-                // settlement rechecks the queue under the publication writer.
+                // Leave queued work intact; settlement rechecks the queue under the writer.
                 let continues =
                     with_prompt_queue_snapshot(&dir, |queue| Ok(!queue.items.is_empty()))?;
                 completion.emit_acp_turn_finished(

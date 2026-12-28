@@ -36,6 +36,8 @@ AI-DYNAMIC 的判定依据是节点运行角色，而不是“执行 surface 是
 
 ### Turn 控制模式与停止后自由会话
 
+本节的普通发送与显式继续分流针对本地会话。对于仍由 Multica 执行者持有的、可恢复的根静态 Worker，原会话输入可以携带补充要求唤醒原执行者；这不把 Direct 改成编排模式，`RawAgent` 仍按 `NonRuntimeControlled` 发送。远程授权、暂停版本及交付边界见[云端工作流与任务交付](../multica接入/云端工作流与任务交付.md)。
+
 每次 Agent invocation 都必须携带 `RuntimeControlled | NonRuntimeControlled` 控制模式。该模式属于 turn 级策略，不新增 Run / Round / Node 状态：
 
 - `RuntimeControlled` 允许 Runtime 消费 artifact、计算 outcome、执行 finalize/repair、完成人工 check 前置处理并推进 edge。

@@ -5720,6 +5720,27 @@ async fn continue_conversation_runtime_inner(
             serde_json::json!({}),
         ));
     }
+    resume_conversation_attempt(
+        &app_handle,
+        app.into_inner(),
+        locator,
+        resume_offer,
+        input,
+        prompt_id,
+        attachment_paths,
+    )
+    .await
+}
+
+async fn resume_conversation_attempt<R: tauri::Runtime>(
+    app_handle: &AppHandle<R>,
+    app: App,
+    locator: AttemptLocator,
+    resume_offer: RuntimeResumeOffer,
+    input: Option<ConversationPromptInput>,
+    prompt_id: Option<String>,
+    attachment_paths: Option<Vec<String>>,
+) -> CommandResult<ConversationPromptSubmitVm> {
     let attempt_dir = locator.attempt_dir(&app);
     let input = RuntimeResumeInput {
         prompt_id,
@@ -5728,15 +5749,10 @@ async fn continue_conversation_runtime_inner(
         model_override: current_acp_session_model_override(&attempt_dir),
         permission_mode_override: current_acp_session_permission_mode_override(&attempt_dir),
     };
-    let run = execute_desktop_runtime_resume(
-        &app_handle,
-        app.clone_for_background(),
-        resume_offer,
-        input,
-    )
-    .await?;
+    let run =
+        execute_desktop_runtime_resume(app_handle, app.clone_for_background(), resume_offer, input)
+            .await?;
     let run = run_summary_vm(run);
-    let app = app.clone_for_background();
     spawn_blocking_command(move || {
         Ok(ConversationPromptSubmitVm {
             kind: "runtime-continue-started".to_string(),
@@ -9385,6 +9401,40 @@ fn resolve_stored_attachments(base_dir: &Utf8Path, stored: &[String]) -> Vec<Str
         .collect()
 }
 
+pub(crate) async fn resume_managed_prompt<R: tauri::Runtime>(
+    handle: &AppHandle<R>,
+    app: App,
+    run: RunState,
+    locator: AttemptLocator,
+    input: ConversationPromptInput,
+    prompt_id: Option<String>,
+    attachment_paths: Option<Vec<String>>,
+) -> CommandResult<ConversationPromptSubmitVm> {
+    let target = intervention_locator(
+        &app,
+        locator.task_id.clone(),
+        locator.run_id.clone(),
+        locator.round_id.clone(),
+        locator.node_id.clone(),
+        locator.attempt_id.clone(),
+        locator.outer_node_id.clone(),
+        locator.outer_attempt_id.clone(),
+    );
+    let offer = crate::multica::commands::resume::composer_offer(run, target)?;
+    let mut started = resume_conversation_attempt(
+        handle,
+        app,
+        locator,
+        offer,
+        Some(input),
+        prompt_id.clone(),
+        attachment_paths,
+    )
+    .await?;
+    started.turn_id = prompt_id;
+    Ok(started)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn submit_conversation_prompt_inner(
     app_handle: AppHandle,
@@ -9455,6 +9505,26 @@ async fn submit_conversation_prompt_inner(
             lifecycle: lifecycle_for_locator(&app, &locator),
             admission_was_terminal,
         });
+    }
+    // A paused managed run still belongs to its worker. Do not admit an
+    // independent ACP turn or let a queued draft resume it automatically.
+    if run.execution.remote_managed == Some(true) && gold_band::app::is_run_continuable(&run) {
+        if matches!(source, PromptSubmissionSource::Queue) {
+            return Err(CommandErrorVm::new(
+                "conversation.prompt-queue-session-busy",
+                serde_json::json!({}),
+            ));
+        }
+        return resume_managed_prompt(
+            &app_handle,
+            app.into_inner(),
+            run,
+            locator,
+            input,
+            prompt_id,
+            attachment_paths,
+        )
+        .await;
     }
     let live_prompt_active = matches!(
         client::prompt_activity(&attempt_dir),

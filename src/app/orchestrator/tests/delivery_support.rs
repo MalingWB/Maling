@@ -145,6 +145,31 @@ pub(super) fn delivery_claim(paths: &GoldBandPaths, run: &RunState) -> DeliveryT
     }
 }
 
+/// Supply the existing session of the `direct-delivery-follow-up` adapter when
+/// the test stops the dispatch before the first provider call can persist it.
+pub(super) fn prepare_paused_worker(app: &App, run: &RunState) {
+    let cursor = run.current_execution_locator().unwrap();
+    write_json(
+        &app.paths.worker_ref_file(
+            &run.task_id,
+            &run.id,
+            &cursor.round_id,
+            &cursor.node_id,
+            &cursor.attempt_id,
+        ),
+        &WorkerRefState {
+            version: VERSION.into(),
+            provider: AGENT.into(),
+            mode: SessionMode::New,
+            supports_open_session: false,
+            supports_continue_session: true,
+            continue_ref: Some(serde_json::json!({"acpSessionId": "doctor-fixture-session"})),
+            open_command: None,
+        },
+    )
+    .unwrap();
+}
+
 /// Always attempt both closes, but let the caller check the Run before failing
 /// on a secondary transport error. The child may have panicked before EOF.
 pub(super) fn close_fixture(paths: &GoldBandPaths, task_id: &str) -> anyhow::Result<()> {

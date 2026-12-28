@@ -24,6 +24,7 @@ import { readFailure, useTaskRead, type AccessLost, type BoardScope } from './re
 
 const CONCURRENCY_OPTIONS = [1, 2, 3, 4];
 const trigger = 'w-full min-w-0 max-w-full [&_[data-slot=select-value]]:truncate';
+const optionMenu = 'w-[var(--radix-select-trigger-width)] min-w-0 max-w-[var(--radix-select-content-available-width)] whitespace-normal [overflow-wrap:anywhere]';
 interface Props {
   scope: BoardScope;
   registrationId: string;
@@ -164,8 +165,11 @@ export function RemoteAutoExecuteSheet({ scope, registrationId, initialProjectId
                   <SelectTrigger className={trigger} id="remote-auto-local" data-testid="remote-auto-local">
                     <SelectValue placeholder={t('common.selectWorkspace')}>{workspace?.name ?? projectId}</SelectValue>
                   </SelectTrigger>
-                  <SelectContent>{local.value.workspaces.map(item => <SelectItem key={item.projectId} value={item.projectId}>
-                    <span className="block break-all">{item.name} · {item.workspacePath}</span>
+                  <SelectContent align="start" className={optionMenu}>{local.value.workspaces.map(item => <SelectItem key={item.projectId} value={item.projectId}>
+                    <span className="block min-w-0">
+                      <span className="block font-medium">{item.name}</span>
+                      <span className="block break-all text-xs text-muted-foreground">{item.workspacePath}</span>
+                    </span>
                   </SelectItem>)}</SelectContent>
                 </Select>
                 {projectId && !workspace && <p role="alert" className="text-xs text-destructive">{t('remote.auto.invalid')}</p>}
@@ -177,7 +181,9 @@ export function RemoteAutoExecuteSheet({ scope, registrationId, initialProjectId
                     <SelectTrigger className={trigger} id="remote-auto-base" data-testid="remote-auto-branch">
                       <SelectValue placeholder={t('remote.auto.branch')}>{baseBranch}</SelectValue>
                     </SelectTrigger>
-                    <SelectContent>{branchPage.value.map(name => <SelectItem key={name} value={name} className="break-all">{name}</SelectItem>)}</SelectContent>
+                    <SelectContent align="start" className={optionMenu}>
+                      {branchPage.value.map(name => <SelectItem key={name} value={name} className="break-all">{name}</SelectItem>)}
+                    </SelectContent>
                   </Select>
                   {(!branchPage.value.length || (baseBranch && !branchPage.value.includes(baseBranch))) &&
                     <p role="alert" className="text-xs text-destructive">{t('conversation.branchPicker.unavailable')}</p>}
@@ -189,7 +195,7 @@ export function RemoteAutoExecuteSheet({ scope, registrationId, initialProjectId
                   <SelectTrigger className={trigger} id="remote-auto-agent" data-testid="remote-auto-agent">
                     <SelectValue placeholder={t('conversation.home.selectAgent')} />
                   </SelectTrigger>
-                  <SelectContent>{agents.map(({ agent: item, selectable, reason }) =>
+                  <SelectContent align="start" className={optionMenu}>{agents.map(({ agent: item, selectable, reason }) =>
                     <SelectItem key={item.agentType} value={item.agentType} disabled={!selectable}>
                       {item.displayName}{reason && ` · ${reason}`}
                     </SelectItem>)}</SelectContent>

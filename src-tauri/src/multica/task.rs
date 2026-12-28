@@ -431,7 +431,7 @@ impl<R: Runtime> Gateway for DesktopGateway<R> {
         task: &DeliveryTask,
         run: &RunState,
         mode: LaunchMode,
-    ) -> bool {
+    ) -> Option<multica_task::ResumeRequest> {
         interventions::wait(self, target, task, run, mode)
     }
 

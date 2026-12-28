@@ -108,8 +108,12 @@ impl DeliverySource {
     pub fn direct(call: &DeliveryInvocation<'_>, turn: DirectDeliveryTurn) -> Option<Self> {
         let eligible = match turn {
             DirectDeliveryTurn::Initial => running(call.run),
-            // The already-successful Run owns the follow-up; it emits no second RunCompleted.
-            DirectDeliveryTurn::ContinueRemoteWork => successful(call.run),
+            // A foreground resume continues the original Run. A later admitted
+            // follow-up instead belongs to a Run that has already succeeded.
+            DirectDeliveryTurn::ContinueRemoteWork => {
+                call.prompt.prompt_id != INITIAL_DIRECT_TURN_ID
+                    && (running(call.run) || successful(call.run))
+            }
             DirectDeliveryTurn::Conversation => false,
         };
         if !eligible {

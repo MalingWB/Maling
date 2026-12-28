@@ -1636,6 +1636,29 @@ describe('ACP runtime continue submission', () => {
     }
   });
 
+  it('accepts a runtime continuation from ordinary send before the first prompt event arrives', async () => {
+    const optimisticSnapshots: AcpUiEventVm[][] = [];
+    apiMocks.submitConversationPrompt.mockImplementation(async (...args) => ({
+      kind: 'runtime-continue-started', turnId: args[7], session: null, run: null, lifecycle: runningLifecycle(),
+    }));
+    const { container, root } = await renderPausedDialog({
+      onOptimisticEventsChange: events => optimisticSnapshots.push(events),
+    });
+    try {
+      const textarea = container.querySelector('textarea')!;
+      await setTextareaValue(textarea, '补充测试后再提交');
+      await flushInteraction(() => container.querySelector<HTMLButtonElement>('[data-acp-send="true"]')!.click());
+      expect(apiMocks.submitConversationPrompt).toHaveBeenCalledTimes(1);
+      expect(apiMocks.continueConversationRuntime).not.toHaveBeenCalled();
+      const promptId = apiMocks.submitConversationPrompt.mock.calls[0][7];
+      expect(promptId).toBeTruthy();
+      expect(textarea.value).toBe('');
+      expect(optimisticSnapshots.at(-1)?.at(-1)).toMatchObject({
+        content: '补充测试后再提交', status: 'sending', raw: { promptId },
+      });
+    } finally { await unmount(root); }
+  });
+
   it('submits one atomic runtime continue while keeping the optimistic bubble in sending state', async () => {
     const optimisticSnapshots: AcpUiEventVm[][] = [];
     apiMocks.continueConversationRuntime.mockResolvedValue({

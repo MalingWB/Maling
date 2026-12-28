@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{collections::HashMap, fmt};
 
 use rusqlite::{OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -8,7 +8,10 @@ use super::super::{
     validate_scope,
 };
 use super::Submission;
-use crate::config::RemoteTranscriptOrigin;
+use crate::{
+    config::RemoteTranscriptOrigin, provider::workspace_files::PromptFileAttemptLocator,
+    storage::GoldBandPaths,
+};
 
 const PAGE_SIZE: usize = 50;
 const MAX_CURSOR_TASK_KEY_BYTES: usize = 8192;
@@ -150,7 +153,61 @@ pub struct PendingPage {
     pub next_cursor: Option<PendingCursor>,
 }
 
+/// The same local identity check applies to pending and settled rows. A damaged
+/// row cannot link to a conversation or suppress the rest of a page.
+fn bound_locator(
+    row: &Row<'_>,
+    scope: &PendingScope,
+    remote_task_id: &str,
+    issue_id: Option<&str>,
+) -> Option<PromptFileAttemptLocator> {
+    let task: DeliveryTask = store::decode(row.get_ref("task").ok()?.as_blob().ok()?).ok()?;
+    let source: DeliverySource = store::decode(row.get_ref("source").ok()?.as_blob().ok()?).ok()?;
+    (task.validate().is_ok()
+        && task.remote_task_id == remote_task_id
+        && task.owner.origin == scope.origin
+        && task.owner.workspace_id == scope.workspace_id
+        && task.owner.runtime_id == scope.runtime_id
+        && issue_id.is_none_or(|issue| task.owner.issue_id.as_deref() == Some(issue))
+        && source.validate(&task.owner))
+    .then_some(source.locator)
+}
+
 impl DeliveryStore {
+    /// One primary-key read for an already bounded, de-duplicated board page.
+    /// The caller pins the registration across this read. Links grant no authority.
+    pub fn board_run_locators<'a>(
+        paths: &GoldBandPaths,
+        scope: &PendingScope,
+        tasks: impl Iterator<Item = (&'a str, &'a str)>,
+    ) -> Result<HashMap<String, PromptFileAttemptLocator>, StoreError> {
+        let mut requested = HashMap::new();
+        for (remote, issue) in tasks {
+            requested.insert(scope.key(remote)?, (remote, issue));
+        }
+        let mut links = HashMap::new();
+        if requested.is_empty() {
+            return Ok(links);
+        }
+        let Some(db) = store::read_only(paths.user_gold_band_dir().as_std_path())? else {
+            return Ok(links);
+        };
+        let keys = vec!["?"; requested.len()].join(",");
+        let mut stmt = db.prepare(&format!(
+            "SELECT task_key, task, source FROM deliveries WHERE task_key IN ({keys})"
+        ))?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(requested.keys()))?;
+        while let Some(row) = rows.next()? {
+            if let Ok(key) = row.get_ref(0)?.as_blob()
+                && let Some(&(remote, issue)) = requested.get(key)
+                && let Some(locator) = bound_locator(row, scope, remote, Some(issue))
+            {
+                links.insert(remote.to_owned(), locator);
+            }
+        }
+        Ok(links)
+    }
+
     /// Run on a blocking worker. `current_scope` is a short read-only lookup, rechecked
     /// after any wait and the page read without holding the mutex across it. Hidden rows
     /// may shorten a page; only `next_cursor` signals more.
@@ -391,20 +448,7 @@ fn read_summary(
     if submission.as_ref().is_ok_and(|(s, _)| s.settled()) {
         return Ok(None);
     }
-    // Only a bound source in this scope can link back to a conversation. A
-    // damaged identity must not grant a link or break the rest of the page.
-    let locator = (|| {
-        let task: DeliveryTask = store::decode(row.get_ref("task").ok()?.as_blob().ok()?).ok()?;
-        let source: DeliverySource =
-            store::decode(row.get_ref("source").ok()?.as_blob().ok()?).ok()?;
-        (task.validate().is_ok()
-            && task.remote_task_id == remote_task_id
-            && task.owner.origin == scope.origin
-            && task.owner.workspace_id == scope.workspace_id
-            && task.owner.runtime_id == scope.runtime_id
-            && source.validate(&task.owner))
-        .then_some(source.locator)
-    })();
+    let locator = bound_locator(row, scope, &remote_task_id, None);
     let stale_after_change = submission
         .as_ref()
         .is_ok_and(|(s, _)| s.stale_after_change());

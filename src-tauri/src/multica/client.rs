@@ -280,6 +280,8 @@ pub(crate) fn daemon_id_segment(id: &str) -> bool {
 /// B1 看板组内任务行。
 #[derive(Debug, Default, Deserialize)]
 pub struct DaemonTaskBoardRow {
+    pub thread_name: Option<String>,
+    pub title: Option<String>,
     pub project_id: Option<String>,
     pub flow_node_run_id: Option<String>,
     pub auto_execute: Option<bool>,

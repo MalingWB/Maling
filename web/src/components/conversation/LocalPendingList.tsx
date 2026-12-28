@@ -1,6 +1,6 @@
 import { memo, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ChevronDown, Loader2, MessageSquare } from 'lucide-react';
+import { ChevronDown, CircleAlert, Loader2, MessageSquare, Send, TriangleAlert } from 'lucide-react';
 import { acknowledgeLocalDelivery } from '@/api';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -15,21 +15,32 @@ export interface PendingActions {
   onAccessLost: AccessLost;
 }
 
+const PENDING_TONES = {
+  attention: [TriangleAlert, 'bg-gold-warning/15 text-gold-warning'],
+  draft: [Send, 'bg-gold-attention/15 text-gold-attention'],
+  error: [CircleAlert, 'bg-gold-danger/15 text-gold-danger'],
+} as const;
+
+export function PendingBadge({ tone, children }: { tone: keyof typeof PENDING_TONES; children: string }) {
+  const [Icon, color] = PENDING_TONES[tone];
+  return <Badge variant="ghost" className={`max-w-full gap-1.5 rounded-md px-2 py-1 font-semibold whitespace-normal ${color}`}>
+    <Icon aria-hidden="true" strokeWidth={2.5} /><span className="text-foreground">{children}</span>
+  </Badge>;
+}
+
 /** Only the original conversation can submit a result. */
 export const PendingEntryView = memo(function PendingEntryView({ entry, actions, registration }: {
   entry: PendingEntry; actions: PendingActions; registration: Registration;
 }) {
   const { t } = useTranslation();
   const { category, item } = entry;
-  if (item.kind === 'corrupt') return <span className="text-xs text-muted-foreground">{t('remote.pending.corrupt')}</span>;
+  if (item.kind === 'corrupt') return <PendingBadge tone="error">{t('remote.pending.corrupt')}</PendingBadge>;
   const qualifier = item.step === 'upload' && item.field ? ` (${item.field})`
     : item.step === 'create_defect' && item.ordinal !== undefined ? ` #${item.ordinal + 1}` : '';
   const reason = stopError(item.detail);
   const missing = category === 'draft' && item.missingResult;
   return <>
-    <Badge variant={category === 'attention' ? 'destructive' : 'secondary'} className="text-xs font-normal">
-      {t(`remote.pending.tab.${category}`)}
-    </Badge>
+    <PendingBadge tone={item.state === 'failed' ? 'error' : category}>{t(`remote.pending.tab.${category}`)}</PendingBadge>
     <span className="text-xs tabular-nums text-muted-foreground">{t('remote.pending.revision', { revision: item.revision })}</span>
     {missing && <span className="text-xs text-muted-foreground">{t('remote.queue.resultMissing')}</span>}
     {item.staleAfterChange && <span className="text-xs text-muted-foreground">{t('errors.delivery.stale_after_change')}</span>}
