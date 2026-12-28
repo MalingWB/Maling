@@ -1,5 +1,6 @@
 import { Node, mergeAttributes, type MarkdownParseHelpers } from '@tiptap/core';
 import Image from '@tiptap/extension-image';
+import { toMarkdown } from 'mdast-util-to-markdown';
 import Link from '@tiptap/extension-link';
 import Paragraph from '@tiptap/extension-paragraph';
 import Code from '@tiptap/extension-code';
@@ -170,10 +171,8 @@ export function createRichImage(resolveImageSrc?: (src: string) => string | null
       return resolved ? ['img', { ...attrs, src: resolved }] : ['span', { 'data-raw-src': raw }, String(node.attrs.alt || raw)];
     },
     renderMarkdown(node) {
-      const src = node.attrs?.src ?? '';
-      const alt = node.attrs?.alt ?? '';
-      const title = String(node.attrs?.title ?? '').replace(/["\\]/g, '\\$&');
-      return linkAround(node, title ? `![${alt}](${src} "${title}")` : `![${alt}](${src})`);
+      const image = toMarkdown({ type: 'image', url: node.attrs?.src ?? '', alt: node.attrs?.alt, title: node.attrs?.title });
+      return linkAround(node, image.trimEnd());
     },
     addNodeView() {
       return richImageNodeView();

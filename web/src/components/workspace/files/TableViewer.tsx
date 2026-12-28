@@ -1,12 +1,12 @@
 import { LoaderCircle } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type HTMLAttributes } from 'react';
+import { useCallback, useRef, useState, type CSSProperties, type HTMLAttributes } from 'react';
 import { useTranslation } from 'react-i18next';
 import { TableVirtuoso } from 'react-virtuoso';
 import { readTablePage } from '@/api';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { fileContentStore } from './file-content-store';
+import { fileContentStore, tableColumnBytes, tableRowBytes } from './file-content-store';
 import { workspaceFileErrorMessage } from '@/lib/workspace-file-errors';
 import type { FileWorkspaceResource } from '@/components/workspace/right-workspace-context';
 import type { TableCellVm, TableFileSnapshotVm, TablePageVm } from '@/types';
@@ -30,6 +30,8 @@ type PageState = {
   /** Index of the first loaded row in the sheet. */
   startOffset: number;
   rows: TableCellVm[][];
+  rowBytes: number;
+  columnBytes: number;
   columns: string[];
   truncated: boolean;
   status: 'ready' | 'loading' | 'error';
@@ -54,6 +56,8 @@ export function TableViewer({ resource, snapshot, className }: {
     sheet: snapshot.table.activeSheet,
     startOffset: 0,
     rows: snapshot.table.rows,
+    rowBytes: tableRowBytes(snapshot.table.rows),
+    columnBytes: tableColumnBytes(snapshot.table.columns),
     columns: snapshot.table.columns,
     truncated: snapshot.table.truncated,
     status: 'ready',
@@ -63,21 +67,8 @@ export function TableViewer({ resource, snapshot, className }: {
   const [jumpTo, setJumpTo] = useState('');
   const request = useRef(0);
 
-  // A new disk revision resets the window to the fresh first page.
-  useEffect(() => {
-    request.current += 1;
-    setPage({
-      sheet: snapshot.table.activeSheet,
-      startOffset: 0,
-      rows: snapshot.table.rows,
-      columns: snapshot.table.columns,
-      truncated: snapshot.table.truncated,
-      status: 'ready',
-      error: null,
-      outOfRange: false,
-    });
-  }, [snapshot]);
-
+  // The panel keys this window by resource and contentRevision. A lease-only snapshot update
+  // changes the credentials for the next request, not the sheet, scroll position or pending read.
   const fetchPage = useCallback(async (sheet: string, offset: number, append: boolean) => {
     const revision = ++request.current;
     setPage((previous) => ({ ...previous, status: 'loading', error: null, outOfRange: false }));
@@ -92,16 +83,26 @@ export function TableViewer({ resource, snapshot, className }: {
         expectedRevision: snapshot.revision,
       });
       if (revision !== request.current) return;
+      const rowBytes = tableRowBytes(next.rows);
+      const columnBytes = tableColumnBytes(next.columns);
+      if (rowBytes + columnBytes > fileContentStore.tableWindowMaxBytes) throw { code: 'workspace-file.table-too-large' };
       setPage((previous) => {
         if (append && previous.sheet === sheet) {
-          return { ...previous, rows: [...previous.rows, ...next.rows], columns: next.columns.length > previous.columns.length ? next.columns : previous.columns, truncated: next.truncated, status: 'ready' };
+          const wider = next.columns.length > previous.columns.length;
+          const mergedColumnBytes = wider ? columnBytes : previous.columnBytes;
+          if (previous.rows.length + next.rows.length <= MAX_LOADED_TABLE_ROWS
+            && previous.rowBytes + rowBytes + mergedColumnBytes <= fileContentStore.tableWindowMaxBytes) {
+            return { ...previous, rows: [...previous.rows, ...next.rows], rowBytes: previous.rowBytes + rowBytes,
+              columns: wider ? next.columns : previous.columns, columnBytes: mergedColumnBytes, truncated: next.truncated, status: 'ready' };
+          }
+          // Roll to the page we already fetched. Its offset is the old window's exclusive end.
         }
         // A jump that lands past the last row returns an empty page: swapping it in would let
         // the offset masquerade as a row count. Keep the loaded window and flag the miss.
         if (offset > 0 && next.rows.length === 0) {
           return { ...previous, status: 'ready', outOfRange: true };
         }
-        return { sheet: next.sheet, startOffset: offset, rows: next.rows, columns: next.columns, truncated: next.truncated, status: 'ready', error: null, outOfRange: false };
+        return { sheet: next.sheet, startOffset: offset, rows: next.rows, rowBytes, columns: next.columns, columnBytes, truncated: next.truncated, status: 'ready', error: null, outOfRange: false };
       });
     } catch (reason) {
       if (revision !== request.current) return;

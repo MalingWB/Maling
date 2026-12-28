@@ -32,12 +32,19 @@ pub(crate) async fn resolve_file_link_locator(
     project_id: &str,
     workspace_path: Option<&str>,
     raw_href: &str,
+    base_canonical_path: Option<String>,
 ) -> CommandResult<WorkspaceFileLocatorVm> {
     let root = resolve_workspace_root(state, runtime, project_id, workspace_path).await?;
     let parse_root = root.clone();
     let raw_href = raw_href.to_string();
-    let (path, _) =
-        spawn_blocking_command(move || parse_file_link_from(&parse_root, &raw_href, None)).await?;
+    let (path, _) = spawn_blocking_command(move || {
+        parse_file_link_from(
+            &parse_root,
+            &raw_href,
+            base_canonical_path.as_deref().map(Path::new),
+        )
+    })
+    .await?;
     Ok(locator_for_path(&root, &path))
 }
 

@@ -1,10 +1,10 @@
 import { LoaderCircle } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { workspaceFilePreviewUrl } from '@/api';
 import { cn } from '@/lib/utils';
 import { workspaceFileErrorMessage } from '@/lib/workspace-file-errors';
-import type { DocumentFileSnapshotVm } from '@/types';
+import { documentPreviewKey, useDocumentPreviewLoad, type DocumentViewerProps } from './document-preview-session';
 import { renderAsync } from 'docx-preview';
 
 /**
@@ -25,29 +25,29 @@ body { color: #1f2328; }
  * with the document (both are off the critical path); unmounting the frame releases the DOM and
  * every image the document produced.
  */
-export function DocxViewer({ snapshot, className }: { snapshot: DocumentFileSnapshotVm; className?: string }) {
+export function DocxViewer(props: DocumentViewerProps) {
+  return <DocxViewerSession key={documentPreviewKey(props.snapshot)} {...props} />;
+}
+
+function DocxViewerSession({ snapshot, className }: DocumentViewerProps) {
   const { t } = useTranslation();
   const frame = useRef<HTMLIFrameElement | null>(null);
-  const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
-  const [error, setError] = useState<string | null>(null);
+  const { token, finish, status, error } = useDocumentPreviewLoad(snapshot.previewGrant.token);
 
   useEffect(() => {
     let cancelled = false;
-    setStatus('loading');
-    setError(null);
     const element = frame.current;
     if (!element) return;
     const frameDocument = element.contentDocument;
     if (!frameDocument) {
-      setError('workspace-file.document-render-failed');
-      setStatus('error');
+      finish('workspace-file.document-render-failed');
       return;
     }
     frameDocument.open();
     frameDocument.write(FRAME_HTML);
     frameDocument.close();
     void (async () => {
-      const response = await fetch(workspaceFilePreviewUrl(snapshot.previewGrant.token), { cache: 'no-store' });
+      const response = await fetch(workspaceFilePreviewUrl(token), { cache: 'no-store' });
       if (!response.ok) throw new Error(`preview-${response.status}`);
       const data = await response.arrayBuffer();
       if (cancelled) return;
@@ -60,14 +60,13 @@ export function DocxViewer({ snapshot, className }: { snapshot: DocumentFileSnap
         renderHeaders: false,
         renderFooters: false,
       });
-      if (!cancelled) setStatus('ready');
+      if (!cancelled) finish(null);
     })().catch((reason: unknown) => {
       if (cancelled) return;
-      setError(reason instanceof Error && /encrypt/i.test(reason.message) ? 'workspace-file.document-encrypted' : 'workspace-file.document-render-failed');
-      setStatus('error');
+      finish(reason instanceof Error && /encrypt/i.test(reason.message) ? 'workspace-file.document-encrypted' : 'workspace-file.document-render-failed');
     });
     return () => { cancelled = true; };
-  }, [snapshot.previewGrant.token]);
+  }, [token, finish]);
 
   return (
     <div className={cn('relative h-full min-h-0', className)} data-docx-viewer="true">

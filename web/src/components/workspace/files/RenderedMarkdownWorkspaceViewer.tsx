@@ -28,38 +28,17 @@ interface RenderedMarkdownWorkspaceViewerProps {
   className?: string;
 }
 
-function parentDirectory(canonicalPath: string): string | null {
-  const normalized = canonicalPath.replaceAll('\\', '/');
-  const cut = normalized.lastIndexOf('/');
-  return cut > 0 ? normalized.slice(0, cut) : null;
-}
-
-/**
- * Wraps the workspace link handler so local links inside this document resolve relative to the
- * document directory instead of the workspace root (the chat renderer has no document context).
- */
+/** The resolver takes the source file path and derives its parent directory exactly once. */
 function DocumentRelativeLinks({ documentPath, children }: { documentPath: string | null; children: React.ReactNode }) {
   const outer = useMarkdownResourceLinkHandler();
-  const base = documentPath ? parentDirectory(documentPath) : null;
   const handler = useMemo<MarkdownResourceLinkHandler | null>(() => {
-    if (!outer) return null;
-    if (!base) return outer;
-    // Every capability of the outer handler is forwarded so the link context menu (打开方式,
-    // 文件管理器, 复制路径, 引用到对话) works the same as in chat; only the base directory differs.
+    if (!outer || !documentPath) return outer;
     return {
-      openLocalFile: (rawHref) => outer.openLocalFile(rawHref, base),
-      openWebUrl: (href) => outer.openWebUrl?.(href),
-      resolveLocalFile: outer.resolveLocalFile
-        ? (rawHref) => outer.resolveLocalFile!(rawHref, base)
-        : undefined,
-      revealLocalFile: outer.revealLocalFile
-        ? (target) => outer.revealLocalFile!(target)
-        : undefined,
-      referenceLocalFile: outer.referenceLocalFile
-        ? (target) => outer.referenceLocalFile!(target)
-        : undefined,
+      ...outer,
+      openLocalFile: (rawHref) => outer.openLocalFile(rawHref, documentPath),
+      resolveLocalFile: outer.resolveLocalFile ? (rawHref) => outer.resolveLocalFile!(rawHref, documentPath) : undefined,
     };
-  }, [outer, base]);
+  }, [outer, documentPath]);
   return <MarkdownResourceLinkProvider handler={handler}>{children}</MarkdownResourceLinkProvider>;
 }
 

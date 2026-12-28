@@ -113,7 +113,7 @@ function commandErrorCode(reason: unknown, fallback: string) {
     : fallback;
 }
 
-function failedOperation(reason: unknown, fallback: string): FileTreeOperationResult {
+function failedOperation(reason: unknown, fallback: string): Extract<FileTreeOperationResult, { status: 'failed' }> {
   const params = typeof reason === 'object' && reason && 'params' in reason
     && typeof reason.params === 'object' && reason.params
     ? reason.params as Record<string, unknown>
@@ -475,33 +475,23 @@ export class FileExplorerStore {
           return { status: 'done', entry: null };
         }, [parentRelativePath(operation.entry.relativePath)]);
       case 'rename':
+      case 'move': {
+        const originalParent = parentRelativePath(operation.from.relativePath);
         return this.runOperation(runtime, operation.to.relativePath, async () => {
-          let entry: WorkspaceDirectoryEntryVm;
           try {
-            entry = await this.renameWithContent(root, operation.to, operation.from.name);
+            const entry = operation.kind === 'rename'
+              ? await this.renameWithContent(root, operation.to, operation.from.name)
+              : await this.moveWithContent(root, operation.to, originalParent);
+            return { status: 'done', entry };
           } catch (reason) {
             const failure = failedOperation(reason, 'workspace-file.write-failed');
-            if (failure.status === 'failed' && failure.errorCode === 'workspace-file.open-in-detached-window') {
+            if (failure.errorCode === 'workspace-file.unsaved-changes' || failure.errorCode === 'workspace-file.open-in-detached-window') {
               this.pushOperation(runtime, operation);
             }
             return failure;
           }
-          return { status: 'done', entry };
-        }, [parentRelativePath(operation.to.relativePath)]);
-      case 'move':
-        return this.runOperation(runtime, operation.to.relativePath, async () => {
-          let entry: WorkspaceDirectoryEntryVm;
-          try {
-            entry = await this.moveWithContent(root, operation.to, parentRelativePath(operation.from.relativePath));
-          } catch (reason) {
-            const failure = failedOperation(reason, 'workspace-file.write-failed');
-            if (failure.status === 'failed' && failure.errorCode === 'workspace-file.open-in-detached-window') {
-              this.pushOperation(runtime, operation);
-            }
-            return failure;
-          }
-          return { status: 'done', entry };
-        }, [operation.to.relativePath, operation.from.relativePath].map(parentRelativePath));
+        }, operation.kind === 'rename' ? [originalParent] : [parentRelativePath(operation.to.relativePath), originalParent]);
+      }
       case 'delete':
         return this.runOperation(runtime, operation.entry.relativePath, async () => {
           const entry = await restoreWorkspaceEntry(root, operation.receiptId);

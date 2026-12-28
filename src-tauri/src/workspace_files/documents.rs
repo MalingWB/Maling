@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
 
-use calamine::{Data, Reader, Xlsx};
+use calamine::{DataRef, Reader, Xlsx};
 use serde::Deserialize;
 
 use super::models::{
@@ -31,6 +31,21 @@ pub(crate) const XLSX_MAX_BYTES: u64 = 50 * MIB;
 pub(crate) const XLSX_MAX_UNCOMPRESSED_BYTES: u64 = 512 * MIB;
 const PDF_SIGNATURE: &[u8] = b"%PDF-";
 const OLE_SIGNATURE: &[u8] = &[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
+
+// Conservative projection budget, not compressed bytes: include object/array and JSON overhead,
+// and allow up to six JSON bytes per string byte (escaped controls). Also bounds UTF-16 in the UI.
+const PAGE_BASE_BYTES: usize = 128;
+const PAGE_SLOT_BYTES: usize = 64;
+const TABLE_TOO_LARGE: &str = "workspace-file.table-too-large";
+fn string_bytes(text: &str) -> usize {
+    text.len().saturating_mul(6)
+}
+fn page_budget(root: &ResolvedWorkspaceRoot) -> usize {
+    root.config.content_cache_max_bytes.min(XLSX_MAX_BYTES) as usize
+}
+fn too_large() -> CommandErrorVm {
+    CommandErrorVm::new(TABLE_TOO_LARGE, serde_json::json!({}))
+}
 
 /// Explicit format routing by extension, cross-checked against the content signature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,32 +129,46 @@ pub(crate) fn structured_snapshot(
     )?;
     match format {
         RoutedFormat::Csv { delimiter } => {
+            let mime = if delimiter == b'\t' {
+                "text/tab-separated-values"
+            } else {
+                "text/csv"
+            };
             if metadata_len > root.config.table_max_bytes {
                 return unsupported(
                     locator,
                     name,
                     revision,
-                    Some("text/csv".to_string()),
+                    Some(mime.into()),
                     "workspace-file.table-too-large",
                     external_access_grant,
                 );
             }
-            let mut table = csv_snapshot_encoded(
+            let table = match csv_snapshot_encoded(
                 path,
                 delimiter,
                 root.config.table_page_rows as u64,
                 csv_probe.expect("CSV probe").encoding()?,
-            )?;
-            table.total_rows = None;
+                page_budget(root),
+            ) {
+                Ok(table) => table,
+                Err(error) if error.code == TABLE_TOO_LARGE => {
+                    return unsupported(
+                        locator,
+                        name,
+                        revision,
+                        Some(mime.into()),
+                        TABLE_TOO_LARGE,
+                        external_access_grant,
+                    );
+                }
+                Err(error) => return Err(error),
+            };
             Ok(WorkspaceFileSnapshotVm::Table {
                 locator,
                 name,
                 revision,
-                mime_type: if delimiter == b'\t' {
-                    "text/tab-separated-values".to_string()
-                } else {
-                    "text/csv".to_string()
-                },
+                mime_type: mime.into(),
                 table,
                 external_access_grant,
             })
@@ -175,7 +204,7 @@ pub(crate) fn structured_snapshot(
                     external_access_grant,
                 );
             }
-            match xlsx_snapshot(path, root.config.table_page_rows as u64) {
+            match xlsx_snapshot(path, root.config.table_page_rows as u64, page_budget(root)) {
                 Ok(table) => Ok(WorkspaceFileSnapshotVm::Table {
                     locator,
                     name,
@@ -303,6 +332,7 @@ pub(crate) fn read_table_page(
                 offset,
                 limit,
                 csv_probe.expect("CSV probe").encoding()?,
+                page_budget(root),
             )?;
             page.total_rows = None;
             Ok(page)
@@ -314,7 +344,7 @@ pub(crate) fn read_table_page(
                     serde_json::json!({ "path": path.to_string_lossy() }),
                 ));
             }
-            xlsx_page(path, sheet, offset, limit)
+            xlsx_page(path, sheet, offset, limit, page_budget(root))
         }
         _ => Err(CommandErrorVm::new(
             "workspace-file.format-unsupported",
@@ -545,15 +575,22 @@ fn csv_reader(
 #[cfg(test)]
 fn csv_snapshot(path: &Path, delimiter: u8, page_rows: u64) -> CommandResult<TableSnapshotVm> {
     let (_, probe) = revision_and_encoding_probe(path, true)?;
-    csv_snapshot_encoded(path, delimiter, page_rows, probe.unwrap().encoding()?)
+    csv_snapshot_encoded(
+        path,
+        delimiter,
+        page_rows,
+        probe.unwrap().encoding()?,
+        XLSX_MAX_BYTES as usize,
+    )
 }
 fn csv_snapshot_encoded(
     path: &Path,
     delimiter: u8,
     page_rows: u64,
     encoding: TableEncoding,
+    budget: usize,
 ) -> CommandResult<TableSnapshotVm> {
-    let page = csv_page_encoded(path, delimiter, 0, page_rows, encoding)?;
+    let page = csv_page_encoded(path, delimiter, 0, page_rows, encoding, budget)?;
     Ok(TableSnapshotVm {
         sheets: vec![TableSheetSummaryVm {
             name: String::new(),
@@ -577,7 +614,14 @@ fn csv_snapshot_encoded(
 #[cfg(test)]
 fn csv_page(path: &Path, delimiter: u8, offset: u64, limit: u64) -> CommandResult<TablePageVm> {
     let (_, probe) = revision_and_encoding_probe(path, true)?;
-    csv_page_encoded(path, delimiter, offset, limit, probe.unwrap().encoding()?)
+    csv_page_encoded(
+        path,
+        delimiter,
+        offset,
+        limit,
+        probe.unwrap().encoding()?,
+        XLSX_MAX_BYTES as usize,
+    )
 }
 fn csv_page_encoded(
     path: &Path,
@@ -585,6 +629,7 @@ fn csv_page_encoded(
     offset: u64,
     limit: u64,
     encoding: TableEncoding,
+    budget: usize,
 ) -> CommandResult<TablePageVm> {
     let mut reader = csv_reader(path, delimiter, encoding)?;
     let read_record = |reader: &mut csv::Reader<DecodingReader<File>>,
@@ -618,53 +663,76 @@ fn csv_page_encoded(
         }
     };
     let mut record = csv::StringRecord::new();
-    let mut first = read_record(&mut reader, &mut record)?;
-    let mut header_fields: Option<Vec<String>> = None;
-    if first {
-        if record.iter().any(|field| cell_is_text(&csv_cell(field))) {
-            header_fields = Some(
-                record
-                    .iter()
-                    .map(|field| field.trim().to_string())
-                    .collect(),
-            );
-            first = false;
-        }
+    let mut have_record = read_record(&mut reader, &mut record)?;
+    let has_header = have_record && record.iter().any(|field| cell_is_text(&csv_cell(field)));
+    let mut width = 0;
+    let mut used = PAGE_BASE_BYTES;
+    if used > budget {
+        return Err(too_large());
     }
-    let mut rows: Vec<Vec<TableCellVm>> = Vec::new();
-    let mut skipped = 0u64;
+    let header = if has_header {
+        // The first snapshot also carries the single sheet's column summary.
+        let labels = record
+            .iter()
+            .map(|f| PAGE_SLOT_BYTES + string_bytes(f.trim()))
+            .sum::<usize>();
+        used = used.saturating_add(labels.saturating_mul(2));
+        if used > budget {
+            return Err(too_large());
+        }
+        let fields = record
+            .iter()
+            .map(|f| f.trim().to_owned())
+            .collect::<Vec<_>>();
+        have_record = read_record(&mut reader, &mut record)?;
+        Some(normalise_columns(&fields))
+    } else {
+        None
+    };
+    let mut rows = Vec::new();
+    let mut skipped = 0;
     let mut truncated = false;
-    let mut width = header_fields.as_ref().map_or(0, Vec::len);
-    if first {
-        // A headerless first record flows through as the first data row.
-        width = width.max(record.len());
+    while have_record {
+        let next_width = width.max(record.len());
+        let extra_labels = if has_header {
+            0
+        } else {
+            (next_width - width) * 2 * PAGE_SLOT_BYTES
+        };
         if skipped < offset {
+            used = used.saturating_add(extra_labels);
+            if used > budget {
+                return Err(too_large());
+            }
             skipped += 1;
-        } else if (rows.len() as u64) < limit {
+        } else {
+            if rows.len() as u64 >= limit {
+                truncated = true;
+                break;
+            }
+            let row_bytes = PAGE_SLOT_BYTES
+                + record
+                    .iter()
+                    .map(|f| PAGE_SLOT_BYTES + string_bytes(f))
+                    .sum::<usize>();
+            let next_bytes = used.saturating_add(extra_labels).saturating_add(row_bytes);
+            if next_bytes > budget {
+                if rows.is_empty() {
+                    return Err(too_large());
+                }
+                truncated = true;
+                break;
+            }
+            used = next_bytes;
             rows.push(record.iter().map(csv_cell).collect());
         }
+        width = next_width;
+        have_record = read_record(&mut reader, &mut record)?;
     }
-    while !truncated && read_record(&mut reader, &mut record)? {
-        width = width.max(record.len());
-        if skipped < offset {
-            skipped += 1;
-            continue;
-        }
-        if rows.len() as u64 >= limit {
-            truncated = true;
-            break;
-        }
-        rows.push(record.iter().map(csv_cell).collect());
-    }
-    // An empty page past the last row carries no columns: the viewer keeps the previous window
-    // instead of letting an offset masquerade as a row count.
-    let past_end = rows.is_empty() && (skipped as u64) < offset;
-    let columns = if past_end {
+    let columns = if rows.is_empty() && skipped < offset {
         Vec::new()
-    } else if let Some(fields) = header_fields {
-        normalise_columns(&fields)
     } else {
-        normalise_columns(&vec![String::new(); width.max(1)])
+        header.unwrap_or_else(|| (0..width.max(1)).map(spreadsheet_column).collect())
     };
     Ok(TablePageVm {
         sheet: String::new(),
@@ -773,12 +841,17 @@ fn open_xlsx_auto(path: &Path) -> CommandResult<Xlsx<BufReader<File>>> {
         .map_err(|_| CommandErrorVm::new("workspace-file.table-invalid", serde_json::json!({})))
 }
 
-fn xlsx_snapshot(path: &Path, page_rows: u64) -> Result<TableSnapshotVm, String> {
+fn xlsx_snapshot(path: &Path, page_rows: u64, budget: usize) -> Result<TableSnapshotVm, String> {
     let mut workbook =
         open_xlsx_auto(path).map_err(|_| "workspace-file.table-invalid".to_string())?;
-    let names = workbook.sheet_names().to_vec();
+    let names = workbook.sheet_names();
     let active = names.first().cloned().unwrap_or_default();
-    let page = xlsx_sheet_page(&mut workbook, &active, 0, page_rows)?;
+    let summaries = names
+        .iter()
+        .map(|name| PAGE_SLOT_BYTES + string_bytes(name))
+        .sum::<usize>();
+    let budget = budget.checked_sub(summaries).ok_or(TABLE_TOO_LARGE)?;
+    let page = xlsx_sheet_page(&mut workbook, &active, 0, page_rows, budget)?;
     let sheets = names
         .iter()
         .map(|name| TableSheetSummaryVm {
@@ -804,6 +877,7 @@ fn xlsx_page(
     sheet: Option<&str>,
     offset: u64,
     limit: u64,
+    budget: usize,
 ) -> CommandResult<TablePageVm> {
     let mut workbook = open_xlsx_auto(path)?;
     let names = workbook.sheet_names().to_vec();
@@ -812,7 +886,7 @@ fn xlsx_page(
         .or_else(|| names.first().map(String::as_str))
         .unwrap_or_default()
         .to_string();
-    xlsx_sheet_page(&mut workbook, &sheet, offset, limit)
+    xlsx_sheet_page(&mut workbook, &sheet, offset, limit, budget)
         .map_err(|code| CommandErrorVm::new(code, serde_json::json!({})))
 }
 
@@ -847,7 +921,12 @@ fn xlsx_sheet_page(
     sheet: &str,
     offset: u64,
     limit: u64,
+    budget: usize,
 ) -> Result<TablePageVm, String> {
+    let base = PAGE_BASE_BYTES + string_bytes(sheet);
+    if base > budget {
+        return Err(TABLE_TOO_LARGE.into());
+    }
     let invalid = "workspace-file.table-invalid";
     let mut cell_reader = match workbook.worksheet_cells_reader(sheet) {
         Ok(reader) => reader,
@@ -867,8 +946,10 @@ fn xlsx_sheet_page(
     let mut col_max = if hinted { dims.end.1 } else { 0 };
     let mut first_row = None;
     let mut header_candidate = Vec::new();
-    let max_staged_cells = XLSX_MAX_BYTES as usize / std::mem::size_of::<(u32, TableCellVm)>();
-    let mut staged_cells = 0;
+    let mut staged_bytes = base;
+    // Without dimensions keep reading coordinates after the cutoff for a stable column origin,
+    // but never copy more cell payloads. A partly staged row belongs to the next page in full.
+    let mut row_limit = limit;
     let mut header = None;
     let mut data_start = None;
     let mut last_row = 0u32;
@@ -889,7 +970,9 @@ fn xlsx_sheet_page(
             if header_candidate.len() >= EXCEL_COLUMNS as usize {
                 return Err(invalid.into());
             }
-            header_candidate.push((col, xlsx_cell(&Data::from(cell.get_value().clone()))));
+            let value = bounded_xlsx_cell(cell.get_value(), &mut staged_bytes, budget)
+                .ok_or(TABLE_TOO_LARGE)?;
+            header_candidate.push((col, value));
             continue;
         }
         let data_first = *data_start.get_or_insert_with(|| {
@@ -900,6 +983,8 @@ fn xlsx_sheet_page(
             } else {
                 if offset == 0 {
                     staged.push(first_cells);
+                } else {
+                    staged_bytes = base;
                 }
                 u64::from(first)
             }
@@ -909,18 +994,22 @@ fn xlsx_sheet_page(
             continue;
         }
         let page_row = index - offset;
-        if page_row >= limit {
+        if page_row >= row_limit {
             if hinted {
                 break;
             }
             continue;
         }
-        if staged_cells >= max_staged_cells {
-            return Err("workspace-file.table-too-large".into());
-        }
-        staged_cells += 1;
+        let Some(value) = bounded_xlsx_cell(cell.get_value(), &mut staged_bytes, budget) else {
+            row_limit = page_row;
+            staged.truncate(page_row as usize);
+            if hinted {
+                break;
+            }
+            continue;
+        };
         staged.resize_with(page_row as usize + 1, Vec::new);
-        staged[page_row as usize].push((col, xlsx_cell(&Data::from(cell.get_value().clone()))));
+        staged[page_row as usize].push((col, value));
     }
     let Some(first) = first_row else {
         return Ok(empty_xlsx_page(sheet, offset));
@@ -941,16 +1030,34 @@ fn xlsx_sheet_page(
         return Ok(empty_xlsx_page(sheet, offset));
     }
     let available = observed_rows - offset;
-    let count = available.min(limit) as usize;
     let width = (col_max - col_min + 1) as usize;
-    // A tiny archive can describe a huge sparse rectangle. Never allocate that rectangle
-    // merely for padding: apply the existing table byte ceiling to the page projection too.
-    if count
-        .saturating_mul(width)
-        .saturating_mul(std::mem::size_of::<TableCellVm>())
-        > XLSX_MAX_BYTES as usize
-    {
-        return Err("workspace-file.table-too-large".into());
+    let row_base = (width + 1) * PAGE_SLOT_BYTES;
+    let mut used = base
+        + width * PAGE_SLOT_BYTES
+        + header
+            .iter()
+            .flatten()
+            .map(|(_, cell)| cell_string_bytes(cell))
+            .sum::<usize>();
+    if used > budget {
+        return Err(TABLE_TOO_LARGE.into());
+    }
+    let mut count = 0;
+    while count < available.min(row_limit) as usize {
+        let strings = staged
+            .get(count)
+            .into_iter()
+            .flatten()
+            .map(|(_, c)| cell_string_bytes(c))
+            .sum::<usize>();
+        used = used.saturating_add(row_base).saturating_add(strings);
+        if used > budget {
+            break;
+        }
+        count += 1;
+    }
+    if available > 0 && count == 0 {
+        return Err(TABLE_TOO_LARGE.into());
     }
     staged.resize_with(count, Vec::new);
     let mut labels = vec![String::new(); width];
@@ -971,7 +1078,7 @@ fn xlsx_sheet_page(
             .collect(),
         offset,
         total_rows: None,
-        truncated: available > limit,
+        truncated: available > count as u64,
     })
 }
 
@@ -986,29 +1093,47 @@ fn empty_xlsx_page(sheet: &str, offset: u64) -> TablePageVm {
     }
 }
 
-fn xlsx_cell(value: &Data) -> TableCellVm {
-    // XLSX stores doubles; `raw` is the shortest round-trip decimal so the grid never shows a
-    // locale-formatted or rounded value that differs from the stored one.
-    fn number(value: f64) -> TableCellVm {
-        TableCellVm::Number {
-            value,
-            raw: value.to_string(),
-        }
+fn cell_string_bytes(cell: &TableCellVm) -> usize {
+    match cell {
+        TableCellVm::Text { value } => string_bytes(value),
+        TableCellVm::Number { raw, .. } => string_bytes(raw),
+        _ => 0,
     }
-    match value {
-        Data::Empty => TableCellVm::Empty,
-        Data::Int(value) => number(*value as f64),
-        Data::Float(value) => number(*value),
-        Data::Bool(value) => TableCellVm::Bool { value: *value },
-        Data::String(text) => TableCellVm::Text {
-            value: text.clone(),
-        },
-        Data::DateTime(value) => number(value.as_f64()),
-        Data::DateTimeIso(text) | Data::DurationIso(text) => TableCellVm::Text {
-            value: text.clone(),
-        },
-        Data::Error(_) => TableCellVm::Error,
+}
+
+// A shared string can appear thousands of times. Charge it before cloning it into a staged row.
+fn bounded_xlsx_cell(value: &DataRef<'_>, used: &mut usize, budget: usize) -> Option<TableCellVm> {
+    let number = |value: f64| TableCellVm::Number {
+        value,
+        raw: value.to_string(),
+    };
+    let text = |s: &str| {
+        (used
+            .saturating_add(PAGE_SLOT_BYTES)
+            .saturating_add(string_bytes(s))
+            <= budget)
+            .then(|| TableCellVm::Text {
+                value: s.to_owned(),
+            })
+    };
+    let cell = match value {
+        DataRef::SharedString(s) => text(s)?,
+        DataRef::String(s) | DataRef::DateTimeIso(s) | DataRef::DurationIso(s) => text(s)?,
+        DataRef::Empty => TableCellVm::Empty,
+        DataRef::Int(n) => number(*n as f64),
+        DataRef::Float(n) => number(*n),
+        DataRef::DateTime(n) => number(n.as_f64()),
+        DataRef::Bool(b) => TableCellVm::Bool { value: *b },
+        DataRef::Error(_) => TableCellVm::Error,
+    };
+    let next = used
+        .saturating_add(PAGE_SLOT_BYTES)
+        .saturating_add(cell_string_bytes(&cell));
+    if next > budget {
+        return None;
     }
+    *used = next;
+    Some(cell)
 }
 
 // --- PDF ------------------------------------------------------------------------
@@ -1114,6 +1239,124 @@ mod tests {
             value,
             raw: raw.to_string(),
         }
+    }
+
+    #[test]
+    fn byte_limited_pages_resume_at_the_first_unreturned_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut root = root_config();
+        root.config.content_cache_max_bytes = 8192;
+        let values: Vec<_> = (0..20)
+            .map(|i| format!("{i}-{}", "x".repeat(1024)))
+            .collect();
+        for ext in ["csv", "tsv", "xlsx"] {
+            let path = dir.path().join(format!("wide.{ext}"));
+            if ext == "xlsx" {
+                let mut cells = vec![(0, 0, "header")];
+                cells.extend(
+                    values
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| (i as u32 + 1, 0, v.as_str())),
+                );
+                write_sparse_xlsx(&path, &cells);
+            } else {
+                std::fs::write(&path, format!("header\n{}", values.join("\n"))).unwrap();
+            }
+            let open = |root: &ResolvedWorkspaceRoot| {
+                let prefix = std::fs::read(&path).unwrap();
+                structured_snapshot(
+                    root,
+                    &WorkspaceFileRuntime::default(),
+                    &path,
+                    prefix.len() as u64,
+                    WorkspaceFileLocatorVm {
+                        project_id: root.project_id.clone(),
+                        canonical_path: path.to_string_lossy().into_owned(),
+                        relative_path: None,
+                        scope: "workspace".into(),
+                    },
+                    format!("wide.{ext}"),
+                    &prefix,
+                    route(&path, &prefix).unwrap(),
+                    None,
+                )
+                .unwrap()
+            };
+            let WorkspaceFileSnapshotVm::Table { table, .. } = open(&root) else {
+                panic!("expected initial page for {ext}");
+            };
+            assert!(table.truncated && !table.rows.is_empty());
+            assert!(serde_json::to_vec(&table).unwrap().len() <= 8192);
+            let mut seen: Vec<_> = table
+                .rows
+                .into_iter()
+                .map(|mut row| row.remove(0))
+                .collect();
+            loop {
+                let page =
+                    read_table_page(&root, &path, None, seen.len() as u64, None, None).unwrap();
+                assert!(
+                    serde_json::to_vec(&page).unwrap().len() <= 8192,
+                    "{ext}: oversized response"
+                );
+                assert!(!page.rows.is_empty());
+                seen.extend(page.rows.into_iter().map(|mut row| row.remove(0)));
+                if !page.truncated {
+                    break;
+                }
+            }
+            assert_eq!(seen, values.iter().map(|v| text(v)).collect::<Vec<_>>());
+            root.config.content_cache_max_bytes = 256;
+            assert!(
+                matches!(open(&root), WorkspaceFileSnapshotVm::Unsupported { limitation_code, .. } if limitation_code == TABLE_TOO_LARGE)
+            );
+            let error = read_table_page(&root, &path, None, 0, None, None).unwrap_err();
+            assert_eq!(error.code, "workspace-file.table-too-large");
+            root.config.content_cache_max_bytes = 8192;
+        }
+    }
+
+    #[test]
+    fn xlsx_budget_replays_a_partially_staged_row_and_counts_sparse_gaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial.xlsx");
+        let heavy = "x".repeat(300);
+        write_sparse_xlsx(
+            &path,
+            &[
+                (0, 0, "h"),
+                (0, 1, "c"),
+                (1, 0, "a"),
+                (3, 0, &heavy),
+                (3, 1, &heavy),
+            ],
+        );
+        let mut root = root_config();
+        root.config.content_cache_max_bytes = 4096;
+        let first = read_table_page(&root, &path, None, 0, None, None).unwrap();
+        assert!(first.truncated);
+        assert_eq!(
+            first.rows,
+            vec![
+                vec![text("a"), TableCellVm::Empty],
+                vec![TableCellVm::Empty; 2]
+            ]
+        );
+        let next =
+            read_table_page(&root, &path, None, first.rows.len() as u64, None, None).unwrap();
+        assert_eq!(next.rows, vec![vec![text(&heavy), text(&heavy)]]);
+        assert!(!next.truncated);
+        root.config.content_cache_max_bytes = 2048;
+        let small = read_table_page(&root, &path, None, 0, None, None).unwrap();
+        assert_eq!(small.rows, first.rows);
+        assert!(small.truncated);
+        assert_eq!(
+            read_table_page(&root, &path, None, small.rows.len() as u64, None, None)
+                .unwrap_err()
+                .code,
+            TABLE_TOO_LARGE
+        );
     }
 
     #[test]
@@ -1230,14 +1473,21 @@ mod tests {
         let path = dir.path().join("numeric.xlsx");
         // No text cell anywhere, so there is no header: the sheet must show full-width A/B/C.
         write_minimal_xlsx(&path, &[["1", "2", "3"], ["4", "5", "6"], ["7", "8", "9"]]);
-        let page = xlsx_page(&path, Some("Data"), 0, 500).unwrap();
+        let page = xlsx_page(&path, Some("Data"), 0, 500, page_budget(&root_config())).unwrap();
         assert_eq!(page.columns, vec!["A", "B", "C"]);
         assert_eq!(page.rows.len(), 3);
         assert_eq!(page.rows[0][1], num(2.0, "2"));
         // A boolean-only sheet gets the same treatment.
         let path_bool = dir.path().join("bools.xlsx");
         write_minimal_xlsx(&path_bool, &[["true", "false", ""]]);
-        let page_bool = xlsx_page(&path_bool, Some("Data"), 0, 500).unwrap();
+        let page_bool = xlsx_page(
+            &path_bool,
+            Some("Data"),
+            0,
+            500,
+            page_budget(&root_config()),
+        )
+        .unwrap();
         assert_eq!(page_bool.columns, ["A", "B", "C"]);
         assert_eq!(page_bool.rows[0][0], TableCellVm::Bool { value: true });
     }
@@ -1256,7 +1506,7 @@ mod tests {
         );
         // `worksheet_cells_reader` yields cells in stream order; a paged read must still
         // produce a rectangular page with the header suppressed and blanks preserved.
-        let page = xlsx_page(&path, Some("Data"), 0, 500).unwrap();
+        let page = xlsx_page(&path, Some("Data"), 0, 500, page_budget(&root_config())).unwrap();
         assert_eq!(page.columns, vec!["item", "qty", "ok"]);
         assert_eq!(page.rows.len(), 2);
         assert_eq!(page.rows[0][0], text("apple"));
@@ -1277,7 +1527,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("book.xlsx");
         write_minimal_xlsx(&path, &[["item", "qty", "ok"], ["apple", "3", "1"]]);
-        let past_end = xlsx_page(&path, Some("Data"), 5, 2).unwrap();
+        let past_end = xlsx_page(&path, Some("Data"), 5, 2, page_budget(&root_config())).unwrap();
         assert!(past_end.rows.is_empty());
         assert!(past_end.columns.is_empty());
         assert!(!past_end.truncated);
@@ -1404,7 +1654,7 @@ mod tests {
             &path,
             &[(2, 1, "label"), (2, 2, "1"), (4, 1, "5"), (4, 3, "7")],
         );
-        let page = xlsx_page(&path, Some("Data"), 0, 500).unwrap();
+        let page = xlsx_page(&path, Some("Data"), 0, 500, page_budget(&root_config())).unwrap();
         // The header is the first row of the box (B3); its labels are relative to column B,
         // so column C (no header cell) falls back to its spreadsheet label — the same
         // normalisation the materialised `Range` path produced.
@@ -1418,18 +1668,18 @@ mod tests {
         );
         assert!(!page.truncated);
         // Offset 1 skips the gap row and lands on the wide row; D pads the whole page.
-        let wide = xlsx_page(&path, Some("Data"), 1, 500).unwrap();
+        let wide = xlsx_page(&path, Some("Data"), 1, 500, page_budget(&root_config())).unwrap();
         assert_eq!(wide.rows.len(), 1);
         assert_eq!(
             wide.rows[0],
             vec![num(5.0, "5"), TableCellVm::Empty, num(7.0, "7")]
         );
         // Offset 2 is exactly the end: no rows, header labels kept (same as the old loop).
-        let end = xlsx_page(&path, Some("Data"), 2, 500).unwrap();
+        let end = xlsx_page(&path, Some("Data"), 2, 500, page_budget(&root_config())).unwrap();
         assert!(end.rows.is_empty());
         assert_eq!(end.columns, vec!["label", "1", "C"]);
         // Offset 3 is past the end: an empty page with no columns.
-        let last = xlsx_page(&path, Some("Data"), 3, 500).unwrap();
+        let last = xlsx_page(&path, Some("Data"), 3, 500, page_budget(&root_config())).unwrap();
         assert!(last.rows.is_empty());
         assert!(last.columns.is_empty());
     }
@@ -1446,13 +1696,13 @@ mod tests {
             }
         }
         write_sparse_xlsx(&path, &cells);
-        let page = xlsx_page(&path, Some("Data"), 4, 1).unwrap();
+        let page = xlsx_page(&path, Some("Data"), 4, 1, page_budget(&root_config())).unwrap();
         assert_eq!(page.columns, vec!["h", "c1", "c2"]);
         // Only the in-window row is returned and the remaining row is reported truncated.
         assert_eq!(page.rows.len(), 1);
         assert!(page.truncated);
         // A window that exactly reaches the last row reports the end, not truncation.
-        let tail = xlsx_page(&path, Some("Data"), 5, 1).unwrap();
+        let tail = xlsx_page(&path, Some("Data"), 5, 1, page_budget(&root_config())).unwrap();
         assert_eq!(tail.rows.len(), 1);
         assert!(!tail.truncated);
     }
@@ -1587,11 +1837,25 @@ mod tests {
             }
             write_sparse_xlsx(&xlsx_path, &cells);
             let first = Instant::now();
-            let page = xlsx_page(&xlsx_path, Some("Data"), 0, 500).unwrap();
+            let page = xlsx_page(
+                &xlsx_path,
+                Some("Data"),
+                0,
+                500,
+                page_budget(&root_config()),
+            )
+            .unwrap();
             let xlsx_first_ms = first.elapsed().as_millis();
             assert_eq!(page.rows.len(), 500);
             let last = Instant::now();
-            let tail = xlsx_page(&xlsx_path, Some("Data"), rows - 5, 500).unwrap();
+            let tail = xlsx_page(
+                &xlsx_path,
+                Some("Data"),
+                rows - 5,
+                500,
+                page_budget(&root_config()),
+            )
+            .unwrap();
             let xlsx_last_ms = last.elapsed().as_millis();
             assert_eq!(tail.rows.len(), 5);
             println!(
@@ -1613,7 +1877,7 @@ mod tests {
                 ["plum", "4", "1"],
             ],
         );
-        let table = xlsx_snapshot(&path, 2).unwrap();
+        let table = xlsx_snapshot(&path, 2, page_budget(&root_config())).unwrap();
         assert_eq!(
             table
                 .sheets
@@ -1630,12 +1894,13 @@ mod tests {
         assert!(table.truncated);
         assert_eq!(table.rows[1][1], num(2.5, "2.5"));
         assert_eq!(table.rows[1][2], num(0.0, "0"));
-        let second = xlsx_page(&path, Some("Data"), 2, 500).unwrap();
+        let second = xlsx_page(&path, Some("Data"), 2, 500, page_budget(&root_config())).unwrap();
         assert_eq!(second.rows.len(), 1);
         assert_eq!(second.rows[0][0], text("plum"));
         assert!(!second.truncated);
         // Unknown sheet names fall back to the first sheet instead of failing.
-        let fallback = xlsx_page(&path, Some("Missing"), 0, 500).unwrap();
+        let fallback =
+            xlsx_page(&path, Some("Missing"), 0, 500, page_budget(&root_config())).unwrap();
         assert_eq!(fallback.sheet, "Data");
         assert_eq!(
             read_table_page(&root_config(), &path, None, 0, Some(500), None)

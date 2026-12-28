@@ -112,7 +112,7 @@ export function WorkspaceFileLinkProvider({ children, browserPreferences }: { ch
     if ('code' in root) return { status: 'error', error: root };
     if (classifyWebTarget(rawHref) === 'local-html') {
       const result = await openWebTarget(rawHref, {
-        root,
+        root, baseCanonicalPath,
         scopeKey: workspace.scopeKey,
         openResource: workspace.openResource,
         browserTitle: t('workspace.browser.title'),

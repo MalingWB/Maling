@@ -1,8 +1,9 @@
 import { useSyncExternalStore } from 'react';
-import { getExternalAppPreferences, listExternalApps, openWithExternalApp } from '@/api';
-import { EXTERNAL_APPS_SETTINGS_SECTION_ID } from '@/components/settings/ExternalAppsSettings';
+import { getExternalAppPreferences, listExternalApps, openWithExternalApp, saveExternalAppPreferences } from '@/api';
 import { requestNavigation } from '@/lib/navigation-request';
 import type { ExternalAppEntryVm, ExternalAppPreferencesVm, OpenWithExternalAppInput } from '@/types';
+
+export const EXTERNAL_APPS_SETTINGS_SECTION_ID = 'settings-external-apps';
 
 /** "自定义…" lands on the settings page's 外部应用 section, where custom commands are managed. */
 export function openExternalAppSettings() {
@@ -27,6 +28,7 @@ export interface ExternalAppsSnapshot {
 type Listener = () => void;
 
 const EMPTY_PREFERENCES: ExternalAppPreferencesVm = { hidden: [], order: [], custom: [] };
+const PREFERENCES_NOT_READY = { code: 'workspace-file.external-app-invalid', params: { reason: 'preferences-not-ready' } } as const;
 
 function readLastUsed(): string | null {
   try {
@@ -78,13 +80,56 @@ export function splitInlineApps(ordered: readonly ExternalAppEntryVm[], max = MA
   return { inline: ordered.slice(0, inlineCount), overflow: ordered.slice(inlineCount) };
 }
 
+export function splitForSettings(entries: readonly ExternalAppEntryVm[], preferences: ExternalAppPreferencesVm) {
+  const rank = new Map(preferences.order.map((id, index) => [id, index]));
+  const detected = entries.filter((entry) => entry.available || !entry.builtin)
+    .sort((a, b) => (rank.get(a.id) ?? preferences.order.length) - (rank.get(b.id) ?? preferences.order.length));
+  return { detected, undetected: entries.filter((entry) => !entry.available && entry.builtin) };
+}
+
+export type ExternalAppEdit =
+  | { kind: 'add'; path: string; label: string }
+  | { kind: 'remove'; id: string }
+  | { kind: 'visibility'; id: string; hidden: boolean }
+  | { kind: 'move'; id: string; direction: -1 | 1 };
+
+function applyEdit({ preferences, entries }: ExternalAppsSnapshot, edit: ExternalAppEdit): ExternalAppPreferencesVm | null {
+  switch (edit.kind) {
+    case 'add':
+      return { ...preferences, custom: [...preferences.custom, { id: '', label: edit.label, executable: edit.path, argumentTemplate: '{file}' }] };
+    case 'remove':
+      if (!preferences.custom.some((app) => app.id === edit.id)) return null;
+      return {
+        custom: preferences.custom.filter((app) => app.id !== edit.id),
+        hidden: preferences.hidden.filter((id) => id !== edit.id),
+        order: preferences.order.filter((id) => id !== edit.id),
+      };
+    case 'visibility':
+      if (!entries.some((app) => app.id === edit.id) || preferences.hidden.includes(edit.id) === edit.hidden) return null;
+      return { ...preferences, hidden: edit.hidden ? [...preferences.hidden, edit.id] : preferences.hidden.filter((id) => id !== edit.id) };
+    case 'move': {
+      const ids = splitForSettings(entries, preferences).detected.map((entry) => entry.id);
+      const index = ids.indexOf(edit.id);
+      const target = index + edit.direction;
+      if (index < 0 || target < 0 || target >= ids.length) return null;
+      [ids[index], ids[target]] = [ids[target], ids[index]];
+      // Change only the visible sequence; keep unavailable apps in their saved slots.
+      const visible = new Set(ids);
+      let i = 0;
+      const order = preferences.order.map((id) => visible.has(id) ? ids[i++] : id);
+      return { ...preferences, order: order.concat(ids.slice(i)) };
+    }
+  }
+}
+
 class ExternalAppsStore {
   private snapshot: ExternalAppsSnapshot = {
     status: 'idle', entries: [], preferences: EMPTY_PREFERENCES, lastUsedAppId: readLastUsed(), error: null,
   };
   private listeners = new Set<Listener>();
-  private inflight: Promise<ExternalAppsSnapshot> | null = null;
+  private inflight: { settled: Promise<ExternalAppsSnapshot>; forcedRead: boolean } | null = null;
   private loadedAt = 0;
+  private hasLoaded = false;
 
   subscribe = (listener: Listener): (() => void) => {
     this.listeners.add(listener);
@@ -100,33 +145,51 @@ class ExternalAppsStore {
     for (const listener of this.listeners) listener();
   }
 
-  /** Single-flight load shared by every menu; repeated calls within the TTL re-read the same snapshot. */
+  /** Reads and whole-document writes share one sequence. A failed write rejects only its caller. */
+  private sequence(operation: () => Promise<ExternalAppsSnapshot>, forcedRead = false): Promise<ExternalAppsSnapshot> {
+    const result = (this.inflight?.settled ?? Promise.resolve()).then(operation);
+    const flight = { settled: result.catch(() => this.snapshot), forcedRead };
+    this.inflight = flight;
+    void flight.settled.then(() => { if (this.inflight === flight) this.inflight = null; });
+    return result;
+  }
+
   ensure(force = false): Promise<ExternalAppsSnapshot> {
-    // A settled snapshot (ready or error) is reused for the TTL so a failing detector is not
-    // re-run on every menu open; `refresh()` forces a new detection.
-    if (!force && this.loadedAt > 0 && this.snapshot.status !== 'loading' && Date.now() - this.loadedAt < ENTRIES_TTL_MS) {
-      return Promise.resolve(this.snapshot);
+    if (this.inflight && (!force || this.inflight.forcedRead)) return this.inflight.settled;
+    if (!force && this.loadedAt > 0 && Date.now() - this.loadedAt < ENTRIES_TTL_MS) return Promise.resolve(this.snapshot);
+    return this.sequence(() => this.load(force), force);
+  }
+
+  private async load(force: boolean, saved?: ExternalAppPreferencesVm): Promise<ExternalAppsSnapshot> {
+    if (this.snapshot.status !== 'loading') this.publish({ ...this.snapshot, status: 'loading', error: null });
+    try {
+      const [entries, preferences] = await Promise.all([listExternalApps(force), saved ?? getExternalAppPreferences()]);
+      this.hasLoaded = true;
+      this.publish({ ...this.snapshot, status: 'ready', entries, preferences, error: null });
+    } catch (error) {
+      const code = (error as { code?: string } | null)?.code ?? 'workspace-file.external-app-unavailable';
+      this.publish({ ...this.snapshot, status: 'error', preferences: saved ?? this.snapshot.preferences, error: code });
     }
-    if (this.inflight) return this.inflight;
-    this.publish({ ...this.snapshot, status: 'loading', error: null });
-    this.inflight = (async () => {
+    this.loadedAt = Date.now();
+    return this.snapshot;
+  }
+
+  async edit(change: ExternalAppEdit): Promise<ExternalAppsSnapshot> {
+    if (!this.hasLoaded || this.snapshot.status === 'error') throw PREFERENCES_NOT_READY;
+    return this.sequence(async () => {
+      if (this.snapshot.status !== 'ready') throw PREFERENCES_NOT_READY;
+      const next = applyEdit(this.snapshot, change);
+      if (!next) return this.snapshot;
+      this.publish({ ...this.snapshot, status: 'loading', error: null });
+      let saved: ExternalAppPreferencesVm;
       try {
-        const [entries, preferences] = await Promise.all([listExternalApps(force), getExternalAppPreferences()]);
-        const next: ExternalAppsSnapshot = { status: 'ready', entries, preferences, lastUsedAppId: this.snapshot.lastUsedAppId, error: null };
-        this.loadedAt = Date.now();
-        this.publish(next);
-        return next;
+        saved = await saveExternalAppPreferences(next);
       } catch (error) {
-        const code = (error as { code?: string } | null)?.code ?? 'workspace-file.external-app-unavailable';
-        const next: ExternalAppsSnapshot = { ...this.snapshot, status: 'error', error: code };
-        this.loadedAt = Date.now();
-        this.publish(next);
-        return next;
-      } finally {
-        this.inflight = null;
+        this.publish({ ...this.snapshot, status: 'ready' });
+        throw error;
       }
-    })();
-    return this.inflight;
+      return this.load(true, saved);
+    });
   }
 
   ordered(): ExternalAppEntryVm[] {
@@ -145,9 +208,7 @@ class ExternalAppsStore {
     writeLastUsed(appId);
   }
 
-  /** After the settings page changes hidden/order/custom, re-detect (Rust invalidates its cache on save). */
-  async refresh(): Promise<ExternalAppsSnapshot> {
-    this.loadedAt = 0;
+  refresh(): Promise<ExternalAppsSnapshot> {
     return this.ensure(true);
   }
 
@@ -155,6 +216,7 @@ class ExternalAppsStore {
     this.snapshot = { status: 'idle', entries: [], preferences: EMPTY_PREFERENCES, lastUsedAppId: null, error: null };
     this.inflight = null;
     this.loadedAt = 0;
+    this.hasLoaded = false;
     this.listeners.clear();
   }
 }

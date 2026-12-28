@@ -282,6 +282,7 @@ describe('cut / copy / paste within the workspace', () => {
 
   beforeEach(() => {
     api.moveWorkspaceEntry.mockReset();
+    api.renameWorkspaceEntry.mockReset();
     api.copyWorkspaceEntry.mockReset();
   });
 
@@ -357,19 +358,28 @@ describe('cut / copy / paste within the workspace', () => {
     expect(store.snapshot(PROJECT).clipboard).toEqual({ mode: 'copy', entry: newer });
   });
 
-  it.each(['create', 'copy'] as const)('blocks undo of %s while a descendant has unsaved edits', async (kind) => {
+  it.each(['create', 'copy', 'rename', 'move'] as const)('retries undo of %s after resolving a descendant save conflict', async (kind) => {
     const { store, mutations } = await setup();
-    const folder = entry('dest', 'directory');
+    const source = entry('src/lib', 'directory');
+    const folder = entry(kind === 'move' ? 'dest/lib' : kind === 'rename' ? 'src/dest' : 'dest', 'directory');
     if (kind === 'create') {
       await store.startDraft(PROJECT, '', 'directory');
       api.createWorkspaceEntry.mockResolvedValueOnce(folder);
       expect((await store.createEntry(PROJECT, 'dest')).status).toBe('done');
-    } else {
+    } else if (kind === 'copy') {
       store.copyEntry(PROJECT, entry('src', 'directory'));
       api.copyWorkspaceEntry.mockResolvedValueOnce(folder);
       expect((await store.pasteEntry(PROJECT, '')).status).toBe('done');
+    } else if (kind === 'rename') {
+      api.renameWorkspaceEntry.mockResolvedValueOnce(folder).mockResolvedValueOnce(source);
+      expect((await store.renameEntry(PROJECT, source, folder.name)).status).toBe('done');
+    } else {
+      store.cutEntry(PROJECT, source);
+      api.moveWorkspaceEntry.mockResolvedValueOnce(folder).mockResolvedValueOnce(source);
+      expect((await store.pasteEntry(PROJECT, 'dest')).status).toBe('done');
     }
-    const child = entry('dest/notes.txt', 'file');
+    const mutationsBeforeUndo = mutations.length;
+    const child = entry(`${folder.relativePath}/notes.txt`, 'file');
     const resource: FileWorkspaceResource = { kind: 'file', key: `file:${child.canonicalPath}`, projectId: PROJECT.projectId, workspacePath: null, scopeKey: 'test', title: child.name, attention: false, locator: { projectId: PROJECT.projectId, canonicalPath: child.canonicalPath, relativePath: child.relativePath, scope: 'workspace' }, target: null, targetRevision: 0 };
     api.readFileResource.mockResolvedValue({ kind: 'text', locator: resource.locator, name: child.name, content: 'disk', revision: { byteLength: 4, modifiedAtNs: '1', contentHash: 'disk' }, encoding: 'utf-8', language: 'text', editable: true, lineEnding: 'lf', limitationCode: null, externalAccessGrant: null });
     await fileContentStore.load(resource);
@@ -381,12 +391,39 @@ describe('cut / copy / paste within the workspace', () => {
       expect(api.deleteWorkspaceEntry).not.toHaveBeenCalled();
       expect(fileContentStore.snapshot(resource.key).snapshot).toMatchObject({ content: 'unsaved draft' });
       expect(fileContentStore.snapshot(resource.key).saveState.kind).toBe('conflict');
-      expect(mutations.some((m) => m.kind === 'removed')).toBe(false);
+      expect(mutations).toHaveLength(mutationsBeforeUndo);
       expect(store.canUndo(PROJECT)).toBe(true);
+      expect(await store.undo({ ...PROJECT, workspacePath: 'D:/worktree' })).toEqual({ status: 'skipped' });
       await fileContentStore.reload(resource.key);
-      expect((await store.undo(PROJECT)).status).toBe('done');
-      expect(api.deleteWorkspaceEntry).toHaveBeenCalledExactlyOnceWith(PROJECT, folder.relativePath);
+      if (kind === 'rename' || kind === 'move') {
+        expect(await store.undo(PROJECT)).toEqual({ status: 'done', entry: source });
+        const inverse = kind === 'rename' ? api.renameWorkspaceEntry : api.moveWorkspaceEntry;
+        expect(inverse).toHaveBeenCalledTimes(2);
+        expect(inverse).toHaveBeenLastCalledWith(PROJECT, folder.relativePath, kind === 'rename' ? source.name : 'src');
+        expect(mutations.at(-1)).toEqual({ kind: 'moved', root: PROJECT, from: folder, to: source });
+      } else {
+        expect((await store.undo(PROJECT)).status).toBe('done');
+        expect(api.deleteWorkspaceEntry).toHaveBeenCalledExactlyOnceWith(PROJECT, folder.relativePath);
+      }
+      expect(store.canUndo(PROJECT)).toBe(false);
     } finally { await fileContentStore.release(resource.key); }
+  });
+
+  it.each(['rename', 'move'] as const)('consumes a %s undo when its source no longer exists', async (kind) => {
+    const store = await readyStore();
+    const source = entry('src/a.ts', 'file');
+    const inverse = kind === 'rename' ? api.renameWorkspaceEntry : api.moveWorkspaceEntry;
+    inverse.mockResolvedValueOnce(entry(kind === 'rename' ? 'src/b.ts' : 'dest/a.ts', 'file'))
+      .mockRejectedValueOnce({ code: 'workspace-file.not-found' });
+    if (kind === 'rename') {
+      await store.renameEntry(PROJECT, source, 'b.ts');
+    } else {
+      store.cutEntry(PROJECT, source);
+      await store.pasteEntry(PROJECT, 'dest');
+    }
+    expect(await store.undo(PROJECT)).toMatchObject({ status: 'failed', errorCode: 'workspace-file.not-found' });
+    expect(await store.undo(PROJECT)).toEqual({ status: 'skipped' });
+    expect(inverse).toHaveBeenCalledTimes(2);
   });
 
   it('scopes file-name search to a folder and clears the scope with the query', async () => {

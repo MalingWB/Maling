@@ -92,6 +92,51 @@ describe('table viewer', () => {
     }
   });
 
+  it('keeps the current window and pending append on grant rotation; a new content revision resets both', async () => {
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    // The file panel keys the viewer by resource + contentRevision, not by lease identity.
+    const render = (snap: TableFileSnapshotVm, rev: number) => act(async () => root.render(<TableViewer key={`${resource.key}:${rev}`} resource={resource} snapshot={snap} />));
+    const more = () => Array.from(host.querySelectorAll('button')).find(button => button.textContent?.includes('加载更多'))!;
+    const next: TablePageVm = { sheet: 'Data', columns: snapshot.table.columns, rows: rows(2, 2), offset: 2, totalRows: null, truncated: true };
+    try {
+      await render(snapshot, 1);
+      let finish!: (page: TablePageVm) => void;
+      api.readTablePage.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+      await act(async () => more().click());
+      const renewed = { ...snapshot, externalAccessGrant: { token: 'rotated', expiresAtMs: '9999999', permissions: ['read'] } } satisfies TableFileSnapshotVm;
+      await render(renewed, 1);
+      await act(async () => finish(next));
+      expect(host.textContent).toContain('已加载第 1–4 行');
+      await render({ ...renewed }, 1);
+      expect(host.textContent).toContain('row-3');
+      await render({ ...snapshot, table: { ...snapshot.table, rows: rows(100, 1) } }, 2);
+      expect(host.textContent).toContain('row-100');
+      expect(host.textContent).not.toContain('row-3');
+    } finally { await act(async () => root.unmount()); }
+  });
+
+  it('advances the window without skipping rows when another page would exceed its byte budget', async () => {
+    const { fileContentStore } = await import('@/components/workspace/files/file-content-store');
+    const { FALLBACK_WORKSPACE_FILES } = await import('@/components/workspace/workspace-layout');
+    fileContentStore.configure({ ...FALLBACK_WORKSPACE_FILES, contentCacheMaxBytes: 4096 });
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    const heavyRows = (tag: string): TableCellVm[][] => [[{ kind: 'text', value: tag + 'x'.repeat(1400) }]];
+    const more = () => Array.from(host.querySelectorAll('button')).find(button => button.textContent?.includes('加载更多'))!;
+    try {
+      await act(async () => root.render(<TableViewer resource={resource} snapshot={{ ...snapshot, table: { ...snapshot.table, rows: heavyRows('first') } }} />));
+      api.readTablePage.mockResolvedValueOnce({ sheet: 'Data', columns: ['A'], rows: heavyRows('second'), truncated: true });
+      await act(async () => more().click());
+      expect(host.textContent).toContain('已加载第 2–2 行');
+      expect(host.textContent).not.toContain('first');
+      api.readTablePage.mockResolvedValueOnce({ sheet: 'Data', columns: ['A'], rows: heavyRows('third'), truncated: false });
+      await act(async () => more().click());
+      expect(api.readTablePage.mock.calls.map(([input]) => input.offset)).toEqual([1, 2]);
+      expect(host.textContent).toContain('third');
+    } finally { await act(async () => root.unmount()); fileContentStore.configure(FALLBACK_WORKSPACE_FILES); }
+  });
+
   it('requests the current disk revision after the same open resource is refreshed', async () => {
     const host = document.body.appendChild(document.createElement('div'));
     const root = createRoot(host);

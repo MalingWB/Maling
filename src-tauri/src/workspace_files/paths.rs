@@ -296,25 +296,6 @@ const WINDOWS_RESERVED_NAMES: &[&str] = &[
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
-/// Whether two paths name the same filesystem entry. Case-only renames on
-/// case-insensitive filesystems report the target as already existing.
-#[cfg(unix)]
-pub(crate) fn same_entry(left: &Path, right: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (
-        std::fs::symlink_metadata(left),
-        std::fs::symlink_metadata(right),
-    ) {
-        (Ok(left), Ok(right)) => left.dev() == right.dev() && left.ino() == right.ino(),
-        _ => false,
-    }
-}
-
-#[cfg(not(unix))]
-pub(crate) fn same_entry(left: &Path, right: &Path) -> bool {
-    comparable_path(left) == comparable_path(right)
-}
-
 pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
     comparable_path(left) == comparable_path(right)
 }

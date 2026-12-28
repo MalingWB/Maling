@@ -1,17 +1,15 @@
 import { ArrowDown, ArrowUp, ChevronDown, ChevronRight, Loader2, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { pickExternalAppExecutable, saveExternalAppPreferences } from '@/api';
+import { pickExternalAppExecutable } from '@/api';
 import { Button } from '@/components/ui/button';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { Switch } from '@/components/ui/switch';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { ExternalAppIcon } from '@/components/workspace/files/ExternalAppIcon';
-import { externalAppsStore, useExternalApps } from '@/lib/external-apps-store';
+import { externalAppsStore, splitForSettings, useExternalApps, type ExternalAppEdit } from '@/lib/external-apps-store';
 
-/** DOM id of the settings section, so「自定义…」can navigate straight to it. */
-export const EXTERNAL_APPS_SETTINGS_SECTION_ID = 'settings-external-apps';
-import type { CustomExternalAppVm, ExternalAppEntryVm, ExternalAppPreferencesVm } from '@/types';
+export { EXTERNAL_APPS_SETTINGS_SECTION_ID } from '@/lib/external-apps-store';
 
 /**
  * "外部应用" settings: detected editors and custom commands in the order the「打开方式」menu shows
@@ -23,44 +21,25 @@ import type { CustomExternalAppVm, ExternalAppEntryVm, ExternalAppPreferencesVm 
 export function ExternalAppsSettings() {
   const { t } = useTranslation();
   const snapshot = useExternalApps();
-  const [saving, setSaving] = useState(false);
   const [adding, setAdding] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
   const [othersOpen, setOthersOpen] = useState(false);
 
   useEffect(() => { void externalAppsStore.ensure(); }, []);
 
-  const preferences: ExternalAppPreferencesVm = snapshot.preferences;
-  const { detected, undetected } = useMemo(() => splitForSettings(snapshot.entries, preferences), [snapshot.entries, preferences]);
-  const customApps = preferences.custom;
-  const loading = snapshot.status === 'loading';
+  const { entries, preferences, status } = snapshot;
+  const { detected, undetected } = useMemo(() => splitForSettings(entries, preferences), [entries, preferences]);
+  const loading = status === 'loading';
+  const writable = status === 'ready';
 
-  const persist = async (next: ExternalAppPreferencesVm) => {
-    setSaving(true);
+  const persist = async (change: ExternalAppEdit) => {
     setFailure(null);
     try {
-      await saveExternalAppPreferences(next);
-      await externalAppsStore.refresh();
+      await externalAppsStore.edit(change);
     } catch (reason) {
       const params = (reason as { params?: { reason?: string } } | null)?.params;
       setFailure(t(params?.reason === 'duplicate-label' ? 'settings.externalApps.invalidDuplicateLabel' : 'settings.externalApps.invalidGeneric'));
-    } finally {
-      setSaving(false);
     }
-  };
-
-  const setHidden = (app: ExternalAppEntryVm, hidden: boolean) => persist({
-    ...preferences,
-    hidden: hidden ? [...preferences.hidden.filter((id) => id !== app.id), app.id] : preferences.hidden.filter((id) => id !== app.id),
-  });
-  // The order is the list as shown; the menu keeps the same sequence minus hidden apps.
-  const move = (app: ExternalAppEntryVm, direction: -1 | 1) => {
-    const ids = detected.map((entry) => entry.id);
-    const index = ids.indexOf(app.id);
-    const target = index + direction;
-    if (index < 0 || target < 0 || target >= ids.length) return;
-    [ids[index], ids[target]] = [ids[target], ids[index]];
-    void persist({ ...preferences, order: ids });
   };
   // The platform file picker names the executable; that is all a custom command needs.
   const addCustom = async () => {
@@ -69,22 +48,13 @@ export function ExternalAppsSettings() {
     try {
       const picked = await pickExternalAppExecutable(t('settings.externalApps.executableFilter'));
       if (!picked) return;
-      await persist({
-        ...preferences,
-        custom: [...preferences.custom, { id: '', label: picked.label, executable: picked.path, argumentTemplate: '{file}' }],
-      });
+      await persist({ kind: 'add', ...picked });
     } catch {
       // A platform without a picker cannot add commands; nothing was saved.
     } finally {
       setAdding(false);
     }
   };
-  const removeCustom = (custom: CustomExternalAppVm) => persist({
-    ...preferences,
-    custom: preferences.custom.filter((entry) => entry.id !== custom.id),
-    hidden: preferences.hidden.filter((id) => id !== custom.id),
-    order: preferences.order.filter((id) => id !== custom.id),
-  });
 
   return (
     <div className="flex max-w-3xl flex-col gap-4" data-external-apps-settings="true">
@@ -92,10 +62,10 @@ export function ExternalAppsSettings() {
       <section className="flex flex-col gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <h3 className="min-w-0 flex-1 text-sm font-medium text-foreground">{t('settings.externalApps.detectedSection', { count: detected.length })}</h3>
-          <Button size="sm" variant="secondary" disabled={saving || loading} onClick={() => void externalAppsStore.refresh()}>
+          <Button size="sm" variant="secondary" disabled={loading} onClick={() => void externalAppsStore.refresh()}>
             {loading ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}{t('settings.externalApps.refresh')}
           </Button>
-          <Button size="sm" variant="secondary" disabled={saving || adding} onClick={() => void addCustom()} data-external-app-add="true">
+          <Button size="sm" variant="secondary" disabled={!writable || adding} onClick={() => void addCustom()} data-external-app-add="true">
             {adding ? <Loader2 className="size-3.5 animate-spin" /> : <Plus className="size-3.5" />}{t('settings.externalApps.add')}
           </Button>
         </div>
@@ -113,7 +83,7 @@ export function ExternalAppsSettings() {
               </span>
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <Button size="icon" variant="ghost" className="size-7" disabled={saving || index === 0} aria-label={t('settings.externalApps.moveUp')} data-external-app-move="up" onClick={() => move(app, -1)}>
+                  <Button size="icon" variant="ghost" className="size-7" disabled={!writable || index === 0} aria-label={t('settings.externalApps.moveUp')} data-external-app-move="up" onClick={() => void persist({ kind: 'move', id: app.id, direction: -1 })}>
                     <ArrowUp className="size-3.5" />
                   </Button>
                 </TooltipTrigger>
@@ -121,15 +91,15 @@ export function ExternalAppsSettings() {
               </Tooltip>
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <Button size="icon" variant="ghost" className="size-7" disabled={saving || index === detected.length - 1} aria-label={t('settings.externalApps.moveDown')} data-external-app-move="down" onClick={() => move(app, 1)}>
+                  <Button size="icon" variant="ghost" className="size-7" disabled={!writable || index === detected.length - 1} aria-label={t('settings.externalApps.moveDown')} data-external-app-move="down" onClick={() => void persist({ kind: 'move', id: app.id, direction: 1 })}>
                     <ArrowDown className="size-3.5" />
                   </Button>
                 </TooltipTrigger>
                 <TooltipContent>{t('settings.externalApps.moveDown')}</TooltipContent>
               </Tooltip>
-              <Switch checked={!app.hidden} disabled={saving} onCheckedChange={(checked) => void setHidden(app, !checked)} aria-label={t('settings.externalApps.showInMenu')} data-external-app-visible={!app.hidden} />
+              <Switch checked={!app.hidden} disabled={!writable} onCheckedChange={(checked) => void persist({ kind: 'visibility', id: app.id, hidden: !checked })} aria-label={t('settings.externalApps.showInMenu')} data-external-app-visible={!app.hidden} />
               {!app.builtin ? (
-                <Button size="icon" variant="ghost" className="size-7" disabled={saving} aria-label={t('settings.externalApps.remove')} data-external-app-remove={app.id} onClick={() => removeCustom(customApps.find((entry) => entry.id === app.id)!)} >
+                <Button size="icon" variant="ghost" className="size-7" disabled={!writable} aria-label={t('settings.externalApps.remove')} data-external-app-remove={app.id} onClick={() => void persist({ kind: 'remove', id: app.id })}>
                   <Trash2 className="size-3.5" />
                 </Button>
               ) : null}
@@ -162,18 +132,4 @@ export function ExternalAppsSettings() {
       {failure ? <p role="alert" className="text-sm text-destructive">{failure}</p> : null}
     </div>
   );
-}
-
-/**
- * The main list is what the menu can show — detected built-ins and every custom command — in the
- * user's order (catalog order for apps never placed); built-ins this machine lacks fold away.
- */
-export function splitForSettings(entries: readonly ExternalAppEntryVm[], preferences: ExternalAppPreferencesVm): { detected: ExternalAppEntryVm[]; undetected: ExternalAppEntryVm[] } {
-  const rank = new Map(preferences.order.map((id, index) => [id, index]));
-  const detected = entries
-    .map((entry, index) => ({ entry, index }))
-    .filter(({ entry }) => entry.available || !entry.builtin)
-    .sort((left, right) => (rank.get(left.entry.id) ?? 500 + left.index) - (rank.get(right.entry.id) ?? 500 + right.index))
-    .map(({ entry }) => entry);
-  return { detected, undetected: entries.filter((entry) => !entry.available && entry.builtin) };
 }

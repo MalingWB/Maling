@@ -77,6 +77,48 @@ describe('document viewers', () => {
     }
   });
 
+  it('tracks toolbar navigation and manual scrolling independently of the prefetch window', async () => {
+    const numPages = 512;
+    const page = { getViewport: () => ({ width: 500, height: 700 }) };
+    vi.mocked(getDocument).mockReturnValue({ promise: Promise.resolve({ numPages, getPage: async () => page, destroy: vi.fn() }) } as unknown as ReturnType<typeof getDocument>);
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(10) })));
+    let reportPrefetch!: (element: Element) => void;
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(callback: IntersectionObserverCallback) {
+        reportPrefetch = target => callback([{ target, isIntersecting: true } as IntersectionObserverEntry], this as unknown as IntersectionObserver);
+      }
+      observe() {} disconnect() {}
+    });
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(<PdfViewer snapshot={snapshot('pdf')} />));
+      const scroller = host.querySelector<HTMLElement>('[data-pdf-scroller]')!;
+      const indicator = host.querySelector('[data-pdf-page-indicator]')!;
+      const [previous, next] = host.querySelectorAll<HTMLButtonElement>('button');
+      vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+      Object.defineProperties(scroller, { scrollHeight: { value: numPages * 716 }, clientHeight: { value: 600 } });
+      let geometryReads = 0;
+      const slots = [...scroller.querySelectorAll<HTMLElement>('[data-page-number]')];
+      slots.forEach((slot, index) => Object.defineProperty(slot, 'offsetTop', { get: () => { geometryReads++; return 16 + index * 716; } }));
+      scroller.scrollTo = (({ top }: ScrollToOptions) => { scroller.scrollTop = top!; }) as HTMLElement['scrollTo'];
+      await act(async () => { reportPrefetch(slots[0]); reportPrefetch(slots[1]); });
+      for (const [button, expected] of [[next, 2], [next, 3], [previous, 2], [previous, 1]] as const) {
+        await act(async () => button.click());
+        expect(indicator.textContent).toBe(`${expected} / ${numPages}`);
+      }
+      expect(previous.disabled).toBe(true);
+      geometryReads = 0;
+      await act(async () => {
+        scroller.scrollTop = 16 + 423 * 716 + 40;
+        scroller.dispatchEvent(new Event('scroll'));
+        await new Promise(requestAnimationFrame);
+      });
+      expect(indicator.textContent).toBe(`424 / ${numPages}`);
+      expect(geometryReads).toBeLessThanOrEqual(12);
+    } finally { await act(async () => root.unmount()); vi.restoreAllMocks(); }
+  });
+
   it('pdf cancels in-flight page renders when the viewer unmounts', async () => {
     const parked: Array<{ resolve: () => void; cancel: ReturnType<typeof vi.fn> }> = [];
     const page = { getViewport: ({ scale }: { scale: number }) => ({ width: 595 * scale, height: 842 * scale }), render: vi.fn(() => {
@@ -138,7 +180,7 @@ describe('document viewers', () => {
       await act(async () => root.render(<PdfViewer snapshot={snapshot('pdf')} />));
       await act(async () => { await vi.waitFor(() => expect(deferreds.filter((d) => d.document === 'first').length).toBeGreaterThan(0), { timeout: 8_000 }); });
       // Swap documents while the first document's render is parked mid-flight.
-      await act(async () => root.render(<PdfViewer snapshot={{ ...snapshot('pdf'), previewGrant: { token: 'token-2', expiresAtMs: '9999999999999' } }} />));
+      await act(async () => root.render(<PdfViewer snapshot={{ ...snapshot('pdf'), revision: { ...snapshot('pdf').revision, contentHash: 'second-document' }, previewGrant: { token: 'token-2', expiresAtMs: '9999999999999' } }} />));
       await act(async () => { await vi.waitFor(() => expect(deferreds.filter((d) => d.document === 'second').length).toBeGreaterThan(0), { timeout: 8_000 }); });
       // Now release every parked render, stale first: none of the first document's paints may land.
       for (const deferred of deferreds) deferred.resolve();
@@ -259,6 +301,41 @@ describe('document viewers', () => {
     } finally {
       await act(async () => root.unmount());
     }
+  });
+
+  it.each(['pdf', 'docx'] as const)('%s retries a refused grant, then keeps the ready view through renewal but not a document change', async format => {
+    const doc = snapshot(format);
+    const Viewer = format === 'pdf' ? PdfViewer : DocxViewer;
+    const pdf = { numPages: 2, getPage: async () => ({ getViewport: () => ({ width: 500, height: 700 }) }), destroy: vi.fn() };
+    vi.mocked(getDocument).mockReturnValue({ promise: Promise.resolve(pdf) } as unknown as ReturnType<typeof getDocument>);
+    const fetchBytes = vi.fn().mockResolvedValue({ ok: true, arrayBuffer: async () => new ArrayBuffer(10) });
+    fetchBytes.mockResolvedValueOnce({ ok: false, status: 403 });
+    vi.stubGlobal('fetch', fetchBytes);
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    const show = (token: string, source = doc) => act(async () => root.render(<Viewer snapshot={{ ...source, previewGrant: { ...source.previewGrant, token } }} />));
+    try {
+      await show('denied');
+      expect(host.querySelector('[role="alert"]')).not.toBeNull();
+      await show('authorized');
+      expect(host.querySelector('[role="alert"], [role="status"]')).toBeNull();
+      const frameBody = host.querySelector('iframe')?.contentDocument?.body;
+      if (format === 'pdf') {
+        host.querySelector<HTMLElement>('[data-pdf-scroller]')!.scrollTo = vi.fn();
+        await act(async () => host.querySelectorAll<HTMLButtonElement>('button')[1].click());
+      }
+      await show('renewed');
+      expect(fetchBytes).toHaveBeenCalledTimes(2);
+      if (format === 'pdf') {
+        expect(host.querySelector('[data-pdf-page-indicator]')?.textContent).toBe('2 / 2');
+        expect(pdf.destroy).not.toHaveBeenCalled();
+      } else expect(host.querySelector('iframe')?.contentDocument?.body).toBe(frameBody);
+      const changed = { ...doc, revision: { ...doc.revision, contentHash: 'changed' } };
+      await show('renewed', changed);
+      await show('renewed', { ...changed, locator: { ...doc.locator, canonicalPath: '/repo/other' } });
+      expect(fetchBytes).toHaveBeenCalledTimes(4);
+      if (format === 'pdf') expect(pdf.destroy).toHaveBeenCalledTimes(2);
+    } finally { await act(async () => root.unmount()); }
   });
 
   it('pdf reports a failed fetch without mounting the pdf.js worker', async () => {

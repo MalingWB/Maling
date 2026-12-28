@@ -616,7 +616,7 @@ export function rightWorkspaceReducer(state: RightWorkspaceSessionState, action:
       const existingFileBrowser = fileProjectId
         ? state.tabs.find((tab): tab is FileBrowserWorkspaceResource => tab.kind === 'file-browser' && tab.projectId === fileProjectId)
         : null;
-      const resource = action.resource.kind === 'file' && !action.standaloneFile
+      const resource: RightWorkspaceResource = action.resource.kind === 'file' && !action.standaloneFile
         ? {
           kind: 'file-browser' as const,
           key: fileBrowserWorkspaceResourceKey(action.resource.projectId),
@@ -628,16 +628,17 @@ export function rightWorkspaceReducer(state: RightWorkspaceSessionState, action:
           title: existingFileBrowser?.title ?? action.resource.title,
           description: existingFileBrowser?.description ?? action.resource.description,
           attention: action.resource.attention,
-          // The file-browser tab is one stable identity per project; opening another file keeps its pin.
-          ...(existingFileBrowser?.pinned ? { pinned: true } : {}),
           selectedFile: action.resource,
         }
         : action.resource;
-      const existing = state.tabs.findIndex((tab) => tab.key === resource.key);
-      const tabs = existing < 0
-        ? [...state.tabs, resource]
-        : state.tabs.map((tab, index) => index === existing ? resource : tab);
-      return selectResource({ ...state, tabs }, resource);
+      const existing = state.tabs.find((tab) => tab.key === resource.key);
+      // Opening a resource updates its payload, not the user's pin on this tab.
+      const opened = existing?.pinned && existing.scopeKey === resource.scopeKey && resource.pinned === undefined
+        ? { ...resource, pinned: true } : resource;
+      const tabs = existing
+        ? state.tabs.map((tab) => tab === existing ? opened : tab)
+        : [...state.tabs, opened];
+      return selectResource({ ...state, tabs }, opened);
     }
     case 'synchronize': {
       const existing = state.tabs.findIndex((tab) => tab.key === action.resource.key);

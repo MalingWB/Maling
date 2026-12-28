@@ -392,6 +392,7 @@ export interface BrowserAllowLocalAccessInput extends BrowserPageIdInput {
 export interface BrowserResolveLocalHtmlInput {
   projectId: string;
   workspacePath: string | null;
+  baseCanonicalPath?: string | null;
   target: { kind: 'href'; href: string } | { kind: 'path'; path: string };
 }
 

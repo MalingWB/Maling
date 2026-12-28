@@ -63,6 +63,17 @@ const toolbar = (host: HTMLElement, label: string) => Array.from(host.querySelec
   .find((button) => button.getAttribute('aria-label') === label);
 const tool = (host: HTMLElement, id: string) => host.querySelector<HTMLElement>(`[data-rich-markdown-toolbar="true"] [data-tool="${id}"]`);
 
+it.each(['docs/a b(1)100%.png', 'docs/unbalanced)100%20.png'])('reopens the inserted image with its original src: %s', async (src) => {
+  const { instance, onChange, render, unmount } = await renderEditor('');
+  try {
+    await act(async () => { instance().commands.setImage({ src, alt: 'diagram', title: 'v1' }); });
+    const saved = onChange.mock.lastCall![0];
+    await render('another document');
+    await render(saved);
+    expect(instance().getJSON().content?.[0].content).toMatchObject([{ type: 'image', attrs: { src, alt: 'diagram', title: 'v1' } }]);
+  } finally { await unmount(); }
+});
+
 it('changes only image presentation when trust or preview grants change', async () => {
   const remote = 'https://example.invalid/remote.png';
   const source = `![local](local.png) ![remote](${remote})`;

@@ -3,6 +3,7 @@ import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  createDraftConversationWorkspaceScope,
   RightWorkspaceProvider,
   useRightWorkspace,
   useRightWorkspaceCommands,
@@ -78,6 +79,31 @@ describe('right workspace close family', () => {
     await act(async () => commands.closeAllTabs());
     expect(tabs(host)).toBe('t2*');
     await act(async () => commands.setTabPinned('t2', false));
+    await act(async () => commands.closeAllTabs());
+    expect(tabs(host)).toBe('');
+  });
+
+  it('keeps a pinned terminal on file-tree reopen and close-all only in its own scope', async () => {
+    await mount();
+    await openTools('terminal', 'other');
+    await act(async () => commands.setTabPinned('terminal', true));
+    const request = { ...tool('terminal'), initialCwd: 'D:/repo/src' };
+    await act(async () => { await commands.openResource(request); });
+    expect(commands.getResource('terminal')).toMatchObject({ initialCwd: request.initialCwd });
+    await act(async () => commands.closeAllTabs());
+    expect(tabs(host)).toBe('terminal*');
+
+    const otherScope = createDraftConversationWorkspaceScope('other');
+    await act(async () => root.render(<RightWorkspaceProvider scope={otherScope}><Probe /></RightWorkspaceProvider>));
+    await act(async () => { await commands.openResource({ ...request, scopeKey: otherScope.key }); });
+    expect(tabs(host)).toBe('terminal');
+    await act(async () => commands.closeAllTabs());
+    expect(tabs(host)).toBe('');
+
+    await act(async () => root.render(<RightWorkspaceProvider><Probe /></RightWorkspaceProvider>));
+    expect(tabs(host)).toBe('terminal*');
+    await act(async () => { await commands.openResource({ ...request, pinned: false }); });
+    await act(async () => { await commands.openResource(request); });
     await act(async () => commands.closeAllTabs());
     expect(tabs(host)).toBe('');
   });

@@ -8,8 +8,7 @@ use crate::commands::CommandResult;
 
 use super::models::{WorkspaceDirectoryEntryVm, WorkspaceEntryKindInput};
 use super::paths::{
-    ResolvedWorkspaceRoot, display_path, error, io_path_error, path_is_within, same_entry,
-    validate_entry_name,
+    ResolvedWorkspaceRoot, display_path, error, io_path_error, path_is_within, validate_entry_name,
 };
 use super::service::entry_vm_for_path;
 use super::trash_bin::{TrashError, TrashedEntry, move_to_trash, restore_from_trash};
@@ -52,17 +51,7 @@ pub(crate) fn rename_entry(
     if target.as_os_str() == source.as_os_str() {
         return entry_vm_for_path(root, source);
     }
-    // `rename` silently replaces an existing target on Unix, so an occupied
-    // name is rejected unless it is this entry under another letter case.
-    if std::fs::symlink_metadata(&target).is_ok() && !same_entry(source, &target) {
-        return Err(error(
-            "workspace-file.already-exists",
-            serde_json::json!({ "path": display_path(&target) }),
-        ));
-    }
-    std::fs::rename(source, &target)
-        .map_err(|io_error| io_path_error(io_error, source, "write"))?;
-    entry_vm_for_path(root, &target)
+    relocate_entry(root, source, &target)
 }
 
 /// Moves an entry into another directory of the same workspace root (same volume, so `rename`
@@ -91,15 +80,17 @@ pub(crate) fn move_entry(
             serde_json::json!({ "path": display_path(&target), "reason": "into-self" }),
         ));
     }
-    if std::fs::symlink_metadata(&target).is_ok() {
-        return Err(error(
-            "workspace-file.already-exists",
-            serde_json::json!({ "path": display_path(&target) }),
-        ));
-    }
-    std::fs::rename(source, &target)
-        .map_err(|io_error| io_path_error(io_error, source, "write"))?;
-    entry_vm_for_path(root, &target)
+    relocate_entry(root, source, &target)
+}
+
+fn relocate_entry(
+    root: &ResolvedWorkspaceRoot,
+    source: &Path,
+    target: &Path,
+) -> CommandResult<WorkspaceDirectoryEntryVm> {
+    gold_band::storage::publish_noreplace(source, target)
+        .map_err(|io| io_path_error(io, target, "write"))?;
+    entry_vm_for_path(root, target)
 }
 
 /// Copies a file or a whole directory. An occupied name yields the next free Explorer-style
@@ -267,6 +258,21 @@ mod tests {
     }
 
     #[test]
+    fn relocation_commit_never_replaces_another_writers_file() {
+        let dir = tempdir().unwrap();
+        let root = root_for(dir.path());
+        let source = dir.path().join("source");
+        let target = dir.path().join("destination");
+        std::fs::write(&source, b"mine").unwrap();
+        assert!(!target.exists());
+        std::fs::write(&target, b"theirs").unwrap();
+        let err = relocate_entry(&root, &source, &target).unwrap_err();
+        assert_eq!(err.code, "workspace-file.already-exists");
+        assert_eq!(std::fs::read(&source).unwrap(), b"mine");
+        assert_eq!(std::fs::read(&target).unwrap(), b"theirs");
+    }
+
+    #[test]
     fn move_entry_moves_files_and_directories_and_rejects_bad_targets() {
         let dir = tempdir().unwrap();
         let root = root_for(dir.path());
@@ -300,6 +306,8 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(occupied.code, "workspace-file.already-exists");
+        assert_eq!(std::fs::read(dir.path().join("src/c.txt")).unwrap(), b"c");
+        assert_eq!(std::fs::read(dir.path().join("dst/b.txt")).unwrap(), b"a");
         let into_self = move_entry(
             &root,
             &dir.path().join("src"),

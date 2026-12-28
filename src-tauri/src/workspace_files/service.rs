@@ -151,8 +151,30 @@ pub(crate) fn entry_vm_for_path(
     Ok(directory_entry_vm(root, path, file_type, metadata))
 }
 
-/// `scope` is a directory relative to the root (normalized, no trailing slash). Results outside it
-/// are dropped before ranking, so the Top-K never fills with out-of-scope entries.
+fn search_walk(root: &Path, scope: Option<PathBuf>) -> ignore::Walk {
+    WalkBuilder::new(root)
+        .hidden(false)
+        .follow_links(false)
+        .git_ignore(true)
+        .git_exclude(true)
+        .git_global(true)
+        .filter_entry(move |entry| {
+            if entry.file_name() == SEARCH_SKIPPED_ENTRY_NAME {
+                return false;
+            }
+            let Some(scope) = &scope else {
+                return true;
+            };
+            let path = entry.path();
+            // Keep the ancestor chain so inherited ignore rules still apply. Prune sibling
+            // directories here, before the walker opens them, rather than filtering their files.
+            (path != scope && path.starts_with(scope))
+                || (scope.starts_with(path) && entry.file_type().is_some_and(|t| t.is_dir()))
+        })
+        .build()
+}
+
+/// Search within an optional workspace-relative directory; all result locators stay root-relative.
 pub(crate) fn search_files_scoped(
     root: &ResolvedWorkspaceRoot,
     query: &str,
@@ -161,17 +183,6 @@ pub(crate) fn search_files_scoped(
     scope: Option<&str>,
 ) -> CommandResult<WorkspaceFileSearchVm> {
     let query = query.trim();
-    let scope_prefix = scope
-        .map(|scope| scope.trim().replace('\\', "/"))
-        .filter(|scope| !scope.is_empty())
-        .map(|mut scope| {
-            scope = scope.trim_matches('/').to_string();
-            if scope.is_empty() {
-                scope
-            } else {
-                format!("{scope}/")
-            }
-        });
     if query.is_empty() {
         return Ok(WorkspaceFileSearchVm {
             request_id,
@@ -214,25 +225,34 @@ pub(crate) fn search_files_scoped(
     let mut relative_path_buf = Vec::new();
     let mut ranked_entries = BinaryHeap::with_capacity(limit);
     let mut truncated = false;
-    let walker = WalkBuilder::new(&root.path)
-        .hidden(false)
-        .follow_links(false)
-        .git_ignore(true)
-        .git_exclude(true)
-        .git_global(true)
-        .filter_entry(|entry| entry.file_name() != SEARCH_SKIPPED_ENTRY_NAME)
-        .build();
+    let scope = scope
+        .map(|s| s.trim().replace('\\', "/"))
+        .filter(|s| !s.is_empty());
+    let scope = match scope {
+        Some(relative) => {
+            let path = Path::new(&relative);
+            if path.components().any(|c| {
+                !matches!(
+                    c,
+                    std::path::Component::Normal(_) | std::path::Component::CurDir
+                )
+            }) {
+                return Err(error(
+                    "workspace-file.path-outside-workspace",
+                    serde_json::json!({ "path": relative }),
+                ));
+            }
+            Some(root.path.join(path))
+        }
+        None => None,
+    };
+    let walker = search_walk(&root.path, scope);
     for result in walker {
         let Ok(entry) = result else { continue };
         if entry.depth() == 0 || !entry.file_type().is_some_and(|kind| kind.is_file()) {
             continue;
         }
         let relative_path = relative_display(entry.path(), &root.path);
-        if let Some(prefix) = &scope_prefix
-            && !relative_path.starts_with(prefix.as_str())
-        {
-            continue;
-        }
         let name = entry.file_name().to_string_lossy().into_owned();
         let relative_path_haystack = Utf32Str::new(&relative_path, &mut relative_path_buf);
         let Some(relative_path_score) =
@@ -979,6 +999,50 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(paths, ["match.rs", ".github/match.yml"]);
         assert!(!result.truncated);
+    }
+
+    #[test]
+    fn scoped_walker_does_not_visit_sibling_subtrees() {
+        let dir = tempdir().unwrap();
+        for subdir in [
+            ".git",
+            "src/feature",
+            "src/feature-old/deep",
+            "vendor/deep",
+            "ignored",
+        ] {
+            std::fs::create_dir_all(dir.path().join(subdir)).unwrap();
+        }
+        std::fs::write(
+            dir.path().join(".gitignore"),
+            "ignored/
+*.tmp
+",
+        )
+        .unwrap();
+        for file in [
+            "src/feature/f.rs",
+            "src/feature/h.tmp",
+            "src/feature-old/deep/f.rs",
+            "vendor/deep/f.rs",
+            "ignored/f.rs",
+        ] {
+            std::fs::write(dir.path().join(file), "x").unwrap();
+        }
+        let scope = dir.path().join("src/feature");
+        let paths: Vec<_> = search_walk(dir.path(), Some(scope.clone()))
+            .map(|e| e.unwrap().into_path())
+            .collect();
+        assert_eq!(
+            paths.len(),
+            4,
+            "only root, src, feature and f.rs should be visited: {paths:?}"
+        );
+        assert!(paths.contains(&scope.join("f.rs")));
+        let workspace = root(dir.path());
+        let ignored =
+            search_files_scoped(&workspace, "f", "scoped".into(), 5, Some("ignored")).unwrap();
+        assert!(ignored.entries.is_empty());
     }
 
     #[test]

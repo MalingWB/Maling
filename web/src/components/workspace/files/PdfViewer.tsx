@@ -1,12 +1,12 @@
 import { ChevronLeft, ChevronRight, LoaderCircle } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { workspaceFilePreviewUrl } from '@/api';
 import { Button } from '@/components/ui/button';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { cn } from '@/lib/utils';
 import { workspaceFileErrorMessage } from '@/lib/workspace-file-errors';
-import type { DocumentFileSnapshotVm } from '@/types';
+import { documentPreviewKey, useDocumentPreviewLoad, type DocumentViewerProps } from './document-preview-session';
 import * as pdfjs from 'pdfjs-dist';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
@@ -34,27 +34,26 @@ type PageLayout = { width: number; height: number };
  * file keeps at most a handful of canvases alive. Memory is bounded by the render window, not by
  * the document.
  */
-export function PdfViewer({ snapshot, className }: { snapshot: DocumentFileSnapshotVm; className?: string }) {
+export function PdfViewer(props: DocumentViewerProps) {
+  return <PdfViewerSession key={documentPreviewKey(props.snapshot)} {...props} />;
+}
+
+function PdfViewerSession({ snapshot, className }: DocumentViewerProps) {
   const { t } = useTranslation();
   const [pdf, setPdf] = useState<PdfDocument | null>(null);
   const [layouts, setLayouts] = useState<PageLayout[]>([]);
   const [pageWidth, setPageWidth] = useState(0);
   const [zoom, setZoom] = useState<number | 'fit'>('fit');
-  const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
-  const [error, setError] = useState<string | null>(null);
-  const [currentPage, setCurrentPage] = useState(1);
+  const { token, finish, status, error } = useDocumentPreviewLoad(snapshot.previewGrant.token);
   const scroller = useRef<HTMLDivElement | null>(null);
-  const visiblePages = useRef(new Set<number>());
   const [rendered, setRendered] = useState<Set<number>>(() => new Set());
   const pageContainers = useRef(new Map<number, HTMLDivElement>());
 
   useEffect(() => {
     let cancelled = false;
     let loaded: PdfDocument | null = null;
-    setStatus('loading');
-    setError(null);
     void (async () => {
-      const response = await fetch(workspaceFilePreviewUrl(snapshot.previewGrant.token), { cache: 'no-store' });
+      const response = await fetch(workspaceFilePreviewUrl(token), { cache: 'no-store' });
       if (!response.ok) throw new Error(`preview-${response.status}`);
       const data = new Uint8Array(await response.arrayBuffer());
       const task = pdfjs.getDocument({ data });
@@ -67,24 +66,21 @@ export function PdfViewer({ snapshot, className }: { snapshot: DocumentFileSnaps
       if (cancelled) return;
       const { width, height } = first.getViewport({ scale: 1 });
       setLayouts(Array.from({ length: loaded.numPages }, () => ({ width, height })));
-      setCurrentPage(1);
       setPdf(loaded);
-      setStatus('ready');
+      finish(null);
     })().catch((reason: unknown) => {
       if (cancelled) return;
       const message = String((reason as { name?: string; message?: string } | null)?.name ?? reason ?? '');
-      setError(message === 'PasswordException' ? 'workspace-file.document-encrypted' : 'workspace-file.document-render-failed');
-      setStatus('error');
+      finish(message === 'PasswordException' ? 'workspace-file.document-encrypted' : 'workspace-file.document-render-failed');
     });
     return () => {
       cancelled = true;
-      visiblePages.current.clear();
       void loaded?.destroy();
       setPdf(null);
       setLayouts([]);
       setRendered(new Set());
     };
-  }, [snapshot.previewGrant.token]);
+  }, [token, finish]);
 
   // The document becomes ready together with its placeholder slots. Start probing only
   // after that render commits; a zero-delay timer alone does not establish commit order.
@@ -126,49 +122,33 @@ export function PdfViewer({ snapshot, className }: { snapshot: DocumentFileSnaps
   // Track which slots are visible; render only those (plus a small window) and release the rest.
   useEffect(() => {
     const root = scroller.current;
-    if (!root || typeof IntersectionObserver === 'undefined') return;
+    if (!pdf || !root || typeof IntersectionObserver === 'undefined') return;
+    const visiblePages = new Set<number>();
     const observer = new IntersectionObserver((entries) => {
       for (const entry of entries) {
         const pageNumber = Number((entry.target as HTMLElement).dataset.pageNumber);
         if (Number.isNaN(pageNumber)) continue;
-        if (entry.isIntersecting) {
-          visiblePages.current.add(pageNumber);
-          setCurrentPage((previous) => (visiblePages.current.has(previous) ? previous : pageNumber));
-        } else {
-          visiblePages.current.delete(pageNumber);
-        }
+        if (entry.isIntersecting) visiblePages.add(pageNumber);
+        else visiblePages.delete(pageNumber);
       }
       const keep = new Set<number>();
-      for (const pageNumber of visiblePages.current) {
+      for (const pageNumber of visiblePages) {
         for (let delta = -RENDER_WINDOW; delta <= RENDER_WINDOW; delta += 1) keep.add(pageNumber + delta);
       }
       setRendered((previous) => {
-        const next = new Set([...keep].filter((page) => page >= 1 && page <= layouts.length));
+        const next = new Set([...keep].filter((page) => page >= 1 && page <= pdf.numPages));
         return next.size === previous.size && [...next].every((page) => previous.has(page)) ? previous : next;
       });
     }, { root, rootMargin: '200px 0px' });
     for (const element of pageContainers.current.values()) observer.observe(element);
-    const mutation = new MutationObserver(() => {
-      for (const element of pageContainers.current.values()) observer.observe(element);
-    });
-    mutation.observe(root, { childList: true, subtree: true });
-    return () => { observer.disconnect(); mutation.disconnect(); };
-  }, [layouts.length]);
+    // All keyed slots commit with the document; canvas/text-layer mutations do not add slots.
+    return () => observer.disconnect();
+  }, [pdf]);
 
   return (
     <div className={cn('flex h-full min-h-0 flex-col', className)} data-pdf-viewer="true">
       <div className="flex shrink-0 items-center gap-1 border-b border-border/50 px-2 py-1">
-        <Button size="icon" variant="ghost" className="size-7" aria-label={t('workspace.filesPanel.pdfPreviousPage')} disabled={status !== 'ready' || currentPage <= 1}
-          onClick={() => scrollToPage(currentPage - 1, pageContainers.current, scroller.current)}>
-          <ChevronLeft className="size-4" />
-        </Button>
-        <span className="min-w-20 text-center text-xs tabular-nums text-muted-foreground" data-pdf-page-indicator="true">
-          {status === 'ready' ? `${currentPage} / ${pdf?.numPages ?? 0}` : '– / –'}
-        </span>
-        <Button size="icon" variant="ghost" className="size-7" aria-label={t('workspace.filesPanel.pdfNextPage')} disabled={status !== 'ready' || !pdf || currentPage >= pdf.numPages}
-          onClick={() => scrollToPage(currentPage + 1, pageContainers.current, scroller.current)}>
-          <ChevronRight className="size-4" />
-        </Button>
+        <PdfPageNavigation count={pdf?.numPages ?? 0} slots={pageContainers} scroller={scroller} />
         <span className="flex-1" />
         <Select value={zoom === 'fit' ? 'fit' : String(zoom)} onValueChange={(value) => setZoom(value === 'fit' ? 'fit' : Number(value))}>
           <SelectTrigger className="h-7 w-28 text-xs" aria-label={t('workspace.filesPanel.pdfZoom')}>
@@ -267,11 +247,68 @@ function PageCanvas({ pdf, pageNumber, layout, scale }: {
   return <div ref={host} className="absolute inset-0" style={{ width: layout.width * scale, height: layout.height * scale }} />;
 }
 
-function scrollToPage(pageNumber: number, containers: Map<number, HTMLDivElement>, scroller: HTMLDivElement | null) {
-  const target = containers.get(pageNumber);
-  if (target && scroller) {
-    scroller.scrollTo({ top: target.offsetTop - 12 });
-    return;
-  }
+const PAGE_TOP_INSET = 12;
+
+function PdfPageNavigation({ count, slots, scroller }: {
+  count: number;
+  slots: RefObject<Map<number, HTMLDivElement>>;
+  scroller: RefObject<HTMLDivElement | null>;
+}) {
+  const { t } = useTranslation();
+  const [currentPage, setCurrentPage] = useState(1);
+  const navigationTop = useRef<number | null>(null);
+  useEffect(() => {
+    const root = scroller.current;
+    if (!root || !count) return;
+    let frame: number | null = null;
+    const onScroll = () => {
+      if (frame !== null) return;
+      frame = requestAnimationFrame(() => {
+        frame = null;
+        const top = root.scrollTop;
+        // A short page near the end may not align to the top. Keep an explicit navigation
+        // until the user actually scrolls away from the (possibly clamped) target position.
+        if (top === navigationTop.current) return;
+        navigationTop.current = null;
+        if (top > 0 && Math.ceil(top + root.clientHeight) >= root.scrollHeight) {
+          setCurrentPage(count);
+          return;
+        }
+        let low = 1, high = count;
+        while (low < high) {
+          const mid = Math.ceil((low + high) / 2);
+          const slot = slots.current.get(mid);
+          if (!slot) return;
+          if (slot.offsetTop <= top + PAGE_TOP_INSET) low = mid;
+          else high = mid - 1;
+        }
+        setCurrentPage(low);
+      });
+    };
+    root.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      root.removeEventListener('scroll', onScroll);
+      if (frame !== null) cancelAnimationFrame(frame);
+    };
+  }, [count, scroller, slots]);
+  const goTo = (page: number) => {
+    const root = scroller.current;
+    const slot = slots.current.get(page);
+    if (!slot || !root) return;
+    root.scrollTo({ top: slot.offsetTop - PAGE_TOP_INSET, behavior: 'instant' });
+    navigationTop.current = root.scrollTop;
+    setCurrentPage(page);
+  };
+  return <>
+    <Button size="icon" variant="ghost" className="size-7" aria-label={t('workspace.filesPanel.pdfPreviousPage')} disabled={!count || currentPage <= 1} onClick={() => goTo(currentPage - 1)}>
+      <ChevronLeft className="size-4" />
+    </Button>
+    <span className="min-w-20 text-center text-xs tabular-nums text-muted-foreground" data-pdf-page-indicator="true">
+      {count ? `${currentPage} / ${count}` : '– / –'}
+    </span>
+    <Button size="icon" variant="ghost" className="size-7" aria-label={t('workspace.filesPanel.pdfNextPage')} disabled={currentPage >= count} onClick={() => goTo(currentPage + 1)}>
+      <ChevronRight className="size-4" />
+    </Button>
+  </>;
 }
 

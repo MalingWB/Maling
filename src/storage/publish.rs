@@ -2,7 +2,7 @@
 use cap_std::fs::Dir;
 use std::{ffi::OsStr, io, path::Path};
 
-/// Move a completed, app-owned staging entry to its final name on the same filesystem.
+/// Move a resolved entry to an unoccupied name on the same filesystem.
 /// The caller is responsible for resolving and authorizing both locations.
 pub fn publish_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
     fn parts(path: &Path) -> io::Result<(Dir, &OsStr)> {
