@@ -16,6 +16,22 @@ async function readWorkflow(file) {
   return parse(await readFile(path.join(repoRoot, '.github/workflows', file), 'utf8'));
 }
 
+for (const [file, jobId, buildCommand] of [
+  ['release-please.yml', 'build', 'tauri-apps/tauri-action@v0'],
+  ['release.yml', 'build', 'tauri-apps/tauri-action@v0'],
+  ['macos-intel-devtools.yml', 'build', 'npm run build -- --devtools'],
+  ['pr-checks.yml', 'verify-web', 'npm run web:build'],
+]) {
+  test(`${file} gives the production web build 4096 MiB of Node old space`, async () => {
+    const workflow = await readWorkflow(file);
+    const job = workflow.jobs[jobId];
+    const steps = job.steps.filter((step) => (step.uses ?? step.run) === buildCommand);
+    assert.equal(steps.length, 1, `expected one ${buildCommand} step in ${jobId}`);
+    const env = { ...workflow.env, ...job.env, ...steps[0].env };
+    assert.equal(env.NODE_OPTIONS, '--max-old-space-size=4096');
+  });
+}
+
 test('Release Please targets only the selected release branch on push or dispatch', async () => {
   const workflow = await readWorkflow('release-please.yml');
   assert.ok(Object.hasOwn(workflow.on, 'workflow_dispatch'));

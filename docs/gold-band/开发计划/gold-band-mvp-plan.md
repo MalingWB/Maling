@@ -1,5 +1,12 @@
 # Gold Band Rust MVP 实现方案
 
+## 2026-12-29 修复前端生产构建的 Node.js 堆上限
+
+- `v0.23.0` 的 macOS Intel 构建中，Vite 转换完 5,880 个模块后耗尽了 Node.js 22 约 2 GiB 的默认堆，`beforeBuildCommand` 以 134 退出，打包流程尚未进入 Rust 编译阶段。
+- 自动发布、手动重建、Intel DevTools DMG 和 PR Web 的生产构建步骤统一设置 `NODE_OPTIONS=--max-old-space-size=4096`。验收时按 workflow、job、step 的覆盖顺序检查四处生效值，并验证生产构建能完成。复用 Node.js 原生选项，无新增依赖。构建时允许更高的内存峰值，不预分配 4 GiB，也不改变客户端内存占用。
+- 本地验证中，四个构建步骤的配置测试在修改前均因缺少 `NODE_OPTIONS` 失败，修改后全部通过。Windows 上用 Node.js 22.22.3 和手动重建步骤的堆配置执行 `npm run web:build` 成功，Vite 6.4.2 转换 5,880 个模块，采样堆峰值约 2,856 MiB。
+- 修复合入 `main_1.0.0` 后，在该分支手动运行 `Release`，输入原标签 `v0.23.0`，保留标签指向。重跑旧运行仍会使用旧工作流。实际 macOS 打包、签名和更新清单待重建后验收。
+
 ## 2026-12-28 从 main_1.0.0 准备发布 v0.23.0
 
 - 将 `release-notes/0.23.0/` 中的七语言说明、配图和 `release.json` 合入 `main_1.0.0`，提交正文保留 `Release-As: 0.23.0`。本次按关键更新发布，核对八份更新清单均为 `critical: true`。标签在仓库内唯一，只合并目标为 `main_1.0.0` 的同版本发布 PR，勿合并面向 `main` 的 #48。
