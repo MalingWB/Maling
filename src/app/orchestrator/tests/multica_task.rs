@@ -8,8 +8,8 @@ use super::workflow_auto_delivery::single_worker_command;
 use super::*;
 use crate::app::CreateConversationTaskCommand;
 use crate::app::multica_task::{
-    Claim, Gateway, InputFile, LaunchMode, Outcome, ResumeRequest, Target, close_unfinished,
-    failure_reason, run,
+    Claim, Gateway, InputFile, LaunchError, LaunchMode, Outcome, ResumeRequest, Target,
+    close_unfinished, failure_reason, run,
 };
 use crate::config::RemoteTranscriptOrigin;
 use crate::multica_delivery::{
@@ -221,31 +221,32 @@ impl Remote {
 }
 
 impl Gateway for Remote {
-    fn ready(&self, target: &Target) -> bool {
+    fn ready(&self, target: &Target) -> anyhow::Result<()> {
         self.check_target(target);
         let mut calls = self.calls.lock().unwrap();
         if calls.is_empty() {
             calls.push("ready");
         }
-        self.admission != Admission::Offline
+        anyhow::ensure!(self.admission != Admission::Offline, "offline");
+        Ok(())
     }
 
-    fn claim_queued(&self, target: &Target) -> Option<Claim> {
+    fn claim_queued(&self, target: &Target, _: Option<&str>) -> anyhow::Result<Claim> {
         self.check_target(target);
         self.calls.lock().unwrap().push("claim");
         if self.refuse_claim {
-            return None;
+            return Err(LaunchError::NotClaimable.into());
         }
         let mut claim = self.claim.clone();
         if self.admission == Admission::WrongTarget {
             claim.target.remote_task_id = uuid::Uuid::new_v4().to_string();
         }
-        Some(claim)
+        Ok(claim)
     }
 
-    fn claim_queued_auto(&self, target: &Target) -> Option<Claim> {
+    fn claim_queued_auto(&self, target: &Target) -> anyhow::Result<Claim> {
         *self.automatic_claims.lock().unwrap() += 1;
-        self.claim_queued(target)
+        self.claim_queued(target, None)
     }
 
     fn wait_for_resume(
@@ -1064,7 +1065,16 @@ fn claimed_task_is_released_only_between_claim_and_confirmed_start() {
                 refusal.apply(remote);
             });
         let result = remote.execute(&app, command, LaunchMode::Manual, None);
-        assert!(is_invalid_claim(&result), "{refusal:?}");
+        let expected = match refusal {
+            Refusal::Claim => LaunchError::NotClaimable,
+            Refusal::Content => LaunchError::TaskChanged,
+            Refusal::Register => LaunchError::RegistrationFailed,
+            Refusal::Start => LaunchError::StartUnconfirmed,
+        };
+        assert_eq!(
+            result.err().unwrap().downcast_ref::<LaunchError>(),
+            Some(&expected)
+        );
         assert_eq!(remote.release_count(), releases, "{refusal:?}");
         assert_eq!(remote.trail(), calls, "{refusal:?}");
         assert_eq!(

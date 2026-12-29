@@ -25,6 +25,14 @@ pub enum MulticaError {
     NetworkFailed(String),
     #[error("multica register failed: {0}")]
     RegisterFailed(String),
+    #[error("multica runtime busy")]
+    RuntimeBusy,
+    #[error("multica claim forbidden")]
+    ClaimForbidden,
+    #[error("multica claim unconfirmed")]
+    ClaimUnconfirmed,
+    #[error("multica invalid claim response")]
+    ClaimInvalidResponse,
     #[error("multica claim conflict")]
     ClaimConflict,
     #[error("multica node delivery unavailable")]
@@ -53,6 +61,10 @@ impl MulticaError {
             Self::TokenInvalid(_) => "multica.token-invalid",
             Self::NetworkFailed(_) => "multica.network-failed",
             Self::RegisterFailed(_) => "multica.register-failed",
+            Self::RuntimeBusy => "multica.runtime-busy",
+            Self::ClaimForbidden => "multica.claim-forbidden",
+            Self::ClaimUnconfirmed => "multica.claim-unconfirmed",
+            Self::ClaimInvalidResponse => "multica.claim-invalid-response",
             Self::ClaimConflict => "multica.claim-conflict",
             Self::NodeDeliveryUnavailable => "multica.node-delivery-unavailable",
             Self::TaskNotFound => "multica.task-not-found",

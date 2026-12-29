@@ -90,6 +90,20 @@ pub struct Claim {
     pub project_id: Option<String>,
 }
 
+/// Admission failures independent of transport. Only the adapter knows why a
+/// remote claim failed; preserve its typed error through the same Result.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum LaunchError {
+    #[error("multica.not-claimable")]
+    NotClaimable,
+    #[error("multica.task-changed")]
+    TaskChanged,
+    #[error("multica.registration-failed")]
+    RegistrationFailed,
+    #[error("multica.start-unconfirmed")]
+    StartUnconfirmed,
+}
+
 pub struct Outcome {
     pub task: DeliveryTask,
     pub run: RunState,
@@ -103,11 +117,13 @@ pub struct Outcome {
 /// them on a later invocation. No credential crosses this boundary.
 pub trait Gateway: Send + Sync + 'static {
     /// Requires both write protection and capability negotiation on this generation.
-    fn ready(&self, target: &Target) -> bool;
-    fn claim_queued(&self, target: &Target) -> Option<Claim>;
+    fn ready(&self, target: &Target) -> Result<()>;
+    /// The desktop supplies the preview's registration at the transport boundary.
+    /// The core itself has no authority to choose a current registration.
+    fn claim_queued(&self, target: &Target, expected_registration: Option<&str>) -> Result<Claim>;
     /// An automatic claim requires a separate server-side eligibility check.
-    fn claim_queued_auto(&self, _target: &Target) -> Option<Claim> {
-        None
+    fn claim_queued_auto(&self, _target: &Target) -> Result<Claim> {
+        Err(LaunchError::NotClaimable.into())
     }
     /// In-memory identities only, including tasks awaiting a manual submission.
     fn started_claims(&self) -> Vec<Target> {
@@ -120,6 +136,9 @@ pub trait Gateway: Send + Sync + 'static {
     }
     /// Drop the local authority of a task that has ended remotely.
     fn forget_claim(&self, _target: &Target) {}
+    /// Local only: stop preparing a claim we can no longer release. Never
+    /// discard another registration's token or a confirmed execution.
+    fn abandon_unstarted(&self, _target: &Target, _registration_id: &str) {}
     /// Only the owning blocking worker waits. None means stop, not failure.
     fn wait_for_resume(
         &self,
@@ -384,19 +403,16 @@ pub fn run<Guard>(
     );
     let store = DeliveryStore::open(&app.paths)?;
     let _admission = store.reserve_queued(&target.scope, &target.remote_task_id)?;
-    ensure!(gateway.ready(&target), StoreError::InvalidClaim);
+    gateway.ready(&target)?;
     let claim = match launch_mode {
-        LaunchMode::Manual => gateway.claim_queued(&target),
+        LaunchMode::Manual => gateway.claim_queued(&target, None),
         LaunchMode::Automatic => gateway.claim_queued_auto(&target),
-    }
-    .ok_or(StoreError::InvalidClaim)?;
+    }?;
     // Every failure between this claim and the confirmed start returns the
     // task to the remote queue instead of leaving it dispatched but unstarted.
     let mut release_guard = ReleaseGuard::new(Arc::clone(&gateway), target.clone());
-    ensure!(
-        claim.target == target && claim.content == source_content,
-        StoreError::InvalidClaim
-    );
+    ensure!(claim.target == target, StoreError::InvalidClaim);
+    ensure!(claim.content == source_content, LaunchError::TaskChanged);
     if launch_mode == LaunchMode::Automatic {
         ensure!(
             claim.auto_execute == Some(true)
@@ -447,15 +463,15 @@ pub fn run<Guard>(
     } else {
         None
     };
-    ensure!(gateway.ready(&target), StoreError::InvalidClaim);
+    gateway.ready(&target)?;
     ensure!(
         gateway.register(&target, &task, initial),
-        StoreError::InvalidClaim
+        LaunchError::RegistrationFailed
     );
     // The confirmed start is the irreversible boundary: after invoking start,
     // the adapter owns failure and ambiguity, so root never releases the task.
     release_guard.disarm();
-    ensure!(gateway.start(&target, &task), StoreError::InvalidClaim);
+    ensure!(gateway.start(&target, &task), LaunchError::StartUnconfirmed);
     // The confirmed start names both local IDs. No subsequent binding failure
     // may roll them back, even if the very first live check loses the claim.
     let accepted = prepared.accept();

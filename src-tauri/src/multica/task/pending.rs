@@ -557,7 +557,7 @@ fn pending_page<R: Runtime>(
                         && !item.missing_result
                         && held
                         && *registration_ready.get_or_insert_with(|| {
-                            gateway.as_ref().is_some_and(|g| g.ready(&target))
+                            gateway.as_ref().is_some_and(|g| g.ready(&target).is_ok())
                         })
                         && task_idle(&shared, &scope.workspace_id, &target.remote_task_id),
                     remote_task_id: target.remote_task_id,

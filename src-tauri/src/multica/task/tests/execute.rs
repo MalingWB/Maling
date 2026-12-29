@@ -101,6 +101,7 @@ struct MockGateway {
     calls: Mutex<Vec<&'static str>>,
     registered_task: OnceLock<String>,
     refuse_start: bool,
+    after_claim: Option<Box<dyn Fn() + Send + Sync>>,
     /// The rules of the claimed node; a fixture that writes a note needs a written result.
     rules: Mutex<gold_band::multica_delivery::NodeRules>,
 }
@@ -115,20 +116,26 @@ impl MockGateway {
             calls: Mutex::new(Vec::new()),
             registered_task: OnceLock::new(),
             refuse_start: false,
+            after_claim: None,
             rules: Mutex::new(Default::default()),
         })
     }
 }
 
 impl Gateway for MockGateway {
-    fn ready(&self, target: &Target) -> bool {
-        target == &self.target
+    fn ready(&self, target: &Target) -> anyhow::Result<()> {
+        anyhow::ensure!(target == &self.target);
+        Ok(())
     }
 
-    fn claim_queued(&self, target: &Target) -> Option<Claim> {
+    fn claim_queued(&self, target: &Target, _: Option<&str>) -> anyhow::Result<Claim> {
         self.claims.fetch_add(1, Ordering::SeqCst);
         self.calls.lock().unwrap().push("claim");
-        (target == &self.target).then(|| Claim {
+        if let Some(after_claim) = &self.after_claim {
+            after_claim();
+        }
+        anyhow::ensure!(target == &self.target);
+        Ok(Claim {
             target: target.clone(),
             agent_id: "agent".into(),
             issue_id: "issue".into(),
@@ -146,12 +153,12 @@ impl Gateway for MockGateway {
         })
     }
 
-    fn claim_queued_auto(&self, target: &Target) -> Option<Claim> {
-        let mut claim = self.claim_queued(target)?;
+    fn claim_queued_auto(&self, target: &Target) -> anyhow::Result<Claim> {
+        let mut claim = self.claim_queued(target, None)?;
         claim.auto_execute = Some(true);
         claim.project_id = Some("p".into());
         claim.flow_node_run_id = Some("node-run".into());
-        Some(claim)
+        Ok(claim)
     }
     fn release(&self, target: &Target) -> bool {
         assert!(target == &self.target);
@@ -266,6 +273,54 @@ async fn replacement_after_preflight_cannot_claim_for_the_old_preview() {
 }
 
 #[tokio::test]
+async fn manual_claim_recheck_releases_only_under_the_same_registration() {
+    let Some(home) = isolated_home() else { return };
+    for replace in [false, true] {
+        let (app, project, target) = desktop(home.clone());
+        let shared = app.state::<SharedMulticaState>().inner().clone();
+        let id = shared.lock().unwrap().runtime_ids["ws"]
+            .registration_id
+            .clone();
+        let request = start_request(&target, &id, &project);
+        let mut gateway = MockGateway::new(&target, &project, &request.source_content);
+        Arc::get_mut(&mut gateway).unwrap().after_claim = Some(Box::new(move || {
+            let mut state = shared.lock().unwrap();
+            if replace {
+                state.set_runtime_id_with_capabilities(
+                    "ws",
+                    "runtime",
+                    vec![RUNTIME_TASK_DELIVERY_V1.into()],
+                );
+            } else {
+                state.register_active_run(
+                    REMOTE,
+                    ActiveRemoteRun {
+                        transcript_delivery: Default::default(),
+                        workspace_id: "ws".into(),
+                        local_project_id: project.clone(),
+                        local_task_id: "task".into(),
+                        local_run_id: "run".into(),
+                        started_at: "now".into(),
+                        issue_id: None,
+                        title: None,
+                        issue_kind: None,
+                    },
+                );
+            }
+        }));
+        app.manage::<Arc<dyn Gateway>>(gateway.clone());
+        let result = start_remote_queued_task(app.handle().clone(), request).await;
+        if replace {
+            expect_error(result, "multica.runtime-offline");
+            assert_eq!(*gateway.calls.lock().unwrap(), ["claim"]);
+        } else {
+            expect_error(result, "multica.not-claimable");
+            assert_eq!(*gateway.calls.lock().unwrap(), ["claim", "release"]);
+        }
+    }
+}
+
+#[tokio::test]
 async fn refused_start_returns_the_error_instead_of_a_conversation_locator() {
     let Some(home) = isolated_home() else { return };
     let (app, project, target) = desktop(home);
@@ -283,9 +338,9 @@ async fn refused_start_returns_the_error_instead_of_a_conversation_locator() {
     let settled = completion(&app, &request);
     expect_error(
         start_remote_queued_task(app.handle().clone(), request).await,
-        "delivery.invalid_claim",
+        "multica.start-unconfirmed",
     );
-    assert_eq!(settled.await["errorCode"], "delivery.invalid_claim");
+    assert_eq!(settled.await["errorCode"], "multica.start-unconfirmed");
     assert_eq!(
         *gateway.calls.lock().unwrap(),
         ["claim", "register", "start"]
@@ -327,6 +382,22 @@ async fn start_remote_task_requires_gateway_valid_registration_and_request() {
     let gateway = MockGateway::new(&target, &project, "direct fixture request");
     let erased: Arc<dyn Gateway> = gateway.clone();
     app.manage(erased);
+
+    // A contended preflight must fail fast before any claim, not report a retired runtime.
+    let shared = app.state::<SharedMulticaState>();
+    let busy = shared.lock().unwrap();
+    let mut start = std::pin::pin!(start_remote_queued_task(
+        handle.clone(),
+        start_request(&target, &registration_id, &project),
+    ));
+    let polled = start
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+    drop(busy);
+    let std::task::Poll::Ready(result) = polled else {
+        panic!("blocked IPC")
+    };
+    expect_error(result, "multica.runtime-busy");
 
     let mut stale_generation = start_request(&target, &registration_id, &project);
     stale_generation.locator.binding_generation += 1;
@@ -762,8 +833,8 @@ fn automatic_launch_releases_a_changed_preview_without_starting() {
             delivery: Default::default(),
             claim_read: Default::default(),
         };
-        assert!(worker.claim_queued(&target).is_none());
-        assert!(worker.claim_queued_auto(&target).is_none());
+        assert!(worker.claim_queued(&target, None).is_err());
+        assert!(worker.claim_queued_auto(&target).is_err());
         assert_eq!(*gateway.calls.lock().unwrap(), ["claim", "release"]);
     }
 }

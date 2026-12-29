@@ -581,52 +581,144 @@ async fn http_gateway_claims_starts_executes_and_submits_pass_over_contract_http
     assert!(wire.contains("direct fixture request"), "{wire}");
 }
 
+fn claim_current(gateway: &HttpGateway<MockRuntime>, target: &Target) -> Claim {
+    let registration = gateway.claim_registration(target).unwrap();
+    gateway
+        .claim_queued(target, Some(&registration.registration_id))
+        .expect("claim over HTTP")
+}
+
+#[test]
+fn http_gateway_manual_claim_refuses_a_replacement_before_http() {
+    use crate::multica::task::execute::start_error;
+    let Some(home) = isolated_home() else { return };
+    let (base, server) = mock_http(vec![(404, "{}".into())]);
+    let adapter = offline_adapter(&home);
+    let (app, _, target) = configured_desktop(home, adapter, base);
+    let gateway = HttpGateway::new(app.handle().clone());
+    let shared = app.state::<SharedMulticaState>();
+    let original = shared.lock().unwrap().runtime_ids["ws"].clone();
+    gateway.ready(&target).unwrap();
+    shared.lock().unwrap().set_runtime_id_with_capabilities(
+        "ws",
+        "runtime",
+        vec![RUNTIME_TASK_DELIVERY_V1.into()],
+    );
+    let current = shared.lock().unwrap().runtime_ids["ws"].clone();
+    assert_ne!(original.registration_id, current.registration_id);
+    let rejected = |registration: &str| {
+        start_error(
+            gateway
+                .claim_queued(&target, Some(registration))
+                .err()
+                .unwrap(),
+        )
+        .code
+    };
+    assert_eq!(
+        rejected(&original.registration_id),
+        "multica.runtime-offline"
+    );
+    assert_eq!(rejected(&current.registration_id), "multica.not-claimable");
+    assert_eq!(server.join().unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn http_gateway_claim_content_mismatch_releases_over_contract_http() {
     let Some(home) = isolated_home() else {
         return;
     };
-    let (base, server) = mock_http(vec![
-        (200, claim_response("changed remote content")),
-        (200, "{}".into()),
-    ]);
+    let mut claim: serde_json::Value = serde_json::from_str(&claim_with_inputs()).unwrap();
+    claim["task"]["issue_description"] = json!("changed remote content");
+    let error = rejected_start(home, (200, claim.to_string()), true).await;
+    assert_eq!(error.code, "multica.task-changed");
+}
+
+#[tokio::test]
+async fn http_gateway_requires_inputs_on_a_claim_only_once_negotiated_via_ipc() {
+    let Some(home) = isolated_home() else { return };
+    let mut claim: serde_json::Value =
+        serde_json::from_str(&claim_response("direct fixture request")).unwrap();
+    for explicit_null in [false, true] {
+        if explicit_null {
+            claim["task"]["flow"]["inputs"] = json!(null);
+        }
+        let error = rejected_start(home.clone(), (200, claim.to_string()), true).await;
+        assert_eq!(error.code, "multica.claim-invalid-field");
+        assert_eq!(error.params, json!({"field": "task.flow.inputs"}));
+    }
+}
+
+#[tokio::test]
+async fn http_gateway_claim_failures_are_distinct_and_sanitized() {
+    let Some(home) = isolated_home() else { return };
+    for (status, body, code) in [
+        (401, "private", "multica.token-invalid"),
+        (403, "private", "multica.claim-forbidden"),
+        (404, "private", "multica.not-claimable"),
+        (200, r#"{"task":null}"#, "multica.not-claimable"),
+        (200, "private", "multica.claim-invalid-response"),
+        (503, "private", "multica.claim-unconfirmed"),
+    ] {
+        let error = rejected_start(home.clone(), (status, body.into()), false).await;
+        assert_eq!(error.code, code);
+        assert_eq!(error.params, json!({}));
+    }
+}
+
+async fn rejected_start(
+    home: Utf8PathBuf,
+    response: (u16, String),
+    release: bool,
+) -> crate::commands::CommandErrorVm {
+    let mut responses = vec![response];
+    if release {
+        responses.push((200, "{}".into()));
+    }
+    let (base, server) = mock_http(responses);
     let adapter = offline_adapter(&home);
     let (app, project, target) = configured_desktop(home, adapter, base);
     let shared = app.state::<SharedMulticaState>().inner().clone();
+    shared.lock().unwrap().set_runtime_id_with_capabilities(
+        "ws",
+        "runtime",
+        FILE_DELIVERY_CAPABILITIES
+            .iter()
+            .map(|k| k.to_string())
+            .collect(),
+    );
     let registration_id = shared.lock().unwrap().runtime_ids["ws"]
         .registration_id
         .clone();
-    app.manage::<Arc<dyn Gateway>>(Arc::new(HttpGateway::<MockRuntime>::new(
-        app.handle().clone(),
-    )));
+    let gateway = Arc::new(HttpGateway::new(app.handle().clone()));
+    app.manage::<Arc<dyn Gateway>>(gateway.clone());
     let request = start_request(
         &target,
         &registration_id,
         &project,
         "direct fixture request",
     );
-    let result = start_remote_queued_task(app.handle().clone(), request).await;
-    let error = result.err().expect("content mismatch must fail");
-    assert_eq!(error.code, "delivery.invalid_claim");
+    let settled = completion(&app, &request);
+    let error = start_remote_queued_task(app.handle().clone(), request)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(settled.await["errorCode"], error.code);
     let requests = server.join().unwrap();
-    assert_eq!(requests.len(), 2, "{requests:?}");
-    assert!(
-        requests[0]
-            .starts_with("POST /api/daemon/runtimes/runtime/tasks/remote-task/claim HTTP/1.1"),
-        "{}",
-        requests[0]
-    );
-    assert!(
-        requests[1]
-            .starts_with("POST /api/daemon/runtimes/runtime/tasks/remote-task/release HTTP/1.1"),
-        "{}",
-        requests[1]
-    );
-    assert_eq!(
-        header(&requests[1], "authorization"),
-        Some("Bearer fixture-only")
-    );
+    assert_eq!(requests.len(), if release { 2 } else { 1 });
+    assert!(requests[0].starts_with("POST /api/daemon/runtimes/runtime/tasks/remote-task/claim "));
+    if release {
+        assert!(
+            requests[1].starts_with("POST /api/daemon/runtimes/runtime/tasks/remote-task/release ")
+        );
+        assert_eq!(
+            header(&requests[1], "authorization"),
+            Some("Bearer fixture-only")
+        );
+    }
     assert!(!shared.lock().unwrap().active_runs.contains_key(REMOTE));
+    assert!(!gateway.holds_claim(&target));
+    error
 }
 
 #[test]
@@ -682,7 +774,7 @@ fn http_gateway_verifies_uploads_and_creates_defects_over_contract_http() {
     let adapter = offline_adapter(&home);
     let (app, _, target) = configured_desktop(home, adapter, base);
     let gateway = HttpGateway::<MockRuntime>::new(app.handle().clone());
-    let claim = gateway.claim_queued(&target).expect("claim over HTTP");
+    let claim = claim_current(&gateway, &target);
     assert_eq!(claim.content, "direct fixture request");
     let task = DeliveryTask {
         owner: RemoteRetryOwner {
@@ -878,7 +970,7 @@ fn http_gateway_retains_claim_after_rejected_send_and_clears_after_acceptance() 
     let adapter = offline_adapter(&home);
     let (app, _, target) = configured_desktop(home, adapter, base);
     let gateway = HttpGateway::<MockRuntime>::new(app.handle().clone());
-    let claim = gateway.claim_queued(&target).expect("claim over HTTP");
+    let claim = claim_current(&gateway, &target);
     let task = DeliveryTask {
         owner: RemoteRetryOwner {
             origin: target.scope.origin.clone(),
@@ -1144,7 +1236,7 @@ fn claimed_gateway_as(
     gold_band::storage::GoldBandPaths,
 ) {
     let (gateway, target, paths) = capable_desktop(home, base, capabilities);
-    let claim = gateway.claim_queued(&target).expect("claim over HTTP");
+    let claim = claim_current(&gateway, &target);
     let task = DeliveryTask {
         owner: RemoteRetryOwner {
             origin: target.scope.origin.clone(),
@@ -1180,34 +1272,10 @@ fn http_gateway_requires_inputs_on_a_claim_only_once_negotiated() {
         return;
     };
     let claim = claim_response("direct fixture request");
-    // "Not loaded": refused, and the task goes back to the queue instead of staying dispatched.
-    let (base, server) = mock_http(vec![(200, claim.clone()), (200, "{}".into())]);
-    let (gateway, target, _) = capable_desktop(home.clone(), base, FILE_DELIVERY_CAPABILITIES);
-    assert!(gateway.claim_queued(&target).is_none());
-    assert!(!gateway.holds_claim(&target));
-    let requests = server.join().unwrap();
-    assert_eq!(requests.len(), 2, "{requests:?}");
-    assert!(
-        requests[0]
-            .starts_with("POST /api/daemon/runtimes/runtime/tasks/remote-task/claim HTTP/1.1"),
-        "{}",
-        requests[0]
-    );
-    assert!(
-        requests[1]
-            .starts_with("POST /api/daemon/runtimes/runtime/tasks/remote-task/release HTTP/1.1"),
-        "{}",
-        requests[1]
-    );
-    assert_eq!(
-        header(&requests[1], "authorization"),
-        Some("Bearer fixture-only")
-    );
-
     // The same answer satisfies a registration that did not negotiate the key.
     let (base, server) = mock_http(vec![(200, claim.clone())]);
     let (gateway, target, _) = capable_desktop(home.clone(), base, &[RUNTIME_TASK_DELIVERY_V1]);
-    let claimed = gateway.claim_queued(&target).expect("claim over HTTP");
+    let claimed = claim_current(&gateway, &target);
     assert!(claimed.inputs.is_empty());
     assert!(!claimed.inputs_required);
     assert_eq!(server.join().unwrap().len(), 1);
@@ -1217,7 +1285,7 @@ fn http_gateway_requires_inputs_on_a_claim_only_once_negotiated() {
     listed["task"]["flow"]["inputs"] = json!([]);
     let (base, server) = mock_http(vec![(200, listed.to_string())]);
     let (gateway, target, _) = capable_desktop(home.clone(), base, FILE_DELIVERY_CAPABILITIES);
-    let claimed = gateway.claim_queued(&target).expect("claim over HTTP");
+    let claimed = claim_current(&gateway, &target);
     assert!(claimed.inputs_required);
     assert!(claimed.node_rules.attachment_list);
     assert!(claimed.inputs.is_empty());
@@ -1231,7 +1299,7 @@ fn http_gateway_requires_inputs_on_a_claim_only_once_negotiated() {
     }]);
     let (base, server) = mock_http(vec![(200, listed.to_string())]);
     let (gateway, target, _) = capable_desktop(home.clone(), base, FILE_DELIVERY_CAPABILITIES);
-    let claimed = gateway.claim_queued(&target).expect("claim over HTTP");
+    let claimed = claim_current(&gateway, &target);
     assert_eq!(claimed.inputs.len(), 1);
     assert_eq!(
         (
@@ -1430,6 +1498,53 @@ fn http_gateway_reads_task_liveness_and_node_state_with_the_daemon_credential() 
     }
 }
 
+#[test]
+fn http_gateway_release_stops_only_its_unstarted_lease_when_the_pin_is_lost() {
+    let Some(home) = isolated_home() else { return };
+    let (base, server) = mock_http(vec![(200, claim_with_inputs())]);
+    let adapter = offline_adapter(&home);
+    let (app, _, target) = configured_desktop(home, adapter, base);
+    let shared = app.state::<SharedMulticaState>().inner().clone();
+    let registration = shared.lock().unwrap().runtime_ids["ws"].clone();
+    let gateway = Arc::new(HttpGateway::new(app.handle().clone()));
+    claim_current(&gateway, &target);
+    assert_eq!(server.join().unwrap().len(), 1);
+    let worker = DesktopGateway {
+        app: app.handle().clone(),
+        shared: shared.clone(),
+        gateway: gateway.clone(),
+        binding: Arc::new(crate::multica::task::Binding {
+            target: target.clone(),
+            registration: registration.clone(),
+            auto_target: None,
+            run: OnceLock::new(),
+            control: Default::default(),
+        }),
+        delivery: Default::default(),
+        claim_read: Default::default(),
+    };
+    let key = TokenKey::from_target(&target);
+    let mut table = gateway.claims.lock().unwrap();
+    let claim = table.get_mut(&key, Instant::now()).unwrap();
+    let lease = claim.lease_stop.clone();
+    claim.registration_id = "replacement".into();
+    drop(table);
+    let busy = shared.lock().unwrap();
+    assert!(!worker.release(&target));
+    assert!(!lease.load(Ordering::SeqCst));
+    gateway
+        .claims
+        .lock()
+        .unwrap()
+        .get_mut(&key, Instant::now())
+        .unwrap()
+        .registration_id = registration.registration_id.clone();
+    assert!(!worker.release(&target));
+    drop(busy);
+    assert!(lease.load(Ordering::SeqCst));
+    assert_eq!(gateway.claims.lock().unwrap().len(), 0);
+}
+
 /// A task claimed but never started goes back to the queue, and the local claim ends with it.
 #[test]
 fn http_gateway_release_returns_an_unstarted_task_to_the_queue() {
@@ -1546,7 +1661,7 @@ fn http_gateway_never_completes_a_foreign_or_non_running_task() {
     let adapter = offline_adapter(&home);
     let (app, _, target) = configured_desktop(home, adapter, base);
     let gateway = HttpGateway::new(app.handle().clone());
-    gateway.claim_queued(&target).unwrap();
+    claim_current(&gateway, &target);
     let task = unclaimed_task(&target);
     assert!(apply_registration(
         gateway

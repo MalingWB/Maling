@@ -236,13 +236,13 @@ impl Gateway for Remote {
         self.live.store(false, Ordering::SeqCst);
     }
 
-    fn ready(&self, _: &Target) -> bool {
-        true
+    fn ready(&self, _: &Target) -> anyhow::Result<()> {
+        Ok(())
     }
 
-    fn claim_queued(&self, target: &Target) -> Option<Claim> {
+    fn claim_queued(&self, target: &Target, _: Option<&str>) -> anyhow::Result<Claim> {
         self.claims.fetch_add(1, Ordering::SeqCst);
-        Some(Claim {
+        Ok(Claim {
             target: target.clone(),
             agent_id: "agent".into(),
             issue_id: "issue".into(),

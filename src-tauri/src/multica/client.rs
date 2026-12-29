@@ -1648,11 +1648,21 @@ impl MulticaClient {
             .await
             .map_err(|e| MulticaError::NetworkFailed(format!("POST {path} failed: {e}")))?;
         let status = resp.status();
+        tracing::debug!(
+            stage = "claim",
+            task = task_id,
+            automatic,
+            status = status.as_u16(),
+            "multica claim response"
+        );
         if status.is_success() {
-            let parsed = resp
-                .json::<DaemonClaimResponse>()
-                .await
-                .map_err(|e| MulticaError::NetworkFailed(format!("decode {path} failed: {e}")))?;
+            let parsed = resp.json::<DaemonClaimResponse>().await.map_err(|error| {
+                if error.is_decode() {
+                    MulticaError::ClaimInvalidResponse
+                } else {
+                    MulticaError::ClaimUnconfirmed
+                }
+            })?;
             return Ok(parsed.task);
         }
         if automatic
@@ -4914,13 +4924,16 @@ pub(crate) mod tests {
         check_err!(400, MulticaError::NetworkFailed(_));
         check_err!(500, MulticaError::NetworkFailed(_));
 
-        // 2xx 但 task 形状非法 → NetworkFailed（不静默当作 None）。
+        // 2xx 但 task 形状非法 → ClaimInvalidResponse（不静默当作 None）。
         let (base, handle) = mock_http_responses(vec![(200, r#"{"task":5}"#)]);
         let error = test_client(base)
             .daemon_claim_task("rt-1", "task-1")
             .await
             .expect_err("invalid task shape must fail");
-        assert!(matches!(error, MulticaError::NetworkFailed(_)), "{error:?}");
+        assert!(
+            matches!(error, MulticaError::ClaimInvalidResponse),
+            "{error:?}"
+        );
         assert_eq!(handle.join().unwrap().len(), 1);
     }
 

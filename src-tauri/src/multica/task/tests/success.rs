@@ -50,14 +50,15 @@ impl AcceptedRemote {
 }
 
 impl Gateway for AcceptedRemote {
-    fn ready(&self, target: &Target) -> bool {
-        target == &self.target
+    fn ready(&self, target: &Target) -> anyhow::Result<()> {
+        anyhow::ensure!(target == &self.target);
+        Ok(())
     }
 
-    fn claim_queued(&self, target: &Target) -> Option<Claim> {
+    fn claim_queued(&self, target: &Target, _: Option<&str>) -> anyhow::Result<Claim> {
         assert!(target == &self.target);
         self.calls.lock().unwrap().push("claim");
-        Some(Claim {
+        Ok(Claim {
             target: target.clone(),
             agent_id: "agent".into(),
             issue_id: "issue".into(),
@@ -75,12 +76,12 @@ impl Gateway for AcceptedRemote {
         })
     }
 
-    fn claim_queued_auto(&self, target: &Target) -> Option<Claim> {
-        let mut claim = self.claim_queued(target)?;
+    fn claim_queued_auto(&self, target: &Target) -> anyhow::Result<Claim> {
+        let mut claim = self.claim_queued(target, None)?;
         claim.auto_execute = Some(true);
         claim.project_id = Some("remote-project".into());
         claim.flow_node_run_id = Some("node-run".into());
-        Some(claim)
+        Ok(claim)
     }
 
     fn register(&self, target: &Target, task: &DeliveryTask, run: &RunState) -> bool {

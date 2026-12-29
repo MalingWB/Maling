@@ -6,7 +6,7 @@ use std::sync::Arc;
 use gold_band::{
     app::{
         CreateConversationTaskCommand,
-        multica_task::{Gateway, LaunchMode, Target},
+        multica_task::{Gateway, LaunchError, LaunchMode, Target},
     },
     multica_delivery::local::{InputsError, PendingScope, StoreError},
     provider::ConversationPromptInput,
@@ -45,6 +45,15 @@ fn invalid_request() -> CommandErrorVm {
 }
 
 pub(super) fn start_error(error: anyhow::Error) -> CommandErrorVm {
+    if let Some(rejection) = error.downcast_ref::<super::gateway::ClaimRejection>() {
+        return CommandErrorVm::new(
+            super::gateway::ClaimRejection::CODE,
+            serde_json::json!({"field": rejection.to_string()}),
+        );
+    }
+    if let Some(error) = error.downcast_ref::<LaunchError>() {
+        return CommandErrorVm::new(error.to_string(), serde_json::json!({}));
+    }
     if let Some(error) = error.downcast_ref::<StoreError>() {
         return CommandErrorVm::new(error.to_string(), serde_json::json!({}));
     }
@@ -167,10 +176,14 @@ pub(super) async fn start<R: Runtime>(
             &shared,
             &locator.workspace_id,
             locator.binding_generation,
-            Access::Required,
+            Access::Admission,
             |origin, registration, _| (origin, registration),
         )
-        .map_err(ipc_error)
+        .map_err(|error| {
+            tracing::warn!(stage = "preflight", automatic = automatic.is_some(), task = %locator.remote_task_id,
+                code = error.code(), "multica task admission failed");
+            ipc_error(error)
+        })
     };
     let (origin, registration) = pin()?;
     if locator.runtime_id != registration.runtime_id
@@ -235,7 +248,26 @@ pub(super) async fn start<R: Runtime>(
             gateway,
         )
         .await
-        .map_err(start_error);
+        .map_err(|error| {
+            let stage = match error.downcast_ref::<LaunchError>() {
+                Some(LaunchError::RegistrationFailed) => "register",
+                Some(LaunchError::StartUnconfirmed) => "start",
+                Some(_) => "claim",
+                None if error.is::<super::gateway::ClaimRejection>()
+                    || error.is::<MulticaError>() =>
+                {
+                    "claim"
+                }
+                None => return start_error(error),
+            };
+            let error = start_error(error);
+            let automatic = mode == LaunchMode::Automatic;
+            if !automatic || error.code != LaunchError::NotClaimable.to_string() {
+                tracing::warn!(stage, automatic, task = %target.remote_task_id, code = %error.code,
+                    field = error.params["field"].as_str(), "multica task admission failed");
+            }
+            error
+        });
         // The IPC may already have returned. Let listeners re-read the durable
         // state on both outcomes, without sending diagnostics, tokens or prompts.
         let current = with_registration(

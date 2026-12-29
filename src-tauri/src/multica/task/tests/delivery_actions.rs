@@ -143,14 +143,19 @@ impl FakeGateway {
 }
 
 impl Gateway for FakeGateway {
-    fn ready(&self, target: &Target) -> bool {
-        target.scope == self.scope
-            && target.generation == self.generation
-            && self.ready.load(Ordering::SeqCst)
+    fn ready(&self, target: &Target) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            target.scope == self.scope
+                && target.generation == self.generation
+                && self.ready.load(Ordering::SeqCst)
+        );
+        Ok(())
     }
 
     fn node_rules(&self, target: &Target) -> Option<NodeRules> {
-        self.ready(target).then(|| *self.rules.lock().unwrap())
+        self.ready(target)
+            .is_ok()
+            .then(|| *self.rules.lock().unwrap())
     }
 
     fn registered_task(&self, project_id: &str, task_uuid: &str, run_uuid: &str) -> Option<Target> {
@@ -159,7 +164,7 @@ impl Gateway for FakeGateway {
     }
 
     fn holds_claim(&self, target: &Target) -> bool {
-        self.ready(target)
+        self.ready(target).is_ok()
             && self.live.load(Ordering::SeqCst)
             && self
                 .registered
@@ -167,8 +172,8 @@ impl Gateway for FakeGateway {
                 .is_some_and(|(_, _, _, current)| current == target)
     }
 
-    fn claim_queued(&self, _: &Target) -> Option<Claim> {
-        None
+    fn claim_queued(&self, _: &Target, _: Option<&str>) -> anyhow::Result<Claim> {
+        anyhow::bail!("unavailable")
     }
 
     fn register(&self, _: &Target, _: &DeliveryTask, _: &RunState) -> bool {

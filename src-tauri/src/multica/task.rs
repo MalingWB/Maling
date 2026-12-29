@@ -7,7 +7,7 @@ use anyhow::{Result, ensure};
 use gold_band::{
     app::{
         CreateConversationTaskCommand,
-        multica_task::{self, Claim, Gateway, InputFile, LaunchMode, Outcome, Target},
+        multica_task::{self, Claim, Gateway, InputFile, LaunchError, LaunchMode, Outcome, Target},
         observability::TranscriptDelivery,
     },
     config::RemoteTranscriptOrigin,
@@ -248,6 +248,8 @@ pub(super) struct Binding {
 enum Access {
     /// Execution and delivery may already own a transaction; fail closed without waiting.
     Required,
+    /// Non-blocking startup snapshot: contention is not proof of lost authority.
+    Admission,
     /// Read-only board and pending commands run on a blocking worker without other locks.
     BoardRead,
     IssueDetail,
@@ -271,11 +273,17 @@ fn with_registration<R: Runtime, T>(
         access,
         Access::BoardRead | Access::BoardProbe | Access::IssueDetail
     );
+    let busy = || match access {
+        Access::Admission => MulticaError::RuntimeBusy,
+        _ => MulticaError::RuntimeOffline,
+    };
     let binding = if board_read {
         sync.binding()?
     } else {
-        sync.try_binding()
-            .map_err(|_| MulticaError::RuntimeOffline)?
+        sync.try_binding().map_err(|error| match error {
+            std::sync::TryLockError::WouldBlock => busy(),
+            _ => MulticaError::RuntimeOffline,
+        })?
     };
     if *binding != generation {
         return Err(MulticaError::AuthFailed(String::new()));
@@ -302,15 +310,16 @@ fn with_registration<R: Runtime, T>(
         desktop
             .try_read_config(read_origin)
             .map_err(|_| MulticaError::RuntimeOffline)?
-            .ok_or(MulticaError::RuntimeOffline)?
+            .ok_or_else(busy)?
     }
     .ok_or_else(|| MulticaError::AuthFailed(String::new()))?;
     let mut state = if board_read {
         shared.lock().map_err(|_| MulticaError::RuntimeOffline)?
     } else {
-        shared
-            .try_lock()
-            .map_err(|_| MulticaError::RuntimeOffline)?
+        shared.try_lock().map_err(|error| match error {
+            std::sync::TryLockError::WouldBlock => busy(),
+            _ => MulticaError::RuntimeOffline,
+        })?
     };
     if state.auth_invalidated {
         return Err(MulticaError::TokenInvalid(String::new()));
@@ -380,11 +389,35 @@ struct DesktopGateway<R: Runtime> {
 }
 
 impl<R: Runtime> DesktopGateway<R> {
-    fn available(&self, target: &Target) -> bool {
-        *target == self.binding.target
-            && self.binding.with_current(&self.app, &self.shared, |state| {
-                !state.active_runs.contains_key(&target.remote_task_id)
-            })
+    fn available(&self, target: &Target) -> Result<()> {
+        ensure!(*target == self.binding.target, MulticaError::RuntimeOffline);
+        with_registration(
+            &self.app,
+            &self.shared,
+            &target.scope.workspace_id,
+            target.generation,
+            Access::Admission,
+            |origin, registration, state| {
+                ensure!(
+                    origin == target.scope.origin
+                        && Arc::ptr_eq(&registration, &self.binding.registration),
+                    MulticaError::RuntimeOffline
+                );
+                ensure!(
+                    !state.active_runs.contains_key(&target.remote_task_id),
+                    LaunchError::NotClaimable
+                );
+                Ok(())
+            },
+        )?
+    }
+
+    // Core installs its release guard only after this adapter returns the claim.
+    fn check_claim(&self, target: &Target, claim: Claim) -> Result<Claim> {
+        self.available(target).inspect_err(|_| {
+            self.release(target);
+        })?;
+        Ok(claim)
     }
 
     /// The target is this worker's and its registration is still the current one. Used where
@@ -396,37 +429,47 @@ impl<R: Runtime> DesktopGateway<R> {
 }
 
 impl<R: Runtime> Gateway for DesktopGateway<R> {
-    fn ready(&self, target: &Target) -> bool {
-        self.available(target) && self.gateway.ready(target)
+    fn ready(&self, target: &Target) -> Result<()> {
+        self.available(target)?;
+        self.gateway.ready(target)
     }
 
-    fn claim_queued(&self, target: &Target) -> Option<Claim> {
-        if self.binding.auto_target.is_some() || !self.available(target) {
-            return None;
-        }
-        let claim = self.gateway.claim_queued(target)?;
-        self.available(target).then_some(claim)
+    fn claim_queued(&self, target: &Target, expected_registration: Option<&str>) -> Result<Claim> {
+        ensure!(
+            self.binding.auto_target.is_none(),
+            LaunchError::NotClaimable
+        );
+        self.available(target)?;
+        let id = self.binding.registration.registration_id.as_str();
+        ensure!(
+            expected_registration.is_none_or(|expected| expected == id),
+            MulticaError::RuntimeOffline
+        );
+        self.check_claim(target, self.gateway.claim_queued(target, Some(id))?)
     }
 
-    fn claim_queued_auto(&self, target: &Target) -> Option<Claim> {
-        let preview = self.binding.auto_target.as_ref()?;
-        if !self.available(target)
-            || ![
-                &preview.project_id,
-                &preview.issue_id,
-                &preview.flow_node_run_id,
-                &preview.run_id,
-                &preview.node_id,
-            ]
-            .iter()
-            .all(|id| !id.trim().is_empty())
+    fn claim_queued_auto(&self, target: &Target) -> Result<Claim> {
+        let preview = self
+            .binding
+            .auto_target
+            .as_ref()
+            .ok_or(LaunchError::NotClaimable)?;
+        self.available(target)?;
+        if ![
+            &preview.project_id,
+            &preview.issue_id,
+            &preview.flow_node_run_id,
+            &preview.run_id,
+            &preview.node_id,
+        ]
+        .iter()
+        .all(|id| !id.trim().is_empty())
             || preview.round == 0
         {
-            return None;
+            return Err(LaunchError::NotClaimable.into());
         }
-        let claim = self.gateway.claim_queued_auto(target)?;
-        if self.available(target)
-            && claim.target == *target
+        let claim = self.check_claim(target, self.gateway.claim_queued_auto(target)?)?;
+        if claim.target == *target
             && claim.auto_execute == Some(true)
             && claim.project_id.as_ref() == Some(&preview.project_id)
             && claim.issue_id == preview.issue_id
@@ -435,10 +478,10 @@ impl<R: Runtime> Gateway for DesktopGateway<R> {
             && claim.flow_node_id == preview.node_id
             && claim.flow_round == preview.round
         {
-            Some(claim)
+            Ok(claim)
         } else {
             self.release(target);
-            None
+            Err(LaunchError::TaskChanged.into())
         }
     }
 
@@ -460,7 +503,14 @@ impl<R: Runtime> Gateway for DesktopGateway<R> {
         // Release only happens between claim and the confirmed start, before
         // an ActiveRemoteRun exists. Pin it to this binding/registration rather
         // than active_runs so a partially inserted run cannot block rollback.
-        self.pinned(target) && self.gateway.release(target)
+        if self.pinned(target) {
+            return self.gateway.release(target);
+        }
+        if self.binding.target == *target {
+            self.gateway
+                .abandon_unstarted(target, &self.binding.registration.registration_id);
+        }
+        false
     }
 
     /// The settlement's release (T4) is pinned the same way: this binding's registration must
@@ -503,7 +553,7 @@ impl<R: Runtime> Gateway for DesktopGateway<R> {
     }
 
     fn register(&self, target: &Target, task: &DeliveryTask, run: &RunState) -> bool {
-        if !self.available(target) || !self.gateway.register(target, task, run) {
+        if self.available(target).is_err() || !self.gateway.register(target, task, run) {
             return false;
         }
         let active = ActiveRemoteRun {
@@ -525,7 +575,19 @@ impl<R: Runtime> Gateway for DesktopGateway<R> {
     fn start(&self, target: &Target, task: &DeliveryTask) -> bool {
         // Never turn a confirmed start back into a refusal. The core accepts
         // both local IDs first, then rechecks authority before driving ACP.
-        self.binding.active(&self.app, &self.shared) && self.gateway.start(target, task)
+        if !self.binding.active(&self.app, &self.shared) {
+            // No start request was sent. The core already disarmed its release guard.
+            self.release(target);
+            return false;
+        }
+        let started = self.gateway.start(target, task);
+        if !started {
+            // The worker is exiting. Only discard any unstarted local preparation;
+            // the adapter alone decides the outcome of an attempted remote write.
+            self.gateway
+                .abandon_unstarted(target, &self.binding.registration.registration_id);
+        }
+        started
     }
 
     fn fail(&self, target: &Target, task: &DeliveryTask, error: &str, reason: &str) -> bool {

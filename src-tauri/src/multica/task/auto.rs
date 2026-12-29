@@ -8,7 +8,7 @@ use std::{
 };
 
 use gold_band::{
-    app::multica_task::Target,
+    app::multica_task::{LaunchError, Target},
     config::{
         ManagedAgentId, MulticaAutoProjectConfig as Project, RemoteTranscriptOrigin, RuntimeConfig,
         SettingsConfig,
@@ -314,9 +314,17 @@ impl ProjectProgress {
     fn record(&mut self, remote: &str, error: Option<&CommandErrorVm>) -> bool {
         // All input reasons share the same typed public code. Claim contention
         // (including auto_claim_conflict) says nothing about this machine's setup.
-        let inputs = error.is_some_and(|e| e.code == InputsError::Unavailable.to_string());
-        let unavailable =
-            !inputs && error.is_some_and(|e| e.code != StoreError::InvalidClaim.to_string());
+        let inputs = error.is_some_and(|e| {
+            e.code == InputsError::Unavailable.to_string()
+                || e.code == super::gateway::ClaimRejection::CODE
+        });
+        let unavailable = !inputs
+            && error.is_some_and(|e| {
+                e.code != StoreError::InvalidClaim.to_string()
+                    && e.code != LaunchError::NotClaimable.to_string()
+                    && e.code != LaunchError::TaskChanged.to_string()
+                    && e.code != MulticaError::RuntimeBusy.code()
+            });
         let added = inputs && !self.paused() && self.failed_inputs.insert(remote.to_owned());
         self.set_unavailable(unavailable) || added
     }
@@ -987,7 +995,7 @@ mod tests {
         let key = ("reg".to_string(), "project".to_string());
         let progress = schedule.progress.entry(key.clone()).or_default();
         let inputs = execute::start_error(InputsError::TooLarge.into());
-        let conflict = execute::start_error(StoreError::InvalidClaim.into());
+        let conflict = execute::start_error(LaunchError::NotClaimable.into());
         assert!(progress.record("large", Some(&inputs)));
         assert!(!progress.can_preview("large"));
         assert!(progress.can_preview("other"));
@@ -996,7 +1004,11 @@ mod tests {
         assert!(!progress.unavailable);
         progress.record("other", None);
         assert!(!progress.can_preview("large"));
-        progress.record("new", Some(&inputs));
+        let invalid = execute::start_error(
+            crate::multica::task::gateway::ClaimRejection::MissingInputs.into(),
+        );
+        progress.record("new", Some(&invalid));
+        assert!(!progress.unavailable);
         assert!(!progress.can_preview("large"));
         assert!(!progress.can_preview("new"));
         assert!(progress.can_preview("other"));

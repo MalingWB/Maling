@@ -463,6 +463,22 @@ export class ConversationWorkspaceStore {
     return true;
   }
 
+  // The composer input is shared across workspace selections. Its previews are not run tabs.
+  closeDraftInputTabs() {
+    for (const key of this.entries.keys()) {
+      const entry = this.entries.peek(key);
+      if (entry?.scope.kind !== 'draft') continue;
+      let state = entry.state;
+      for (const tab of entry.state.tabs) {
+        if (tab.kind !== 'draft-attachment' && tab.kind !== 'scheduled-task-config') continue;
+        state = rightWorkspaceReducer(state, { type: 'close', key: tab.key });
+        // Only browser files get a detached object URL owned by the preview tab.
+        if (tab.kind === 'draft-attachment' && tab.attachment.file) revokeAttachmentPreviewUrls([tab.attachment]);
+      }
+      if (state !== entry.state) this.save(entry.scope, state);
+    }
+  }
+
   promoteDraft(draft: ConversationWorkspaceScope, conversation: ConversationWorkspaceScope) {
     if (
       draft.kind !== 'draft'

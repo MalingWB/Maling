@@ -49,12 +49,12 @@ use crate::multica::{
 struct DummyGateway;
 
 impl Gateway for DummyGateway {
-    fn ready(&self, _: &Target) -> bool {
-        false
+    fn ready(&self, _: &Target) -> anyhow::Result<()> {
+        anyhow::bail!("offline")
     }
 
-    fn claim_queued(&self, _: &Target) -> Option<Claim> {
-        None
+    fn claim_queued(&self, _: &Target, _: Option<&str>) -> anyhow::Result<Claim> {
+        anyhow::bail!("unavailable")
     }
 
     fn register(&self, _: &Target, _: &DeliveryTask, _: &RunState) -> bool {
@@ -667,11 +667,11 @@ fn claim_mapping_rejects_incomplete_or_mismatched_tasks() {
 
     let mut task = daemon_task();
     task.runtime_id = Some("other-runtime".into());
-    assert_eq!(rejected(task), ClaimRejection::IdentityMismatch);
+    assert_eq!(rejected(task), ClaimRejection::RuntimeMismatch);
 
     let mut task = daemon_task();
     task.workspace_id = Some("other-ws".into());
-    assert_eq!(rejected(task), ClaimRejection::IdentityMismatch);
+    assert_eq!(rejected(task), ClaimRejection::WorkspaceMismatch);
 
     let mut task = daemon_task();
     task.agent_id = None;
@@ -1093,7 +1093,7 @@ fn run_notice_is_scoped_to_the_registered_uuids_and_registration() {
         Negotiated::default(),
     )
     .unwrap();
-    stored.registration_id = registration_id;
+    stored.registration_id = registration_id.clone();
     assert!(apply_registration(&mut stored, &target, &task));
     gateway
         .claims
@@ -1108,6 +1108,7 @@ fn run_notice_is_scoped_to_the_registered_uuids_and_registration() {
         .lock()
         .unwrap()
         .stop_lease(&TokenKey::from_target(&target));
+    gateway.abandon_unstarted(&target, &registration_id);
     assert!(gateway.started_claims() == [target.clone()]);
     let lookup = |project, task, run| gateway.registered_task(project, task, run);
     assert!(lookup(&owner.project_id, &owner.task_uuid, &owner.run_uuid).as_ref() == Some(&target));
@@ -1563,8 +1564,8 @@ fn http_gateway_ready_fails_closed_without_desktop_config() {
     );
     app.manage(shared);
     let gateway = HttpGateway::new(app.handle().clone());
-    assert!(!gateway.ready(&target()));
-    assert!(gateway.claim_queued(&target()).is_none());
+    assert!(gateway.ready(&target()).is_err());
+    assert!(gateway.claim_queued(&target(), Some("reg")).is_err());
 }
 
 #[test]

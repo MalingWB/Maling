@@ -1045,8 +1045,8 @@ export function ConversationComposer({
         return;
       }
       const paths = await resolveAttachmentPaths();
-      // Leaving the draft during validation or file preparation must not claim a queued task.
-      if (remoteTaskDraft && (!submittedInput || composerTextareaRef.current !== submittedInput)) return;
+      // Validation or file preparation can finish after navigation into another draft.
+      if (!submittedInput || composerTextareaRef.current !== submittedInput) return;
       setRunModeError(null);
       const submitError = await onSubmit(
         {
@@ -1093,6 +1093,7 @@ export function ConversationComposer({
       openScheduledConfig();
       return;
     }
+    const submittedInput = composerTextareaRef.current;
     const inputBase = scheduledConversationInput();
     const localIssues = await validateScheduledConversationInput(inputBase, {
       agentRegistry,
@@ -1108,11 +1109,14 @@ export function ConversationComposer({
     setPendingSubmit(true);
     try {
       const paths = await resolveAttachmentPaths();
+      if (!submittedInput || composerTextareaRef.current !== submittedInput) return;
       await onCreateScheduledTask({ ...inputBase, ...scheduledConfig, attachmentPaths: paths.length ? paths : undefined });
       attachments.forEach(closeComposerAttachmentPreview);
       composerDraft.reset();
+      if (composerTextareaRef.current !== submittedInput) return;
       onScheduledTaskCreated?.();
-      exitScheduledMode();
+      closeScheduledConfig();
+      onScheduledModeExit?.();
       setRunModeError(null);
       setContextError(null);
     } catch (error) {

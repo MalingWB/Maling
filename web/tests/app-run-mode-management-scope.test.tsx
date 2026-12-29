@@ -190,6 +190,7 @@ it.each(['direct', 'workflow'] as const)('links only remote %s headers to requir
 });
 
 it('previews into an editable home draft; only send claims the task, with the full selected project config', async () => {
+  const updates = vi.spyOn(browserApi, 'subscribeRemoteTaskUpdates');
   const { locator, sourceContent, config, start, create, execute, send, text } = await mountRemoteBoard();
   await execute();
   expect(location.pathname).toBe('/chat');
@@ -203,8 +204,14 @@ it('previews into an editable home draft; only send claims the task, with the fu
   await typeDraft('Edited requirement and additional instructions');
   await pickQuickWorkspace('Ledger');
   expect(text()).toBe('Edited requirement and additional instructions');
-  start.mockRejectedValueOnce({ code: 'delivery.conflict', params: {} });
+  const failure = { code: 'multica.claim-invalid-field', params: { field: 'task.flow.inputs' } };
+  start.mockRejectedValueOnce(failure);
   await act(async () => { const button = send(); button.click(); button.click(); });
+  vi.mocked(browserApi.getConversationSidebarBootstrap).mockClear();
+  await act(async () => { for (const [notify] of updates.mock.calls) notify(null, undefined, failure.code); });
+  expect(browserApi.getConversationSidebarBootstrap).toHaveBeenCalledTimes(1);
+  expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+  expect(element(composer).textContent?.split(failure.params.field)).toHaveLength(2);
   expect(start).toHaveBeenCalledExactlyOnceWith({ locator, sourceContent, input: expect.objectContaining({
     projectId: 'ledger', content: text(), runMode: 'direct', directConfig: expect.objectContaining(config),
   }) });
@@ -232,25 +239,60 @@ it('validates a Workflow draft and forwards its template instead of falling thro
   expect(create).not.toHaveBeenCalled();
 });
 
-it('keeps an occupied draft, and removing a task tag switches back to an ordinary send', async () => {
-  const { start, create, execute, text } = await mountRemoteBoard();
-  await execute();
-  await typeDraft('Keep this edit');
-  await click(labelledButton(i18n.t('conversation.composer.removeRemoteTask'), element(composer)));
-  expect(text()).toBe('Keep this edit');
-  expect(labelledButton(i18n.t('acp.send'), element(composer))).toBeDefined();
+it('parks the home draft while editing a remote task and restores it after acceptance', async () => {
+  const { start, create, execute, send, text } = await mountRemoteBoard();
+  await navigate('/chat');
+  await pickQuickWorkspace('Ledger');
+  await typeDraft('Unsent local notes');
+  const picker = element(`${composer} input[type="file"]`);
+  Object.defineProperty(picker, 'files', { value: [new File(['local'], 'private.txt', { type: 'text/plain' })] });
+  await act(async () => { picker.dispatchEvent(new Event('change', { bubbles: true })); });
+  expect(element(composer).textContent).toContain('private.txt');
   await navigate('/chat/remote-tasks');
   await execute();
-  expect(location.pathname).toBe('/chat/remote-tasks');
-  expect(document.body.textContent).toContain(i18n.t('acp.promptQueue.editDraftOccupied'));
-  await navigate('/chat');
+  expect(location.pathname).toBe('/chat');
+  expect(quickWorkspace()).toBe('Ledger');
+  expect(text()).toContain('Body from the server');
+  expect(text()).not.toContain('Unsent local notes');
+  expect(element(composer).textContent).not.toContain('private.txt');
+  await typeDraft('Keep this edit');
+  await navigate('/chat/remote-tasks');
+  await execute();
   expect(text()).toBe('Keep this edit');
   expect(start).not.toHaveBeenCalled();
+  vi.spyOn(browserApi, 'getConversationRun').mockReturnValue(new Promise(() => {}));
+  start.mockResolvedValueOnce({ projectId: 'ledger', taskId: 'accepted', taskUuid: 'uuid', runId: 'run-001' });
+  await click(send());
+  expect(start.mock.calls[0][0].input.content).toBe('Keep this edit');
+  await navigate('/chat');
+  expect(text()).toBe('Unsent local notes');
+  expect(element(composer).textContent).toContain('private.txt');
   expect(create).not.toHaveBeenCalled();
 });
 
+it('removes only the task binding and restores the parked draft once after a normal send', async () => {
+  const { start, create, execute, send, text } = await mountRemoteBoard();
+  await navigate('/chat');
+  await typeDraft('Original Atlas notes');
+  await navigate('/chat/remote-tasks');
+  await execute();
+  await pickQuickWorkspace('Ledger');
+  await typeDraft('Keep this edit');
+  await click(labelledButton(i18n.t('conversation.composer.removeRemoteTask'), element(composer)));
+  expect(text()).toBe('Keep this edit');
+  await click(send());
+  expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ content: 'Keep this edit', projectId: 'ledger' }));
+  expect(start).not.toHaveBeenCalled();
+  await navigate('/chat');
+  expect(quickWorkspace()).toBe('Atlas');
+  expect(text()).toBe('Original Atlas notes');
+});
+
 it('does not redirect a user who left the composer before the start receipt arrived', async () => {
-  const { start, create, execute, send } = await mountRemoteBoard();
+  const { start, create, execute, send, text } = await mountRemoteBoard();
+  await navigate('/chat');
+  await typeDraft('Original Atlas notes');
+  await navigate('/chat/remote-tasks');
   await execute();
   await pickQuickWorkspace('Ledger');
   const receipt = { projectId: 'ledger', taskId: 'accepted', taskUuid: 'uuid', runId: 'run-001' };
@@ -258,10 +300,17 @@ it('does not redirect a user who left the composer before the start receipt arri
   start.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(receipt); }));
   await click(send());
   expect(start).toHaveBeenCalledTimes(1);
+  await navigate('/chat/remote-tasks');
+  await execute();
+  expect(location.pathname).toBe('/chat/remote-tasks');
+  expect(document.body.textContent).toContain(i18n.t('acp.processing'));
   await navigate('/chat/agents');
   await act(async () => finish());
   expect(location.pathname).toBe('/chat/agents');
   expect(create).not.toHaveBeenCalled();
+  await navigate('/chat');
+  expect(quickWorkspace()).toBe('Atlas');
+  expect(text()).toBe('Original Atlas notes');
 });
 
 async function browseWorkflow() {

@@ -48,7 +48,28 @@ export interface ConversationComposerRemoteTaskBinding {
   title: string;
 }
 
-export interface ConversationComposerDraftState {
+export function sameRemoteDraft(current: ConversationComposerDraftState['submission'], next: ConversationComposerRemoteTaskBinding) {
+  if (current.kind !== 'remote-task') return false;
+  const { locator, sourceContent } = current.binding;
+  return sourceContent === next.sourceContent
+    && locator.workspaceId === next.locator.workspaceId
+    && locator.bindingGeneration === next.locator.bindingGeneration
+    && locator.runtimeId === next.locator.runtimeId
+    && locator.registrationId === next.locator.registrationId
+    && locator.remoteTaskId === next.locator.remoteTaskId;
+}
+
+interface HomeDraftScope {
+  projectId: string;
+  connection: Pick<import('@/types').ConnectionRefVm, 'id' | 'name'> | null;
+}
+
+export interface ConversationComposerDraftState extends ComposerInput {
+  // Only the interrupted home input is retained, never a stack of remote tasks.
+  parked?: { draft: ComposerInput; scope: HomeDraftScope };
+}
+
+interface ComposerInput {
   content: string;
   role?: UserPromptRole | null;
   attachments: AttachmentItem[];
@@ -80,10 +101,10 @@ export type ConversationComposerDraftAction =
   | { type: 'setWorkspaceFiles'; workspaceFiles: ComposerWorkspaceFileRef[] }
   | { type: 'setQuotes'; quotes: ComposerQuote[] }
   | { type: 'selectDirect'; projectId: string; config: ConversationDirectConfigVm }
-  | { type: 'changeWorkspace'; projectId: string | null }
+  | { type: 'changeWorkspace'; projectId: string | null; removedProjectId?: string }
   | { type: 'prefillForge'; content: string; forge: ConversationComposerForgeBinding }
   | { type: 'clearForge' }
-  | { type: 'prefillRemoteTask'; content: string; remoteTask: ConversationComposerRemoteTaskBinding }
+  | { type: 'prefillRemoteTask'; content: string; remoteTask: ConversationComposerRemoteTaskBinding; scope: HomeDraftScope }
   | { type: 'clearRemoteTask' }
   | { type: 'enterScheduledTask' }
   | { type: 'setScheduledTaskConfig'; config: ScheduledTaskConfig }
@@ -113,6 +134,8 @@ export function conversationComposerDraftReducer(
         directSelectionsByProject: new Map(state.directSelectionsByProject).set(action.projectId, action.config),
       };
     case 'changeWorkspace':
+      // Only a confirmed removal invalidates a parked input, never a switch or a loading list.
+      if (state.parked && state.parked.scope.projectId === action.removedProjectId) return { ...state, parked: undefined };
       // Each reference keeps its own projectId and resolves to that workspace's
       // absolute path, so switching the composer workspace must not drop them.
       return state;
@@ -120,14 +143,22 @@ export function conversationComposerDraftReducer(
       if (state.submission.kind === 'remote-task') return state;
       // 工作流铸造 prepare：覆盖式草稿——正文预填源会话摘要 + 绑定 forge，
       // 清空附件/引用并回到 send 提交意图（一次只有一个来源声明）。
-      return { content: action.content, attachments: [], workspaceFiles: [], quotes: [], forge: action.forge, submission: { kind: 'send' } };
+      return { ...createInitialConversationComposerDraft(), parked: state.parked, content: action.content, forge: action.forge };
     case 'clearForge':
       // 解除铸造绑定但保留正文：删 chip 后草稿降级为普通本地会话（发送不带 forgeSourceTaskId）。
       return state.forge === null ? state : { ...state, forge: null };
-    case 'prefillRemoteTask':
-      // Retain explicit Direct choices for each local workspace. Never replace an occupied draft.
-      if (conversationComposerDraftOccupied(state)) return state;
-      return { ...state, content: action.content, submission: { kind: 'remote-task', binding: action.remoteTask } };
+    case 'prefillRemoteTask': {
+      if (sameRemoteDraft(state.submission, action.remoteTask)) {
+        return state.content.trim() ? state : { ...state, content: action.content };
+      }
+      const parked = state.parked ?? (state.submission.kind !== 'remote-task' && (conversationComposerDraftOccupied(state) || action.scope.connection)
+        ? { draft: state, scope: action.scope } : undefined);
+      return {
+        ...createInitialConversationComposerDraft(), parked,
+        directSelectionsByProject: state.directSelectionsByProject,
+        content: action.content, submission: { kind: 'remote-task', binding: action.remoteTask },
+      };
+    }
     case 'clearRemoteTask':
       // 解除任务绑定但保留正文：删标记后降级为普通本地会话，不会领取任何任务。
       return state.submission.kind === 'remote-task' ? { ...state, submission: { kind: 'send' } } : state;
@@ -144,7 +175,7 @@ export function conversationComposerDraftReducer(
         ? state
         : { ...state, submission: { kind: 'send' } };
     case 'reset':
-      return createInitialConversationComposerDraft();
+      return state.parked?.draft ?? createInitialConversationComposerDraft();
     default:
       return state;
   }
@@ -160,13 +191,13 @@ export interface ConversationComposerDraftContextValue {
   setWorkspaceFiles: (next: ComposerWorkspaceFileRef[] | ((prev: ComposerWorkspaceFileRef[]) => ComposerWorkspaceFileRef[])) => void;
   setQuotes: (next: ComposerQuote[] | ((prev: ComposerQuote[]) => ComposerQuote[])) => void;
   selectDirect: (projectId: string, config: ConversationDirectConfigVm) => void;
-  changeWorkspace: (projectId: string | null) => void;
+  changeWorkspace: (projectId: string | null, removedProjectId?: string) => void;
   /// 会话「铸造为工作流」预填：写正文（源会话摘要）+ 绑定 forge，清空既有附件与引用。
   prefillForge: (content: string, forge: ConversationComposerForgeBinding) => void;
   /// 解除铸造绑定（保留正文）。
   clearForge: () => void;
-  /// 需求管理「执行」只预填空草稿。
-  prefillRemoteTask: (content: string, remoteTask: ConversationComposerRemoteTaskBinding) => void;
+  /// 需求管理「执行」暂存首页输入并切换到独立的任务草稿。
+  prefillRemoteTask: (content: string, remoteTask: ConversationComposerRemoteTaskBinding, scope: HomeDraftScope) => void;
   /// 解除远程任务绑定（保留正文）。
   clearRemoteTask: () => void;
   enterScheduledTask: () => void;
@@ -177,13 +208,14 @@ export interface ConversationComposerDraftContextValue {
 
 export interface ConversationComposerDraftBoundaryHandle {
   occupied: boolean;
-  remoteTask: ConversationComposerRemoteTaskBinding | null;
+  submission: ConversationComposerDraftState['submission'];
+  parkedScope?: HomeDraftScope;
   reset: () => void;
-  changeWorkspace: (projectId: string | null) => void;
+  changeWorkspace: (projectId: string | null, removedProjectId?: string) => void;
   /// 会话页「铸造为工作流」入口在 boundary 外触发预填（入口在 run header，composer 在 home）。
   prefillForge: (content: string, forge: ConversationComposerForgeBinding) => void;
   /// 需求管理「执行」在 boundary 外触发预填（入口在需求管理页，composer 在 home）。
-  prefillRemoteTask: (content: string, remoteTask: ConversationComposerRemoteTaskBinding) => void;
+  prefillRemoteTask: (content: string, remoteTask: ConversationComposerRemoteTaskBinding, scope: HomeDraftScope) => void;
 }
 
 const ConversationComposerDraftContext = createContext<ConversationComposerDraftContextValue | null>(null);
@@ -208,7 +240,8 @@ export function createConversationComposerDraftBoundaryHandle(
 ): ConversationComposerDraftBoundaryHandle {
   return {
     occupied: conversationComposerDraftOccupied(owner.draft),
-    remoteTask: owner.draft.submission.kind === 'remote-task' ? owner.draft.submission.binding : null,
+    submission: owner.draft.submission,
+    parkedScope: owner.draft.parked?.scope,
     reset: owner.reset,
     changeWorkspace: owner.changeWorkspace,
     prefillForge: owner.prefillForge,
@@ -230,16 +263,24 @@ export function resetConversationComposerDraft(
  */
 export function useConversationComposerDraftOwner(): ConversationComposerDraftContextValue {
   const [draft, setDraft] = useState<ConversationComposerDraftState>(() => createInitialConversationComposerDraft());
-  const latestAttachmentsRef = useRef<AttachmentItem[]>(draft.attachments);
+  const { attachments, parked, submission } = draft;
+  const latest = useRef({ attachments, parked, submission });
 
   useEffect(() => {
-    latestAttachmentsRef.current = draft.attachments;
-  }, [draft.attachments]);
+    // The picker manages individual removals. On replacement, release only the discarded input.
+    const previous = latest.current;
+    if (previous.submission !== submission && previous.attachments !== attachments && previous.attachments !== parked?.draft.attachments) {
+      revokeAttachmentPreviewUrls(previous.attachments);
+    }
+    if (previous.parked && previous.parked !== parked && previous.parked.draft.attachments !== attachments) {
+      revokeAttachmentPreviewUrls(previous.parked.draft.attachments);
+    }
+    latest.current = { attachments, parked, submission };
+  }, [attachments, parked, submission]);
 
-  useEffect(() => {
-    return () => {
-      revokeAttachmentPreviewUrls(latestAttachmentsRef.current);
-    };
+  useEffect(() => () => {
+    revokeAttachmentPreviewUrls(latest.current.attachments);
+    if (latest.current.parked) revokeAttachmentPreviewUrls(latest.current.parked.draft.attachments);
   }, []);
 
   const setRole = useCallback((role: UserPromptRole | null) => {
@@ -286,10 +327,9 @@ export function useConversationComposerDraftOwner(): ConversationComposerDraftCo
     [],
   );
 
-  const changeWorkspace = useCallback((projectId: string | null) => {
+  const changeWorkspace = useCallback((projectId: string | null, removedProjectId?: string) => {
     setDraft(prev => conversationComposerDraftReducer(prev, {
-      type: 'changeWorkspace',
-      projectId,
+      type: 'changeWorkspace', projectId, removedProjectId,
     }));
   }, []);
 
@@ -299,11 +339,7 @@ export function useConversationComposerDraftOwner(): ConversationComposerDraftCo
 
   const prefillForge = useCallback(
     (content: string, forge: ConversationComposerForgeBinding) => {
-      setDraft((prev) => {
-        if (prev.submission.kind === 'remote-task') return prev;
-        revokeAttachmentPreviewUrls(prev.attachments);
-        return conversationComposerDraftReducer(prev, { type: 'prefillForge', content, forge });
-      });
+      setDraft(prev => conversationComposerDraftReducer(prev, { type: 'prefillForge', content, forge }));
     },
     [],
   );
@@ -313,8 +349,8 @@ export function useConversationComposerDraftOwner(): ConversationComposerDraftCo
   }, []);
 
   const prefillRemoteTask = useCallback(
-    (content: string, remoteTask: ConversationComposerRemoteTaskBinding) => {
-      setDraft(prev => conversationComposerDraftReducer(prev, { type: 'prefillRemoteTask', content, remoteTask }));
+    (content: string, remoteTask: ConversationComposerRemoteTaskBinding, scope: HomeDraftScope) => {
+      setDraft(prev => conversationComposerDraftReducer(prev, { type: 'prefillRemoteTask', content, remoteTask, scope }));
     },
     [],
   );
@@ -336,11 +372,9 @@ export function useConversationComposerDraftOwner(): ConversationComposerDraftCo
   }, []);
 
   const reset = useCallback(() => {
-    setDraft((prev) => {
-      revokeAttachmentPreviewUrls(prev.attachments);
-      return conversationComposerDraftReducer(prev, { type: 'reset' });
-    });
-  }, []);
+    // App and composer may both finish the same send. Never reset its successor.
+    setDraft(prev => prev.submission === submission ? conversationComposerDraftReducer(prev, { type: 'reset' }) : prev);
+  }, [submission]);
 
   return useMemo(
     () => ({

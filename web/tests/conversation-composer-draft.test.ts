@@ -9,6 +9,9 @@ import {
   type ConversationComposerDraftState,
 } from '../src/lib/conversation-composer-draft';
 import { revokeAttachmentPreviewUrls, type AttachmentItem } from '../src/lib/attachment-service';
+import {
+  ConversationWorkspaceStore, createDraftAttachmentWorkspaceResource, createDraftConversationWorkspaceScope,
+} from '../src/components/workspace/right-workspace-context';
 
 /**
  * 回归测试：会话发起 composer 的未提交草稿（正文、附件与提交模式）在离开
@@ -60,7 +63,8 @@ describe('ConversationComposer draft cross-page retention', () => {
       locator: { workspaceId: 'ws', runtimeId: 'rt', registrationId: 'reg', bindingGeneration: 1, remoteTaskId: 'remote' },
       sourceContent: 'unchanged source', title: 'GB-1 · dev',
     };
-    const prefill = { type: 'prefillRemoteTask', content: 'from board', remoteTask } as const;
+    const scope = { projectId: 'one', connection: null };
+    const prefill = { type: 'prefillRemoteTask', content: 'from board', remoteTask, scope } as const;
     const initial = createInitialConversationComposerDraft();
     const withConfig = conversationComposerDraftReducer(initial, { type: 'selectDirect', projectId: 'one', config: { agentType: 'codex' } });
     const bound = conversationComposerDraftReducer(withConfig, prefill);
@@ -72,13 +76,59 @@ describe('ConversationComposer draft cross-page retention', () => {
     expect(conversationComposerDraftReducer(edited, { type: 'exitScheduledTask' })).toBe(edited);
     const forge = { type: 'prefillForge', content: 'forge', forge: { sourceProjectId: 'one', title: 'workflow' } } as const;
     expect(conversationComposerDraftReducer(edited, forge)).toBe(edited);
-    for (const occupied of [edited, conversationComposerDraftReducer(initial, forge),
+    expect(conversationComposerDraftReducer(edited, { ...prefill, remoteTask: structuredClone(remoteTask) })).toBe(edited);
+    expect(conversationComposerDraftReducer({ ...edited, content: '  ' }, prefill).content).toBe('from board');
+    for (const occupied of [conversationComposerDraftReducer(initial, forge),
       conversationComposerDraftReducer(initial, { type: 'enterScheduledTask' })]) {
-      expect(conversationComposerDraftReducer(occupied, prefill)).toBe(occupied);
+      const remote = conversationComposerDraftReducer(occupied, prefill);
+      expect(remote).toMatchObject({ content: 'from board', submission: { kind: 'remote-task', binding: remoteTask }, forge: null });
+      expect(conversationComposerDraftReducer(remote, { type: 'reset' })).toBe(occupied);
     }
     expect(conversationComposerDraftReducer(edited, { type: 'clearRemoteTask' })).toMatchObject({
       content: 'edited', submission: { kind: 'send' },
     });
+  });
+
+  it('isolates home input and replaces, rather than stacking, a different task or changed source', () => {
+    const scope = { projectId: 'one', connection: { id: 'conn', name: 'My server' } };
+    const locator = { workspaceId: 'ws', runtimeId: 'rt', registrationId: 'reg', bindingGeneration: 1, remoteTaskId: 'remote' };
+    const task = { locator, sourceContent: 'body', title: 'GB-1' };
+    const home: ConversationComposerDraftState = {
+      ...createInitialConversationComposerDraft(), content: 'private', role: { profileId: 'role', name: 'review', content: 'local role' },
+      quotes: [{ id: 'quote', text: 'local quote', source: { kind: 'agentMessage', messageKey: 'msg' } }],
+      attachments: [makeImageAttachment('local')], workspaceFiles: [makeWorkspaceFile('file', 'one', 'src/a.ts')],
+    };
+    const remote = conversationComposerDraftReducer(home, { type: 'prefillRemoteTask', content: 'A', remoteTask: task, scope });
+    expect(remote).toMatchObject({ content: 'A', attachments: [], workspaceFiles: [], quotes: [], forge: null });
+    expect(remote.role).toBeUndefined();
+    expect(conversationComposerDraftReducer(remote, { type: 'changeWorkspace', projectId: 'two' })).toBe(remote);
+    const removed = conversationComposerDraftReducer(remote, { type: 'changeWorkspace', projectId: 'two', removedProjectId: 'one' });
+    expect(conversationComposerDraftReducer(removed, { type: 'reset' })).toEqual(createInitialConversationComposerDraft());
+    const edited = { ...remote, content: 'my A edits', attachments: [makeAttachment('A')] };
+    for (const changed of [
+      ...Object.keys(locator).map(key => ({ ...task, locator: { ...locator, [key]: key === 'bindingGeneration' ? 2 : 'other' } })),
+      { ...task, sourceContent: 'changed' },
+    ]) {
+      const next = conversationComposerDraftReducer(edited, {
+        type: 'prefillRemoteTask', content: 'B', remoteTask: changed, scope: { projectId: 'two', connection: null },
+      });
+      expect(next).toMatchObject({ content: 'B', attachments: [], submission: { kind: 'remote-task', binding: changed } });
+      expect(next.parked?.scope).toBe(scope);
+      expect(conversationComposerDraftReducer(next, { type: 'reset' })).toBe(home);
+    }
+  });
+
+  it('closes only draft input tabs without revoking the parked image', () => {
+    const store = new ConversationWorkspaceStore();
+    const draft = createDraftConversationWorkspaceScope('one');
+    const preview = createDraftAttachmentWorkspaceResource({ scopeKey: draft.key, projectId: 'one', attachment: makeImageAttachment('local') });
+    const schedule = { kind: 'scheduled-task-config' as const, scopeKey: draft.key, key: 'config', title: 'config', attention: false };
+    const keep = { ...schedule, key: 'other', kind: 'browser' as const };
+    const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    store.save(draft, { ...store.peek(draft), tabs: [preview, schedule, keep], activeTabKey: preview.key });
+    store.closeDraftInputTabs();
+    expect(store.peek(draft)).toMatchObject({ tabs: [keep], activeTabKey: keep.key });
+    expect(revoke).not.toHaveBeenCalled();
   });
 
   it('prefillForge replaces the ordinary draft and its attachments', () => {

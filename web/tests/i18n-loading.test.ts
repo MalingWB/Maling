@@ -74,6 +74,21 @@ describe('UI locale loading contract', () => {
     }
   });
 
+  it('localizes Multica claim and start errors, including the invalid response field', async () => {
+    const field = 'task.flow.inputs';
+    for (const locale of catalogLocales) {
+      await loadI18nLanguage(locale);
+      const t = i18n.getFixedT(locale);
+      for (const reason of ['claim-forbidden', 'not-claimable', 'claim-unconfirmed', 'claim-invalid-response',
+        'claim-invalid-field', 'task-changed', 'runtime-busy', 'registration-failed', 'start-unconfirmed', 'token-invalid']) {
+        const params = reason === 'claim-invalid-field' ? { field } : {};
+        const message = displayAppError(t, { code: `multica.${reason}`, params });
+        expect(message, `${locale} ${reason}`).not.toBe(t('errors.app.unexpected', { message: '' }));
+        if (reason === 'claim-invalid-field') expect(message, locale).toContain(field);
+      }
+    }
+  });
+
   it('distinguishes a busy local history from unavailable remote settings in every locale', async () => {
     for (const [locale, catalog] of Object.entries(localeCatalogs)) {
       await loadI18nLanguage(locale);

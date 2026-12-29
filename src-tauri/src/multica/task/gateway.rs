@@ -19,7 +19,7 @@ use std::{
 };
 
 use gold_band::{
-    app::multica_task::{Claim, Gateway, InputFile, Target},
+    app::multica_task::{Claim, Gateway, InputFile, LaunchError, Target},
     config::RuntimeConfig,
     multica_delivery::{
         BlockCategory, DefectSeverity, Delivery, DeliveryFields, FieldValue, FoundStage,
@@ -38,7 +38,7 @@ use uuid::Uuid;
 
 use crate::{
     multica::{
-        bridge,
+        MulticaError, bridge,
         client::{
             BlockIssueBody, CreateBugBody, CreateBugOutcome, DaemonIssueAttachment,
             DaemonIssueChild, DaemonIssueDetail, DaemonIssueNode, DaemonTask, DaemonWriteOutcome,
@@ -299,19 +299,38 @@ impl TokenTable {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Display is a closed list of safe wire paths, never a server-supplied value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub(super) enum ClaimRejection {
+    #[error("task.id")]
     IdentityMismatch,
+    #[error("task.runtime_id")]
+    RuntimeMismatch,
+    #[error("task.workspace_id")]
+    WorkspaceMismatch,
+    #[error("task.agent_id")]
     MissingAgent,
+    #[error("task.issue_id")]
     MissingIssue,
+    #[error("task.auth_token")]
     MissingToken,
+    #[error("task.flow")]
     MissingFlow,
     /// The server negotiated `runtime-flow-file-delivery-v1` and still answered without `flow.inputs`.
+    #[error("task.flow.inputs")]
     MissingInputs,
+    #[error("task.flow.run.id")]
     MissingFlowRun,
+    #[error("task.flow.node.id")]
     MissingFlowNode,
+    #[error("task.flow.round")]
     InvalidRound,
+    #[error("task.flow.output_schema")]
     InvalidSchema,
+}
+
+impl ClaimRejection {
+    pub(super) const CODE: &'static str = "multica.claim-invalid-field";
 }
 
 /// E1 and E2 are inseparable for a given registration, even on a claim with no inputs.
@@ -357,11 +376,14 @@ pub(super) fn map_claim(
         auto_execute,
         ..
     } = task;
-    if id.as_deref() != Some(target.remote_task_id.as_str())
-        || runtime_id.as_deref() != Some(target.scope.runtime_id.as_str())
-        || workspace_id.as_deref() != Some(target.scope.workspace_id.as_str())
-    {
+    if id.as_deref() != Some(target.remote_task_id.as_str()) {
         return Err(ClaimRejection::IdentityMismatch);
+    }
+    if runtime_id.as_deref() != Some(target.scope.runtime_id.as_str()) {
+        return Err(ClaimRejection::RuntimeMismatch);
+    }
+    if workspace_id.as_deref() != Some(target.scope.workspace_id.as_str()) {
+        return Err(ClaimRejection::WorkspaceMismatch);
     }
     let agent_id = non_empty(agent_id).ok_or(ClaimRejection::MissingAgent)?;
     let issue_id = non_empty(issue_id).ok_or(ClaimRejection::MissingIssue)?;
@@ -1048,11 +1070,10 @@ fn client_from_config(config: &RuntimeConfig) -> Option<MulticaClient> {
     MulticaClient::new(base_url, Some(pat)).ok()
 }
 
-#[derive(Clone)]
 enum RegistrationStatus {
     Active(Arc<RuntimeRegistration>),
     Mismatch,
-    Unavailable,
+    Unavailable(MulticaError),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1067,29 +1088,43 @@ pub(crate) struct HttpGateway<R: Runtime> {
 }
 
 impl<R: Runtime> HttpGateway<R> {
-    fn claim(&self, target: &Target, automatic: bool) -> Option<Claim> {
-        if !self.ready(target) {
-            return None;
+    pub(super) fn claim_registration(
+        &self,
+        target: &Target,
+    ) -> Result<Arc<RuntimeRegistration>, MulticaError> {
+        match self.registration_status(target) {
+            RegistrationStatus::Active(registration) => Ok(registration),
+            RegistrationStatus::Mismatch => Err(MulticaError::RuntimeOffline),
+            RegistrationStatus::Unavailable(error) => Err(error),
         }
-        // Bind the claim to the registration instance that initiated the claim;
-        // a confirmed replacement during the request must not adopt the old
-        // instance's token. A transient lock contention keeps the pre-claim
-        // binding so later checks still fail closed if the instance changed.
-        let registration = match self.registration_status(target) {
-            RegistrationStatus::Active(registration) => registration,
-            RegistrationStatus::Mismatch | RegistrationStatus::Unavailable => return None,
-        };
+    }
+
+    fn claim(
+        &self,
+        target: &Target,
+        automatic: bool,
+        expected_registration: Option<&str>,
+    ) -> anyhow::Result<Claim> {
+        // Capture credentials first, then fence this client against the preview's
+        // account, generation and registration. Never re-read a client after the fence.
+        let (client, registration) = self.member_client(target)?;
         let registration_id = registration.registration_id.clone();
-        let client = if automatic {
-            let client = self.member_client(target)?;
-            if !super::auto::claim_allowed(&self.app, target, &registration) {
-                return None;
-            }
-            client
+        anyhow::ensure!(
+            registration.has_capability(RUNTIME_TASK_DELIVERY_V1),
+            MulticaError::RuntimeOffline
+        );
+        if automatic {
+            anyhow::ensure!(
+                super::auto::claim_allowed(&self.app, target, &registration),
+                LaunchError::NotClaimable
+            );
         } else {
-            self.client()?
-        };
-        let task = match tauri::async_runtime::block_on(async {
+            anyhow::ensure!(
+                expected_registration == Some(registration_id.as_str()),
+                MulticaError::RuntimeOffline
+            );
+        }
+        let task = tauri::async_runtime::block_on(async {
             if automatic {
                 client
                     .daemon_claim_task_auto(&target.scope.runtime_id, &target.remote_task_id)
@@ -1099,33 +1134,33 @@ impl<R: Runtime> HttpGateway<R> {
                     .daemon_claim_task(&target.scope.runtime_id, &target.remote_task_id)
                     .await
             }
-        }) {
-            Ok(Some(task)) => task,
-            Ok(None) | Err(_) => return None,
-        };
+        })
+        .map_err(|error| match error {
+            MulticaError::AuthFailed(_) => MulticaError::ClaimForbidden,
+            MulticaError::NetworkFailed(_) => MulticaError::ClaimUnconfirmed,
+            other => other,
+        })?
+        .ok_or(LaunchError::NotClaimable)?;
         let now = Instant::now();
-        // An answer the instance's negotiated contract forbids (E2: no `flow.inputs`) is refused
-        // like any malformed one: the claimed task goes back to the queue, never to an Agent.
+        // A confirmed claim rejected before handoff is released once with the
+        // original client. Never release an unknown transport/decode outcome.
+        let release = || {
+            let _ = tauri::async_runtime::block_on(
+                client.daemon_release_task(&target.scope.runtime_id, &target.remote_task_id),
+            );
+        };
         let (claim, mut stored) =
-            match map_claim(target, task, now, CLAIM_TTL, Negotiated::of(&registration)) {
-                Ok(mapped) => mapped,
-                Err(_) => {
-                    let _ = tauri::async_runtime::block_on(
-                        client
-                            .daemon_release_task(&target.scope.runtime_id, &target.remote_task_id),
-                    );
-                    return None;
-                }
-            };
+            map_claim(target, task, now, CLAIM_TTL, Negotiated::of(&registration))
+                .inspect_err(|_| release())?;
         match self.registration_status(target) {
             RegistrationStatus::Active(current) if current.registration_id == registration_id => {}
             RegistrationStatus::Mismatch | RegistrationStatus::Active(_) => {
-                let _ = tauri::async_runtime::block_on(
-                    client.daemon_release_task(&target.scope.runtime_id, &target.remote_task_id),
-                );
-                return None;
+                release();
+                return Err(MulticaError::RuntimeOffline.into());
             }
-            RegistrationStatus::Unavailable => {}
+            // Keep the original pin on transient contention. Desktop rechecks it
+            // before handoff; a later registration cannot adopt this token.
+            RegistrationStatus::Unavailable(_) => {}
         }
         stored.registration_id = registration_id;
         let key = TokenKey::from_target(target);
@@ -1145,12 +1180,10 @@ impl<R: Runtime> HttpGateway<R> {
                 lease_stop,
                 now + CLAIM_TTL,
             );
-            Some(claim)
+            Ok(claim)
         } else {
-            let _ = tauri::async_runtime::block_on(
-                client.daemon_release_task(&target.scope.runtime_id, &target.remote_task_id),
-            );
-            None
+            release();
+            Err(MulticaError::RuntimeOffline.into())
         }
     }
 
@@ -1161,18 +1194,24 @@ impl<R: Runtime> HttpGateway<R> {
         }
     }
 
-    fn client(&self) -> Option<MulticaClient> {
-        let desktop = self.app.try_state::<DesktopState>()?;
+    fn client(&self) -> Result<MulticaClient, MulticaError> {
+        let desktop = self
+            .app
+            .try_state::<DesktopState>()
+            .ok_or(MulticaError::RuntimeOffline)?;
         desktop
             .try_read_config(client_from_config)
-            .ok()
-            .flatten()
-            .flatten()
+            .map_err(|_| MulticaError::RuntimeOffline)?
+            .ok_or(MulticaError::RuntimeBusy)?
+            .ok_or(MulticaError::RuntimeOffline)
     }
 
     // Member reads may outlive the task token, but not the account/workspace binding.
-    fn member_client(&self, target: &Target) -> Option<MulticaClient> {
-        let shared = bridge::shared_multica_state(&self.app)?;
+    fn member_client(
+        &self,
+        target: &Target,
+    ) -> Result<(MulticaClient, Arc<RuntimeRegistration>), MulticaError> {
+        let shared = bridge::shared_multica_state(&self.app).ok_or(MulticaError::RuntimeOffline)?;
         let scope = &target.scope;
         let client = self.client()?;
         super::with_registration(
@@ -1180,13 +1219,13 @@ impl<R: Runtime> HttpGateway<R> {
             &shared,
             &scope.workspace_id,
             target.generation,
-            super::Access::Required,
+            super::Access::Admission,
             |origin, registration, _| {
                 (origin == scope.origin && registration.runtime_id == scope.runtime_id)
-                    .then_some(client)
+                    .then_some((client, registration))
             },
-        )
-        .ok()?
+        )?
+        .ok_or(MulticaError::RuntimeOffline)
     }
 
     // A retained claim stops its prepare lease only after a confirmed start. The same
@@ -1210,7 +1249,7 @@ impl<R: Runtime> HttpGateway<R> {
         {
             return false;
         }
-        let Some(client) = self.member_client(target) else {
+        let Ok((client, _)) = self.member_client(target) else {
             return false;
         };
         let same_claim = |table: &mut TokenTable| {
@@ -1249,13 +1288,17 @@ impl<R: Runtime> HttpGateway<R> {
     /// table lock. The instance carries the id and the capabilities together.
     fn registration_status(&self, target: &Target) -> RegistrationStatus {
         let Some(shared) = bridge::shared_multica_state(&self.app) else {
-            return RegistrationStatus::Unavailable;
+            return RegistrationStatus::Unavailable(MulticaError::RuntimeOffline);
         };
-        let Ok(state) = shared.try_lock() else {
-            return RegistrationStatus::Unavailable;
+        let state = match shared.try_lock() {
+            Ok(state) => state,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return RegistrationStatus::Unavailable(MulticaError::RuntimeBusy);
+            }
+            Err(_) => return RegistrationStatus::Unavailable(MulticaError::RuntimeOffline),
         };
         if state.auth_invalidated {
-            return RegistrationStatus::Unavailable;
+            return RegistrationStatus::Unavailable(MulticaError::TokenInvalid(String::new()));
         }
         match state.runtime_ids.get(&target.scope.workspace_id) {
             Some(registration)
@@ -1284,7 +1327,7 @@ impl<R: Runtime> HttpGateway<R> {
             RegistrationStatus::Active(_) | RegistrationStatus::Mismatch => {
                 Err(RegistrationError::Mismatch)
             }
-            RegistrationStatus::Unavailable => Err(RegistrationError::Unavailable),
+            RegistrationStatus::Unavailable(_) => Err(RegistrationError::Unavailable),
         }
     }
 
@@ -1357,7 +1400,11 @@ impl<R: Runtime> HttpGateway<R> {
             }
             Err(RegistrationError::Unavailable) => return None,
         };
-        Some((self.client()?.with_token(token), issue_id, registration))
+        Some((
+            self.client().ok()?.with_token(token),
+            issue_id,
+            registration,
+        ))
     }
 }
 
@@ -1431,38 +1478,38 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
         Some(rules)
     }
 
-    fn ready(&self, target: &Target) -> bool {
-        if self.client().is_none() {
-            return false;
-        }
-        let Some(shared) = bridge::shared_multica_state(&self.app) else {
-            return false;
-        };
-        let Ok(state) = shared.try_lock() else {
-            return false;
-        };
-        if state.auth_invalidated {
-            return false;
-        }
-        state
-            .runtime_ids
-            .get(&target.scope.workspace_id)
-            .is_some_and(|registration| {
-                registration.runtime_id == target.scope.runtime_id
-                    && registration.has_capability(RUNTIME_TASK_DELIVERY_V1)
-            })
+    fn ready(&self, target: &Target) -> anyhow::Result<()> {
+        self.client()?;
+        self.claim_registration(target)?;
+        Ok(())
     }
 
-    fn claim_queued(&self, target: &Target) -> Option<Claim> {
-        self.claim(target, false)
+    fn claim_queued(
+        &self,
+        target: &Target,
+        expected_registration: Option<&str>,
+    ) -> anyhow::Result<Claim> {
+        self.claim(target, false, expected_registration)
     }
 
-    fn claim_queued_auto(&self, target: &Target) -> Option<Claim> {
-        self.claim(target, true)
+    fn claim_queued_auto(&self, target: &Target) -> anyhow::Result<Claim> {
+        self.claim(target, true, None)
     }
 
     fn forget_claim(&self, target: &Target) {
         self.remove_claim(target);
+    }
+
+    fn abandon_unstarted(&self, target: &Target, registration_id: &str) {
+        let key = TokenKey::from_target(target);
+        if let Ok(mut table) = self.claims.lock()
+            && table
+                .entries
+                .get(&key)
+                .is_some_and(|claim| claim.registration_id == registration_id && !claim.started())
+        {
+            table.remove(&key);
+        }
     }
 
     fn register(&self, target: &Target, task: &DeliveryTask, _run: &RunState) -> bool {
@@ -1508,13 +1555,13 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
         match self.registration_check(target, &registration_id) {
             Ok(_) => {}
             Err(RegistrationError::Mismatch) => {
-                self.remove_claim(target);
+                self.abandon_unstarted(target, &registration_id);
                 return false;
             }
             Err(RegistrationError::Unavailable) => return false,
         }
-        let Some(client) = self.client() else {
-            self.remove_claim(target);
+        let Ok(client) = self.client() else {
+            self.abandon_unstarted(target, &registration_id);
             return false;
         };
         let outcome =
@@ -1579,7 +1626,7 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
         // The execution has ended, so its claim has no further use whatever the
         // server answers. The request is made once, with the daemon token.
         self.remove_claim(target);
-        let Some(client) = self.client() else {
+        let Ok(client) = self.client() else {
             return false;
         };
         tauri::async_runtime::block_on(client.daemon_fail_task(
@@ -1651,7 +1698,7 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
         if attachment_list {
             body.set_attachment_ids(request.attachment_ids);
         }
-        let Some(client) = self.client() else {
+        let Ok(client) = self.client() else {
             return SubmissionReply::Rejected;
         };
         let task_client = client.with_token(token);
@@ -1960,10 +2007,21 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
 
     /// A task claimed but never started goes back to the queue; the in-memory claim ends with it.
     fn release(&self, target: &Target) -> bool {
-        self.remove_claim(target);
-        let Some(client) = self.client() else {
+        let key = TokenKey::from_target(target);
+        let Some(registration) = self.claims.lock().ok().and_then(|mut table| {
+            if table.get(&key, Instant::now())?.started() {
+                return None;
+            }
+            Some(table.remove(&key)?.registration_id)
+        }) else {
             return false;
         };
+        let Ok((client, _)) = self.member_client(target) else {
+            return false;
+        };
+        if self.registration_check(target, &registration).is_err() {
+            return false;
+        }
         let outcome = tauri::async_runtime::block_on(
             client.daemon_release_task(&target.scope.runtime_id, &target.remote_task_id),
         );
@@ -1973,7 +2031,7 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
     /// T2: whether the server still holds this task for this runtime, read with the daemon
     /// credential. `None` when the status could not be read.
     fn task_live(&self, target: &Target) -> Option<bool> {
-        let client = self.member_client(target)?;
+        let (client, _) = self.member_client(target).ok()?;
         let status =
             tauri::async_runtime::block_on(client.daemon_task_status(&target.remote_task_id));
         task_live_from_status(status.ok()?.as_deref())
@@ -1991,7 +2049,7 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
             return None;
         }
         let issue_id = task_issue_id(task)?;
-        let client = self.member_client(target)?;
+        let (client, _) = self.member_client(target).ok()?;
         let detail = tauri::async_runtime::block_on(
             client.get_issue_detail(&target.scope.workspace_id, issue_id),
         );

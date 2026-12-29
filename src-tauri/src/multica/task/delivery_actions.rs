@@ -289,7 +289,7 @@ fn ready_gateway<R: Runtime>(pinned: &Pinned<R>) -> CommandResult<Arc<dyn Gatewa
     if !pinned.registration.has_capability(RUNTIME_TASK_DELIVERY_V1) {
         return Err(unavailable());
     }
-    if !gateway.ready(&pinned.target()) {
+    if gateway.ready(&pinned.target()).is_err() {
         return Err(pending::ipc_error(MulticaError::RuntimeOffline));
     }
     pinned.ensure_idle()?;
@@ -302,7 +302,7 @@ fn writable_rules(
     target: &Target,
     record: &DeliveryRecord,
 ) -> Option<NodeRules> {
-    if !gateway.ready(target)
+    if gateway.ready(target).is_err()
         || !gateway.live(target, &record.task, record.output_schema.as_deref())
     {
         return None;
@@ -649,7 +649,7 @@ pub(crate) async fn get_local_delivery_state<R: Runtime>(
         if !managed.gateway.holds_claim(&target) {
             return archived_delivery(&app, &managed.local, snapshot);
         }
-        let idle = pinned.ensure_idle().is_ok() && managed.gateway.ready(&target);
+        let idle = pinned.ensure_idle().is_ok() && managed.gateway.ready(&target).is_ok();
         if unpublished.is_some() && !idle {
             return Ok(None);
         }

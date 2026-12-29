@@ -26,12 +26,12 @@ use gold_band::{
 struct InstalledGateway;
 
 impl Gateway for InstalledGateway {
-    fn ready(&self, _: &Target) -> bool {
-        false
+    fn ready(&self, _: &Target) -> anyhow::Result<()> {
+        anyhow::bail!("offline")
     }
 
-    fn claim_queued(&self, _: &Target) -> Option<Claim> {
-        None
+    fn claim_queued(&self, _: &Target, _: Option<&str>) -> anyhow::Result<Claim> {
+        anyhow::bail!("unavailable")
     }
 
     fn register(&self, _: &Target, _: &DeliveryTask, _: &RunState) -> bool {

@@ -194,7 +194,7 @@ import { scheduledTriggerTarget } from './lib/scheduled-task-navigation';
 import { PersonalAnalyticsPage } from './pages/PersonalAnalyticsPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { createInitialCreateTaskDraft, TaskListPage, type CreateTaskDraftState } from './pages/TaskListPage';
-import { resetConversationComposerDraft, type ConversationComposerRemoteTaskBinding } from '@/lib/conversation-composer-draft';
+import { resetConversationComposerDraft, sameRemoteDraft, type ConversationComposerRemoteTaskBinding } from '@/lib/conversation-composer-draft';
 import { useEventDrivenRefresh } from '@/lib/use-event-driven-refresh';
 import { GitRequirementDialog } from '@/components/git/GitRequirementDialog';
 import { GitBranchPickerSnapshotProvider } from '@/components/git/GitBranchPickerSnapshotContext';
@@ -1197,8 +1197,8 @@ export function App() {
   const preferenceSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const conversationWorkLocationSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const preferenceSaveGenerationRef = useRef(0);
-  const selectDraftConversationWorkspace = useCallback((projectId: string | null) => {
-    composerDraftRef.current?.changeWorkspace(projectId);
+  const selectDraftConversationWorkspace = useCallback((projectId: string | null, removedProjectId?: string) => {
+    composerDraftRef.current?.changeWorkspace(projectId, removedProjectId);
     setDraftConversationWorkspaceId(projectId);
   }, []);
   // A saved Direct Agent selects the provider, never authorizes a send.
@@ -2328,10 +2328,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
         // best-effort：事件驱动刷新失败不阻断 UI，手动操作仍会触发正常刷新。
       }
     },
-    [notify => subscribeRemoteTaskUpdates((_, __, errorCode) => {
-      if (errorCode) setError(displayAppError(t, { code: errorCode, params: {} }));
-      notify();
-    })],
+    [subscribeRemoteTaskUpdates],
   );
 
   useEffect(() => {
@@ -3291,7 +3288,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
           });
           activeWorkspaceIdRef.current = transition.activeWorkspaceId;
           setActiveWorkspaceId(transition.activeWorkspaceId);
-          selectDraftConversationWorkspace(transition.draftWorkspaceId);
+          selectDraftConversationWorkspace(transition.draftWorkspaceId, projectId);
           if (transition.navigateHome) {
             conversationRunRef.current = null;
             setConversationRun(null);
@@ -3433,16 +3430,32 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
   function executeRemoteTask({ preview, group, task }: RemoteTaskExecuteTarget) {
     const draft = composerDraftRef.current;
     if (!draft || conversationPageRef.current.kind !== 'remote-tasks' || preview.execution !== 'ready') return;
-    if (draft.occupied || homeConnection || busy || remoteSubmitPending.current) {
-      setError(t('acp.promptQueue.editDraftOccupied'));
+    if (busy || remoteSubmitPending.current) {
+      setError(t('acp.processing'));
       return;
     }
-    draft.prefillRemoteTask(remoteTaskDraftText(t('remote.queue.supplementLabel'), preview), {
+    const binding = {
       locator: remoteTaskLocator(preview),
       sourceContent: preview.content,
       title: remoteTaskDraftTitle(round => t('remote.queue.round', { round }), group, task),
+    };
+    if (!sameRemoteDraft(draft.submission, binding)) conversationWorkspaceStore.closeDraftInputTabs();
+    draft.prefillRemoteTask(remoteTaskDraftText(t('remote.queue.supplementLabel'), preview), binding, {
+      projectId: defaultProjectId, connection: homeConnection,
     });
+    setHomeConnection(null);
     onSelectConversation({ kind: 'conversation-home' });
+  }
+
+  function finishHomeDraft(draft: ConversationComposerDraftBoundaryHandle) {
+    const scope = draft.parkedScope;
+    resetConversationComposerDraft(draft);
+    if (scope && conversationSidebarRef.current.workspaces.some(workspace => workspace.projectId === scope.projectId)) {
+      selectDraftConversationWorkspace(scope.projectId);
+      setHomeConnection(scope.connection);
+    } else {
+      setHomeConnection(null);
+    }
   }
 
   async function submitConversationInput(
@@ -3451,9 +3464,12 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     remoteTask?: ConversationComposerRemoteTaskBinding,
   ) {
     const origin = conversationPageRef.current;
-    const ownsDraft = () => composerDraftRef.current?.remoteTask === remoteTask;
+    const draft = composerDraftRef.current;
+    if (busy || remoteSubmitPending.current) return t('acp.processing');
+    if (!draft || (!remoteTask && draft.submission.kind !== 'send')) return t('acp.promptQueue.editDraftOccupied');
+    const ownsDraft = () => composerDraftRef.current?.submission === draft.submission;
     if (remoteTask) {
-      if (remoteSubmitPending.current || !ownsDraft() || origin.kind !== 'conversation-home') return;
+      if (draft.submission.kind !== 'remote-task' || draft.submission.binding !== remoteTask || origin.kind !== 'conversation-home') return;
       if (input.runMode === 'auto') return t('conversation.composer.remoteTaskRunMode');
       if (homeConnection || input.connectionId || input.forgeSourceTaskId || input.forgeSourceTemplateId || input.forgeSourceItems?.length) {
         return t('acp.promptQueue.editDraftOccupied');
@@ -3474,7 +3490,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     if (!forge && !remoteTask) void updateConversationRunMode(nextMode, input.projectId);
     try {
       const validation = await validateConversationCreate(input);
-      if (remoteTask && (!ownsDraft() || conversationPageRef.current !== origin)) return;
+      if (!ownsDraft() || (remoteTask && conversationPageRef.current !== origin)) return;
       if (!validation.valid) {
         setWorkflowRepairTarget(workflowRepairTargetFromMissingItems(validation.missingItems, input.projectId));
         return validation.missingItems.map((m) => m.code.startsWith('workflow-dependency.')
@@ -3489,13 +3505,14 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
         locator = await startRemoteQueuedTask({ locator: remoteTask.locator, sourceContent: remoteTask.sourceContent, input });
         if (!ownsDraft()) return;
         // A late receipt consumes its own draft but never takes over a different page.
-        resetConversationComposerDraft(composerDraftRef.current);
+        finishHomeDraft(draft);
         if (conversationPageRef.current !== origin) return;
       } else {
         const { task, run } = await createConversationRun(!forge && homeConnection
           ? { ...input, connectionId: homeConnection.id }
           : input);
         applyConversationTask(task);
+        if (!ownsDraft()) return;
         updateConversationSessionFollow('auto', run.sessionTree.selectedSessionKey ?? null, run);
         applyConversationRunSnapshot(run, 'create');
         locator = run;
@@ -3528,14 +3545,13 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
       if (remoteTask) {
         onSelectConversation(page);
       } else {
-        resetConversationComposerDraft(composerDraftRef.current);
-        setHomeConnection(null);
+        finishHomeDraft(draft);
         setConversationPage(page);
         pushRoute('task-orchestration', taskListPage, page);
       }
       return null;
     } catch (err) {
-      if (remoteTask && (!ownsDraft() || conversationPageRef.current !== origin)) return;
+      if (!ownsDraft() || (remoteTask && conversationPageRef.current !== origin)) return;
       const gitRequirementDetailsValue = gitRequirementDetails(err);
       if (gitRequirementDetailsValue) {
         setGitRequirement({
@@ -3650,7 +3666,14 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
           onLoadProfiles={loadProfiles}
           onSubmit={submitConversationInput}
           onCreateScheduledTask={async (input) => {
-            await createScheduledTask(input);
+            const draft = composerDraftRef.current;
+            setBusy(true);
+            try {
+              await createScheduledTask(input);
+              if (draft?.parkedScope && composerDraftRef.current?.submission === draft.submission) finishHomeDraft(draft);
+            } finally {
+              setBusy(false);
+            }
           }}
           onScheduledTaskCreated={scheduledTaskCreatedNotice.show}
           onOpenAgentManagement={() => onSelectConversation({ kind: 'agents' })}
