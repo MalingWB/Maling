@@ -401,19 +401,26 @@ fn board_page_maps_groups_plan_states_tasks_and_cursors() {
                 project_name: Some("   ".into()),
                 release_plan_id: None,
                 release_plan_name: Some("ignored".into()),
-                tasks: vec![DaemonTaskBoardRow {
-                    task_id: "task-1".into(),
-                    status: "queued".into(),
-                    project_id: Some("p".into()),
-                    auto_execute: Some(true),
-                    flow_node_run_id: Some("fnr".into()),
-                    node_name: Some("  ".into()),
-                    node_key: Some("dev".into()),
-                    agent_name: Some(" ".into()),
-                    agent_id: Some("agent-1".into()),
-                    round: None,
-                    ..Default::default()
-                }],
+                tasks: vec![
+                    DaemonTaskBoardRow {
+                        task_id: "task-1".into(),
+                        status: "queued".into(),
+                        auto_execute: Some(true),
+                        flow_node_run_id: Some("fnr".into()),
+                        node_name: Some("  ".into()),
+                        node_key: Some("dev".into()),
+                        agent_name: Some(" ".into()),
+                        agent_id: Some("agent-1".into()),
+                        round: None,
+                        ..Default::default()
+                    },
+                    DaemonTaskBoardRow {
+                        task_id: "plain-task".into(),
+                        status: "queued".into(),
+                        auto_execute: Some(true),
+                        ..Default::default()
+                    },
+                ],
                 next_tasks_cursor: Some("   ".into()),
                 ..Default::default()
             },
@@ -429,6 +436,8 @@ fn board_page_maps_groups_plan_states_tasks_and_cursors() {
                 tasks: vec![DaemonTaskBoardRow {
                     task_id: "task-2".into(),
                     status: "running".into(),
+                    auto_execute: Some(true),
+                    flow_node_run_id: Some("fnr-2".into()),
                     node_name: Some("Node".into()),
                     node_key: Some("key".into()),
                     agent_name: Some("Agent".into()),
@@ -465,7 +474,8 @@ fn board_page_maps_groups_plan_states_tasks_and_cursors() {
     assert_eq!(first.project_name, None);
     assert_eq!(first.plan_name, Some(None));
     assert_eq!(first.next_cursor, None);
-    assert_eq!(first.tasks.len(), 1);
+    assert_eq!(first.tasks.len(), 2);
+    assert_eq!(first.tasks[1].auto_execute, None);
     assert_eq!(first.tasks[0].remote_task_id, "task-1");
     assert_eq!(first.tasks[0].node_name, "dev");
     assert_eq!(first.tasks[0].round, 0);
@@ -481,6 +491,7 @@ fn board_page_maps_groups_plan_states_tasks_and_cursors() {
     assert_eq!(second.project_name.as_deref(), Some("Project"));
     assert_eq!(second.plan_name, None);
     assert_eq!(second.next_cursor.as_deref(), Some("tasks-2"));
+    assert_eq!(second.tasks[0].auto_execute, None);
     assert_eq!(second.tasks[0].node_name, "Node");
     assert_eq!(second.tasks[0].round, 2);
     assert_eq!(second.tasks[0].agent_name, "Agent");

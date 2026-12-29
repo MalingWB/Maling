@@ -395,12 +395,9 @@ fn map_group(issue: DaemonTaskBoardIssue) -> RemoteTaskGroupVm {
         .map(|row| {
             let node_name = non_empty(row.node_name).or_else(|| non_empty(row.node_key));
             RemoteBoardTaskVm {
-                // A task from another project must never disappear from the manual queue.
+                // B1 puts project_id on the issue; plain tasks only mirror its auto flag.
                 auto_execute: row.auto_execute.filter(|flag| {
-                    !*flag
-                        || (row.project_id == project_id
-                            && project_id.is_some()
-                            && non_empty(row.flow_node_run_id).is_some())
+                    !*flag || (project_id.is_some() && non_empty(row.flow_node_run_id).is_some())
                 }),
                 needs_attention: false,
                 is_node_task: (node_name.is_some() || non_empty(row.node_id).is_some())

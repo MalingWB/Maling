@@ -281,7 +281,6 @@ pub(crate) fn daemon_id_segment(id: &str) -> bool {
 pub struct DaemonTaskBoardRow {
     pub thread_name: Option<String>,
     pub title: Option<String>,
-    pub project_id: Option<String>,
     pub flow_node_run_id: Option<String>,
     pub auto_execute: Option<bool>,
     #[serde(default)]
