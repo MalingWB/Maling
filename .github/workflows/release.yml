@@ -183,6 +183,7 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NODE_OPTIONS: --max-old-space-size=4096
         with:
           args: --config src-tauri/target/channel/tauri.release.conf.json
           tagName: ${{ env.RELEASE_TAG }}

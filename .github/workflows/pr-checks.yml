@@ -106,6 +106,8 @@ jobs:
         run: npm run web:test
 
       - name: Build frontend
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
         run: npm run web:build
 
   verify:

@@ -48,6 +48,8 @@ jobs:
         run: node scripts/configure-macos-signing.mjs
 
       - name: Build release-profile DevTools DMG
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
         run: npm run build -- --devtools
 
       - name: Verify Intel app and DMG
