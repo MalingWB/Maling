@@ -4,74 +4,29 @@ use std::{
     process::Command,
 };
 
-use crate::config::DiagnosticError;
 use crate::process::{background_command, find_executable_in_paths};
-use serde::Deserialize;
 
-pub(super) const AGENT: &str = "deepseek-harness";
+const AGENT: &str = "deepseek-harness";
 const PACKAGE: &str = "@deepseek-ai/dsh";
+const ACP_ARGS: [&str; 2] = ["--profile", "acp"];
 
-#[derive(Deserialize)]
-#[serde(tag = "code", content = "params")]
-enum ModelWarning {
-    #[serde(rename = "dsh.provider-conflict")]
-    Conflict { provider: String },
-    #[serde(rename = "dsh.provider-invalid")]
-    Invalid { provider: String, profile: Profile },
-    #[serde(rename = "dsh.profile-unreadable")]
-    Unreadable { profile: Profile },
+pub(super) fn uses_model_protocol(agent: &str, args: &[String]) -> bool {
+    // Node prepends an absolute entry point. A linked package can live anywhere.
+    agent == AGENT
+        && (args == ACP_ARGS
+            || matches!(args, [entry, rest @ ..] if Path::new(entry).is_absolute() && rest == ACP_ARGS))
 }
-
-#[derive(Deserialize, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
-enum Profile {
-    Desktop,
-    Web,
-}
-
-pub(super) fn warning(line: &str) -> Option<DiagnosticError> {
-    let json = line
-        .strip_prefix(r#"{"dshModelDiagnostic":"#)?
-        .strip_suffix('}')?;
-    let (code, params) = match serde_json::from_str::<ModelWarning>(json).ok()? {
-        ModelWarning::Conflict { provider } => (
-            "dsh.provider-conflict",
-            serde_json::json!({ "provider": provider }),
-        ),
-        ModelWarning::Invalid { provider, profile } => (
-            "dsh.provider-invalid",
-            serde_json::json!({ "provider": provider, "profile": profile }),
-        ),
-        ModelWarning::Unreadable { profile } => (
-            "dsh.profile-unreadable",
-            serde_json::json!({ "profile": profile }),
-        ),
-    };
-    Some(DiagnosticError {
-        code: code.to_owned(),
-        params,
-        raw: None,
-    })
-}
-const HOST: &str = concat!(
-    include_str!("../../resources/dsh-acp-profiles.cjs"),
-    "\nlaunch(process.argv[1]).catch(() => { report('dsh.start-failed', {}); process.exitCode = 1; });"
-);
 
 pub(super) struct Backend {
     pub node: PathBuf,
-    pub manifest: PathBuf,
+    pub script: PathBuf,
 }
 
 impl Backend {
     pub fn args(&self) -> Vec<String> {
-        vec![
-            "--input-type=commonjs".into(),
-            "-e".into(),
-            HOST.into(),
-            "--".into(),
-            self.manifest.to_string_lossy().into_owned(),
-        ]
+        let mut args = vec![self.script.to_string_lossy().into_owned()];
+        args.extend(ACP_ARGS.map(String::from));
+        args
     }
 }
 
@@ -81,10 +36,10 @@ pub(super) fn resolve(
     args: &[String],
     path: Option<&str>,
 ) -> Option<Backend> {
-    if agent != AGENT || args != ["--profile", "acp"] {
+    if agent != AGENT || args != ACP_ARGS {
         return None;
     }
-    let installation = super::npm::resolve(executable, PACKAGE, "dsh")?;
+    let script = super::npm::resolve(executable, PACKAGE, "dsh")?;
     let node_name = if cfg!(windows) { "node.exe" } else { "node" };
     let local_node = executable.parent()?.join(node_name);
     let node = if local_node.is_file() {
@@ -92,10 +47,7 @@ pub(super) fn resolve(
     } else {
         find_executable_in_paths(node_name, path.map(OsStr::new))?
     };
-    Some(Backend {
-        node,
-        manifest: installation.manifest,
-    })
+    Some(Backend { node, script })
 }
 
 pub(super) fn launch(
@@ -140,19 +92,24 @@ mod tests {
         let args = ["--profile".to_owned(), "acp".to_owned()];
         assert!(launch("custom", &shim, &args, None).is_none());
         assert!(launch(AGENT, &shim, &["web".into()], None).is_none());
+        assert!(uses_model_protocol(AGENT, &args));
+        assert!(!uses_model_protocol("custom", &args));
+        assert!(!uses_model_protocol(
+            AGENT,
+            &["--profile".into(), "web".into()]
+        ));
+        let mut prepared = vec![script.to_str().unwrap().to_owned()];
+        prepared.extend(args);
+        assert!(uses_model_protocol(AGENT, &prepared));
+        prepared[0] = prefix
+            .join("linked/lib/bin.js")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(uses_model_protocol(AGENT, &prepared));
+        prepared.push("--custom".into());
+        assert!(!uses_model_protocol(AGENT, &prepared));
         fs::write(&shim, "custom entry point").unwrap();
         assert!(installation(&shim).is_none());
-    }
-
-    #[test]
-    fn diagnostics_publish_only_the_provider_identity_and_source() {
-        let line = r#"{"dshModelDiagnostic":{"code":"dsh.provider-invalid","params":{"profile":"desktop","provider":"p","headers":"sensitive"},"raw":"sensitive"}}"#;
-        let diagnostic = warning(line).unwrap();
-        assert_eq!(
-            diagnostic.params,
-            serde_json::json!({"profile":"desktop","provider":"p"})
-        );
-        assert!(diagnostic.raw.is_none());
-        assert!(warning("other stderr").is_none());
     }
 }

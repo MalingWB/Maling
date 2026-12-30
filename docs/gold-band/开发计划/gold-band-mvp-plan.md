@@ -1,5 +1,11 @@
 # Gold Band Rust MVP 实现方案
 
+## 2026-12-30 DeepSeek Harness 官方 ACP 启动
+
+- 按[专项方案](acp接入/DeepSeek-Harness公开契约启动与模型Overlay技术方案.md)修复新版 DSH 的初始化断线。新旧两版均直接使用官方 ACP 入口，移除私有引导、跨 profile 合并和菜单变化触发的自动换进程。
+- 只使用 ACP 公布的模型。仅在 Desktop、Web 存在的模型需由用户在 DSH 中配置给 ACP。旧的显式选择不可用时停止发送，未指定模型时使用 DSH 默认值。
+- 两版 npm 安装分别回归握手、建会话和本地选模请求。专项结果与[发布验收](acp接入/DeepSeek-ZCode-Qoder-ACP接入技术方案.md#9-会话恢复与清理验收矩阵)分开记录。完成发布验收后再更新 Catalog。
+
 ## 2026-12-29 修复前端生产构建的 Node.js 堆上限
 
 - `v0.23.0` 的 macOS Intel 构建中，Vite 转换完 5,880 个模块后耗尽了 Node.js 22 约 2 GiB 的默认堆，`beforeBuildCommand` 以 134 退出，打包流程尚未进入 Rust 编译阶段。

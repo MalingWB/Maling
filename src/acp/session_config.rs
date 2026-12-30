@@ -6,7 +6,6 @@ pub const ACP_SESSION_CONFIG_ROLLED_BACK_CODE: &str = "acp.session-config-rolled
 pub const ACP_THOUGHT_LEVEL_CATEGORY: &str = "thought_level";
 pub const ACP_MODEL_CONFIG_CATEGORY: &str = "model_config";
 pub const ACP_MODEL_BOUND_CATALOGS_KEY: &str = "modelBoundCatalogs";
-pub const MODEL_PROVIDER_WARNINGS_KEY: &str = "modelProviderWarnings";
 pub const ACP_MODEL_BOUND_OVERRIDES_KEY: &str = "modelBoundOverrides";
 pub const ACP_CONFIG_OPTION_OVERRIDES_KEY: &str = "configOptionOverrides";
 pub(crate) const ACP_MODEL_SELECTION_REVISION_KEY: &str = "modelSelectionRevision";

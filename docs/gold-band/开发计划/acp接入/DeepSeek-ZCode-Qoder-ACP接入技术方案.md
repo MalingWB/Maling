@@ -100,11 +100,13 @@ AgentCatalogEntry
 
 ### 4.1 DeepSeek Harness
 
-官方入口为 `dsh --profile acp`。`dsh` 是公开 launcher，ACP 是 profile，不是独立公共 bin。用户数据根目录默认 `~/.dsh`；Skill 文件系统提供方读取项目 `.dsh/skills`、项目 `.agents/skills`、用户 `~/.dsh/skills` 与用户 `~/.agents/skills`。
+[官方 ACP 启动方案](DeepSeek-Harness公开契约启动与模型Overlay技术方案.md)记录了 `0.3.0-rc.4` 的启动故障和 2026-12-30 确认的范围。内置 DSH 在两个目标版本均执行 `dsh --profile acp`。由官方 CLI 引导 ACP profile 并加载配置、凭据和插件。自定义命令及参数保持原样。完成专项回归及本文第 9、10 节验收后才能更新 `validatedVersion`。
+
+用户数据根目录默认 `~/.dsh`。Skill 文件系统提供方读取项目 `.dsh/skills`、项目 `.agents/skills`、用户 `~/.dsh/skills` 与用户 `~/.agents/skills`。
 
 DeepSeek Harness 使用仓库内的官方蓝色鲸鱼 SVG。Catalog 在线刷新与离线生成均发布这份资源，客户端在浅色和深色主题下均保留鲸鱼的品牌蓝。
 
-码灵对内置 DSH 的标准 ACP 启动使用已安装 CLI 的原生 profile 引导、Cordis 配置和模型插件。保留 ACP、全局 patch 与正常启动环境，再在进程内按代理商 ID 接入桌面和 Web 两个原生 profile 的模型声明。解析路径使用 DSH 的 `resolveProfileDir` 和 `PROFILE_PATCH_FILENAME`。启动阶段最多额外读取两份文件，处理量随这两份定义的总大小线性增长。每次建立新连接重新读取，模型选择和发送沿用该进程的 ACP 会话。冲突、无效条目和不可读文件通过现有 Agent 诊断展示，诊断只携带代理商 ID 和来源。
+模型列表来自 ACP。码灵不自动导入 Desktop、Web 模型，不写入补丁，也不因诊断发现菜单变化更换进程。仅在其他 profile 配置的模型须先在 DSH 中开放给 ACP。标准入口下显式选模以当前会话的完整选项和应用结果为准，无法确认时拒绝发送。用户未指定模型时由 DSH 决定默认值。
 
 当前验证基线为 `@deepseek-ai/dsh@0.2.1-rc.2`，Node `v22.22.3`。已完成的最小握手证据：
 
@@ -114,7 +116,7 @@ DeepSeek Harness 使用仓库内的官方蓝色鲸鱼 SVG。Catalog 在线刷新
 - `sessionCapabilities` 声明 close/list/resume，未声明 `loadSession`。
 - `session/new` 返回模型和 `reasoning_effort` 配置目录，携带 stdio MCP server 也可建立。
 
-安装上述版本的 DSH 后，可运行 `cargo test -p gold-band --test acp_dsh_model_profiles -- --ignored` 复验模型路由。用例使用临时 `DSH_HOME`，在同一 ACP 会话中依次选择 ACP、桌面端和 Web 端的三个同名模型，核对本地网关实际收到的请求路径。它还校验配置文件内容保持原样，以及配置冲突、删除和损坏后的可用模型与诊断。
+分别用上述基线及 `@deepseek-ai/dsh@0.3.0-rc.4` 配 Node `v24.24.0` 验证启动和选模。使用隔离的 `DSH_HOME` 和回环网关，检查 ACP 能完成握手和建会话，选中的模型实际命中预期地址一次，其他 profile 的配置不被导入或改写。
 
 旧版 `@deepseek-ai/dsh-acp` 的 automation-only 说明不能作为 0.2.1-rc.2 的完整能力依据。当前适配器已经包含 committed thought、通用 tool lifecycle、config update、usage/context update 的事件映射；但握手或源码存在映射不等于 Gold Band 已完成真实显示验收。因此发布前必须执行至少一个真实工具调用回合，确认 thought、tool start/update/completion、usage/context 和最终正文均能进入现有通用事件模型，不能只测文本回复。
 
@@ -460,7 +462,7 @@ DeepSeek 的 `reasoning_effort` 若以 `category=thought_level` 返回，复用�
 ## 18. 2026-12-03 行内新会话启动验收
 
 - **DSH 0.2.2-rc.5** 在空连接 Run 上首先发送 `server/discover`。修复前端点返回 403，DSH 随即以 `gold-band-connections` 工具同步失败结束 `session/new`。修复后同一探测返回 400，随后 `initialize` 和 `tools/list` 均返回 200。真实 TCP 接口测试覆盖该顺序，授权测试覆盖缺少会话头和跨 Run 的请求。
-- **DSH 跨 profile 模型**在同版本实测中还暴露了 Cordis 4.1 的接口变化。加载器返回的句柄与活跃插件实例分开后，原有身份比对跳过了桌面和 Web 的模型。修复后按上下文匹配实例，使用生效配置与原生校验器合并代理商。接口回归覆盖父子实例隔离与原始配置保留。使用 DSH `0.2.1-rc.2` 和 `0.2.2-rc.5` 分别运行真实 CLI 测试，ACP、桌面和 Web 三个来源的同名模型均将请求发到选中代理商的网关。
+- **历史记录 · DSH 跨 profile 模型**　当时曾使用活动插件合并 Desktop、Web 模型，在 `0.2.1-rc.2` 和 `0.2.2-rc.5` 验证三来源路由。该机制已于 2026-12-30 撤回，当前行为见 [§4.1](#41-deepseek-harness)。
 - **ZCode CLI 0.17.1**（Windows npm 包 `zcode-community-cli@0.17.1-2`，桥接器 `0.84.1`）在空 MCP 列表下也复现了 `backend dead`。诊断和 `session/new` 已通过，设置模型时桥接器尝试直接执行 npm 的无扩展名启动脚本。修复后的进程接口测试验证子进程实际收到该安装声明的 `dist/zcode.cjs`。
 - 在 Windows x64 隔离工作区使用本地模拟模型网关，两个版本均完成新建会话、设置模型和首轮回复。空连接 Run 的五个连接工具均出现在模型请求中。ZCode 还在完全移除 MCP 的对照下完成了相同流程。
 - 回归通过 82 项 Rust 连接与适配器测试、3 项桌面端点测试、5 项 DSH 配置测试和 84 项前端相关测试。Rust 库全量并行测试为 2398 项通过、14 项失败、11 项忽略。对这 14 项分别在修改前和修改后串行复测，两次均为 10 项通过，同样的 4 项 Git 用例在读取非 UTF-8 文件时失败。改动的 Rust 文件通过格式检查，全仓格式检查在 6 个原有文件上仍有差异。
