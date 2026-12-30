@@ -3449,10 +3449,6 @@ pub(crate) fn probe_in_dir_with_control(
                 Err,
             );
             runtime.merge_session_config_into_capabilities(&mut capabilities);
-            let warnings = runtime.connection.model_provider_warnings();
-            if !warnings.is_empty() {
-                capabilities[super::session_config::MODEL_PROVIDER_WARNINGS_KEY] = json!(warnings);
-            }
             Ok(AcpDoctorProbe {
                 capabilities,
                 commands,
@@ -3876,6 +3872,14 @@ fn run_prompt_inner(
                 format!("ACP session setup failed: {error}"),
                 None,
             );
+            // A rejected new or resumed session is already open in DSH, but
+            // shutdown can only evict sessions retained in the registry.
+            if !runtime.retain_session_route
+                && runtime.connection.is_standard_dsh()
+                && let Some(entry) = runtime.attached_entry()
+            {
+                evict_attached_session(entry);
+            }
             runtime.shutdown();
             return Err(error);
         }
@@ -6329,6 +6333,28 @@ impl<'a> AcpRuntime<'a> {
         Ok(())
     }
 
+    // DSH's complete ACP option value identifies the route. A saved Web or
+    // Desktop selection may no longer exist in the native ACP profile.
+    fn check_dsh_model(&self, options: Option<&Value>, model: &str, confirmed: bool) -> Result<()> {
+        if !self.connection.is_standard_dsh() {
+            return Ok(());
+        }
+        if !options
+            .and_then(find_model_config_option)
+            .is_some_and(|option| {
+                option_lists_value(option, model) && (!confirmed || option["currentValue"] == model)
+            })
+        {
+            return Err(session_config_value_unavailable_error(
+                "model",
+                "model",
+                model,
+                available_model_ids(options),
+            ));
+        }
+        Ok(())
+    }
+
     /// Applies the effective session configuration for the ACP session.
     fn apply_session_mode_options(
         &mut self,
@@ -6344,6 +6370,7 @@ impl<'a> AcpRuntime<'a> {
         let catalog_at_start = self.config_options.clone();
         let mut model_applied = false;
         if let Some(m) = model.filter(|v| !v.trim().is_empty()) {
+            self.check_dsh_model(self.config_options.as_ref(), m, false)?;
             let available = available_model_ids(self.config_options.as_ref());
             match plan_explicit_session_scalar(
                 new_session,
@@ -6530,6 +6557,7 @@ impl<'a> AcpRuntime<'a> {
         };
         self.capture_session_config(&result);
         let returned_options = result.get("configOptions");
+        self.check_dsh_model(returned_options, &model, true)?;
         let confirmed = returned_options
             .and_then(find_model_config_option)
             .and_then(|option| option.get("currentValue"))
@@ -7566,6 +7594,13 @@ impl<'a> AcpRuntime<'a> {
             &self.paths.attempt_dir,
             crate::acp::timeline::maintenance::LogKind::Timeline,
         )?;
+        if let Some(model) = self
+            .model_override
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+        {
+            self.check_dsh_model(self.config_options.as_ref(), model, true)?;
+        }
         let _prompt_guard = self.connection.begin_prompt(session_id)?;
         let request = self
             .connection

@@ -178,7 +178,7 @@ pub(crate) fn pin_dsh_backend(
     let node = dunce::canonicalize(&backend.node)?;
     config.command = node.to_string_lossy().into_owned();
     config.args = backend.args();
-    Ok(Some((node, backend.manifest)))
+    Ok(Some((node, backend.script)))
 }
 
 /// A prepared launch already owns all backend selections, including the
@@ -431,9 +431,7 @@ fn zcode_backend_for_env(cwd: &Path, env: &BTreeMap<String, String>) -> Option<P
             Some(executable)
         }
         Some("js" | "mjs" | "cjs") => None,
-        _ => {
-            super::npm::resolve(&executable, "zcode-community-cli", CLI_NAME).map(|bin| bin.script)
-        }
+        _ => super::npm::resolve(&executable, "zcode-community-cli", CLI_NAME),
     }
 }
 

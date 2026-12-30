@@ -770,7 +770,6 @@ export interface ManagedAgentDiagnosticVm {
   status: string;
   available: boolean;
   error?: AppErrorVm | null;
-  warnings?: AppErrorVm[];
   checkedAt: string;
 }
 

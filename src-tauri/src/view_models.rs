@@ -325,8 +325,6 @@ pub struct ManagedAgentDiagnosticVm {
     pub status: String,
     pub available: bool,
     pub error: Option<DiagnosticError>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<DiagnosticError>,
     pub checked_at: String,
 }
 
@@ -1659,15 +1657,6 @@ pub(crate) fn managed_agent_vm(
                 .to_string(),
                 available,
                 error: diagnostic.error.clone(),
-                warnings: diagnostic
-                    .capabilities
-                    .as_ref()
-                    .filter(|_| available)
-                    .and_then(|value| {
-                        value.get(gold_band::acp::session_config::MODEL_PROVIDER_WARNINGS_KEY)
-                    })
-                    .and_then(|value| serde_json::from_value(value.clone()).ok())
-                    .unwrap_or_default(),
                 checked_at: diagnostic.checked_at.clone(),
             }
         }),
@@ -8618,10 +8607,10 @@ mod tests {
     }
 
     #[test]
-    fn healthy_agent_diagnostic_exposes_model_provider_warnings() {
-        let id: ManagedAgentId = "deepseek-harness".parse().unwrap();
+    fn healthy_agent_diagnostic_exposes_acp_model_options() {
+        let id: ManagedAgentId = "registry-acp-model-test".parse().unwrap();
         let config = ManagedAgentConfig::from_catalog(
-            gold_band::agent_catalog::builtin_agent(id.as_str()).unwrap(),
+            gold_band::agent_catalog::builtin_agent("deepseek-harness").unwrap(),
         );
         let diagnostic = gold_band::config::ProviderDiagnosticSnapshot {
             available: true,
@@ -8629,15 +8618,23 @@ mod tests {
             error: None,
             config_fingerprint: Some("checked-launch".into()),
             capabilities: Some(serde_json::json!({
-                "modelProviderWarnings": [{"code":"dsh.provider-conflict","params":{"provider":"example"}}]
+                "configOptions": [{
+                    "id": "model", "category": "model", "type": "select", "name": "Model",
+                    "currentValue": "acp-model", "options": [{"value": "acp-model", "name": "ACP Model"}]
+                }]
             })),
         };
         gold_band::config::activate_agent_launch(&id, diagnostic.config_fingerprint.as_deref());
-        let projected = managed_agent_vm(&id, &config, Some(&diagnostic), 1)
-            .diagnostic
-            .unwrap();
+        let vm = managed_agent_vm(&id, &config, Some(&diagnostic), 1);
+        gold_band::config::activate_agent_launch(&id, None);
+        let projected = vm.diagnostic.unwrap();
+        assert_eq!(projected.status, "healthy");
         assert!(projected.available);
-        assert_eq!(projected.warnings[0].params["provider"], "example");
+        assert!(projected.error.is_none());
+        let models = vm.supported_models.unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "acp-model");
+        assert_eq!(models[0].name, "ACP Model");
     }
 
     #[test]

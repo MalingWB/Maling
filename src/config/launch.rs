@@ -558,11 +558,12 @@ mod tests {
             Path::new(&original.adapter.command),
             dunce::canonicalize(second.join(node)).unwrap()
         );
-        assert_eq!(original.adapter.args.len(), 5);
+        assert_eq!(original.adapter.args.len(), 3);
         assert_eq!(
-            Path::new(&original.adapter.args[4]),
-            dunce::canonicalize(package.join("package.json")).unwrap()
+            Path::new(&original.adapter.args[0]),
+            dunce::canonicalize(package.join("lib/bin.js")).unwrap()
         );
+        assert_eq!(original.adapter.args[1..], ["--profile", "acp"]);
 
         fs::write(prefix.join(node), b"adjacent").unwrap();
         let adjacent = resolve();
