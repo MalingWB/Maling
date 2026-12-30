@@ -491,7 +491,7 @@ impl ManagedTranscript {
             };
         let live = owns.clone();
         let project = app.paths.project_id.clone();
-        let app = app.with_acp_live_update(Arc::new(move |context, mut event, _| {
+        let app = app.with_acp_live_update(Arc::new(move |context, event, _| {
             observe(&context, &event);
             if is_reported_event(&event)
                 && gold_band::acp::branches::event_branch_id(&event)
@@ -504,31 +504,6 @@ impl ManagedTranscript {
                 )
                 && let Some(reporter) = reporter.upgrade()
             {
-                // A tool may be writing or reading the private delivery directory.
-                // Even title and updates may contain a command, path or draft.
-                // Only the ACP operation kind and terminal status are public.
-                if matches!(event.kind.as_str(), "toolCall" | "toolCallUpdate") {
-                    let kind = event.raw.as_ref().and_then(|raw| {
-                        raw.get("kind")
-                            .or_else(|| raw.pointer("/toolCall/kind"))?
-                            .as_str()
-                    });
-                    event.title = Some(
-                        match kind {
-                            Some(
-                                kind @ ("read" | "edit" | "delete" | "move" | "search" | "execute"
-                                | "fetch" | "switch_mode"),
-                            ) => kind,
-                            _ => "tool",
-                        }
-                        .to_owned(),
-                    );
-                    event.raw = event
-                        .status
-                        .as_deref()
-                        .filter(|status| matches!(*status, "completed" | "failed" | "cancelled"))
-                        .map(|status| serde_json::json!({"rawOutput": status}));
-                }
                 let mut state = reporter.lock();
                 if !state.closing && !state.stopped && !state.settled {
                     state.project.observe_for(&context, &event);

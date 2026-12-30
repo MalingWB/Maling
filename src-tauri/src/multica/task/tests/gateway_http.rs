@@ -253,7 +253,7 @@ fn send_recorded(
 }
 
 #[test]
-fn managed_transcript_limits_tool_data_and_closes_a_paused_run() {
+fn managed_transcript_reports_tool_data_and_closes_a_paused_run() {
     use gold_band::app::AcpLiveEventContext;
     use gold_band::provider::AcpLiveTimelinePosition;
     let Some(home) = isolated_home() else { return };
@@ -287,23 +287,41 @@ fn managed_transcript_limits_tool_data_and_closes_a_paused_run() {
         outer_node_id: None,
         outer_attempt_id: None,
     };
-    let mut event = gold_band::acp::events::normalize_session_update(
-        1,
-        None,
-        &json!({"sessionUpdate":"tool_call", "toolCallId":"tool", "kind":"edit", "status":"completed", "title":"Write result.json", "rawInput":{"file_path":"private/result.json", "content":"unapproved draft"}, "rawOutput":"unapproved draft"}),
-    );
-    event.kind = "toolCall".into();
-    event.status = Some("completed".into());
-    let emit = |ctx, event: &gold_band::acp::events::AcpUiEvent| {
-        worker.acp_live_update_for(ctx).unwrap()(event, AcpLiveTimelinePosition::transient(1))
+    let emit = |ctx, seq, update| {
+        let event = gold_band::acp::events::normalize_session_update(seq, None, &update);
+        worker.acp_live_update_for(ctx).unwrap()(&event, AcpLiveTimelinePosition::transient(1))
             .unwrap()
     };
-    emit(context.clone(), &event);
+    let tools = [
+        (
+            "Write",
+            "edit",
+            json!({"file_path":"private/result.json", "content":"unapproved draft"}),
+            "file written",
+        ),
+        ("Bash", "execute", json!({"command":"pwd"}), "/workspace"),
+        (
+            "Read",
+            "read",
+            json!({"file_path":"private/result.json"}),
+            "unapproved draft",
+        ),
+    ];
+    for (index, (title, kind, input, output)) in tools.iter().enumerate() {
+        emit(
+            context.clone(),
+            index as u64 + 1,
+            json!({"sessionUpdate":"tool_call", "toolCallId":format!("tool-{index}"), "kind":kind,
+                "status":"completed", "title":title, "rawInput":input, "rawOutput":output}),
+        );
+    }
     // Same display IDs, but the task's UUID no longer belongs to this producer.
     context.task_uuid = Some("different".into());
-    event.kind = "textDelta".into();
-    event.content = Some("unrelated run".into());
-    emit(context.clone(), &event);
+    emit(
+        context.clone(),
+        4,
+        json!({"sessionUpdate":"agent_message_chunk", "content":{"type":"text", "text":"unrelated run"}}),
+    );
     worker.emit_lifecycle_event(RuntimeLifecycleEvent::RunPaused {
         event_id: "pause".into(),
         occurred_at: run.started_at.clone(),
@@ -333,15 +351,20 @@ fn managed_transcript_limits_tool_data_and_closes_a_paused_run() {
         .collect();
     let serial = json!(messages).to_string();
     assert!(!serial.contains("unrelated run"), "{serial}");
-    assert!(
-        !serial.contains("result.json") && !serial.contains("unapproved draft"),
-        "{serial}"
-    );
-    assert!(messages.iter().any(|m| m["type"] == "tool_use"), "{serial}");
-    assert!(
-        messages.iter().any(|m| m["type"] == "tool_result"),
-        "{serial}"
-    );
+    for (tool, _, input, output) in tools {
+        assert!(
+            messages
+                .iter()
+                .any(|m| m["type"] == "tool_use" && m["tool"] == tool && m["input"] == input),
+            "{serial}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m["type"] == "tool_result" && m["tool"] == tool && m["output"] == output),
+            "{serial}"
+        );
+    }
     assert!(messages.iter().any(|m| m["type"] == "error"), "{serial}");
 }
 
@@ -512,7 +535,6 @@ async fn http_gateway_claims_starts_executes_and_submits_pass_over_contract_http
         );
         assert!(!request.contains("mat_http_fixture"));
         assert!(!request.contains("Gold Band remote task delivery"));
-        assert!(!request.contains("result.json"));
         let body: serde_json::Value = serde_json::from_str(request_body(request)).unwrap();
         if request.starts_with("POST /api/daemon/tasks/remote-task/messages ") {
             messages.extend_from_slice(body["messages"].as_array().unwrap());
