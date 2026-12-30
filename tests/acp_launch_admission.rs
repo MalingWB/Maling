@@ -32,6 +32,16 @@ use std::{
 
 const TARGET: &str = "GOLD_BAND_LAUNCH_ADMISSION_FIXTURE";
 const WATCHDOG: Duration = Duration::from_secs(10);
+const NATIVE_MODEL: &str = r#"["native","shared"]"#;
+const OTHER_MODEL: &str = r#"["other","shared"]"#;
+
+fn model_menu(current: &Value) -> Value {
+    json!([{"category":"model","id":"model","type":"select","currentValue":current,
+    "options":[
+        {"group":"native","options":[{"value":NATIVE_MODEL,"name":"shared"}]},
+        {"group":"other","options":[{"value":OTHER_MODEL,"name":"shared"}]}
+    ]}])
+}
 
 fn wait_until(ready: impl Fn() -> bool) -> bool {
     let deadline = Instant::now() + WATCHDOG;
@@ -63,12 +73,42 @@ fn launch_adapter() {
         let frame: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let Some(id) = frame.get("id") else { continue };
         let result = match frame["method"].as_str().unwrap() {
+            "initialize" if target == "selection" => {
+                json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{},"resume":{}}}})
+            }
             "initialize" => {
                 json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{}}}})
             }
             "session/new" => {
                 sessions += 1;
-                json!({"sessionId":format!("s-{pid}-{sessions}")})
+                let mut session = json!({"sessionId":format!("s-{pid}-{sessions}")});
+                if target == "selection" && !Utf8Path::new("no-menu").exists() {
+                    session["configOptions"] = model_menu(&json!(NATIVE_MODEL));
+                }
+                session
+            }
+            "session/resume" if target == "selection" => {
+                assert_eq!(frame["params"]["sessionId"], "saved");
+                sessions += 1;
+                fs::File::create_new("active-saved").unwrap();
+                json!({"configOptions":model_menu(&json!(NATIVE_MODEL))})
+            }
+            "session/set_config_option" if target == "selection" => {
+                let value = &frame["params"]["value"];
+                fs::write("requested-model", value.as_str().unwrap()).unwrap();
+                if Utf8Path::new("no-confirmation").exists() {
+                    json!({})
+                } else {
+                    json!({"configOptions":model_menu(value)})
+                }
+            }
+            "session/close" if target == "selection" => {
+                let session = frame["params"]["sessionId"].as_str().unwrap();
+                if session == "saved" {
+                    fs::remove_file("active-saved").unwrap();
+                }
+                fs::File::create_new(format!("closed-{session}-{sessions}")).unwrap();
+                json!({})
             }
             "session/prompt" => {
                 fs::File::create_new(format!("prompt-{target}-{pid}-{sessions}")).unwrap();
@@ -175,6 +215,17 @@ impl Fixture {
         attempt: &str,
         admitted: impl FnOnce(),
     ) -> Result<AcpLifecycleHeader> {
+        self.submit_model(app, attempt, None, None, admitted)
+    }
+
+    fn submit_model(
+        &self,
+        app: &App,
+        attempt: &str,
+        model: Option<&str>,
+        resume: Option<&str>,
+        admitted: impl FnOnce(),
+    ) -> Result<AcpLifecycleHeader> {
         let launch = app.resolve_agent_launch(self.id.as_str())?;
         let dir = self.cwd().join(attempt);
         initialize_standalone_agent_timeline_storage(&dir).unwrap();
@@ -234,12 +285,16 @@ impl Fixture {
             self.cwd().to_owned(),
             dir,
             &prompt,
-            SessionMode::New,
+            if resume.is_some() {
+                SessionMode::Continue
+            } else {
+                SessionMode::New
+            },
             None,
             false,
-            None,
+            model.map(str::to_owned),
             Default::default(),
-            None,
+            resume.map(|id| json!({"acpSessionId":id})),
             false,
             false,
             false,
@@ -311,6 +366,92 @@ fn completed(header: AcpLifecycleHeader) {
     assert_eq!(header.live_turn_activity, AcpLiveTurnActivity::Idle);
     assert_eq!(header.latest_turn_status, AcpLatestTurnStatus::Completed);
     assert_eq!(header.stop_reason.as_deref(), Some("end_turn"));
+}
+
+#[test]
+fn dsh_prompts_only_after_confirming_the_full_acp_model_value() {
+    let fixture = Fixture::new("deepseek-harness");
+    let mut app = fixture.app("selection");
+    // Exercise standard argv without requiring an installed DSH.
+    let exe = std::env::current_exe().unwrap();
+    let command = format!(
+        r#""{}" --ignored --exact launch_adapter --nocapture"#,
+        exe.display()
+    );
+    #[cfg(windows)]
+    let cli = {
+        let path = fixture.cwd().join("dsh.cmd");
+        fs::write(&path, format!("@echo off\r\n{command}\r\n")).unwrap();
+        path
+    };
+    #[cfg(unix)]
+    let cli = {
+        use std::os::unix::fs::PermissionsExt;
+        let path = fixture.cwd().join("dsh");
+        fs::write(&path, format!("#!/bin/sh\nexec {command}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    app.config
+        .agents
+        .get_mut(&fixture.id)
+        .unwrap()
+        .executable_path = Some(cli.into_string());
+    fixture.activate(&app);
+    completed(fixture.submit(&app, "default", || {}).unwrap());
+    completed(
+        fixture
+            .submit_model(&app, "selected", Some(OTHER_MODEL), None, || {})
+            .unwrap(),
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.cwd().join("requested-model")).unwrap(),
+        OTHER_MODEL
+    );
+    assert_eq!(fixture.count("prompt-"), 2);
+    let closed = fixture.count("closed-");
+    let removed = Some(r#"["desktop-old","shared"]"#);
+    let stale = fixture.submit_model(&app, "stale", removed, None, || {});
+    let resumed = fixture.submit_model(&app, "resume", removed, Some("saved"), || {});
+    fs::write(fixture.cwd().join("no-confirmation"), []).unwrap();
+    let unconfirmed = fixture.submit_model(&app, "unconfirmed", Some(OTHER_MODEL), None, || {});
+    fs::write(fixture.cwd().join("no-menu"), []).unwrap();
+    let no_menu = fixture.submit_model(&app, "missing", Some(OTHER_MODEL), None, || {});
+    assert_eq!(
+        fixture.count("prompt-"),
+        2,
+        "no prompt for stale or unconfirmed models"
+    );
+    for result in [stale, resumed, unconfirmed, no_menu] {
+        assert_eq!(
+            client::doctor_diagnostic_error(&result.unwrap_err()).code,
+            "acp.session-config-value-unavailable"
+        );
+    }
+    assert_eq!(
+        fixture.count("closed-") - closed,
+        4,
+        "release rejected sessions"
+    );
+    fs::remove_file(fixture.cwd().join("no-confirmation")).unwrap();
+    fs::remove_file(fixture.cwd().join("no-menu")).unwrap();
+    completed(
+        fixture
+            .submit_model(&app, "retry", Some(NATIVE_MODEL), Some("saved"), || {})
+            .unwrap(),
+    );
+    assert_eq!(fixture.count("prompt-"), 3);
+    assert_eq!(fixture.count("started-"), 1);
+    // An explicitly configured command and argv retain generic ACP semantics.
+    let fixture = Fixture::new("custom-selection");
+    let custom = fixture.app("selection");
+    fixture.activate(&custom);
+    completed(
+        fixture
+            .submit_model(&custom, "custom", Some("removed"), None, || {})
+            .unwrap(),
+    );
+    assert_eq!(fixture.count("prompt-"), 1);
 }
 
 #[test]

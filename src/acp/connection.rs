@@ -1146,7 +1146,6 @@ pub struct AdapterConnection {
     state: Mutex<AdapterConnectionState>,
     exit_status_logged: AtomicBool,
     stderr_noise_counts: Mutex<BTreeMap<&'static str, u64>>,
-    model_provider_warnings: Mutex<Vec<crate::config::DiagnosticError>>,
     stderr_failures: Mutex<StderrFailureLog>,
     stderr_failures_changed: Condvar,
 }
@@ -1531,7 +1530,6 @@ impl AdapterConnection {
             state: Mutex::new(AdapterConnectionState::Open),
             exit_status_logged: AtomicBool::new(false),
             stderr_noise_counts: Mutex::new(BTreeMap::new()),
-            model_provider_warnings: Mutex::default(),
             stderr_failures: Mutex::new(StderrFailureLog::default()),
             stderr_failures_changed: Condvar::new(),
         });
@@ -1567,6 +1565,10 @@ impl AdapterConnection {
 
     pub fn adapter(&self) -> &ResolvedAcpAdapter {
         &self.adapter
+    }
+
+    pub(super) fn is_standard_dsh(&self) -> bool {
+        super::dsh::uses_model_protocol(&self.provider_id, &self.adapter.args)
     }
 
     pub fn generation(&self) -> u64 {
@@ -1621,13 +1623,6 @@ impl AdapterConnection {
             .map_err(|_| anyhow!("ACP adapter child lock poisoned"))?
             .try_wait()
             .map_err(Into::into)
-    }
-
-    pub fn model_provider_warnings(&self) -> Vec<crate::config::DiagnosticError> {
-        self.model_provider_warnings
-            .lock()
-            .map(|warnings| warnings.clone())
-            .unwrap_or_default()
     }
 
     pub fn wait_for_failure_stderr(&self, timeout: Duration) -> String {
@@ -2670,16 +2665,8 @@ fn append_failure_stderr_text(target: &mut String, line: &str) {
 }
 
 fn log_stderr_line(connection: &AdapterConnection, line: StderrLine) {
-    if connection.provider_id == super::dsh::AGENT
-        && let Some(warning) = super::dsh::warning(line.text.trim())
-    {
-        warn!(agent = %connection.provider_id, code = %warning.code, params = %warning.params, "DSH model configuration");
-        if let Ok(mut warnings) = connection.model_provider_warnings.lock()
-            && warnings.len() < 64
-            && !warnings.contains(&warning)
-        {
-            warnings.push(warning);
-        }
+    if connection.is_standard_dsh() {
+        // CLI diagnostics may contain provider configuration. Keep the ACP error and exit status.
         return;
     }
     match classify_adapter_stderr(&line.text) {

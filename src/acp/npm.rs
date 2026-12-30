@@ -6,15 +6,9 @@ use std::{
 
 const MAX_SHIM_BYTES: u64 = 64 * 1024;
 
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct NpmBin {
-    pub manifest: PathBuf,
-    pub script: PathBuf,
-}
-
 /// Resolve the npm package that owns the selected launcher. Both supported
 /// packages put their bin script one directory below their manifest.
-pub(super) fn resolve(executable: &Path, package: &str, command: &str) -> Option<NpmBin> {
+pub(super) fn resolve(executable: &Path, package: &str, command: &str) -> Option<PathBuf> {
     let real = dunce::canonicalize(executable).ok()?;
     let dir = real.parent()?;
     let direct_script = matches!(
@@ -65,5 +59,5 @@ pub(super) fn resolve(executable: &Path, package: &str, command: &str) -> Option
         None if real != script => return None,
         _ => {}
     }
-    Some(NpmBin { manifest, script })
+    Some(script)
 }

@@ -126,15 +126,16 @@ async function renderAgents(vm: AgentRegistryVm) {
   return container;
 }
 
-it('shows a conflicting provider on a healthy Agent after diagnostics', async () => {
+it('shows healthy ACP status and keeps diagnostics available without failure help', async () => {
   const vm = unhealthyRegistry();
   vm.agents[0].diagnostic = {
     status: 'healthy', available: true, checkedAt: '2026-12-01T00:00:00Z',
-    warnings: [{ code: 'dsh.provider-conflict', params: { provider: 'conflicting-route' } }],
   };
   const container = await renderAgents(vm);
-  expect(container.textContent).toContain(i18n.t('errors.dsh.provider-conflict', { provider: 'conflicting-route' }));
-  expect(container.textContent).not.toContain('errors.dsh.');
+  expect(container.textContent).toContain(i18n.t('agentManagement.status.healthy'));
+  const diagnose = [...container.querySelectorAll('button')].find(button => button.textContent === i18n.t('agentManagement.diagnose'));
+  expect(diagnose?.disabled).toBe(false);
+  expect(container.querySelector(`button[aria-label="${i18n.t('agentManagement.diagnosticHelpLabel')}"]`)).toBeNull();
 });
 
 describe('Agent registry help', () => {
