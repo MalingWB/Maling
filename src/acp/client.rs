@@ -2896,7 +2896,6 @@ struct AcpRuntime<'a> {
     provider_history_replay: ProviderHistoryReplay,
     current_turn_item_ids: HashSet<String>,
     turn_file_worker: Option<crate::acp::turn_files::TurnFileWorker>,
-    turn_file_workspace: Utf8PathBuf,
     active_prompt_turn: Option<AcpPromptTurnIdentity>,
     /// Provider session notifications do not carry a prompt id. When an
     /// attached session is reused, content observed before the next prompt
@@ -5402,7 +5401,6 @@ impl<'a> AcpRuntime<'a> {
             provider_history_replay,
             current_turn_item_ids: HashSet::new(),
             turn_file_worker: None,
-            turn_file_workspace: workspace_dir.clone(),
             active_prompt_turn: None,
             quarantined_provider_item_ids: HashSet::new(),
             pending_retry_prompt_event,
@@ -7086,7 +7084,7 @@ impl<'a> AcpRuntime<'a> {
         };
         self.turn_file_worker = Some(start_file_worker(
             turn_file_store,
-            self.turn_file_workspace.clone(),
+            self.turn_file_workspace()?,
             identity.id.clone(),
             identity.prompt_event_id.clone(),
             identity.started_at.clone(),
@@ -8090,6 +8088,16 @@ impl<'a> AcpRuntime<'a> {
         self.persist_event(&event)
     }
 
+    fn turn_file_workspace(&self) -> Result<Utf8PathBuf> {
+        // The adapter can serve multiple worktrees. The session route retains
+        // the actual cwd across foreground and background runtime handoffs.
+        self.rx
+            .as_ref()
+            .and_then(|pump| pump.session_cwd())
+            .map(Utf8Path::to_owned)
+            .ok_or_else(|| anyhow!("ACP turn file capture requires a bound session cwd"))
+    }
+
     fn capture_turn_file_event(&mut self, event: &AcpUiEvent) -> Result<()> {
         if !matches!(event.kind.as_str(), "toolCall" | "toolCallUpdate") {
             return Ok(());
@@ -8106,7 +8114,7 @@ impl<'a> AcpRuntime<'a> {
                             self.paths.attempt_dir.clone(),
                             self.runtime_policy.turn_file_capture,
                         ),
-                        self.turn_file_workspace.clone(),
+                        self.turn_file_workspace()?,
                         turn,
                         prompt,
                         current_timestamp(),
@@ -13608,6 +13616,25 @@ mod tests {
                     );
                     json!({"result":{"stopReason":"error"}})
                 } else if stall_method == "direct-delivery-transcript" {
+                    let content = ["api", "web"].map(|repo| {
+                        let path = format!("{repo}/src.txt");
+                        let old = std::path::Path::new(&path)
+                            .try_exists()
+                            .unwrap()
+                            .then(|| std::fs::read_to_string(&path).unwrap());
+                        let new = format!("fixture {repo}\n");
+                        std::fs::write(&path, &new).unwrap();
+                        json!({"type":"diff","path":path,"oldText":old,"newText":new})
+                    });
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","method":"session/update","params":{
+                            "sessionId":frame["params"]["sessionId"],
+                            "update":{"sessionUpdate":"tool_call","toolCallId":"fixture-edit",
+                                "title":"Edit fixture files","kind":"edit","status":"completed",
+                                "content":content}
+                        }})
+                    );
                     println!(
                         "{}",
                         json!({"jsonrpc":"2.0","method":"session/update","params":{
@@ -13654,6 +13681,17 @@ mod tests {
                     &mut delivery_node,
                     &mut delivery_attempt,
                 )
+            } else if stall_method == "turn-file-workspace" && frame["method"] == "session/prompt" {
+                println!(
+                    "{}",
+                    json!({"jsonrpc":"2.0","method":"session/update","params":{
+                        "sessionId":frame["params"]["sessionId"],
+                        "update":{"sessionUpdate":"tool_call","toolCallId":"edit",
+                            "title":"Edit","kind":"edit","status":"completed",
+                            "content":[{"type":"diff","path":"src.txt","oldText":"old\n","newText":"new\n"}]}
+                    }})
+                );
+                json!({"result":{"stopReason":"end_turn"}})
             } else if matches!(stall_method.as_str(), "healthy-no-usage" | "optional-mcp")
                 && frame["method"] == "session/prompt"
             {
@@ -14460,7 +14498,30 @@ mod tests {
         fixture: &str,
         turn_id: &str,
     ) -> (anyhow::Result<super::AcpPromptRun>, Value, Vec<Value>) {
-        run_terminal_fixture_prompt(cwd, fixture, &non_runtime_control_test_prompt(turn_id))
+        run_terminal_fixture_prompt(cwd, cwd, fixture, &non_runtime_control_test_prompt(turn_id))
+    }
+
+    #[test]
+    fn turn_file_metadata_uses_session_workspace_not_adapter_root() {
+        use crate::acp::turn_files::{TurnFileStore, change_set_id};
+
+        let root = tempfile::tempdir().unwrap();
+        let adapter = Utf8PathBuf::from_path_buf(root.path().to_path_buf()).unwrap();
+        let session = adapter.join("worktree");
+        let attempt = session.join("attempt");
+        crate::acp::branches::initialize_standalone_agent_timeline_storage(&attempt).unwrap();
+        let prompt = non_runtime_control_test_prompt("turn-fixture");
+        run_terminal_fixture_prompt(&adapter, &session, "turn-file-workspace", &prompt)
+            .0
+            .unwrap();
+
+        let set = TurnFileStore::new(attempt, Default::default())
+            .read_change_set_metadata(&change_set_id("turn-fixture", super::ROOT_BRANCH_ID))
+            .unwrap();
+        assert_eq!(
+            set.workspace_root,
+            Some(session.as_str().replace('\\', "/"))
+        );
     }
 
     #[test]
@@ -14483,7 +14544,7 @@ mod tests {
                 prompt.role.as_ref(),
                 prompt.language,
             );
-            run_terminal_fixture_prompt(&cwd, "role-command", &prompt)
+            run_terminal_fixture_prompt(&cwd, &cwd, "role-command", &prompt)
                 .0
                 .unwrap();
             let blocks: Value = crate::storage::read_json(&cwd.join("wire-prompt.json")).unwrap();
@@ -14507,6 +14568,7 @@ mod tests {
     }
 
     fn run_terminal_fixture_prompt(
+        adapter_cwd: &Utf8PathBuf,
         cwd: &Utf8PathBuf,
         fixture: &str,
         prompt: &PromptBundle,
@@ -14577,7 +14639,7 @@ mod tests {
         let result = super::run_prompt(
             "prompt-failure-fixture",
             &doctor_fixture_config(fixture),
-            cwd.clone(),
+            adapter_cwd.clone(),
             cwd.clone(),
             attempt.clone(),
             prompt,
@@ -14601,7 +14663,7 @@ mod tests {
             None,
         );
         super::AdapterConnectionManager::shared()
-            .close_workspace_connections_bounded(&cwd, Duration::from_secs(2))
+            .close_workspace_connections_bounded(adapter_cwd, Duration::from_secs(2))
             .unwrap();
         if result.is_err() {
             assert_eq!(*commits.borrow(), [owner]);
@@ -16766,6 +16828,8 @@ mod tests {
         };
         let temp = tempfile::tempdir().unwrap();
         let cwd = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let session = cwd.join("worktree");
+        std::fs::create_dir(&session).unwrap();
         let attempt = cwd.join("attempt");
         crate::acp::branches::initialize_standalone_agent_timeline_storage(&attempt).unwrap();
         let submission = AcpPromptSubmission {
@@ -16773,7 +16837,7 @@ mod tests {
             operation_id: "op".into(),
             adapter_id: "upgraded-acp".into(),
             adapter_display_name: "Fixture".into(),
-            cwd: cwd.to_string(),
+            cwd: session.to_string(),
             input: crate::provider::ConversationPromptInput {
                 context_connections: Vec::new(),
                 display_text: "test".into(),
@@ -16804,7 +16868,7 @@ mod tests {
             "upgraded-acp",
             &doctor_fixture_config("upgraded-acp"),
             cwd.clone(),
-            cwd.clone(),
+            session.clone(),
             attempt.clone(),
             &non_runtime_control_test_prompt("turn-fixture"),
             SessionMode::New,
@@ -17059,7 +17123,7 @@ mod tests {
             "upgraded-acp",
             &doctor_fixture_config("upgraded-acp"),
             cwd.clone(),
-            cwd.clone(),
+            session.clone(),
             attempt.clone(),
             &non_runtime_control_test_prompt("turn-next"),
             SessionMode::Continue,
@@ -17111,6 +17175,16 @@ mod tests {
                 .as_deref()
                 .is_some_and(|text| text.starts_with("before after continued"))),
             "retained live update must extend its existing provider message: {items:?}"
+        );
+        let set = crate::acp::turn_files::TurnFileStore::new(attempt, Default::default())
+            .read_change_set_metadata(&crate::acp::turn_files::change_set_id(
+                "turn-fixture",
+                super::ROOT_BRANCH_ID,
+            ))
+            .unwrap();
+        assert_eq!(
+            set.workspace_root,
+            Some(session.as_str().replace('\\', "/"))
         );
     }
 

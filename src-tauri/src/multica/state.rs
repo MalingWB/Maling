@@ -16,8 +16,8 @@ struct RunHandlers {
     delivery: Option<DeliveryJoin>,
 }
 
-// RunCompleted may precede Direct's queue settlement or follow submission.
-// Neither side alone can release a successful desktop delivery.
+// RunCompleted may precede the worker's final reports or follow submission.
+// A managed terminal event must leave the binding live until both sides finish.
 struct DeliveryJoin {
     binding: Arc<super::task::Binding>,
     waiting: Waiting,
@@ -390,9 +390,23 @@ impl MulticaRuntimeState {
         self.drop_active_run(remote).is_some()
     }
 
-    pub(super) fn finish_success(&mut self, remote: &str, run: &ActiveRemoteRun) -> bool {
+    pub(super) fn finish_bridge_without_history(
+        &mut self,
+        remote: &str,
+        run: &ActiveRemoteRun,
+    ) -> bool {
+        self.finish_bridge(remote, run).is_some() && !self.active_runs.contains_key(remote)
+    }
+
+    /// Consume the bridge side once. Failure history needs the canonical run even
+    /// when the worker still owns its final transcript drain and failure write.
+    pub(super) fn finish_bridge(
+        &mut self,
+        remote: &str,
+        run: &ActiveRemoteRun,
+    ) -> Option<ActiveRemoteRun> {
         if !self.current_run(remote, run) {
-            return false;
+            return None;
         }
         if let Some(join) = self
             .handlers
@@ -403,12 +417,17 @@ impl MulticaRuntimeState {
                 .run
                 .get()
                 .is_some_and(|owner| owner.same_generation(run))
-            && join.waiting != Waiting::Bridge
         {
-            join.waiting = Waiting::Worker;
-            return false;
+            match join.waiting {
+                Waiting::Worker => return None,
+                Waiting::Both => {
+                    join.waiting = Waiting::Worker;
+                    return self.active_runs.get(remote).cloned();
+                }
+                Waiting::Bridge => {}
+            }
         }
-        self.drop_active_run(remote).is_some()
+        self.drop_active_run(remote)
     }
 
     #[cfg(test)]

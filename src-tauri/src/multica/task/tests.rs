@@ -306,6 +306,8 @@ impl Gateway for Remote {
 #[derive(Clone, Copy, PartialEq)]
 enum Case {
     EarlySuccess,
+    EarlyFailure,
+    BusyFailure,
     Reregister,
     Replacement,
 }
@@ -368,6 +370,13 @@ async fn exercise(case: Case) {
         observed = tokio::time::timeout(WAIT, waiting.recv()) => observed.unwrap().unwrap(),
     };
     let (task, event) = remote.registration.get().unwrap();
+    let mut event = event.clone();
+    if matches!(case, Case::EarlyFailure | Case::BusyFailure) {
+        let RuntimeLifecycleEvent::RunCompleted { outcome, .. } = &mut event else {
+            unreachable!()
+        };
+        *outcome = RunOutcome::Failure;
+    }
     assert_eq!(remote.claims.load(Ordering::SeqCst), 1);
     // Probe the transport fence with the actual binding created by run(), not
     // another registration that happens to have matching string identifiers.
@@ -385,14 +394,29 @@ async fn exercise(case: Case) {
         claim_read: Default::default(),
     };
     assert!(gateway.live(&target, task, None));
-    deliver_test_event(app.handle(), event.clone(), || {}).await;
+    let delivery = deliver_test_event(app.handle(), event.clone(), || {});
+    if case == Case::BusyFailure {
+        // The local-only bridge does no HTTP or private drain. Contend its
+        // nonblocking account probe for one poll, never across an await.
+        let result = {
+            let sync = app.state::<WorkspaceSync>();
+            let _binding = sync.binding().unwrap();
+            std::pin::pin!(delivery)
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        };
+        assert!(result.is_ready());
+    } else {
+        delivery.await;
+    }
     assert!(
         gateway.live(&target, task, None),
         "bridge consumed the worker's authorization"
     );
     match case {
         // Deliberately withdraw remote authorization before ACP execution.
-        Case::EarlySuccess => remote.live.store(false, Ordering::SeqCst),
+        Case::EarlySuccess | Case::EarlyFailure | Case::BusyFailure => {
+            remote.live.store(false, Ordering::SeqCst)
+        }
         Case::Reregister => shared.lock().unwrap().set_runtime_id("ws", "runtime"),
         Case::Replacement => {
             let mut state = shared.lock().unwrap();
@@ -403,7 +427,7 @@ async fn exercise(case: Case) {
         }
     }
     assert!(!gateway.live(&target, task, None));
-    if case != Case::EarlySuccess {
+    if matches!(case, Case::Reregister | Case::Replacement) {
         assert!(remote.live(&target, task, None));
         let reply = gateway.send(
             &target,
@@ -428,7 +452,30 @@ async fn exercise(case: Case) {
         shared.lock().unwrap().active_runs.contains_key(REMOTE),
         case == Case::Replacement
     );
-    deliver_test_event(app.handle(), event.clone(), || {}).await;
+    deliver_test_event(app.handle(), event, || {}).await;
+    if matches!(case, Case::EarlyFailure | Case::BusyFailure) {
+        let local = app.state::<DesktopState>().app().unwrap();
+        local
+            .with_state(|state| {
+                if case == Case::BusyFailure {
+                    assert!(
+                        state.remote_completed_tasks.is_empty(),
+                        "unverified account"
+                    );
+                    return (false, ());
+                }
+                let [failed] = state.remote_completed_tasks.as_slice() else {
+                    panic!("the failed execution must leave exactly one history entry")
+                };
+                assert_eq!(failed.status, "failed");
+                assert_eq!(failed.remote_task_id, REMOTE);
+                assert_eq!(failed.local_project_id, active.local_project_id);
+                assert_eq!(failed.local_task_id, active.local_task_id);
+                assert_eq!(failed.local_run_id, active.local_run_id);
+                (false, ())
+            })
+            .unwrap();
+    }
     let state = shared.lock().unwrap();
     if case == Case::Replacement {
         assert_eq!(
@@ -678,7 +725,7 @@ fn successful_delivery_releases_once_after_both_worker_and_bridge_in_either_orde
             let removed = if worker {
                 state.finish_worker(REMOTE, &binding, true)
             } else {
-                state.finish_success(REMOTE, &active)
+                state.finish_bridge_without_history(REMOTE, &active)
             };
             assert_eq!(removed, released);
             assert_eq!(state.current_run(REMOTE, &active), worker == worker_first);
@@ -690,6 +737,16 @@ fn successful_delivery_releases_once_after_both_worker_and_bridge_in_either_orde
 #[tokio::test]
 async fn early_run_completed_preserves_delivery_until_the_worker_finishes() {
     exercise(Case::EarlySuccess).await;
+}
+
+#[tokio::test]
+async fn managed_failure_bridge_first_preserves_tail_report_and_worker_fail_authority() {
+    exercise(Case::EarlyFailure).await;
+}
+
+#[tokio::test]
+async fn managed_failure_busy_binding_preserves_worker_authority_without_history() {
+    exercise(Case::BusyFailure).await;
 }
 
 #[tokio::test]

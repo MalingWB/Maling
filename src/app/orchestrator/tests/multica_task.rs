@@ -530,6 +530,62 @@ fn automatic_runtime_failure_reports_once_instead_of_waiting() {
 }
 
 #[test]
+fn managed_resume_error_drops_observer_before_reporting_failure() {
+    struct Observer<'a>(&'a Remote);
+    impl Drop for Observer<'_> {
+        fn drop(&mut self) {
+            self.0.calls.lock().unwrap().push("drop_observer");
+        }
+    }
+
+    let (_temp, app, command, remote) =
+        configured_remote("direct-delivery", direct_command(), |r| {
+            r.resume_requests
+                .get_mut()
+                .unwrap()
+                .push(ResumeRequest::Continue);
+        });
+    let result = run(
+        &app,
+        remote.claim.target.clone(),
+        LaunchMode::Manual,
+        &command,
+        &command.content,
+        remote.clone(),
+        |worker, initial, _, _, _| {
+            worker
+                .run_pause(
+                    &initial.task_id,
+                    &initial.id,
+                    PauseReason::ProcessInterrupted,
+                )
+                .unwrap();
+            // A competing continuation makes the real foreground resume return Err.
+            let lease =
+                FixedRunContinueLease::acquire(&worker, &initial.task_id, &initial.id).unwrap();
+            (worker, (Observer(&remote), lease))
+        },
+    );
+    close_fixture(&app.paths, &remote.registered.get().unwrap().0).unwrap();
+    let error = result.err().expect("the competing resume must be rejected");
+    assert_eq!(
+        normalize_runtime_error(&error).code_str(),
+        "runtime.continue-already-active"
+    );
+    assert_eq!(
+        remote.failures.lock().unwrap().as_slice(),
+        &[(
+            "execution did not finish".to_owned(),
+            "agent_error.unknown".to_owned()
+        )]
+    );
+    assert_eq!(
+        remote.trail(),
+        "ready claim register start live wait drop_observer fail"
+    );
+}
+
+#[test]
 fn recoverable_pauses_wait_and_never_fail_a_stopped_or_revoked_task() {
     // Stop after the launch acknowledgement but before the provider starts. The
     // canonical pause fences the initial dispatch, so no timing or sleep is needed.

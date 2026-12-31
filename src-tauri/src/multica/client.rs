@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::multica::error::MulticaError;
-use crate::multica::transcript::{TranscriptMessage, UsageRow};
+use crate::multica::transcript::model::TaskReport;
 
 /// PAT 创建请求（`POST /api/tokens` body）。serde 默认序列化为 snake_case 键。
 #[derive(Debug, Serialize)]
@@ -82,7 +82,7 @@ const NETWORK_RETRY_BASE_SECS: u64 = 1;
 /// 心跳和自愈注册使用短超时，避免慢响应阻塞后续 tick；失败后由下一 tick 重试。
 const LIVENESS_TIMEOUT_SECS: u64 = 10;
 
-/// 执行记录（messages/usage）单次上报超时（秒）。
+/// 执行信息（消息、用量、Git 仓库）单次上报超时（秒）。
 ///
 /// 上报由独立的 500ms flush worker 驱动、失败即丢，不需要与心跳共享短超时语义；但也不能用
 /// client 级 30s 把一批消息吊太久（worker 串行、会推迟后续批次与终态排空）。10s 足以覆盖一次
@@ -1101,28 +1101,33 @@ fn upload_file_part(part: reqwest::multipart::Part, filename: &str) -> reqwest::
         .expect("a MIME type guessed from the file name parses")
 }
 
-/// 进程级共享的 `reqwest::Client`（连接池/TLS 上下文复用）。
-///
-/// `reqwest::Client` 内部为 `Arc`：构造昂贵（建连接池 + TLS 上下文）、clone 廉价。官方明确「应创建一次并复用」，
-/// 否则每次 `new` → 新连接池 → 旧 client 析构关闭连接 → 下次请求重做 TCP+TLS 握手（弱网下放大失败率）。
-/// 故全进程共享一个实例，[`MulticaClient::new`] 取其廉价 clone。用 `OnceLock`（本项目 metrics.rs /
-/// view_models.rs 已用同一惯用），零新增依赖。client 级 30s 超时在此设定（liveness 调用再 per-request 缩短）。
-///
-/// `Client::builder().build()` 在默认设置下实质不会失败（缺失 TLS provider 才会，那是进程级故障，每次 `new`
-/// 都会同样失败）——故用 `expect` 在首次初始化时快速失败，而非把不可恢复的构造错误一路包成 `NetworkFailed`。
-///
-/// [`MulticaClient::new`]: MulticaClient::new
+fn daemon_http_builder() -> reqwest::ClientBuilder {
+    let builder = Client::builder().default_headers(daemon_headers());
+    // Loopback HTTP tests must not inherit the Windows desktop proxy.
+    #[cfg(test)]
+    let builder = builder.no_proxy();
+    builder.timeout(DAEMON_REQUEST_TIMEOUT)
+}
+
+/// 按传输策略在进程内复用连接池和 TLS 上下文。普通请求保留默认策略，附件下载需要跟随重定向。
 fn shared_http() -> &'static Client {
     static HTTP: OnceLock<Client> = OnceLock::new();
     HTTP.get_or_init(|| {
-        let builder = Client::builder().default_headers(daemon_headers());
-        // Loopback HTTP tests must not inherit the Windows desktop proxy.
-        #[cfg(test)]
-        let builder = builder.no_proxy();
-        builder
-            .timeout(DAEMON_REQUEST_TIMEOUT)
+        daemon_http_builder()
             .build()
             .expect("reqwest client build with default settings must not fail")
+    })
+}
+
+/// `/report` 追加消息没有幂等键。reqwest 的重定向和协议重试均为客户端级策略。
+fn shared_report_http() -> &'static Client {
+    static HTTP: OnceLock<Client> = OnceLock::new();
+    HTTP.get_or_init(|| {
+        daemon_http_builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .expect("reqwest report client build must not fail")
     })
 }
 
@@ -1193,7 +1198,14 @@ impl MulticaClient {
         per_request_timeout: Option<Duration>,
     ) -> Result<Response, MulticaError> {
         let response = self
-            .json_send_raw(method, path, workspace_id, body, per_request_timeout)
+            .json_send_raw(
+                &self.http,
+                method,
+                path,
+                workspace_id,
+                body,
+                per_request_timeout,
+            )
             .await?;
         map_status(path, response.status())?;
         Ok(response)
@@ -1202,13 +1214,14 @@ impl MulticaClient {
     /// Preserve the HTTP status for endpoints with a specific rejection contract.
     async fn json_send_raw<T: Serialize + ?Sized>(
         &self,
+        http: &Client,
         method: Method,
         path: &str,
         workspace_id: Option<&str>,
         body: &T,
         per_request_timeout: Option<Duration>,
     ) -> Result<Response, MulticaError> {
-        let mut req = self.http.request(method.clone(), self.url(path));
+        let mut req = http.request(method.clone(), self.url(path));
         if let Some(t) = self.token.as_deref().filter(|t| !t.is_empty()) {
             req = req.bearer_auth(t);
         }
@@ -2351,7 +2364,7 @@ impl MulticaClient {
     ) -> Result<StatusCode, MulticaError> {
         self.with_network_retry("report_runtime_assets_install", || async {
             let status = self
-                .json_send_raw(Method::POST, path, None, report, None)
+                .json_send_raw(&self.http, Method::POST, path, None, report, None)
                 .await?
                 .status();
             if !(distinguish_413 && status == StatusCode::PAYLOAD_TOO_LARGE) {
@@ -2459,49 +2472,56 @@ impl MulticaClient {
 
     // ===== 执行记录（transcript）实时上报 =====
 
-    /// `POST /api/daemon/tasks/{tid}/messages` —— 执行记录批量上报。
-    ///
-    /// **单次尝试、不重试**：协议明确批次原子（整批成功或整批丢弃），且 seq 表上无唯一约束，
-    /// 重发同 seq 会产生重复行——失败只能丢，下一批用新 seq 继续。
-    /// daemon task 维度接口只用 PAT，不带 `X-Workspace-ID`；空批次由调用方跳过。
-    pub async fn post_task_messages(
+    /// `POST /api/daemon/tasks/{tid}/report`：PAT、无工作区头。消息追加无幂等键，任何批次都不重放。
+    pub(crate) async fn post_task_report(
         &self,
         task_id: &str,
-        messages: &[TranscriptMessage],
+        runtime_id: &str,
+        report: TaskReport<'_>,
     ) -> Result<(), MulticaError> {
-        let path = format!("/api/daemon/tasks/{task_id}/messages");
-        let body = serde_json::json!({ "messages": messages });
-        self.json_send(
-            Method::POST,
-            &path,
-            None,
-            &body,
-            Some(Duration::from_secs(TRANSCRIPT_REQUEST_TIMEOUT_SECS)),
-        )
-        .await
-        .map(|_| ())
-    }
+        #[derive(Deserialize)]
+        struct ReportResponse {
+            status: String,
+            supported_reports: Vec<String>,
+        }
 
-    /// `POST /api/daemon/tasks/{tid}/usage` —— token 用量上报。
-    ///
-    /// 服务端按 `(task_id, provider, model)` **整体替换**，所以 `usage` 必须是该任务截至当前的
-    /// 累计总量（可重复上报）。同样单次尝试、不重试，失败由调用方记日志后丢弃。
-    pub async fn post_task_usage(
-        &self,
-        task_id: &str,
-        usage: &[UsageRow],
-    ) -> Result<(), MulticaError> {
-        let path = format!("/api/daemon/tasks/{task_id}/usage");
-        let body = serde_json::json!({ "usage": usage });
-        self.json_send(
-            Method::POST,
-            &path,
-            None,
-            &body,
-            Some(Duration::from_secs(TRANSCRIPT_REQUEST_TIMEOUT_SECS)),
-        )
-        .await
-        .map(|_| ())
+        if !daemon_id_segment(task_id) || !report.is_valid(runtime_id) {
+            return Err(MulticaError::InvalidTaskReport);
+        }
+        let path = format!("/api/daemon/tasks/{task_id}/report");
+        let response = self
+            .json_send_raw(
+                shared_report_http(),
+                Method::POST,
+                &path,
+                None,
+                &report.body(runtime_id),
+                Some(Duration::from_secs(TRANSCRIPT_REQUEST_TIMEOUT_SECS)),
+            )
+            .await?;
+        match response.status() {
+            StatusCode::OK => {}
+            StatusCode::CONFLICT => return Err(MulticaError::TaskNotReportable),
+            StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE => {
+                return Err(MulticaError::InvalidTaskReport);
+            }
+            status => return Err(http_status_error(&path, status)),
+        }
+
+        // 未知顶层字段可能被忽略。能力列表不是写入回执，但必须覆盖本批实际发送的类型。
+        let ack = response_bytes(response, 8 * 1024)
+            .await
+            .and_then(|bytes| serde_json::from_slice::<ReportResponse>(&bytes).ok())
+            .filter(|ack| ack.status == "ok")
+            .ok_or_else(|| MulticaError::NetworkFailed("invalid task report response".into()))?;
+        let supports = |field: &str| ack.supported_reports.iter().any(|name| name == field);
+        if (!report.messages.is_empty() && !supports("messages"))
+            || (!report.usage.is_empty() && !supports("usage"))
+            || (!report.git_repositories.is_empty() && !supports("git_repositories"))
+        {
+            return Err(MulticaError::UnsupportedTaskReport);
+        }
+        Ok(())
     }
 
     /// `POST /api/daemon/tasks/{tid}/session` —— PinTaskSession（接入方案 C8）。
@@ -2916,7 +2936,12 @@ pub(super) fn test_client(base_url: String) -> MulticaClient {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::multica::transcript::model::{
+        MAX_BATCH_MESSAGES, MAX_GIT_REPOSITORIES, MAX_REPORT_BYTES, MAX_USAGE_ROWS, TYPE_TEXT,
+        TranscriptMessage, UsageRow,
+    };
     use gold_band::dsl::WorkflowDsl;
+    use gold_band::git::GitReportRepository;
     use serde_json::json;
 
     #[test]
@@ -3234,93 +3259,331 @@ pub(crate) mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn post_task_messages_sends_daemon_batch_without_workspace_header() {
-        // 契约：daemon task 维度接口、PAT、无 X-Workspace-ID；body 为 {"messages":[...]}，
-        // 消息字段按 multica 五种类型序列化（type 改名、None 字段省略）。
-        let (base, handle) = mock_http_responses(vec![(200, r#"{"status":"ok"}"#)]);
-        let client = test_client(base);
-        let mut first = TranscriptMessage::body(
-            crate::multica::transcript::model::TYPE_TEXT,
-            "hello".to_string(),
-        );
-        first.seq = 1;
-        let mut second =
-            TranscriptMessage::tool_use("Bash".into(), serde_json::json!({"command": "ls"}));
-        second.seq = 2;
-        client
-            .post_task_messages("t-1", &[first, second])
-            .await
-            .expect("messages must be accepted");
-        let requests = handle.join().unwrap();
-        assert_eq!(requests.len(), 1);
-        let request = &requests[0];
-        assert!(
-            request.starts_with("POST /api/daemon/tasks/t-1/messages"),
-            "{request}"
-        );
-        assert!(
-            request.contains(r#""messages":[{"seq":1,"type":"text","content":"hello"}"#),
-            "{request}"
-        );
-        assert!(
-            request.contains(r#""type":"tool_use","tool":"Bash","input":{"command":"ls"}"#),
-            "{request}"
-        );
-        assert!(
-            !request.to_ascii_lowercase().contains("x-workspace-id"),
-            "{request}"
-        );
+    const REPORT_OK: &str =
+        r#"{"status":"ok","supported_reports":["messages","usage","git_repositories","future"]}"#;
+
+    fn report_repo() -> GitReportRepository {
+        GitReportRepository {
+            repository: "https://git.example.invalid/team/app.git".into(),
+            branch: Some("feature/tests".into()),
+            commit_sha: Some("aB".repeat(20)),
+        }
     }
 
     #[tokio::test]
-    async fn post_task_usage_sends_cumulative_rows() {
-        // 契约：{"usage":[...]}，七字段（含恒为 0 的 cost_usd_ticks → 服务端按费率估算）。
-        let (base, handle) = mock_http_responses(vec![(200, r#"{"status":"ok"}"#)]);
+    async fn post_task_report_never_replays_messages_on_redirect() {
+        for status in [307, 308] {
+            let (base, server) = mock_http_responses(vec![(status, "{}"), (200, REPORT_OK)]);
+            let client = MulticaClient::new(&base, Some("pat-test".into())).unwrap();
+            let mut message = TranscriptMessage::user("hello".into());
+            message.seq = 1;
+            let report = TaskReport {
+                messages: &[message],
+                ..Default::default()
+            };
+            let result = client.post_task_report("t", "r", report).await;
+            // 正常情况下由探针消费第二个响应；若 POST 被重放，则可直接断言第二条请求的路径。
+            let probe = client.http.get(format!("{base}/probe")).send().await;
+            let requests = server.join().unwrap();
+            assert!(requests[0].starts_with("POST /api/daemon/tasks/t/report "));
+            assert!(
+                requests[1].starts_with("GET /probe "),
+                "HTTP {status}: unexpected replay: {:?}",
+                requests[1].lines().next()
+            );
+            assert_eq!(probe.unwrap().status(), StatusCode::OK);
+            assert!(result.is_err(), "HTTP {status} is not an acknowledgement");
+        }
+    }
+
+    #[tokio::test]
+    async fn post_task_report_combines_daemon_data_and_omits_empty_arrays() {
+        let (base, server) = mock_http_responses(vec![
+            (200, REPORT_OK),
+            (200, r#"{"status":"ok","supported_reports":["usage"]}"#),
+            (200, r#"{"status":"ok","supported_reports":[]}"#),
+        ]);
         let client = test_client(base);
-        let rows = vec![UsageRow {
-            provider: "anthropic".into(),
-            model: "claude-sonnet-5-5".into(),
+        let mut first = TranscriptMessage::body(TYPE_TEXT, "你好\n".into());
+        first.seq = 1;
+        let mut second = TranscriptMessage::tool_use("Bash".into(), json!({"command":"ls"}));
+        second.seq = 3;
+        let usage = [UsageRow {
+            provider: "demo".into(),
+            model: "demo-model".into(),
             input_tokens: 30,
             output_tokens: 12,
             cache_read_tokens: 4,
             cache_write_tokens: 2,
             cost_usd_ticks: 0,
         }];
+        let runtime = "运行时\"1";
+        let report = TaskReport {
+            messages: &[first, second],
+            usage: &usage,
+            git_repositories: &[report_repo()],
+        };
+        let expected_len = report.body_len(runtime);
         client
-            .post_task_usage("t-1", &rows)
+            .post_task_report("t-1", runtime, report)
             .await
-            .expect("usage must be accepted");
-        let requests = handle.join().unwrap();
-        assert_eq!(requests.len(), 1);
-        assert!(
-            requests[0].starts_with("POST /api/daemon/tasks/t-1/usage"),
-            "{}",
-            requests[0]
+            .unwrap();
+        client
+            .post_task_report(
+                "t-1",
+                runtime,
+                TaskReport {
+                    usage: &usage,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        client
+            .post_task_report("t-1", runtime, TaskReport::default())
+            .await
+            .unwrap();
+        let requests = server.join().unwrap();
+        let bodies: Vec<serde_json::Value> = requests
+            .iter()
+            .map(|request| {
+                let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+                assert!(headers.starts_with("POST /api/daemon/tasks/t-1/report "));
+                let headers = headers.to_ascii_lowercase();
+                assert!(headers.contains("authorization: bearer pat-test"));
+                assert!(!headers.contains("x-workspace-id"));
+                serde_json::from_str(body).unwrap()
+            })
+            .collect();
+        assert_eq!(
+            requests[0].split_once("\r\n\r\n").unwrap().1.len(),
+            expected_len
         );
-        assert!(
-            requests[0].contains(
-                r#""usage":[{"provider":"anthropic","model":"claude-sonnet-5-5","input_tokens":30,"output_tokens":12,"cache_read_tokens":4,"cache_write_tokens":2,"cost_usd_ticks":0}]"#
-            ),
-            "{}",
-            requests[0]
+        let expected_usage = json!([{
+            "provider":"demo", "model":"demo-model", "input_tokens":30, "output_tokens":12,
+            "cache_read_tokens":4, "cache_write_tokens":2, "cost_usd_ticks":0
+        }]);
+        assert_eq!(
+            bodies[0],
+            json!({
+                "runtime_id":runtime,
+                "messages":[
+                    {"seq":1,"type":"text","content":"你好\n"},
+                    {"seq":3,"type":"tool_use","tool":"Bash","input":{"command":"ls"}}
+                ],
+                "usage":expected_usage,
+                "git_repositories":[{
+                    "repository":"https://git.example.invalid/team/app.git",
+                    "branch":"feature/tests", "commit_sha":"aB".repeat(20)
+                }]
+            })
         );
+        assert_eq!(
+            bodies[1],
+            json!({"runtime_id":runtime,"usage":expected_usage})
+        );
+        assert_eq!(bodies[2], json!({"runtime_id":runtime}));
     }
 
     #[tokio::test]
-    async fn post_task_messages_maps_404_to_task_not_found() {
-        // 404 = 任务已不可见/无权：由 reporter 据此停止继续上报（不再重试）。
-        let (base, handle) = mock_http_responses(vec![(404, r#"{"error":"not found"}"#)]);
+    async fn post_task_report_requires_support_for_every_requested_kind_without_replay() {
+        let (base, server) = mock_http_responses(vec![
+            (
+                200,
+                r#"{"status":"ok","supported_reports":["usage","git_repositories"]}"#,
+            ),
+            (
+                200,
+                r#"{"status":"ok","supported_reports":["messages","git_repositories"]}"#,
+            ),
+            (
+                200,
+                r#"{"status":"ok","supported_reports":["messages","usage"]}"#,
+            ),
+            (200, r#"{"status":"ok"}"#),
+            (200, r#"{"status":"private","supported_reports":[]}"#),
+            (
+                200,
+                r#"{"status":"ok","supported_reports":[{"private":1}]}"#,
+            ),
+            (200, REPORT_OK),
+        ]);
         let client = test_client(base);
-        let mut message =
-            TranscriptMessage::body(crate::multica::transcript::model::TYPE_TEXT, "x".into());
-        message.seq = 1;
-        let error = client
-            .post_task_messages("gone", &[message])
+        for index in 0..6 {
+            let report = TaskReport {
+                messages: &[TranscriptMessage::user("secret input".into())],
+                usage: &[UsageRow::default()],
+                git_repositories: &[report_repo()],
+            };
+            let error = client.post_task_report("t", "r", report).await.unwrap_err();
+            assert_eq!(
+                matches!(error, MulticaError::UnsupportedTaskReport),
+                index < 3
+            );
+            assert!(!error.stops_reporting());
+            assert!(!format!("{error:?}").contains("private"));
+            assert!(!format!("{error:?}").contains("secret input"));
+        }
+        client
+            .post_task_report("next", "r", TaskReport::default())
             .await
-            .expect_err("404 must surface as TaskNotFound");
-        assert!(matches!(error, MulticaError::TaskNotFound), "{error:?}");
-        let _ = handle.join();
+            .unwrap();
+        assert!(server.join().unwrap()[6].starts_with("POST /api/daemon/tasks/next/report "));
+    }
+
+    #[tokio::test]
+    async fn post_task_report_stops_only_for_lost_authority_and_never_leaks_error_bodies() {
+        let cases = [
+            (401, "multica.token-invalid"),
+            (403, "multica.auth-failed"),
+            (404, "multica.task-not-found"),
+            (409, "multica.task-not-reportable"),
+            (400, "multica.invalid-task-report"),
+            (413, "multica.invalid-task-report"),
+            (500, "multica.network-failed"),
+            (429, "multica.network-failed"),
+        ];
+        let (base, server) = mock_http_responses(
+            cases
+                .iter()
+                .map(|(status, _)| (*status, r#"{"error":"private"}"#))
+                .collect(),
+        );
+        let client = test_client(base);
+        for (status, code) in cases {
+            let error = client
+                .post_task_report("t", "r", TaskReport::default())
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), code);
+            assert_eq!(
+                error.stops_reporting(),
+                matches!(status, 401 | 403 | 404 | 409)
+            );
+            assert!(!format!("{error:?}").contains("private"));
+        }
+        assert_eq!(server.join().unwrap().len(), cases.len());
+    }
+
+    #[tokio::test]
+    async fn post_task_report_rejects_invalid_batches_before_sending_and_accepts_limit() {
+        let (base, server) = mock_http_responses(vec![(200, REPORT_OK)]);
+        let client = test_client(base);
+        let messages = vec![TranscriptMessage::user("x".into()); MAX_BATCH_MESSAGES + 1];
+        let usage = vec![UsageRow::default(); MAX_USAGE_ROWS + 1];
+        let repos: Vec<_> = (0..=MAX_GIT_REPOSITORIES).map(|_| report_repo()).collect();
+        let at_limit = TaskReport {
+            messages: &messages[..MAX_BATCH_MESSAGES],
+            usage: &usage[..MAX_USAGE_ROWS],
+            git_repositories: &repos[..MAX_GIT_REPOSITORIES],
+        };
+        for (runtime, report) in [
+            (" \t", TaskReport::default()),
+            (
+                "r",
+                TaskReport {
+                    messages: &messages,
+                    ..at_limit
+                },
+            ),
+            (
+                "r",
+                TaskReport {
+                    usage: &usage,
+                    ..at_limit
+                },
+            ),
+            (
+                "r",
+                TaskReport {
+                    git_repositories: &repos,
+                    ..at_limit
+                },
+            ),
+        ] {
+            assert!(matches!(
+                client.post_task_report("t", runtime, report).await,
+                Err(MulticaError::InvalidTaskReport)
+            ));
+        }
+        client
+            .post_task_report("valid", "r", at_limit)
+            .await
+            .unwrap();
+        assert!(server.join().unwrap()[0].starts_with("POST /api/daemon/tasks/valid/report "));
+    }
+
+    #[tokio::test]
+    async fn post_task_report_counts_runtime_envelope_and_git_utf8_limits() {
+        let (base, server) = mock_http_responses(vec![(200, REPORT_OK)]);
+        let client = test_client(base);
+        let repo = GitReportRepository {
+            repository: format!("https://git.example.invalid/{}", "é".repeat(1010)),
+            branch: Some("é".repeat(256)),
+            commit_sha: Some("f".repeat(64)),
+        };
+        assert_eq!(repo.repository.len(), 2048);
+        for bad in [
+            GitReportRepository {
+                repository: "  ".into(),
+                ..report_repo()
+            },
+            GitReportRepository {
+                repository: format!("{}a", repo.repository),
+                ..report_repo()
+            },
+            GitReportRepository {
+                branch: Some(format!("{}a", repo.branch.as_ref().unwrap())),
+                ..report_repo()
+            },
+            GitReportRepository {
+                commit_sha: Some("a".repeat(39)),
+                ..report_repo()
+            },
+            GitReportRepository {
+                commit_sha: Some("g".repeat(40)),
+                ..report_repo()
+            },
+        ] {
+            let report = TaskReport {
+                git_repositories: &[report_repo(), bad],
+                ..Default::default()
+            };
+            assert!(matches!(
+                client.post_task_report("t", "r", report).await,
+                Err(MulticaError::InvalidTaskReport)
+            ));
+        }
+        let runtime = "r\"运";
+        let mut message = TranscriptMessage::body(TYPE_TEXT, String::new());
+        message.seq = 1;
+        let overhead = TaskReport {
+            messages: std::slice::from_ref(&message),
+            git_repositories: std::slice::from_ref(&repo),
+            ..Default::default()
+        }
+        .body_len(runtime);
+        message.content = Some("x".repeat(MAX_REPORT_BYTES - overhead));
+        let report = || TaskReport {
+            messages: std::slice::from_ref(&message),
+            git_repositories: std::slice::from_ref(&repo),
+            ..Default::default()
+        };
+        assert!(matches!(
+            client
+                .post_task_report("t", &format!("{runtime}x"), report())
+                .await,
+            Err(MulticaError::InvalidTaskReport)
+        ));
+        client
+            .post_task_report("valid", runtime, report())
+            .await
+            .unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(
+            requests[0].split_once("\r\n\r\n").unwrap().1.len(),
+            MAX_REPORT_BYTES
+        );
     }
 
     // ===== M5-dg：PAT 续期（POST /api/tokens/current/renew）真 socket 集成测试 =====

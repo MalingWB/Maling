@@ -456,6 +456,10 @@ impl SessionEventPump {
         self.route_inner.session_cwd.get_or_init(|| cwd.to_owned());
     }
 
+    pub(crate) fn session_cwd(&self) -> Option<&Utf8Path> {
+        self.route_inner.session_cwd.get().map(Utf8PathBuf::as_path)
+    }
+
     // Keep one fresh server response until the next session notification. A
     // metadata read or a locally projected model selection cannot manufacture it.
     pub(crate) fn observe_model_options(&self, options: Value) {

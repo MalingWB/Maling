@@ -34,6 +34,7 @@ use gold_band::{
     runtime::RunState,
 };
 use tauri::{AppHandle, Manager, Runtime};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
@@ -192,6 +193,7 @@ pub(super) struct StoredClaim {
     pub(super) registered: Option<RegisteredMapping>,
     pub(super) expires_at: Instant,
     pub(super) lease_stop: Arc<AtomicBool>,
+    pub(super) reporting_stop: CancellationToken,
 }
 
 impl StoredClaim {
@@ -202,6 +204,11 @@ impl StoredClaim {
 
     fn stop_lease(&self) {
         self.lease_stop.store(true, Ordering::SeqCst);
+    }
+
+    fn retire(&self) {
+        self.stop_lease();
+        self.reporting_stop.cancel();
     }
 }
 
@@ -246,7 +253,7 @@ impl TokenTable {
             if now < claim.expires_at {
                 true
             } else {
-                claim.stop_lease();
+                claim.retire();
                 false
             }
         });
@@ -266,11 +273,11 @@ impl TokenTable {
             if let Some(victim) = victim
                 && let Some(evicted) = self.entries.remove(&victim)
             {
-                evicted.stop_lease();
+                evicted.retire();
             }
         }
         if let Some(replaced) = self.entries.insert(key, claim) {
-            replaced.stop_lease();
+            replaced.retire();
         }
     }
 
@@ -287,7 +294,7 @@ impl TokenTable {
     pub(super) fn remove(&mut self, key: &TokenKey) -> Option<StoredClaim> {
         let removed = self.entries.remove(key);
         if let Some(claim) = &removed {
-            claim.stop_lease();
+            claim.retire();
         }
         removed
     }
@@ -459,6 +466,7 @@ pub(super) fn map_claim(
         registered: None,
         expires_at: now + ttl,
         lease_stop: Arc::new(AtomicBool::new(false)),
+        reporting_stop: CancellationToken::new(),
     };
     Ok((claim, stored))
 }
@@ -1651,6 +1659,13 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
             )
         };
         matches && self.registration_check(target, &registration_id).is_ok()
+    }
+
+    fn reporting_stop(&self, target: &Target, task: &DeliveryTask) -> Option<CancellationToken> {
+        let mut table = self.claims.lock().ok()?;
+        let stored = table.get(&TokenKey::from_target(target), Instant::now())?;
+        (stored.started() && started_task_matches(stored, target, task))
+            .then(|| stored.reporting_stop.clone())
     }
 
     fn send(&self, target: &Target, request: SubmissionRequest<'_>) -> SubmissionReply {

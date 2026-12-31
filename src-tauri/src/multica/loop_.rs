@@ -1190,10 +1190,11 @@ mod tests {
         let server = tokio::spawn(async move {
             loop {
                 let (line, body, socket) = read_request(&listener).await;
-                seen.lock()
-                    .unwrap()
-                    .push((line.clone(), String::from_utf8(body).unwrap()));
-                send_response(socket, "200 OK", "{}").await;
+                seen.lock().unwrap().push((
+                    line,
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                ));
+                send_response(socket, "200 OK", transcript::REPORT_OK).await;
             }
         });
         let admission = app
@@ -1256,11 +1257,15 @@ mod tests {
         server.abort();
         let _ = server.await;
         let rows = requests.lock().unwrap();
+        for (line, body) in rows.iter() {
+            assert!(line.starts_with("POST /api/daemon/tasks/remote/report "));
+            assert_eq!(body["runtime_id"], "runtime");
+        }
         (
             rows.iter()
-                .any(|(p, b)| p.contains("/remote/messages") && b.contains("late-marker")),
+                .any(|(_, body)| body["messages"][0]["content"] == "late-marker"),
             rows.iter()
-                .any(|(p, b)| p.contains("/remote/usage") && b.contains("37")),
+                .any(|(_, body)| body["usage"][0]["input_tokens"] == 37),
         )
     }
 

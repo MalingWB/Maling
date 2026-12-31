@@ -1,8 +1,8 @@
 //! multica 错误类型与 `CommandErrorVm` 映射（开发设计 2.2.8 / 第 5 章码表）。
 //!
 //! 后端只返回 `{ code, params }`，**不含任何对客文案**；前端按 `code` 查 i18n 文案。
-//! HTTP 错误按状态码映射（client.rs `map_status`）：401/403→auth-failed、
-//! 404→task-not-found、409→claim-conflict、其余≥400→network-failed。
+//! 通用 HTTP 错误映射（client.rs `map_status`）：401→token-invalid、403→auth-failed、
+//! 404→task-not-found、409→claim-conflict。`/report` 的 409 表示任务已不可上报。
 
 use serde_json::{Value, json};
 
@@ -39,6 +39,12 @@ pub enum MulticaError {
     NodeDeliveryUnavailable,
     #[error("multica task not found")]
     TaskNotFound,
+    #[error("multica task not reportable")]
+    TaskNotReportable,
+    #[error("multica invalid task report")]
+    InvalidTaskReport,
+    #[error("multica unsupported task report")]
+    UnsupportedTaskReport,
     #[error("remote history busy")]
     HistoryBusy,
     #[error("multica runtime offline")]
@@ -68,11 +74,25 @@ impl MulticaError {
             Self::ClaimConflict => "multica.claim-conflict",
             Self::NodeDeliveryUnavailable => "multica.node-delivery-unavailable",
             Self::TaskNotFound => "multica.task-not-found",
+            Self::TaskNotReportable => "multica.task-not-reportable",
+            Self::InvalidTaskReport => "multica.invalid-task-report",
+            Self::UnsupportedTaskReport => "multica.unsupported-task-report",
             Self::HistoryBusy => "remote.history-busy",
             Self::RuntimeOffline => "multica.runtime-offline",
             Self::InvalidAddress => "multica.invalid-address",
             Self::ConnectCancelled => "multica.connect-cancelled",
         }
+    }
+
+    /// `/report` 返回 401/403/404/409 时停止该任务后续上报，其余失败只影响当前批次。
+    pub(crate) fn stops_reporting(&self) -> bool {
+        matches!(
+            self,
+            Self::TokenInvalid(_)
+                | Self::AuthFailed(_)
+                | Self::TaskNotFound
+                | Self::TaskNotReportable
+        )
     }
 
     /// 错误参数（上下文，无对客文案）。

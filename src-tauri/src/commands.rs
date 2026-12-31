@@ -10438,7 +10438,7 @@ async fn execute_admitted_acp_prompt_with_configured_app(
                 .map_err(command_error)?;
             ensure_conversation_prompt_available(&app, &locator_for_execution)?;
         }
-        let (app, _remote_turn) = crate::multica::task::follow_up::bind(
+        let (app, remote_turn) = crate::multica::task::follow_up::bind(
             &app_handle_for_task,
             app,
             execution_run.as_ref(),
@@ -10758,6 +10758,10 @@ async fn execute_admitted_acp_prompt_with_configured_app(
             None,
             None,
         );
+        let live_update = match remote_turn.as_ref() {
+            Some(turn) => turn.live_update(&direct_context, live_update),
+            None => live_update,
+        };
         let direct_live_update = live_update.clone();
         let owned_direct_context = direct_context.clone();
         app.register_acp_direct_session(

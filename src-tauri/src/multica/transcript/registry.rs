@@ -30,6 +30,8 @@ impl RunKey {
 }
 #[derive(Clone)]
 pub(super) struct Link {
+    // Disk watermarks have no claim-bound Runtime. They can mirror history, never send.
+    pub runtime_id: Option<String>,
     pub run_root: Arc<dyn Fn(&RunKey) -> camino::Utf8PathBuf + Send + Sync>,
     pub client: ClientProvider,
     pub persist: Arc<dyn Fn(&CancellationToken, &RunKey, &FinishedContinuation) + Send + Sync>,
@@ -81,7 +83,7 @@ impl Entries {
             && !self.connection.is_cancelled()
             && self.active.get(key).is_some_and(|r| Arc::ptr_eq(r, worker))
             && !worker.continuation.is_cancelled()
-            && !worker.lock().stopped
+            && !worker.lock().stopped()
     }
 
     // Both routed and draining workers own their remote sequence until settle.
@@ -89,10 +91,14 @@ impl Entries {
         self.previous.contains_key(remote)
             || self.active.values().any(|r| r.remote_task_id == remote)
     }
-    fn ready_for(&self, key: &RunKey) -> Option<usize> {
-        self.ready
-            .iter()
-            .position(|(k, seed, _)| k == key && !self.owns_remote(&seed.remote_task_id))
+    fn ready_for(&self, project: &str, task: &str, run: &str) -> Option<usize> {
+        self.ready.iter().position(|(key, seed, link)| {
+            link.runtime_id.is_some()
+                && key.0 == project
+                && key.1 == task
+                && key.2 == run
+                && !self.owns_remote(&seed.remote_task_id)
+        })
     }
 }
 #[derive(Default, Clone)]
@@ -171,7 +177,7 @@ impl ClaimAdmission {
                 && let Some(previous) = s.previous.remove(parent)
             {
                 if let Some((seed, link)) = previous.settled {
-                    if !previous.worker.lock().stopped {
+                    if !previous.worker.lock().stopped() {
                         TranscriptRegistry::remember(s, self.key.clone(), seed, link);
                     }
                 } else {
@@ -270,19 +276,29 @@ impl TranscriptRegistry {
         &self,
         generation: u64,
         remote: &str,
+        runtime_id: &str,
         client: ClientProvider,
+        reporting_stop: CancellationToken,
         initial: &str,
         root: camino::Utf8PathBuf,
     ) -> Option<super::reporter::ManagedTranscript> {
         let cancel = {
             let state = self.lock();
-            if state.login_pending || state.generation != generation || state.owns_remote(remote) {
+            if runtime_id.trim().is_empty()
+                || reporting_stop.is_cancelled()
+                || state.login_pending
+                || state.generation != generation
+                || state.owns_remote(remote)
+            {
                 return None;
             }
             state.connection.child_token()
         };
+        // None can mean a contended registration read. Drop that batch, then
+        // recheck the same pinned provider; only an explicit stop is permanent.
         let mut reporter =
-            Reporter::with_run_root(remote.into(), client, Some(initial), None, root);
+            Reporter::with_run_root(remote.into(), runtime_id, client, Some(initial), None, root);
+        reporter.lock().reporting_stop = reporting_stop;
         reporter.continuation = cancel.child_token();
         reporter.cancel = cancel;
         let reporter = Arc::new(reporter);
@@ -375,6 +391,7 @@ impl TranscriptRegistry {
         root: camino::Utf8PathBuf,
     ) -> ClaimAdmission {
         let link = Link {
+            runtime_id: Some("runtime".into()),
             run_root: Arc::new(move |_| root.clone()),
             client: Arc::new(move || Some(client.clone())),
             persist: Arc::new(|_, _, _| {}),
@@ -587,6 +604,9 @@ impl TranscriptRegistry {
     ) -> Arc<Reporter> {
         let mut reporter = Reporter::with_run_root(
             remote.to_owned(),
+            link.runtime_id
+                .as_deref()
+                .expect("only bound routes activate"),
             link.client.clone(),
             initial,
             Some(seed),
@@ -630,7 +650,7 @@ impl TranscriptRegistry {
             drive_reporter(&r).await;
             if !r.cancel.is_cancelled() {
                 let seed = capture_continuation(&r);
-                if !r.lock().stopped && !r.continuation.is_cancelled() {
+                if !r.lock().stopped() && !r.continuation.is_cancelled() {
                     let cb = link.persist.clone();
                     let snapshot = seed.clone();
                     let owner = key.clone();
@@ -671,7 +691,7 @@ impl TranscriptRegistry {
             }
             // Pre-cutover pending events belong to the parent. Its follow-up reuses the
             // parent's frozen seq/cursors and never takes the child's event route.
-            if let Some(mut pending) = previous.pending.take().filter(|_| !old.lock().stopped) {
+            if let Some(mut pending) = previous.pending.take().filter(|_| !old.lock().stopped()) {
                 pending.closed |= previous.committed;
                 previous.worker = self.activate_gated(
                     &mut s,
@@ -695,7 +715,7 @@ impl TranscriptRegistry {
         }
         s.active.remove(&key);
         let pending = s.pending.remove(&key);
-        if old.lock().stopped {
+        if old.lock().stopped() {
             return;
         }
         if let Some(p) = pending {
@@ -741,7 +761,7 @@ impl TranscriptRegistry {
             let key = RunKey::new(project, task, run);
             if let Some(r) = s.active.get(&key) {
                 let mut st = r.lock();
-                if st.stopped {
+                if st.stopped() {
                     return;
                 }
                 if !st.closing {
@@ -756,9 +776,7 @@ impl TranscriptRegistry {
             }
         }
         // No allocation for an ordinary local event when no remote worker is active.
-        if let Some(i) = s.ready.iter().position(|(k, seed, _)| {
-            k.0 == project && k.1 == task && k.2 == run && !s.owns_remote(&seed.remote_task_id)
-        }) {
+        if let Some(i) = s.ready_for(project, task, run) {
             let (key, seed, link) = s.ready.remove(i).unwrap();
             let r = self.activate(
                 &mut s,
@@ -823,7 +841,7 @@ impl TranscriptRegistry {
             if let Some(r) = s.active.get(key) {
                 r.clone()
             } else if let Some(i) = s
-                .ready_for(key)
+                .ready_for(&key.0, &key.1, &key.2)
                 .filter(|i| s.ready[*i].1.usage_scope == RemoteUsageScope::Reused)
             {
                 let (_, seed, link) = s.ready.remove(i).unwrap();
@@ -853,7 +871,7 @@ impl TranscriptRegistry {
                 return;
             }
             let mut st = r.lock();
-            if st.stopped {
+            if st.stopped() {
                 return;
             }
             if !st.settled {
@@ -868,7 +886,7 @@ impl TranscriptRegistry {
                     .entry(attempt)
                     .or_insert(cursor);
             }
-        } else if let Some(i) = s.ready_for(key) {
+        } else if let Some(i) = s.ready_for(&key.0, &key.1, &key.2) {
             let seed = &mut s.ready[i].1;
             if seed.remote_task_id == reporter.remote_task_id
                 && seed.usage_scope == RemoteUsageScope::Reused
@@ -889,7 +907,7 @@ impl TranscriptRegistry {
         }
         if let Some(r) = s.active.get(key) {
             let mut st = r.lock();
-            if st.stopped {
+            if st.stopped() {
                 return;
             }
             if !st.closing {
@@ -902,7 +920,7 @@ impl TranscriptRegistry {
             let p = s.pending.entry(key.clone()).or_default();
             p.usage.insert(dir.into());
             p.closed = true;
-        } else if let Some(i) = s.ready_for(key) {
+        } else if let Some(i) = s.ready_for(&key.0, &key.1, &key.2) {
             let (_, seed, link) = s.ready.remove(i).unwrap();
             let mut p = Pending::default();
             p.usage.insert(dir.into());
@@ -927,7 +945,7 @@ impl TranscriptRegistry {
         }
         if let Some(r) = s.active.get(key) {
             let mut st = r.lock();
-            if !st.closing && !st.stopped {
+            if !st.closing && !st.stopped() {
                 st.project.push_error(msg);
                 r.notify.notify_one();
             }
@@ -952,7 +970,7 @@ impl TranscriptRegistry {
             if r.followup {
                 if let Some(msg) = error {
                     let mut st = r.lock();
-                    if !st.closing && !st.stopped {
+                    if !st.closing && !st.stopped() {
                         st.project.push_error(msg);
                     }
                 }
@@ -1080,7 +1098,7 @@ impl TranscriptRegistry {
             let mut st = retiring.lock();
             retiring.continuation.cancel();
             if !st.closing
-                && !st.stopped
+                && !st.stopped()
                 && let Some(message) = error
             {
                 st.project.push_error(message);
@@ -1137,19 +1155,22 @@ mod claim_reporter_tests {
 
     #[tokio::test]
     async fn closing_parent_pending_keeps_its_remote_and_sequence_across_retry_decision() {
-        use crate::multica::client::{MulticaClient, tests::mock_http_responses};
+        use crate::multica::client::{test_client, tests::mock_http_responses};
         for commit in [false, true] {
             for settle_first in [false, true] {
                 let reg = TranscriptRegistry::default();
                 let key = RunKey::new("project", "task", "run");
-                let (url, server) =
-                    mock_http_responses(vec![(200, "{}"); if commit { 3 } else { 2 }]);
-                let client = MulticaClient::new(url, None).unwrap();
+                let (url, server) = mock_http_responses(vec![
+                    (200, super::super::REPORT_OK);
+                    if commit { 3 } else { 2 }
+                ]);
+                let client = test_client(url);
                 // Freeze the real parent worker between its watermark snapshot and registry settle.
                 let (entered, wait) = tokio::sync::oneshot::channel();
                 let (release, gate) = std::sync::mpsc::channel();
                 let gate = Mutex::new(Some((entered, gate)));
                 let link = Link {
+                    runtime_id: Some("runtime".into()),
                     run_root: Arc::new(|_| camino::Utf8PathBuf::new()),
                     client: Arc::new(move || Some(client.clone())),
                     persist: Arc::new(move |_, _, seed| {
@@ -1235,6 +1256,7 @@ mod claim_reporter_tests {
                     let (headers, body) = request.split_once("\r\n\r\n").unwrap();
                     let path = headers.split_whitespace().nth(1).unwrap().to_owned();
                     let body: serde_json::Value = serde_json::from_str(body).unwrap();
+                    assert_eq!(body["runtime_id"], "runtime");
                     for message in body["messages"].as_array().unwrap() {
                         delivered.push((
                             path.clone(),
@@ -1246,12 +1268,12 @@ mod claim_reporter_tests {
                 delivered.sort();
                 let mut expected = vec![
                     (
-                        "/api/daemon/tasks/parent/messages".to_owned(),
+                        "/api/daemon/tasks/parent/report".to_owned(),
                         1,
                         "parent first".to_owned(),
                     ),
                     (
-                        "/api/daemon/tasks/parent/messages".to_owned(),
+                        "/api/daemon/tasks/parent/report".to_owned(),
                         2,
                         "parent pending".to_owned(),
                     ),
@@ -1260,7 +1282,7 @@ mod claim_reporter_tests {
                     expected.insert(
                         0,
                         (
-                            "/api/daemon/tasks/child/messages".to_owned(),
+                            "/api/daemon/tasks/child/report".to_owned(),
                             1,
                             "child first".to_owned(),
                         ),
@@ -1280,6 +1302,7 @@ mod claim_reporter_tests {
         let registry = TranscriptRegistry::default();
         let key = RunKey::new("project", "task", "run");
         let link = Link {
+            runtime_id: Some("runtime".into()),
             run_root: Arc::new(|_| camino::Utf8PathBuf::new()),
             client: Arc::new(|| None),
             persist: Arc::new(|_, _, _| {}),
@@ -1323,6 +1346,7 @@ mod claim_reporter_tests {
         let registry = TranscriptRegistry::default();
         let key = RunKey::new("project", "local-task", "local-run");
         let link = Link {
+            runtime_id: Some("runtime".into()),
             run_root: Arc::new(|_| camino::Utf8PathBuf::new()),
             client: Arc::new(|| None),
             persist: Arc::new(|_, _, _| {}),

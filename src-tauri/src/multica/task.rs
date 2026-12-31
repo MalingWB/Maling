@@ -208,6 +208,9 @@ async fn run_pinned<R: Runtime>(
                     return without_report(worker);
                 };
                 let target = &gateway.binding.target;
+                let Some(reporting_stop) = gateway.gateway.reporting_stop(target, task) else {
+                    return without_report(worker);
+                };
                 let active = Arc::downgrade(&gateway);
                 let owner = task.clone();
                 let schema = schema.map(<[u8]>::to_vec);
@@ -220,7 +223,9 @@ async fn run_pinned<R: Runtime>(
                 match registry.managed(
                     target.generation,
                     &target.remote_task_id,
+                    &target.scope.runtime_id,
                     sender,
+                    reporting_stop,
                     content,
                     worker.paths.run_dir(&run.task_id, &run.id),
                 ) {

@@ -15,10 +15,12 @@ use crate::runtime_error::{RuntimeErrorDomain, manual_runtime_error_info, runtim
 pub mod diagnostics;
 mod github;
 mod manual_commit;
+mod report;
 mod source_control;
 
 pub use github::*;
 pub use manual_commit::{GitCommitMessagePreview, MALING_COMMIT_TRAILER};
+pub use report::{GitReportRepository, changed_repositories};
 pub use source_control::*;
 
 const CHECKPOINT_AUTHOR_NAME: &str = "Gold Band Runtime";
@@ -97,6 +99,12 @@ fn ensure_no_parent_after_missing_component(path: &Utf8Path) -> Result<()> {
 }
 
 pub(crate) fn git_filesystem_path_identity(path: &Utf8Path) -> Result<GitFilesystemPathIdentity> {
+    Ok(GitFilesystemPathIdentity(normalized_git_path_text(
+        &resolve_git_filesystem_path(path)?,
+    )))
+}
+
+fn resolve_git_filesystem_path(path: &Utf8Path) -> Result<Utf8PathBuf> {
     let has_prefix = matches!(path.components().next(), Some(Utf8Component::Prefix(_)));
     if !path.is_absolute() && (path.has_root() || has_prefix) {
         bail!("Git filesystem path is drive-relative or root-relative: `{path}`");
@@ -152,9 +160,7 @@ pub(crate) fn git_filesystem_path_identity(path: &Utf8Path) -> Result<GitFilesys
     for component in unresolved.into_iter().rev() {
         resolved.push(component);
     }
-    Ok(GitFilesystemPathIdentity(normalized_git_path_text(
-        &resolved,
-    )))
+    Ok(resolved)
 }
 
 pub(crate) fn git_filesystem_paths_equal(left: &Utf8Path, right: &Utf8Path) -> Result<bool> {
@@ -439,14 +445,16 @@ impl GitCommandRunner {
         self.run_raw(cwd, args).map(GitCommandOutput::from)
     }
 
+    fn command(&self, cwd: &Utf8Path, args: &[&str]) -> Result<Command> {
+        let mut command =
+            git_background_command().ok_or_else(|| anyhow!("Git executable was not found"))?;
+        command.arg("-C").arg(cwd.as_str()).args(args);
+        Ok(command)
+    }
+
     fn run_raw(&self, cwd: &Utf8Path, args: &[&str]) -> Result<Output> {
-        diagnostics::command_output(args, || {
-            let mut command =
-                git_background_command().ok_or_else(|| anyhow!("Git executable was not found"))?;
-            command.arg("-C").arg(cwd.as_str()).args(args);
-            Ok(command)
-        })
-        .with_context(|| format!("failed to execute Git in `{cwd}`"))
+        diagnostics::command_output(args, || self.command(cwd, args))
+            .with_context(|| format!("failed to execute Git in `{cwd}`"))
     }
 
     fn capture(&self, cwd: &Utf8Path, args: &[&str]) -> Option<String> {
@@ -1394,7 +1402,7 @@ pub fn details(output: &GitCommandOutput) -> String {
 mod tests {
     use super::*;
 
-    fn create_test_directory_link(target: &Utf8Path, link: &Utf8Path) {
+    pub(super) fn create_test_directory_link(target: &Utf8Path, link: &Utf8Path) {
         #[cfg(unix)]
         std::os::unix::fs::symlink(target.as_std_path(), link.as_std_path()).unwrap();
 
@@ -1483,7 +1491,7 @@ mod tests {
         assert_eq!(error.params()["minimumVersion"], "2.36.0");
     }
 
-    fn initialized_repository() -> (tempfile::TempDir, Utf8PathBuf) {
+    pub(super) fn initialized_repository() -> (tempfile::TempDir, Utf8PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(dir.path().join("repository")).unwrap();
         std::fs::create_dir_all(root.as_std_path()).unwrap();

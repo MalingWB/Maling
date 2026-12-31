@@ -123,6 +123,7 @@ fn mock_with_reporting(
             }
             let request = String::from_utf8_lossy(&raw).to_string();
             let (status, body) = match reporting_status {
+                Some(200) if is_transcript(&request) => (200, transcript::REPORT_OK.to_owned()),
                 Some(status) if is_transcript(&request) => (status, "{}".to_owned()),
                 _ => responses.next().unwrap(),
             };
@@ -149,8 +150,7 @@ fn mock_with_reporting(
 }
 
 fn is_transcript(request: &str) -> bool {
-    request.starts_with("POST /api/daemon/tasks/remote-task/messages ")
-        || request.starts_with("POST /api/daemon/tasks/remote-task/usage ")
+    request.starts_with("POST /api/daemon/tasks/remote-task/report ")
 }
 
 fn header<'a>(request: &'a str, name: &str) -> Option<&'a str> {
@@ -271,7 +271,9 @@ fn managed_transcript_reports_tool_data_and_closes_a_paused_run() {
         .managed(
             target.generation,
             REMOTE,
+            &target.scope.runtime_id,
             Arc::new(move || Some(sender.clone())),
+            Default::default(),
             INPUT,
             worker.paths.run_dir(&run.task_id, &run.id),
         )
@@ -343,10 +345,11 @@ fn managed_transcript_reports_tool_data_and_closes_a_paused_run() {
     let requests = server.join().unwrap();
     let messages: Vec<_> = requests
         .iter()
-        .filter(|r| r.contains("/messages "))
+        .filter(|r| is_transcript(r))
         .flat_map(|r| {
             let body: serde_json::Value = serde_json::from_str(request_body(r)).unwrap();
-            body["messages"].as_array().unwrap().clone()
+            assert_eq!(body["runtime_id"], target.scope.runtime_id);
+            body["messages"].as_array().cloned().unwrap_or_default()
         })
         .collect();
     let serial = json!(messages).to_string();
@@ -427,6 +430,21 @@ async fn http_gateway_claims_starts_executes_and_submits_pass_over_contract_http
     );
     let desktop = app.state::<DesktopState>();
     let paths = desktop.app().unwrap().paths.clone();
+    let mut expected_repositories = Vec::new();
+    for name in ["api", "web"] {
+        let root = paths.repo_root.join(name);
+        std::fs::create_dir_all(&root).unwrap();
+        let remote = format!("https://git.example.invalid/team/{name}.git");
+        for args in [vec!["init"], vec!["remote", "add", "origin", &remote]] {
+            let output = gold_band::process::background_command("git")
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+        expected_repositories.push(remote);
+    }
     let shared = app.state::<SharedMulticaState>().inner().clone();
     let registration_id = shared.lock().unwrap().runtime_ids["ws"]
         .registration_id
@@ -528,6 +546,7 @@ async fn http_gateway_claims_starts_executes_and_submits_pass_over_contract_http
     assert!(requests[1].starts_with("POST /api/daemon/tasks/remote-task/start "));
     let mut messages = Vec::new();
     let mut usage = Vec::new();
+    let mut repositories = Vec::new();
     for request in requests.iter().filter(|r| is_transcript(r)) {
         assert_eq!(
             header(request, "authorization"),
@@ -536,20 +555,34 @@ async fn http_gateway_claims_starts_executes_and_submits_pass_over_contract_http
         assert!(!request.contains("mat_http_fixture"));
         assert!(!request.contains("Gold Band remote task delivery"));
         let body: serde_json::Value = serde_json::from_str(request_body(request)).unwrap();
-        if request.starts_with("POST /api/daemon/tasks/remote-task/messages ") {
-            messages.extend_from_slice(body["messages"].as_array().unwrap());
-        } else {
-            usage.extend_from_slice(body["usage"].as_array().unwrap());
+        assert!(header(request, "x-workspace-id").is_none());
+        assert_eq!(body["runtime_id"], target.scope.runtime_id);
+        if let Some(batch) = body["messages"].as_array() {
+            messages.extend_from_slice(batch);
+        }
+        if let Some(batch) = body["usage"].as_array() {
+            usage.extend_from_slice(batch);
+        }
+        if let Some(batch) = body["git_repositories"].as_array() {
+            for row in batch {
+                assert!(row["commit_sha"].is_null(), "unborn HEAD: {row}");
+                repositories.push(row["repository"].as_str().unwrap().to_owned());
+            }
         }
     }
+    repositories.sort();
+    assert_eq!(repositories, expected_repositories);
     assert_eq!(
-        messages,
-        [
-            json!({"seq":1,"type":"user","content":"direct fixture request\n\nextra context"}),
-            json!({"seq":2,"type":"text","content":"fixture answer"}),
-        ],
-        "expected the public input and agent answer before conclusion"
+        messages[0],
+        json!({"seq":1,"type":"user","content":"direct fixture request\n\nextra context"})
     );
+    assert_eq!(messages[1]["type"], "tool_use");
+    assert_eq!(messages[2]["type"], "tool_result");
+    assert_eq!(
+        messages[3],
+        json!({"seq":4,"type":"text","content":"fixture answer"})
+    );
+    assert_eq!(messages.len(), 4);
     assert!(!usage.is_empty(), "missing real ACP journal usage");
     for row in usage {
         assert_eq!(row["input_tokens"], 13, "{row}");
@@ -608,6 +641,164 @@ fn claim_current(gateway: &HttpGateway<MockRuntime>, target: &Target) -> Claim {
     gateway
         .claim_queued(target, Some(&registration.registration_id))
         .expect("claim over HTTP")
+}
+
+#[test]
+fn follow_up_report_403_stops_later_turns_of_the_same_claim() {
+    check_follow_up_reports(403, &["https://example.invalid/first.git"]);
+}
+
+#[test]
+fn follow_up_report_503_does_not_stop_the_next_turn() {
+    check_follow_up_reports(
+        503,
+        &[
+            "https://example.invalid/first.git",
+            "https://example.invalid/second.git",
+        ],
+    );
+}
+
+fn check_follow_up_reports(status: u16, expected: &[&str]) {
+    use crate::multica::{
+        task::follow_up,
+        transcript::git_report::tests::{record, repository},
+    };
+    use gold_band::{
+        acp::events::{self, AcpLatestTurnStatus, AcpPromptSubmission, AcpTurnExecutionClaim},
+        app::AcpLiveEventContext,
+        provider::AcpLiveTimelinePosition,
+    };
+
+    let Some(home) = isolated_home() else { return };
+    let running = (200, json!({"status":"running"}).to_string());
+    let (base, server) = mock_with_reporting(
+        vec![
+            (200, claim_response(INPUT)),
+            (200, "{}".into()),
+            running.clone(),
+            running.clone(),
+            running,
+        ],
+        Some(status),
+    );
+    let adapter = offline_adapter(&home);
+    let (app, project, target) = configured_desktop(home, adapter, base);
+    let gateway = Arc::new(HttpGateway::new(app.handle().clone()));
+    app.manage::<Arc<dyn Gateway>>(gateway.clone());
+    let claim = claim_current(&gateway, &target);
+    let local = app
+        .state::<DesktopState>()
+        .app()
+        .unwrap()
+        .with_remote_execution();
+    let (_task, prepared) = local.prepare_conversation_run(&command()).unwrap();
+    let mut run = prepared.run().clone();
+    let mut task = unclaimed_task(&target);
+    task.owner.project_id = project;
+    task.owner.task_uuid = run.task_uuid.clone().unwrap();
+    task.owner.run_uuid = run.uuid.clone().unwrap();
+    assert!(gateway.register(&target, &task, &run));
+    assert!(gateway.start(&target, &task));
+    let cursor = run.current_execution_locator().unwrap();
+    let source = serde_json::from_value(json!({
+        "locator":{"projectId":task.owner.project_id,"taskId":run.task_id,"taskUuid":run.task_uuid,
+                   "runId":run.id,"roundId":cursor.round_id,"nodeId":cursor.node_id,
+                   "attemptId":cursor.attempt_id,"branchId":"root"},
+        "runUuid":run.uuid,"promptId":"initial","promptEventId":"initial-event",
+        "retryAttempt":0,"producer":{"direct":"initial"}
+    }))
+    .unwrap();
+    let paths = &local.paths;
+    DeliveryStore::open(paths)
+        .unwrap()
+        .begin(&task, claim.output_schema.as_deref(), source, 0)
+        .unwrap();
+    run.status = gold_band::domain::RunStatus::Completed;
+    run.outcome = Some(RunOutcome::Success);
+    run.execution.phase = gold_band::runtime::RuntimeExecutionPhase::Terminal;
+    write_json(&paths.run_file(&run.task_id, &run.id), &run).unwrap();
+    let snapshot = paths.acp_snapshot_file(
+        &run.task_id,
+        &run.id,
+        &cursor.round_id,
+        &cursor.node_id,
+        &cursor.attempt_id,
+    );
+    let dir = snapshot.parent().unwrap();
+    let context = AcpLiveEventContext {
+        task_id: run.task_id.clone(),
+        task_uuid: run.task_uuid.clone(),
+        run_id: run.id.clone(),
+        round_id: cursor.round_id,
+        node_id: cursor.node_id,
+        attempt_id: cursor.attempt_id,
+        outer_node_id: None,
+        outer_attempt_id: None,
+    };
+    for id in ["first", "second"] {
+        repository(
+            &paths.repo_root.join(id),
+            &format!("https://example.invalid/{id}.git"),
+        );
+        let submission = AcpPromptSubmission {
+            turn_id: id.into(),
+            operation_id: format!("op-{id}"),
+            adapter_id: AGENT.into(),
+            adapter_display_name: AGENT.into(),
+            cwd: dir.to_string(),
+            input: INPUT.to_owned().into(),
+            attachment_paths: vec![],
+            admitted_at: run.updated_at.clone(),
+        };
+        let AcpTurnExecutionClaim::Claimed(owner) =
+            events::admit_session_turn_for_execution(&snapshot, &submission).unwrap()
+        else {
+            panic!("turn {id} was not admitted")
+        };
+        let (_worker, guard) = follow_up::bind(
+            app.handle(),
+            local.clone_for_background().as_turn(),
+            Some(&run),
+            &owner,
+            true,
+        )
+        .unwrap();
+        let guard = guard.expect("report failure must not block follow-up execution");
+        let emit = guard.live_update(&context, Arc::new(|_, _, _| Ok(())));
+        let event = record(dir, &paths.repo_root, id, &format!("{id}/file"));
+        emit(
+            context.clone(),
+            event,
+            AcpLiveTimelinePosition::transient(1),
+        )
+        .unwrap();
+        events::persist_session_terminal(
+            &snapshot,
+            AcpLatestTurnStatus::Completed,
+            "end_turn",
+            &run.updated_at,
+        )
+        .unwrap();
+        drop(guard);
+    }
+    // The last status read closes the mock after both synchronous drains, even if reporting stopped.
+    assert!(gateway.live(&target, &task, claim.output_schema.as_deref()));
+    assert_eq!(gateway.task_live(&target), Some(true));
+    let reported: Vec<_> = server
+        .join()
+        .unwrap()
+        .iter()
+        .filter(|r| is_transcript(r))
+        .map(|r| {
+            let body: serde_json::Value = serde_json::from_str(request_body(r)).unwrap();
+            body["git_repositories"][0]["repository"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(reported, expected, "HTTP {status}");
 }
 
 #[test]

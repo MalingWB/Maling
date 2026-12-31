@@ -2,12 +2,9 @@
 //!
 //! 生命周期与连接代次及 `(project_id, local_task_id, local_run_id)` 绑定（= 一个 remote task 的一次执行）。服务端
 //! 侧 seq 作用域是 `task_id`，claim 产生的每个新 task（含 retry/rerun 子任务）从 1 开始；
-//! **同一任务终态后的追问 run 例外**（M5-de）：服务端 task_id 不变，追问必须接续上一 run
-//! 的 seq 水位（内存快路径 + `StateConfig.remote_transcript_continuity` 跨重启恢复），
-//! 用量也必须以历史累计为种子（服务端按 `(task_id, provider, model)` 整体替换）。
+//! 用量按 `(task_id, provider, model)` 整体替换。旧水位不包含运行时绑定，不据此续报。
 //!
-//! 失败策略：批次失败即丢弃（协议明确批次原子、不重试；重发同 seq 会产生重复行）；
-//! 只有 404（任务已不可见/无权）会让本 run 停止上报，避免无意义的持续请求。
+//! 失败批次不重试（重发同 seq 会产生重复行）；失权、任务消失或归属变更时停止本次上报。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -23,10 +20,14 @@ use tokio::sync::{Notify, oneshot};
 use tracing::warn;
 
 use crate::multica::client::MulticaClient;
+#[cfg(test)]
 use crate::multica::error::MulticaError;
 
-use super::model::DRAIN_TIMEOUT;
-use super::model::{FLUSH_INTERVAL, UsageRow};
+use super::git_report::GitChanges;
+use super::model::{
+    DRAIN_TIMEOUT, FLUSH_INTERVAL, MAX_GIT_REPOSITORIES, MAX_REPORT_BYTES, MAX_USAGE_ROWS,
+    TaskReport, UsageRow,
+};
 use super::projector::Projector;
 
 /// 只返回注册时捕获的 client；换连接时显式取消 reporter，绝不读取新账号的凭据。
@@ -62,6 +63,7 @@ use tokio_util::sync::CancellationToken;
 pub(crate) struct Reporter {
     pub(super) remote_task_id: String,
     pub(super) followup: bool,
+    runtime_id: String,
     client: ClientProvider,
     run_root: camino::Utf8PathBuf,
     state: Mutex<ReporterState>,
@@ -82,16 +84,21 @@ pub(super) struct ReporterState {
     usage_inflight: BTreeSet<String>,
     pub(super) usage_ceiling: Option<UsageCeiling>,
     usage_dirty: bool,
+    git_changes: Option<GitChanges>,
     /// 收到终态信号：做完最后一次 flush + 用量上报后退出。
     pub(super) closing: bool,
-    /// 服务端已不认识该任务（404）：停止一切上报。
-    pub(super) stopped: bool,
+    /// 受管任务与该次领取下的追问共享；不影响交付或下一次领取。
+    pub(super) reporting_stop: CancellationToken,
     pub(super) settled: bool,
     done: Option<oneshot::Sender<()>>,
     pub(super) deadline: Option<tokio::time::Instant>,
 }
 
 impl ReporterState {
+    pub(super) fn stopped(&self) -> bool {
+        self.reporting_stop.is_cancelled()
+    }
+
     pub(super) fn install_native_fence(&mut self, key: String, cursor: AcpUsageJournalCursor) {
         if self.usage.scope == RemoteUsageScope::Reused {
             self.usage.cursors.entry(key).or_insert(cursor);
@@ -118,6 +125,7 @@ impl Reporter {
     ) -> Self {
         Self::with_run_root(
             remote_task_id,
+            "runtime",
             client,
             initial_user_text,
             continuation,
@@ -127,6 +135,7 @@ impl Reporter {
 
     pub(super) fn with_run_root(
         remote_task_id: String,
+        runtime_id: &str,
         client: ClientProvider,
         initial_user_text: Option<&str>,
         continuation: Option<&FinishedContinuation>,
@@ -142,6 +151,7 @@ impl Reporter {
             run_root,
             remote_task_id,
             followup: continuation.is_some(),
+            runtime_id: runtime_id.into(),
             client,
             state: Mutex::new(ReporterState {
                 // 初始需求原话在构造期即占据 outbox 最前部 → 首批 drain 分到 seq=1，
@@ -156,8 +166,9 @@ impl Reporter {
                 usage_inflight: Default::default(),
                 usage_ceiling: None,
                 usage_dirty: false,
+                git_changes: None,
                 closing: false,
-                stopped: false,
+                reporting_stop: Default::default(),
                 settled: false,
                 done: None,
                 deadline: None,
@@ -183,7 +194,7 @@ impl Reporter {
     ) -> Option<(String, AcpUsageJournalCursor)> {
         {
             let s = self.lock();
-            if s.stopped || s.usage.scope != RemoteUsageScope::Reused {
+            if s.stopped() || s.usage.scope != RemoteUsageScope::Reused {
                 return None;
             }
         }
@@ -249,7 +260,7 @@ impl Reporter {
             let dir = Utf8Path::new(physical);
             let previous = {
                 let mut state = self.lock();
-                if state.settled || state.stopped || self.continuation.is_cancelled() {
+                if state.settled || state.stopped() || self.continuation.is_cancelled() {
                     return;
                 }
                 let Some(key) = attempt_key(&self.run_root, dir)
@@ -282,7 +293,7 @@ impl Reporter {
                 })
             });
             let mut state = self.lock();
-            if state.settled || state.stopped || self.continuation.is_cancelled() {
+            if state.settled || state.stopped() || self.continuation.is_cancelled() {
                 return;
             }
             // A read already in flight at cutover must not publish an unbounded suffix.
@@ -345,13 +356,15 @@ fn link<R: Runtime>(
     app: &AppHandle<R>,
     generation: u64,
     context: &crate::state::DesktopContext,
+    runtime_id: Option<&str>,
 ) -> Option<Link> {
     app.state::<TranscriptRegistry>().connection(generation)?;
-    let client = crate::multica::bridge::multica_client(context)?;
+    let client = runtime_id.and_then(|_| crate::multica::bridge::multica_client(context));
     let app = app.clone();
     let origin = origin(&context.config);
     let projects = gold_band::storage::GoldBandPaths::new(context.repo_root.clone()).projects_dir();
     Some(Link {
+        runtime_id: runtime_id.map(str::to_owned),
         run_root: Arc::new(move |key| {
             projects
                 .join(&key.0)
@@ -360,7 +373,7 @@ fn link<R: Runtime>(
                 .join("runs")
                 .join(&key.2)
         }),
-        client: Arc::new(move || Some(client.clone())),
+        client: Arc::new(move || client.clone()),
         persist: Arc::new(move |fence, key, seed| {
             let Some(origin) = origin.as_ref() else {
                 return;
@@ -438,7 +451,8 @@ pub(crate) fn admit_run<R: Runtime>(
         let _binding = sync.current_binding(session)?;
         crate::multica::bridge::desktop_context(app)
     };
-    let Some(link) = context.and_then(|context| link(app, session, &context)) else {
+    let Some(link) = context.and_then(|context| link(app, session, &context, Some("runtime")))
+    else {
         return Ok(None);
     };
     app.state::<TranscriptRegistry>().try_admit_claim(
@@ -489,25 +503,32 @@ impl ManagedTranscript {
             move |project_id: &str, task_id: &str, task_uuid: &Option<String>, run_id: &str| {
                 project_id == project && task_id == task && task_uuid == &uuid && run_id == id
             };
+        let changes = GitChanges::new(&app, run);
+        self.0.lock().git_changes = Some(changes.clone());
         let live = owns.clone();
         let project = app.paths.project_id.clone();
         let app = app.with_acp_live_update(Arc::new(move |context, event, _| {
             observe(&context, &event);
-            if is_reported_event(&event)
-                && gold_band::acp::branches::event_branch_id(&event)
-                    == gold_band::acp::branches::ROOT_BRANCH_ID
-                && live(
-                    &project,
-                    &context.task_id,
-                    &context.task_uuid,
-                    &context.run_id,
-                )
-                && let Some(reporter) = reporter.upgrade()
+            if live(
+                &project,
+                &context.task_id,
+                &context.task_uuid,
+                &context.run_id,
+            ) && let Some(reporter) = reporter.upgrade()
             {
-                let mut state = reporter.lock();
-                if !state.closing && !state.stopped && !state.settled {
-                    state.project.observe_for(&context, &event);
+                {
+                    let mut state = reporter.lock();
+                    if state.closing || state.stopped() || state.settled {
+                        return Ok(());
+                    }
+                    if is_reported_event(&event)
+                        && gold_band::acp::branches::event_branch_id(&event)
+                            == gold_band::acp::branches::ROOT_BRANCH_ID
+                    {
+                        state.project.observe_for(&context, &event);
+                    }
                 }
+                changes.observe(&context, &event);
             }
             Ok(())
         }));
@@ -661,7 +682,8 @@ impl StartupTranscripts {
     ) -> impl FnOnce(Self, Option<&CancellationToken>) + use<R> {
         let registry = app.state::<TranscriptRegistry>().inner().clone();
         let expected = origin(&ctx.config);
-        let link = link(app, generation, ctx);
+        // A historical watermark has neither a claim-bound Runtime nor a live registration.
+        let link = link(app, generation, ctx, None);
         move |image, fence| {
             if expected == image.origin {
                 registry.restore_fenced(generation, image.baselines, link, fence);
@@ -948,63 +970,60 @@ pub(super) async fn run_worker(reporter: Arc<Reporter>) {
                 // 文本按 flush 节奏成段：不跨批次累积成一个巨块。
                 state.project.close_segment();
             }
-            let batch = state.project.drain(&mut state.next_seq);
+            let batch = state
+                .project
+                .drain(&mut state.next_seq, &reporter.runtime_id);
             let pending_usage: Vec<String> = state.usage_pending.iter().cloned().collect();
             state
                 .usage_inflight
                 .extend(std::mem::take(&mut state.usage_pending));
-            (batch, pending_usage, state.closing, state.stopped)
+            (batch, pending_usage, state.closing, state.stopped())
         };
 
         if !pending_usage.is_empty() && !stopped {
             reporter.refresh_usage(&pending_usage).await;
         }
 
-        if !batch.is_empty() && !stopped {
-            match (reporter.client)() {
-                None => {
-                    warn!(task = %reporter.remote_task_id, "multica transcript batch dropped: no client");
-                }
-                Some(client) => {
-                    match client
-                        .post_task_messages(&reporter.remote_task_id, &batch)
-                        .await
-                    {
-                        Ok(()) => {}
-                        Err(MulticaError::TaskNotFound) => {
-                            warn!(
-                                task = %reporter.remote_task_id,
-                                "multica transcript stopped: task not found"
-                            );
-                            reporter.lock().stopped = true;
-                        }
-                        Err(error) => {
-                            // 单批失败即丢（不重试：重发同 seq 会产生重复行）。
-                            warn!(
-                                task = %reporter.remote_task_id,
-                                count = batch.len(),
-                                %error,
-                                "multica transcript batch dropped"
-                            );
-                        }
-                    }
-                }
-            }
+        if stopped {
+            return;
         }
-
-        if !stopped {
-            report_usage_if_dirty(&reporter).await;
-        }
-        if reporter.lock().stopped {
+        if !batch.is_empty()
+            && !reporter
+                .send(TaskReport {
+                    messages: &batch,
+                    ..Default::default()
+                })
+                .await
+        {
             return;
         }
 
+        if closing && !batch.is_empty() {
+            reporter.notify.notify_one();
+            continue;
+        }
+        let dirty = std::mem::take(&mut reporter.lock().usage_dirty);
+        if (closing || dirty) && !report_usage(&reporter).await {
+            return;
+        }
         if closing {
-            if !batch.is_empty() && !reporter.lock().stopped {
-                reporter.notify.notify_one();
-                continue;
+            let changes = reporter.lock().git_changes.take();
+            if let Some(changes) = changes
+                && reporter.current_client().is_some()
+            {
+                let repositories = changes.collect().await;
+                for git_repositories in repositories.chunks(MAX_GIT_REPOSITORIES) {
+                    if !reporter
+                        .send(TaskReport {
+                            git_repositories,
+                            ..Default::default()
+                        })
+                        .await
+                    {
+                        return;
+                    }
+                }
             }
-            report_usage(&reporter).await;
             let done = reporter.lock().done.take();
             if let Some(done) = done {
                 let _ = done.send(());
@@ -1014,40 +1033,80 @@ pub(super) async fn run_worker(reporter: Arc<Reporter>) {
     }
 }
 
-async fn report_usage_if_dirty(reporter: &Reporter) {
-    let dirty = {
-        let mut state = reporter.lock();
-        std::mem::take(&mut state.usage_dirty)
-    };
-    if dirty {
-        report_usage(reporter).await;
+impl Reporter {
+    fn current_client(&self) -> Option<MulticaClient> {
+        if self.cancel.is_cancelled() || self.lock().stopped() {
+            return None;
+        }
+        (self.client)()
+    }
+
+    /// Recheck the captured claim before every batch, including after async Git collection.
+    /// A lost grant ends the whole worker. Other errors discard only the current batch.
+    async fn send(&self, report: TaskReport<'_>) -> bool {
+        let Some(client) = self.current_client() else {
+            return !self.cancel.is_cancelled() && !self.lock().stopped();
+        };
+        if let Err(error) = client
+            .post_task_report(&self.remote_task_id, &self.runtime_id, report)
+            .await
+        {
+            let stop = error.stops_reporting();
+            warn!(task = %self.remote_task_id, stop, %error, "multica task report dropped");
+            if stop {
+                self.lock().reporting_stop.cancel();
+                return false;
+            }
+        }
+        true
     }
 }
 
-async fn report_usage(reporter: &Reporter) {
+async fn report_usage(reporter: &Reporter) -> bool {
     let rows = {
         let state = reporter.lock();
-        if state.stopped || reporter.continuation.is_cancelled() {
-            return;
+        if state.stopped() || reporter.continuation.is_cancelled() {
+            return false;
         }
         state.usage.rows()
     };
-    // 无用量行（例如 agent 不输出 usage）就没必要打请求；有行时重报累计值幂等。
-    if rows.is_empty() {
-        return;
-    }
-    let Some(client) = (reporter.client)() else {
-        return;
-    };
-    if let Err(error) = client
-        .post_task_usage(&reporter.remote_task_id, &rows)
-        .await
-    {
-        if matches!(error, MulticaError::TaskNotFound) {
-            reporter.lock().stopped = true;
+    // Count the real envelope once per batch and only the JSON row plus a comma thereafter.
+    // An oversized model/provider cannot be truncated without changing its aggregation key.
+    let mut pending = rows.as_slice();
+    while let Some(first) = pending.first() {
+        let mut bytes = TaskReport {
+            usage: std::slice::from_ref(first),
+            ..Default::default()
         }
-        warn!(task = %reporter.remote_task_id, %error, "multica usage report dropped");
+        .body_len(&reporter.runtime_id);
+        if bytes > MAX_REPORT_BYTES {
+            warn!(task = %reporter.remote_task_id, bytes, "multica oversized usage row dropped");
+            pending = &pending[1..];
+            continue;
+        }
+        let mut count = 1;
+        for row in pending.iter().take(MAX_USAGE_ROWS).skip(1) {
+            bytes = bytes
+                .saturating_add(1)
+                .saturating_add(super::tool_input::serialized_len(row));
+            if bytes > MAX_REPORT_BYTES {
+                break;
+            }
+            count += 1;
+        }
+        let (usage, rest) = pending.split_at(count);
+        if !reporter
+            .send(TaskReport {
+                usage,
+                ..Default::default()
+            })
+            .await
+        {
+            return false;
+        }
+        pending = rest;
     }
+    true
 }
 
 /// token 用量累计器：按 `(provider, model)` 汇总，按 `(attempt_dir, turn_seq)` 去重。
@@ -1164,6 +1223,7 @@ impl UsageAccumulator {
 
 #[cfg(test)]
 mod tests {
+    use super::super::REPORT_OK;
     use super::*;
 
     fn reporter() -> Arc<Reporter> {
@@ -1186,6 +1246,7 @@ mod tests {
     }
     fn test_link() -> Link {
         Link {
+            runtime_id: Some("runtime".into()),
             run_root: Arc::new(|_| {
                 camino::Utf8PathBuf::from_path_buf(std::env::temp_dir()).unwrap()
             }),
@@ -1613,7 +1674,7 @@ mod tests {
     async fn close_drains_more_than_one_row_and_byte_limited_batch() {
         use crate::multica::client::{test_client, tests::mock_http_responses};
         for (size, batches) in [(2, 3), (2000, 4)] {
-            let (url, requests) = mock_http_responses(vec![(200, "{}"); batches]);
+            let (url, requests) = mock_http_responses(vec![(200, REPORT_OK); batches]);
             let client = test_client(url);
             let reporter = Arc::new(Reporter::new(
                 "task".into(),
@@ -1640,9 +1701,185 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn usage_reports_split_at_row_and_encoded_body_limits_without_losing_neighbors() {
+        use crate::multica::client::{test_client, tests::mock_http_responses};
+        let (url, requests) = mock_http_responses(vec![(200, REPORT_OK); 4]);
+        let client = test_client(url);
+        let reporter = Arc::new(Reporter::new(
+            "remote".into(),
+            Arc::new(move || Some(client.clone())),
+            None,
+            None,
+        ));
+        let mut rows: Vec<_> = (0..=MAX_USAGE_ROWS)
+            .map(|i| seed_row("a", &format!("m{i:02}"), 1))
+            .collect();
+        let mut exact = seed_row("b", "模型\"", 2);
+        let used = TaskReport {
+            usage: std::slice::from_ref(&exact),
+            ..Default::default()
+        }
+        .body_len(&reporter.runtime_id);
+        exact.model.push_str(&"x".repeat(MAX_REPORT_BYTES - used));
+        let mut oversized = exact.clone();
+        oversized.model.push('x');
+        rows.extend([exact, oversized, seed_row("c", "last", 3)]);
+        reporter.lock().usage.apply_seed(&rows);
+        reporter.request_finish();
+        run_worker(reporter).await;
+        let batches: Vec<_> = requests
+            .join()
+            .unwrap()
+            .iter()
+            .map(|request| {
+                assert!(request.starts_with("POST /api/daemon/tasks/remote/report "));
+                let raw = request.split_once("\r\n\r\n").unwrap().1;
+                assert!(raw.len() <= MAX_REPORT_BYTES);
+                let body: serde_json::Value = serde_json::from_str(raw).unwrap();
+                assert_eq!(body["runtime_id"], "runtime");
+                let usage = body["usage"].as_array().unwrap();
+                if usage[0]["provider"] == "b" {
+                    assert_eq!(raw.len(), MAX_REPORT_BYTES);
+                }
+                (usage.len(), usage[0]["input_tokens"].as_u64().unwrap())
+            })
+            .collect();
+        assert_eq!(batches, [(MAX_USAGE_ROWS, 1), (1, 1), (1, 2), (1, 3)]);
+    }
+
+    #[tokio::test]
+    async fn authority_loss_stops_same_tick_usage_and_remaining_batches() {
+        use crate::multica::client::{test_client, tests::mock_http_responses};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for status in [401, 403, 404, 409] {
+            for initial in [Some("first"), None] {
+                let (url, requests) = mock_http_responses(vec![(status, "{}")]);
+                let client = test_client(url);
+                let calls = Arc::new(AtomicUsize::new(0));
+                let checked = calls.clone();
+                let reporter = Arc::new(Reporter::new(
+                    "remote".into(),
+                    Arc::new(move || {
+                        checked.fetch_add(1, Ordering::SeqCst);
+                        Some(client.clone())
+                    }),
+                    initial,
+                    None,
+                ));
+                let rows: Vec<_> = (0..=MAX_USAGE_ROWS)
+                    .map(|i| seed_row("p", &i.to_string(), 1))
+                    .collect();
+                reporter.lock().usage.apply_seed(&rows);
+                reporter.lock().usage_dirty = true;
+                reporter.request_finish();
+                run_worker(reporter.clone()).await;
+                let request = requests.join().unwrap().pop().unwrap();
+                let body: serde_json::Value =
+                    serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                assert_eq!(body["messages"].is_array(), initial.is_some());
+                assert_eq!(body["usage"].is_array(), initial.is_none());
+                assert!(reporter.lock().stopped(), "status={status}");
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn managed_transient_client_unavailability_skips_one_batch_and_rechecks_the_next() {
+        use super::super::model::MAX_BATCH_MESSAGES;
+        use crate::multica::client::{test_client, tests::mock_http_responses};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let checked = calls.clone();
+        let (send, receive) = std::sync::mpsc::channel();
+        let reporter = TranscriptRegistry::default()
+            .managed(
+                0,
+                "remote",
+                "claimed-runtime",
+                Arc::new(move || {
+                    if checked.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return None; // Registration read would block for this batch only.
+                    }
+                    let (url, requests) = mock_http_responses(vec![(200, REPORT_OK)]);
+                    send.send(requests).unwrap();
+                    Some(test_client(url))
+                }),
+                Default::default(),
+                "",
+                camino::Utf8PathBuf::new(),
+            )
+            .unwrap();
+        {
+            let mut state = reporter.0.lock();
+            for _ in 0..MAX_BATCH_MESSAGES {
+                state.project.push_error("skipped");
+            }
+            state.project.push_error("recovered");
+        }
+        drop(reporter);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "must recheck the next batch"
+        );
+        let request = receive.try_recv().unwrap().join().unwrap().pop().unwrap();
+        assert!(request.starts_with("POST /api/daemon/tasks/remote/report "));
+        let body: serde_json::Value =
+            serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["runtime_id"], "claimed-runtime");
+        let batch = body["messages"].as_array().unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0]["seq"], MAX_BATCH_MESSAGES + 1);
+        assert_eq!(batch[0]["content"], "recovered");
+    }
+
+    #[test]
+    fn managed_drain_rechecks_registration_before_each_batch_and_stops_on_replacement() {
+        use crate::multica::client::{test_client, tests::mock_http_responses};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (url, requests) =
+            mock_http_responses(vec![(200, REPORT_OK), (200, r#"{"status":"running"}"#)]);
+        let client = test_client(url);
+        let sender = client.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let checked = calls.clone();
+        let reporting_stop = CancellationToken::new();
+        let retired = reporting_stop.clone();
+        let reporter = TranscriptRegistry::default()
+            .managed(
+                0,
+                "remote",
+                "claimed-runtime",
+                Arc::new(move || {
+                    if checked.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return Some(sender.clone());
+                    }
+                    retired.cancel(); // The old claim was removed, not merely unreadable.
+                    None
+                }),
+                reporting_stop,
+                &"x".repeat(super::super::model::MAX_BATCH_BYTES * 2 + 1),
+                camino::Utf8PathBuf::new(),
+            )
+            .unwrap();
+        drop(reporter);
+        // Keep the server listening until the worker drains: no second POST may reach it.
+        tauri::async_runtime::block_on(client.daemon_task_status("remote")).unwrap();
+        let requests = requests.join().unwrap();
+        assert!(requests[0].starts_with("POST /api/daemon/tasks/remote/report "));
+        assert!(requests[1].starts_with("GET /api/daemon/tasks/remote/status "));
+        let body: serde_json::Value =
+            serde_json::from_str(requests[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["runtime_id"], "claimed-runtime");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
     async fn transient_batch_failure_drops_only_that_batch() {
         use crate::multica::client::{test_client, tests::mock_http_responses};
-        let (url, requests) = mock_http_responses(vec![(500, "{}"), (200, "{}")]);
+        let (url, requests) = mock_http_responses(vec![(500, "{}"), (200, REPORT_OK)]);
         let client = test_client(url);
         let reporter = Arc::new(Reporter::new(
             "remote".into(),
@@ -1657,7 +1894,7 @@ mod tests {
         run_worker(reporter.clone()).await;
         let req = requests.join().unwrap();
         assert_eq!(req.len(), 2);
-        assert!(!reporter.lock().stopped);
+        assert!(!reporter.lock().stopped());
         let second: serde_json::Value =
             serde_json::from_str(req[1].split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(second["messages"][0]["seq"], 201);
@@ -1679,7 +1916,7 @@ mod tests {
             .unwrap();
         let mut buf = [0u8; 4096];
         let n = hung.read(&mut buf).await.unwrap();
-        assert!(String::from_utf8_lossy(&buf[..n]).contains("/remote/messages"));
+        assert!(String::from_utf8_lossy(&buf[..n]).contains("/remote/report"));
         let done = registry.close(&key(), Duration::from_millis(100)).unwrap();
         registry.observe(key(), &text("next"));
         registry.close_turn(&key());
@@ -1704,9 +1941,15 @@ mod tests {
         .await
         .unwrap();
         assert!(String::from_utf8_lossy(&raw).contains(r#""seq":2"#));
-        next.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
-            .await
-            .unwrap();
+        next.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{REPORT_OK}",
+                REPORT_OK.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
         drop(hung);
     }
     #[tokio::test]
@@ -1715,7 +1958,7 @@ mod tests {
         use crate::multica::client::tests::mock_http_responses;
         use crate::state::{DesktopContext, DesktopState};
         for (remote, expected) in [("same-remote", 8), ("retry-child", 1)] {
-            let (url, requests) = mock_http_responses(vec![(200, "{}")]);
+            let (url, requests) = mock_http_responses(vec![(200, REPORT_OK)]);
             let temp = tempfile::tempdir().unwrap();
             let app = tauri::test::mock_app();
             let registry = TranscriptRegistry::default();
@@ -1816,11 +2059,11 @@ mod tests {
             let reg = TranscriptRegistry::default();
             app.manage(reg.clone());
             reg.subscribe_boundaries(&local.lifecycle_bus);
-            let (url, requests) = mock_http_responses(vec![(200, "{}")]);
+            let (url, requests) = mock_http_responses(vec![(200, REPORT_OK)]);
             let writes = Arc::new(AtomicUsize::new(0));
             let recorded = writes.clone();
             let mut link = test_link();
-            link.client = Arc::new(move || MulticaClient::new(url.clone(), None).ok());
+            link.client = Arc::new(move || Some(crate::multica::client::test_client(url.clone())));
             link.persist = Arc::new(move |_, _, _| {
                 recorded.fetch_add(1, Ordering::SeqCst);
             });
@@ -1912,10 +2155,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn startup_restore_routes_first_owned_event_after_foreign_event_flood() {
-        use crate::multica::client::tests::mock_http_responses;
+    async fn startup_watermark_without_runtime_never_activates_a_sender() {
         use crate::state::{DesktopContext, DesktopState};
-        let (url, requests) = mock_http_responses(vec![(200, "{}")]);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
         let temp = tempfile::tempdir().unwrap();
         let config = gold_band::config::RuntimeConfig {
             desktop_multica_base_url: Some(url),
@@ -1960,12 +2204,13 @@ mod tests {
             );
         }
         reg.observe(key(), &text("first"));
-        let raw = tokio::task::spawn_blocking(move || requests.join().unwrap())
-            .await
-            .unwrap();
-        reg.reset(1); // Cancel rather than persisting a test watermark to global state.
-        assert!(raw[0].contains(r#""seq":9,"type":"user","content":"first""#));
-        assert!(!raw[0].contains("never"));
+        reg.usage(&key(), "attempt");
+        assert!(reg.close(&key(), DRAIN_TIMEOUT).is_none());
+        assert_eq!(reg.baseline(&key()).unwrap().last_seq, 8);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
         assert!(reg.active(&other).is_none());
     }
     #[tokio::test]
@@ -1975,6 +2220,7 @@ mod tests {
         let (release, wait) = std::sync::mpsc::channel();
         let wait = Mutex::new(wait);
         let link = Link {
+            runtime_id: Some("runtime".into()),
             run_root: Arc::new(|_| {
                 camino::Utf8PathBuf::from_path_buf(std::env::temp_dir()).unwrap()
             }),
@@ -2136,6 +2382,7 @@ mod tests {
         let (release, wait) = std::sync::mpsc::channel();
         let wait = Mutex::new(wait);
         let link = Link {
+            runtime_id: Some("runtime".into()),
             run_root: Arc::new(move |_| root.clone()),
             client: Arc::new(|| None),
             persist: Arc::new(move |_, _, seed| {
@@ -2193,6 +2440,7 @@ mod tests {
         let b = new.join(locator);
         let first = Arc::new(Reporter::with_run_root(
             "task-1".into(),
+            "runtime",
             Arc::new(|| None),
             None,
             None,
@@ -2205,6 +2453,7 @@ mod tests {
         assert!(seed.usage_cursors.contains_key(locator));
         let next = Arc::new(Reporter::with_run_root(
             "task-1".into(),
+            "runtime",
             Arc::new(|| None),
             None,
             Some(&seed),
@@ -2386,6 +2635,7 @@ mod tests {
         );
         let restored = Arc::new(Reporter::with_run_root(
             "child".into(),
+            "runtime",
             Arc::new(|| None),
             None,
             Some(&serialized_seed(&c)),
@@ -2477,6 +2727,7 @@ mod tests {
         assert_eq!(seed.usage_scope, RemoteUsageScope::Fresh);
         let restarted = Arc::new(Reporter::with_run_root(
             "same".into(),
+            "runtime",
             Arc::new(|| None),
             None,
             Some(&seed),
@@ -2606,6 +2857,7 @@ mod tests {
         let seed = serialized_seed(&capture_continuation(&reg.active(&key()).unwrap()));
         let restored = Arc::new(Reporter::with_run_root(
             "child".into(),
+            "runtime",
             Arc::new(|| None),
             None,
             Some(&seed),
@@ -2624,6 +2876,7 @@ mod tests {
         let (a, b) = (root.join("a"), root.join("b"));
         let reporter = Arc::new(Reporter::with_run_root(
             "child".into(),
+            "runtime",
             Arc::new(|| None),
             None,
             None,
@@ -2666,6 +2919,7 @@ mod tests {
         locker.join().unwrap();
         let restored = Arc::new(Reporter::with_run_root(
             "child".into(),
+            "runtime",
             Arc::new(|| None),
             None,
             Some(&seed),
@@ -2707,7 +2961,7 @@ mod tests {
         let encoded = serde_json::to_vec(&state).unwrap();
         let restored: StateConfig = serde_json::from_slice(&encoded).unwrap();
         let seed = persisted(&restored, "proj-1", "local-1", "run-1").unwrap();
-        let (url, requests) = mock_http_responses(vec![(200, "{}")]);
+        let (url, requests) = mock_http_responses(vec![(200, REPORT_OK)]);
         let client = test_client(url);
         let next = Arc::new(Reporter::new(
             "task-1".into(),
@@ -2724,11 +2978,14 @@ mod tests {
         }
         report_usage(&next).await;
         let wire = requests.join().unwrap();
-        assert!(wire[0].starts_with("POST /api/daemon/tasks/task-1/usage"));
+        assert!(wire[0].starts_with("POST /api/daemon/tasks/task-1/report"));
         let body: serde_json::Value =
             serde_json::from_str(wire[0].split_once("\r\n\r\n").unwrap().1).unwrap();
         let expected = [("anthropic","claude-sonnet-5-5",127),("anthropic","m3",5),("other","m2",11)].map(|(p,m,n)|serde_json::json!({"provider":p,"model":m,"input_tokens":n,"output_tokens":2*n,"cache_read_tokens":3*n,"cache_write_tokens":4*n,"cost_usd_ticks":0}));
-        assert_eq!(body, serde_json::json!({"usage":expected}));
+        assert_eq!(
+            body,
+            serde_json::json!({"runtime_id":"runtime", "usage":expected})
+        );
     }
 
     #[tokio::test]
@@ -3038,7 +3295,9 @@ mod tests {
             let mut guard = reporter.lock();
             let state = &mut *guard;
             state.project.push_error("boom");
-            let batch = state.project.drain(&mut state.next_seq);
+            let batch = state
+                .project
+                .drain(&mut state.next_seq, &reporter.runtime_id);
             assert_eq!(batch.len(), 1);
             assert_eq!(batch[0].seq, 1);
         }
@@ -3059,6 +3318,7 @@ mod tests {
         }));
         let written = disk.clone();
         let link = Link {
+            runtime_id: Some("runtime".into()),
             run_root: test_link().run_root,
             client: Arc::new(move || {
                 called.fetch_add(1, Ordering::SeqCst);
@@ -3192,7 +3452,7 @@ mod tests {
                     .is_none()
             );
             let (url, server) =
-                crate::multica::client::tests::mock_http_responses(vec![(200, "{}")]);
+                crate::multica::client::tests::mock_http_responses(vec![(200, REPORT_OK)]);
             let client = crate::multica::client::test_client(url);
             let mut link = test_link();
             link.client = Arc::new(move || Some(client.clone()));

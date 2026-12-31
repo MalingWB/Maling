@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use super::model::{
     MAX_BATCH_BYTES, MAX_BATCH_MESSAGES, MAX_OUTBOX_MESSAGES, MAX_TEXT_CHARS,
     MAX_TOOL_OUTPUT_CHARS, MAX_TRACKED_STREAMS, MAX_TRACKED_TOOLS, REPORT_THINKING, TYPE_TEXT,
-    TYPE_THINKING, TranscriptMessage, sanitize_text, truncate_chars,
+    TYPE_THINKING, TaskReport, TranscriptMessage, sanitize_text, truncate_chars,
 };
 use super::tool_input::normalize_tool_input;
 
@@ -249,12 +249,10 @@ impl Projector {
 
     /// 取走一批待上报消息并分配 seq（顺序 = 事件顺序）。
     ///
-    /// 按条数与序列化字节数双上限切批：服务端没有限制，但单请求体过大会放大失败代价
-    /// （批次原子，一失败整批丢）；剩下的留在缓冲里由下一拍继续发。
-    pub(crate) fn drain(&mut self, next_seq: &mut u64) -> Vec<TranscriptMessage> {
+    /// 首行按完整 /report 封套计量（包括转义后的 runtime_id）；后续行只计逗号与行本身。
+    pub(crate) fn drain(&mut self, next_seq: &mut u64, runtime_id: &str) -> Vec<TranscriptMessage> {
         let mut batch: Vec<TranscriptMessage> = Vec::new();
-        // Count the exact UTF-8 JSON body, including the envelope, commas and final seq.
-        let mut bytes = br#"{"messages":[]}"#.len();
+        let mut bytes = 0usize;
         while batch.len() < MAX_BATCH_MESSAGES {
             let Some(mut entry) = self.outbox.pop_front() else {
                 break;
@@ -269,8 +267,15 @@ impl Projector {
                 entry.message.input = Some(state.input.take().unwrap_or_else(|| json!({})));
             }
             entry.message.seq = *next_seq;
-            let size = super::tool_input::serialized_len(&entry.message)
-                .saturating_add(usize::from(!batch.is_empty()));
+            let size = if batch.is_empty() {
+                TaskReport {
+                    messages: std::slice::from_ref(&entry.message),
+                    ..Default::default()
+                }
+                .body_len(runtime_id)
+            } else {
+                super::tool_input::serialized_len(&entry.message).saturating_add(1)
+            };
             let oversized = bytes.saturating_add(size) > MAX_BATCH_BYTES;
             if oversized && !batch.is_empty() {
                 if let Some(state) = pending {
@@ -676,7 +681,7 @@ mod tests {
 
     fn drain(projector: &mut Projector) -> Vec<TranscriptMessage> {
         let mut next_seq = 1;
-        projector.drain(&mut next_seq)
+        projector.drain(&mut next_seq, "runtime")
     }
 
     // Hold launch admission open: the worker cannot flush between observations.
@@ -695,6 +700,7 @@ mod tests {
         app.manage(reg.clone());
         let key = RunKey::new("project", "task", "run");
         let link = Link {
+            runtime_id: Some("runtime".into()),
             run_root: Arc::new(|_| camino::Utf8PathBuf::new()),
             client: Arc::new(|| None),
             persist: Arc::new(|_, _, _| {}),
@@ -963,6 +969,21 @@ mod tests {
             assert_eq!(batch.len(), 1);
             assert!(before <= MAX_INPUT_BYTES && after == 0 && revised == 0);
         });
+    }
+
+    #[test]
+    fn message_budget_includes_escaped_runtime_id_and_keeps_next_seq() {
+        let mut projector = Projector::new(None);
+        let runtime = "\"".repeat(512);
+        for _ in 0..8 {
+            projector.push_error(&"x".repeat(MAX_TEXT_CHARS - 100));
+        }
+        let mut seq = 1;
+        let batch = projector.drain(&mut seq, &runtime);
+        assert_eq!(batch.len(), 7);
+        let next = projector.drain(&mut seq, &runtime);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].seq, 8);
     }
 
     #[test]
@@ -1460,7 +1481,7 @@ mod tests {
         let mut total = 0usize;
         let mut first = true;
         loop {
-            let batch = projector.drain(&mut next_seq);
+            let batch = projector.drain(&mut next_seq, "runtime");
             if batch.is_empty() {
                 break;
             }

@@ -181,6 +181,15 @@ pub trait Gateway: Send + Sync + 'static {
     /// Local, nonblocking lookup of the same started claim, generation and raw
     /// schema. No network, Store access or ACP re-entry: called under admission.
     fn live(&self, target: &Target, task: &DeliveryTask, schema: Option<&[u8]>) -> bool;
+    /// Shared only by `/report` senders for this started claim. Never cancels
+    /// execution or delivery, and never substitutes for `live` at send time.
+    fn reporting_stop(
+        &self,
+        _target: &Target,
+        _task: &DeliveryTask,
+    ) -> Option<tokio_util::sync::CancellationToken> {
+        None
+    }
     /// Recheck the pinned claim at transport. Ambiguous replies are Unknown.
     fn send(&self, target: &Target, request: SubmissionRequest<'_>) -> SubmissionReply;
     /// Read-only ownership verification of the draft's references. Must not
@@ -544,6 +553,7 @@ pub fn run<Guard>(
         let current = match result {
             Ok(run) => run,
             Err(error) => {
+                drop(observer);
                 report("execution did not finish", FAIL_UNKNOWN);
                 return Err(error);
             }

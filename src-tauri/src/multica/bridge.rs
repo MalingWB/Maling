@@ -1,5 +1,5 @@
 //! Multica 生命周期桥只负责会话 pin、执行记录收尾和技术失败上报。
-//! 本地 Run 成功不等于远端接受交付；成功收尾与交付 worker 都完成后释放映射，不写成功历史或删除会话。
+//! 受管 Run 的 bridge 与 worker 都收尾后才释放映射。本地成功不等于远端接受交付，不写成功历史或删除会话。
 //! 暂停、干预和单个 ACP 回合结束都不是 Run 终态。
 
 use std::sync::Arc;
@@ -344,7 +344,7 @@ async fn handle_run_completed<R: Runtime>(
         }
         // Local success only ends the live run. The server alone can accept a delivery.
         if MulticaRuntimeState::lock_degraded(shared)
-            .is_some_and(|mut runtime| runtime.finish_success(remote, run))
+            .is_some_and(|mut runtime| runtime.finish_bridge_without_history(remote, run))
         {
             emit_remote_tasks_updated(app);
         }
@@ -363,19 +363,21 @@ async fn handle_run_completed<R: Runtime>(
             return;
         }
     }
-    // If this Gateway lost its registration, release only its own mapping.
-    // Never attach failure history to the replacement account.
+    // The account may be busy or replaced. Skip history and finish only the
+    // original bridge side; the worker still checks its own authority.
     if let Some(expected) = &source.binding
         && MulticaRuntimeState::lock_degraded(shared).is_some_and(|mut state| {
             state
                 .delivery_binding(remote, run)
                 .is_some_and(|binding| Arc::ptr_eq(expected, binding))
-                && take_terminal_run(&mut state, remote, run).is_some()
+                && state.finish_bridge_without_history(remote, run)
         })
     {
         emit_remote_tasks_updated(app);
     }
 }
+
+const FAILED: &str = "failed";
 
 fn finalize_failure<R: Runtime>(
     app: &AppHandle<R>,
@@ -391,7 +393,7 @@ fn finalize_failure<R: Runtime>(
             shared,
             remote_task_id,
             run,
-            "failed",
+            FAILED,
             app.try_state::<crate::multica::transcript::TranscriptRegistry>()
                 .as_deref(),
         );
@@ -402,7 +404,7 @@ fn finalize_failure<R: Runtime>(
         if consumed.is_none()
             && let Some(mut runtime) = MulticaRuntimeState::lock_degraded(shared)
         {
-            consumed = Some(take_terminal_run(&mut runtime, remote_task_id, run).is_some());
+            consumed = Some(runtime.finish_bridge(remote_task_id, run).is_some());
         }
         warn!(%e, "multica finalize: state rmw failed");
     }
@@ -420,9 +422,13 @@ pub(super) fn finalize_terminal_state(
     registry: Option<&crate::multica::transcript::TranscriptRegistry>,
 ) -> bool {
     // Stay inside the history transaction but release the runtime lock before registry cleanup.
-    let Some(resolved_run) = MulticaRuntimeState::lock_degraded(shared)
-        .and_then(|mut runtime| take_terminal_run(&mut runtime, remote_task_id, run))
-    else {
+    let Some(resolved_run) = MulticaRuntimeState::lock_degraded(shared).and_then(|mut runtime| {
+        if status == FAILED {
+            runtime.finish_bridge(remote_task_id, run)
+        } else {
+            take_terminal_run(&mut runtime, remote_task_id, run)
+        }
+    }) else {
         return false;
     };
     if let Some(convs) = state.remote_task_conversations.as_mut() {

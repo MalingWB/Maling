@@ -1,15 +1,14 @@
 //! multica 执行记录上报的线上 DTO 与硬上限。
 //!
-//! 契约（multica 服务端逐条核对结论）：
+//! 统一上报契约（2026-12-31 码灵建议，待联调）：
 //! - 消息 `type` 服务端无白名单；码灵只用六种（multica 前端对 `user` 已规划专门渲染，
 //!   其余未知 type 只做 generic 兜底）。
-//! - `seq` 由码灵自增，作用域 = `task_id`，严格递增、允许空洞；表上无唯一约束，
-//!   **重复 seq 会产生重复行**，绝不重发同一 seq（失败换新 seq）。
-//! - 批次原子且失败不重试；服务端无条数/大小限制，故由本端自律（见下方上限）。
-//! - 服务端只清洗 NUL 字节，且整批只要有一个清洗失败即整批 500 丢弃 → 本端先清洗。
+//! - `seq` 由码灵在 `task_id` 内严格递增分配，可跳号，不是幂等键，消息批次即使超时也不重发。
+//! - `/report` 批次原子；各数组按条数限额，整个请求另有字节限额。消息预先清洗 NUL，避免整批失败。
 
 use std::time::Duration;
 
+use gold_band::git::GitReportRepository;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -39,9 +38,12 @@ pub(crate) const MAX_TEXT_CHARS: usize = 32_768;
 pub(crate) const MAX_INPUT_FIELD_CHARS: usize = 16_384;
 /// 工具输入整体序列化上限（超出先二次收紧，再不行则上报 `{"truncated":true}`）。
 pub(crate) const MAX_INPUT_BYTES: usize = 64 * 1024;
-/// 单批条数上限（服务端无限制，本端自律）。
+/// `/report` 整个请求的 UTF-8 JSON 字节上限及各数组的独立条数上限。
+pub(crate) const MAX_REPORT_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_BATCH_MESSAGES: usize = 200;
-/// 单批序列化字节上限（本端自律）。
+pub(crate) const MAX_USAGE_ROWS: usize = 64;
+pub(crate) const MAX_GIT_REPOSITORIES: usize = 64;
+/// 消息投影器的本地切批预算，低于整个请求的硬上限。
 pub(crate) const MAX_BATCH_BYTES: usize = 256 * 1024;
 /// 未发送缓冲上限；溢出时丢最旧的文本行，工具行优先保留。
 pub(crate) const MAX_OUTBOX_MESSAGES: usize = 512;
@@ -108,7 +110,7 @@ impl TranscriptMessage {
     }
 }
 
-/// 一条 token 用量行（`POST /api/daemon/tasks/{id}/usage`）。
+/// 一条 token 用量行（`/report` 的 `usage` 数组）。
 ///
 /// 服务端按 `(task_id, provider, model)` 三元组 **整体替换**（不是累加），因此每次上报都必须是
 /// 该任务截至当前的累计总量；`cost_usd_ticks = 0` 表示「无权威费用，请服务端按费率估算」。
@@ -121,6 +123,57 @@ pub(crate) struct UsageRow {
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
     pub cost_usd_ticks: u64,
+}
+
+/// 单次上报只借用当前批次；未发送的数组不影响服务端已有记录。
+#[derive(Default, Serialize)]
+pub(crate) struct TaskReport<'a> {
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub messages: &'a [TranscriptMessage],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub usage: &'a [UsageRow],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub git_repositories: &'a [GitReportRepository],
+}
+
+impl TaskReport<'_> {
+    /// 切批、最终校验和发送使用同一个信封（含转义后的 runtime_id）。
+    pub(crate) fn body<'a>(&'a self, runtime_id: &'a str) -> impl Serialize + 'a {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            runtime_id: &'a str,
+            #[serde(flatten)]
+            report: &'a TaskReport<'a>,
+        }
+        Body {
+            runtime_id,
+            report: self,
+        }
+    }
+
+    pub(crate) fn body_len(&self, runtime_id: &str) -> usize {
+        super::tool_input::serialized_len(&self.body(runtime_id))
+    }
+
+    pub(crate) fn is_valid(&self, runtime_id: &str) -> bool {
+        !runtime_id.trim().is_empty()
+            && self.messages.len() <= MAX_BATCH_MESSAGES
+            && self.usage.len() <= MAX_USAGE_ROWS
+            && self.git_repositories.len() <= MAX_GIT_REPOSITORIES
+            && self.git_repositories.iter().all(|row| {
+                row.repository.len() <= GitReportRepository::MAX_REPOSITORY_BYTES
+                    && !row.repository.trim().is_empty()
+                    && row
+                        .branch
+                        .as_ref()
+                        .is_none_or(|branch| branch.len() <= GitReportRepository::MAX_BRANCH_BYTES)
+                    && row.commit_sha.as_ref().is_none_or(|sha| {
+                        matches!(sha.len(), 40 | 64)
+                            && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+            })
+            && self.body_len(runtime_id) <= MAX_REPORT_BYTES
+    }
 }
 
 /// 去掉服务端无法入库的 NUL 字节（整批有一个就整批丢弃）。

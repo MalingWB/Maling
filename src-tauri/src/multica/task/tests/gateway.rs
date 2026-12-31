@@ -191,6 +191,7 @@ fn token_claim(token: &str, expires_at: Instant) -> StoredClaim {
         registered: None,
         expires_at,
         lease_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        reporting_stop: Default::default(),
     }
 }
 
@@ -204,12 +205,15 @@ fn token_table_stops_lease_on_remove_evict_replace_and_prune() {
     let c = TokenKey::from_target(&target_with("ws", "runtime", 0, "task-c"));
     let stored_a = token_claim("a", now + Duration::from_secs(10));
     let stop_a = stored_a.lease_stop.clone();
+    let old_reports = stored_a.reporting_stop.clone();
     table.insert(a.clone(), stored_a, now);
     // Replacing the same key stops the old lease.
     let replaced = token_claim("a2", now + Duration::from_secs(15));
     let stop_replaced = replaced.lease_stop.clone();
     table.insert(a.clone(), replaced, now);
     assert!(stop_a.load(Ordering::SeqCst));
+    assert!(old_reports.is_cancelled());
+    assert!(!table.get(&a, now).unwrap().reporting_stop.is_cancelled());
     assert!(!stop_replaced.load(Ordering::SeqCst));
     // Capacity eviction stops the earliest-expiring entry's lease.
     let stored_b = token_claim("b", now + Duration::from_secs(20));
@@ -226,7 +230,7 @@ fn token_table_stops_lease_on_remove_evict_replace_and_prune() {
     // Explicit stop (used when start is confirmed) stops the lease without removing the claim.
     table.stop_lease(&c);
     assert!(stop_c.load(Ordering::SeqCst));
-    assert!(table.get_mut(&c, now).is_some());
+    assert!(!table.get(&c, now).unwrap().reporting_stop.is_cancelled());
     // Removal stops the lease.
     table.remove(&c);
     assert!(stop_c.load(Ordering::SeqCst));
