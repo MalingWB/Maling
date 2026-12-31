@@ -13523,6 +13523,7 @@ mod tests {
                     | "direct-delivery-follow-up"
                     | "direct-delivery-error"
                     | "direct-delivery-long"
+                    | "direct-delivery-nonfile"
                     | "direct-delivery-transcript"
             ) && frame["method"] == "session/prompt"
             {
@@ -13535,6 +13536,7 @@ mod tests {
                         | "direct-delivery-fail-defects"
                         | "direct-delivery-blocked"
                         | "direct-delivery-long"
+                        | "direct-delivery-nonfile"
                         | "direct-delivery-transcript"
                 );
                 let retry = stall_method == "direct-delivery-retry";
@@ -13598,7 +13600,9 @@ mod tests {
                     if follow_up {
                         result["note"] = json!(directory.file_name().unwrap().to_str().unwrap());
                     }
-                    if !follow_up || !std::path::Path::new("wire-skip-result").exists() {
+                    if stall_method == "direct-delivery-nonfile" {
+                        std::fs::create_dir(directory.join("result.json")).unwrap();
+                    } else if !follow_up || !std::path::Path::new("wire-skip-result").exists() {
                         std::fs::write(directory.join("result.json"), result.to_string()).unwrap();
                     }
                 }

@@ -91,7 +91,7 @@ fn pending_lists_unsettled_failures_and_unknown_together_within_scope() {
     let submission = item.submission.as_ref().unwrap();
     assert_eq!(submission.state, SubmissionState::Failed);
     assert_eq!(submission.step, Some(SubmissionStep::Conclusion));
-    assert_eq!(submission.detail, Some(Stop::SendRejected));
+    assert_eq!(submission.detail, Some(GENERIC_REJECTION));
 
     assert_eq!(
         store
@@ -138,7 +138,7 @@ fn failed_after_defect_creation_is_read_only_in_both_summaries_and_detail() {
             |_| SubmissionReply::Rejected,
         )
         .unwrap();
-    assert_eq!(failed.detail, Some(Stop::SendRejected));
+    assert_eq!(failed.detail, Some(GENERIC_REJECTION));
     let current = || Some(scope(&task));
     let page = store
         .pending_submissions(current, PendingCategory::Attention, None)

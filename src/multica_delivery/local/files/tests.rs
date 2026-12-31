@@ -392,7 +392,7 @@ fn rejects_non_regular_files_links_and_directory_substitution() {
     fs::hard_link(output.path().join(RESULT), &result_link).unwrap();
     assert!(matches!(
         freeze(),
-        Err(StoreError::File(FileError::UnsafeFile))
+        Err(StoreError::ResultFile(FileError::UnsafeFile))
     ));
     fs::remove_file(result_link).unwrap();
     fs::hard_link(&outside, &path).unwrap();

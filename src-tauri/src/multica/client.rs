@@ -383,6 +383,8 @@ pub struct DaemonTaskFlow {
     #[serde(default)]
     pub require_output: Option<bool>,
     #[serde(default)]
+    pub output_note: Option<bool>,
+    #[serde(default)]
     pub output_schema: Option<serde_json::Value>,
     /// E2：只在键出现时有值。`[]` 是确实没有上游文件；键缺失（或 `null`）是未加载，
     /// 服务端回显 [`RUNTIME_FLOW_FILE_DELIVERY_V1`] 后不得驱动 Agent。
@@ -438,16 +440,16 @@ pub struct DaemonTask {
 
 // ===== 云端工作流正式契约：任务令牌 / 写结果语义 / 结论提交（2026-12-22 契约答复 一.2.3-一.4）=====
 
-/// 写请求结果五态（结论提交 / 任务生命周期 / 阻塞）：
-/// - `Accepted`：2xx，服务端已受理；
-/// - `Rejected`：服务端明确拒绝（400/401/403/404/422/503，及未识别文案/非 JSON 的 409），不重放；
-/// - `LockTimeout`：结论 409 且响应说明为流锁竞争超时，确认零写入，可退避重试；
-/// - `AnchorMismatch`：结论 409 且响应说明为任务锚点失配，确认零写入但不可重试；
-/// - `Unknown`：结果不明（其它状态码或网络/传输错误），需查证而非自动重放。
+/// 正式结论的 400/422/409 是提交被拒，不代表任务失败；其余写入沿用原有分类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DaemonWriteOutcome {
     Accepted,
     Rejected,
+    ConclusionRejected {
+        http: u16,
+        server_code: Option<&'static str>,
+        anchor_mismatch: bool,
+    },
     LockTimeout,
     AnchorMismatch,
     Unknown,
@@ -647,6 +649,8 @@ pub(crate) struct DaemonIssueNodeOutput {
     pub fields: Option<serde_json::Value>,
     #[serde(default)]
     pub note: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
 }
 
 /// `GET /api/issues/{id}` 详情（裸 IssueResponse；只消费归属核验与收尾核实字段）。
@@ -1078,6 +1082,12 @@ const DAEMON_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 一份 issue 详情（含 `flow.nodes[]`）的读取上限：按需展开与结论受理快照共用同一预算。
 const MAX_ISSUE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_WRITE_ERROR_BYTES: usize = 8 * 1024;
+const ATTACHMENT_ERROR_CODES: [&str; 3] = [
+    "invalid_attachment_id",
+    "too_many_attachments",
+    "attachment_validation_failed",
+];
 
 fn daemon_headers() -> reqwest::header::HeaderMap {
     let mut headers = reqwest::header::HeaderMap::new();
@@ -1823,7 +1833,7 @@ impl MulticaClient {
     ///
     /// 使用 `self.token` 作为 Bearer（任务令牌调用方须用 [`with_token`](Self::with_token)，
     /// 不自动回退/混用 PAT），并带 `X-Workspace-ID`（2026-12-25 参考 3.5）；单次请求，
-    /// 仅 409 解析错误体区分锁超时/锚点失配。受理（2xx）时响应体是需求全量快照（F5），
+    /// 400/409/422 仅保留状态、附件错误码与锚点失配标记。受理（2xx）时响应体是需求全量快照（F5），
     /// 随 [`ConclusionWrite::body`] 返回供受理核对；结果判定只看 [`ConclusionWrite::outcome`]。
     pub(crate) async fn flow_complete(
         &self,
@@ -1910,19 +1920,15 @@ impl MulticaClient {
             .outcome
     }
 
-    /// 单次 JSON 写请求：Bearer self.token；2xx/明确拒绝/Unknown 按状态码，
-    /// 409 额外读取 `{"error": ...}` 尽力区分锁竞争超时与锚点失配（无机器码，
-    /// 未识别文案保守归 Rejected）；错误/发送失败 → Unknown。
-    ///
-    /// `keep_body` 时 2xx 的响应体随结果返回；读取有界，读不到或超限只是 `body` 为空，
-    /// 不改变已受理的结果。
+    /// 仅正式结论区分 400/409/422 并保留 2xx 快照。读取错误体有界，
+    /// 无法解析时仍以 HTTP 状态判定，不保留任意服务端文案。
     async fn write_json_outcome<T: Serialize + ?Sized>(
         &self,
         method: Method,
         path: &str,
         workspace_id: Option<&str>,
         body: &T,
-        keep_body: bool,
+        conclusion: bool,
     ) -> ConclusionWrite {
         let mut req = self.http.request(method, self.url(path));
         if let Some(t) = self.token.as_deref().filter(|t| !t.is_empty()) {
@@ -1937,18 +1943,32 @@ impl MulticaClient {
             Err(_) => return DaemonWriteOutcome::Unknown.into(),
         };
         let status = resp.status();
-        if status.as_u16() == 409 {
-            let message = resp
-                .json::<serde_json::Value>()
+        let http = status.as_u16();
+        if http == 409 || (conclusion && matches!(http, 400 | 422)) {
+            let error = response_bytes(resp, MAX_WRITE_ERROR_BYTES)
                 .await
-                .ok()
-                .and_then(|value| value.get("error")?.as_str().map(str::to_owned));
-            return conflict_outcome_from_message(message.as_deref()).into();
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .unwrap_or_default();
+            let conflict = conflict_outcome_from_message(error["error"].as_str());
+            if !conclusion {
+                return conflict.into();
+            }
+            let server_code = error["code"].as_str().and_then(|code| {
+                ATTACHMENT_ERROR_CODES
+                    .into_iter()
+                    .find(|known| *known == code)
+            });
+            return DaemonWriteOutcome::ConclusionRejected {
+                http,
+                server_code,
+                anchor_mismatch: http == 409 && conflict == DaemonWriteOutcome::AnchorMismatch,
+            }
+            .into();
         }
         if !status.is_success() {
             return write_outcome_from_status(status).into();
         }
-        let body = if keep_body {
+        let body = if conclusion {
             response_bytes(resp, MAX_ISSUE_BYTES).await
         } else {
             None
@@ -2705,7 +2725,7 @@ fn write_outcome_from_status(status: StatusCode) -> DaemonWriteOutcome {
     }
 }
 
-/// 读取 2xx 响应体，最多 `limit` 字节：缺失（空体）、超限或读取中断都是 `None`。
+/// 读取响应体，最多 `limit` 字节：缺失（空体）、超限或读取中断都是 `None`。
 async fn response_bytes(response: Response, limit: usize) -> Option<Vec<u8>> {
     let mut response = response;
     if response
@@ -5547,68 +5567,68 @@ pub(crate) mod tests {
         assert_eq!(body, json!({}));
     }
 
+    fn rejected_conclusion(http: u16) -> DaemonWriteOutcome {
+        DaemonWriteOutcome::ConclusionRejected {
+            http,
+            server_code: None,
+            anchor_mismatch: false,
+        }
+    }
+
     #[tokio::test]
     async fn flow_complete_maps_write_outcomes() {
         macro_rules! check {
             ($status:expr, $expected:expr) => {{
-                // 响应体故意非 JSON：受理只由状态码决定（2xx 响应体原样保留、不在此解析），
-                // 409 回退 Rejected。
-                let (base, handle) =
-                    mock_http_responses(vec![($status, "not json response body")]);
+                // 非 JSON 错误体也不丢失明确拒绝的 HTTP 状态。
+                let (base, handle) = mock_http_responses(vec![($status, "not json response body")]);
                 let client = test_client(base).with_token("mat_flow_token");
                 let outcome = client
-                    .flow_complete("ws-1","issue-1", &FlowCompleteBody::default())
+                    .flow_complete("ws-1", "issue-1", &FlowCompleteBody::default())
                     .await
                     .outcome;
                 assert_eq!(outcome, $expected, "status {}", $status);
                 let requests = handle.join().unwrap();
                 assert_eq!(requests.len(), 1, "single attempt, no retry");
                 assert!(
-                    requests[0]
-                        .starts_with("POST /api/issues/issue-1/flow/complete HTTP/1.1\r\n"),
+                    requests[0].starts_with("POST /api/issues/issue-1/flow/complete HTTP/1.1\r\n"),
                     "{}",
                     requests[0]
                 );
             }};
         }
         check!(200, DaemonWriteOutcome::Accepted);
-        check!(400, DaemonWriteOutcome::Rejected);
-        check!(409, DaemonWriteOutcome::Rejected);
+        for status in [400, 409, 422] {
+            check!(status, rejected_conclusion(status));
+        }
         check!(503, DaemonWriteOutcome::Rejected);
         check!(500, DaemonWriteOutcome::Unknown);
     }
 
     #[tokio::test]
-    async fn flow_writes_classify_409_lock_timeout_anchor_mismatch_and_fallback() {
+    async fn flow_writes_preserve_409_and_identify_replaced_tasks() {
+        let mismatch = DaemonWriteOutcome::ConclusionRejected {
+            http: 409,
+            server_code: None,
+            anchor_mismatch: true,
+        };
+        let conflict = rejected_conclusion(409);
         let cases = [
             (
                 r#"{"error":"另一个操作正在处理这张任务的流程,请稍后重试"}"#,
-                DaemonWriteOutcome::LockTimeout,
+                conflict,
             ),
-            (
-                r#"{"error":"任务已变更,本次提交不再有效"}"#,
-                DaemonWriteOutcome::AnchorMismatch,
-            ),
-            (
-                r#"{"error":"任務已變更,本次提交不再有效"}"#,
-                DaemonWriteOutcome::AnchorMismatch,
-            ),
+            (r#"{"error":"任务已变更,本次提交不再有效"}"#, mismatch),
+            (r#"{"error":"任務已變更,本次提交不再有效"}"#, mismatch),
             (
                 r#"{"error":"另一個操作正在處理這張任務的流程,請稍後重試"}"#,
-                DaemonWriteOutcome::LockTimeout,
+                conflict,
             ),
-            (
-                r#"{"error":"无进行中的流程"}"#,
-                DaemonWriteOutcome::Rejected,
-            ),
-            (
-                r#"{"error":"some future conflict message"}"#,
-                DaemonWriteOutcome::Rejected,
-            ),
-            (r#"{"unexpected":true}"#, DaemonWriteOutcome::Rejected),
-            ("", DaemonWriteOutcome::Rejected),
-            ("not json", DaemonWriteOutcome::Rejected),
-            ("{}", DaemonWriteOutcome::Rejected),
+            (r#"{"error":"无进行中的流程"}"#, conflict),
+            (r#"{"error":"some future conflict message"}"#, conflict),
+            (r#"{"unexpected":true}"#, conflict),
+            ("", conflict),
+            ("not json", conflict),
+            ("{}", conflict),
         ];
         for (body, expected) in cases {
             let (base, handle) = mock_http_responses(vec![(409, body)]);
@@ -5627,7 +5647,7 @@ pub(crate) mod tests {
             .flow_round_conclusion("ws-1", "issue-1", &FlowRoundFailBody::default())
             .await
             .outcome;
-        assert_eq!(outcome, DaemonWriteOutcome::AnchorMismatch);
+        assert_eq!(outcome, mismatch);
         assert_eq!(handle.join().unwrap().len(), 1);
         let (base, handle) = mock_http_responses(vec![(
             409,
@@ -5639,6 +5659,37 @@ pub(crate) mod tests {
             .await;
         assert_eq!(outcome, DaemonWriteOutcome::LockTimeout);
         assert_eq!(handle.join().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn flow_rejection_keeps_only_bounded_attachment_codes() {
+        for (code, length, server_code) in [
+            ("invalid_attachment_id", 8, Some("invalid_attachment_id")),
+            ("too_many_attachments", 8, Some("too_many_attachments")),
+            (
+                "attachment_validation_failed",
+                8,
+                Some("attachment_validation_failed"),
+            ),
+            ("private server detail", 8, None),
+            ("invalid_attachment_id", MAX_WRITE_ERROR_BYTES, None),
+        ] {
+            let body = json!({"code": code, "error": "x".repeat(length)}).to_string();
+            let (base, handle) = mock_http_responses(vec![(422, body)]);
+            let written = test_client(base)
+                .flow_round_conclusion("ws-1", "issue-1", &FlowRoundFailBody::default())
+                .await;
+            assert_eq!(
+                written.outcome,
+                DaemonWriteOutcome::ConclusionRejected {
+                    http: 422,
+                    server_code,
+                    anchor_mismatch: false,
+                }
+            );
+            assert!(written.body.is_none());
+            assert_eq!(handle.join().unwrap().len(), 1);
+        }
     }
 
     #[tokio::test]
@@ -5740,7 +5791,9 @@ pub(crate) mod tests {
             }};
         }
         check!(200, DaemonWriteOutcome::Accepted);
-        check!(409, DaemonWriteOutcome::Rejected);
+        for status in [400, 409, 422] {
+            check!(status, rejected_conclusion(status));
+        }
         check!(500, DaemonWriteOutcome::Unknown);
     }
 
@@ -6001,7 +6054,7 @@ pub(crate) mod tests {
                 "nodes":[
                     {"id":"n1","key":"dev","name":"开发","round":1,"state":"done","conclusion":"passed",
                      "task":{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","status":"completed","live":false},
-                     "output":{"fields":{"report":"33333333-3333-3333-3333-333333333333"},"note":"done","text":"done"}},
+                     "output":{"fields":{"report":"33333333-3333-3333-3333-333333333333"},"note":"done"}},
                     {"id":"n2","key":"test","round":2,"state":"dispatched",
                      "task":{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","status":"queued","live":true}}
                 ]
@@ -6839,8 +6892,9 @@ pub(crate) mod tests {
         }
         // 拒绝与结果不明都没有快照可保留。
         for (status, expected) in [
-            (400, DaemonWriteOutcome::Rejected),
-            (409, DaemonWriteOutcome::Rejected),
+            (400, rejected_conclusion(400)),
+            (409, rejected_conclusion(409)),
+            (422, rejected_conclusion(422)),
             (500, DaemonWriteOutcome::Unknown),
         ] {
             let (base, handle) =

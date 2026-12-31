@@ -288,7 +288,14 @@ impl Drive<'_> {
             attachment_ids,
         }) {
             SubmissionReply::Accepted => return self.settle(SubmissionState::Accepted, None),
-            SubmissionReply::Rejected => Stop::SendRejected,
+            SubmissionReply::Rejected => Stop::SendRejected {
+                http: None,
+                server_code: None,
+            },
+            SubmissionReply::ConclusionRejected { http, server_code } => Stop::SendRejected {
+                http: Some(http),
+                server_code: server_code.map(str::to_owned),
+            },
             SubmissionReply::Unknown => Stop::SendUnknown,
         };
         self.halt(stop, None)

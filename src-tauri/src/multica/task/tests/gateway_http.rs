@@ -1177,7 +1177,7 @@ fn http_gateway_retains_claim_after_rejected_send_and_clears_after_acceptance() 
     };
     let (base, server) = mock_http(vec![
         (200, claim_response("direct fixture request")),
-        (409, "{}".into()),
+        (503, "{}".into()),
         (200, "{}".into()),
     ]);
     let adapter = offline_adapter(&home);
@@ -1296,7 +1296,7 @@ fn issue_snapshot(state: &str, task_status: &str) -> serde_json::Value {
                     "status": task_status,
                     "live": task_status != "completed"
                 },
-                "output": {"fields": {}, "note": "done", "text": "done"}
+                "output": {"fields": {}, "note": "done"}
             }]
         }
     })
@@ -1569,7 +1569,7 @@ fn http_gateway_sends_attachment_ids_only_when_the_registration_negotiated_them(
 
     // Negotiated: the list binds the files to the node and this round.
     let mut receipt = issue_snapshot("done", "completed");
-    receipt["flow"]["nodes"][0]["output"]["attachments"] = json!([{"id": ids[0]}]);
+    receipt["flow"]["nodes"][0]["output"] = json!({"attachments": [{"id": ids[0]}]});
     let (base, server) = mock_http(vec![(200, claim_with_inputs()), (200, receipt.to_string())]);
     let (gateway, target, task, _) =
         claimed_gateway_as(home.clone(), base, FILE_DELIVERY_CAPABILITIES);
@@ -1629,6 +1629,22 @@ fn http_gateway_sends_attachment_ids_only_when_the_registration_negotiated_them(
     let requests = server.join().unwrap();
     let conclusion: serde_json::Value = serde_json::from_str(request_body(&requests[1])).unwrap();
     assert_eq!(conclusion, json!({"node_id": "node-1"}), "{conclusion}");
+}
+
+#[test]
+fn free_output_get_reads_text_as_the_submitted_note_without_fields() {
+    let Some(home) = isolated_home() else { return };
+    let mut claim: serde_json::Value = serde_json::from_str(&claim_with_inputs()).unwrap();
+    claim["task"]["flow"]["require_output"] = json!(true);
+    let mut snapshot = issue_snapshot("done", "completed");
+    snapshot["flow"]["nodes"][0]["output"] = json!({"text": "9 个用例全部通过"});
+    let (base, server) = mock_http(vec![(200, claim.to_string()), (200, snapshot.to_string())]);
+    let (gateway, target, task, _) = claimed_gateway_as(home, base, FILE_DELIVERY_CAPABILITIES);
+    let node = gateway.node_state(&target, &task).unwrap().unwrap();
+    let requests = server.join().unwrap();
+    assert!(requests[1].starts_with("GET /api/issues/issue-1 HTTP/1.1"));
+    assert_eq!(node.note.as_deref(), Some("9 个用例全部通过"));
+    assert_eq!(node.fields, None);
 }
 
 /// T2/T4: the settlement reads use the daemon credential, never the task token (an accepted
@@ -2171,41 +2187,34 @@ fn unclaimed_task(target: &Target) -> DeliveryTask {
 }
 
 #[test]
-fn http_gateway_retries_409_lock_timeout_then_accepts() {
-    let Some(home) = isolated_home() else {
-        return;
-    };
-    let lock_body = r#"{"error":"另一个操作正在处理这张任务的流程,请稍后重试"}"#.to_owned();
+fn http_gateway_conclusion_409_lock_timeout_writes_only_once() {
+    let Some(home) = isolated_home() else { return };
     let (base, server) = mock_http(vec![
         (200, claim_response("direct fixture request")),
-        (409, lock_body.clone()),
-        (409, lock_body),
-        (200, "{}".into()),
+        (
+            409,
+            r#"{"error":"另一个操作正在处理这张任务的流程,请稍后重试"}"#.into(),
+        ),
+        (200, r#"{"status":"running"}"#.into()),
     ]);
     let (gateway, target, task, delivery) = claim_pass_gateway(home, base);
-    let reply = gateway.send(
-        &target,
-        SubmissionRequest {
-            task: &task,
-            revision: 2,
-            operation_id: Uuid::new_v4(),
-            delivery: &delivery,
-            attachment_ids: Vec::new(),
-        },
-    );
-    assert_eq!(reply, SubmissionReply::Accepted);
-    assert!(
-        !gateway.live(&target, &task, Some(b"[]")),
-        "accepted conclusion clears the claim after retries"
-    );
+    let (reply, _) = send_recorded(&gateway, &target, &task, &delivery);
+    // A replay would consume the response reserved for this explicit read.
+    let live = gateway.task_live(&target);
     let requests = server.join().unwrap();
-    assert_eq!(requests.len(), 4, "{requests:?}");
-    for request in &requests[1..] {
-        assert!(
-            request.starts_with("POST /api/issues/issue-1/flow/complete HTTP/1.1"),
-            "{request}"
-        );
-    }
+    let writes = requests
+        .iter()
+        .filter(|request| request.starts_with("POST /api/issues/issue-1/flow/complete "));
+    assert_eq!(writes.count(), 1);
+    assert!(requests[2].starts_with("GET /api/daemon/tasks/remote-task/status "));
+    assert_eq!(live, Some(true));
+    assert_eq!(
+        reply,
+        SubmissionReply::ConclusionRejected {
+            http: 409,
+            server_code: None
+        }
+    );
 }
 
 /// A blocked round stays with its executor until the block clears. Ending the task releases
@@ -2312,43 +2321,35 @@ fn http_gateway_reports_a_failed_execution_once_with_the_daemon_token() {
 }
 
 #[test]
-fn http_gateway_stops_after_bounded_lock_timeouts_without_unknown() {
-    let Some(home) = isolated_home() else {
-        return;
-    };
-    let lock_body = r#"{"error":"另一个操作正在处理这张任务的流程,请稍后重试"}"#.to_owned();
-    // One send, then four retries inside it: a lock that never clears is a refusal.
+fn http_gateway_conclusion_400_and_422_keep_the_claim_for_correction() {
+    let Some(home) = isolated_home() else { return };
     let (base, server) = mock_http(vec![
         (200, claim_response("direct fixture request")),
-        (409, lock_body.clone()),
-        (409, lock_body.clone()),
-        (409, lock_body.clone()),
-        (409, lock_body.clone()),
-        (409, lock_body),
+        (400, "{}".into()),
+        (422, r#"{"code":"invalid_attachment_id"}"#.into()),
     ]);
     let (gateway, target, task, delivery) = claim_pass_gateway(home, base);
-    let reply = gateway.send(
-        &target,
-        SubmissionRequest {
-            task: &task,
-            revision: 2,
-            operation_id: Uuid::new_v4(),
-            delivery: &delivery,
-            attachment_ids: Vec::new(),
-        },
-    );
-    assert_eq!(reply, SubmissionReply::Rejected);
-    assert!(
-        gateway.live(&target, &task, Some(b"[]")),
-        "a known zero-write refusal keeps the claim for manual retry"
-    );
+    let send = || send_recorded(&gateway, &target, &task, &delivery).0;
+    let replies = [send(), send()];
+    assert!(gateway.live(&target, &task, Some(b"[]")));
     let requests = server.join().unwrap();
-    assert_eq!(requests.len(), 6, "{requests:?}");
     assert!(
         requests[1..]
             .iter()
-            .all(|request| request.starts_with("POST /api/issues/issue-1/flow/complete HTTP/1.1")),
-        "{requests:?}"
+            .all(|request| request.starts_with("POST /api/issues/issue-1/flow/complete "))
+    );
+    assert_eq!(
+        replies,
+        [
+            SubmissionReply::ConclusionRejected {
+                http: 400,
+                server_code: None
+            },
+            SubmissionReply::ConclusionRejected {
+                http: 422,
+                server_code: Some("invalid_attachment_id")
+            },
+        ]
     );
 }
 
@@ -2372,7 +2373,13 @@ fn http_gateway_anchor_mismatch_stops_and_clears_claim_without_retry() {
             attachment_ids: Vec::new(),
         },
     );
-    assert_eq!(reply, SubmissionReply::Rejected);
+    assert_eq!(
+        reply,
+        SubmissionReply::ConclusionRejected {
+            http: 409,
+            server_code: None
+        }
+    );
     assert!(
         !gateway.live(&target, &task, Some(b"[]")),
         "anchor mismatch terminates the old task authority without retry"

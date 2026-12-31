@@ -60,9 +60,6 @@ pub(super) const CLAIM_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 pub(super) const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(30);
 /// In-memory upper bound for claimed-but-not-yet-finalized tasks.
 pub(super) const CLAIM_CAPACITY: usize = 256;
-/// 结论提交 409 锁竞争超时零写入，可在同一发送调用内有限退避重试。
-pub(super) const LOCK_TIMEOUT_MAX_RETRIES: u32 = 4;
-pub(super) const LOCK_TIMEOUT_RETRY_BASE_MS: u64 = 100;
 /// T4：结论结果不明时先读需求核实；两次读取之间留出的短窗口，给在途结论落库的时间。
 pub(super) const SETTLEMENT_PAUSE: Duration = Duration::from_secs(1);
 /// 附件上传流式桥接：生产者线程按块读取本地快照，队列有界避免整体载入内存。
@@ -407,6 +404,7 @@ pub(super) fn map_claim(
     let node_rules = NodeRules {
         can_fail: flow.rounds_max.unwrap_or(1) != 1,
         require_output: flow.require_output.unwrap_or(false),
+        output_note: flow.output_note.unwrap_or(true),
         attachment_list: negotiated.file_delivery,
     };
     let flow_run_id =
@@ -418,10 +416,9 @@ pub(super) fn map_claim(
         .or(flow_round)
         .filter(|round| *round > 0)
         .ok_or(ClaimRejection::InvalidRound)?;
-    // Contract: a missing/null output_schema means the authoritative empty
-    // schema `[]`; any other JSON value is preserved byte-for-byte.
+    // The server checks require_output first: a free-output node never accepts fields.
     let schema = match flow.output_schema {
-        Some(value) if !value.is_null() => {
+        Some(value) if !node_rules.require_output && !value.is_null() => {
             Some(serde_json::to_vec(&value).map_err(|_| ClaimRejection::InvalidSchema)?)
         }
         _ => Some(b"[]".to_vec()),
@@ -642,6 +639,9 @@ pub(super) fn map_submission(delivery: &Delivery) -> Option<SubmissionBody> {
 pub(super) fn submission_reply(outcome: DaemonWriteOutcome) -> SubmissionReply {
     match outcome {
         DaemonWriteOutcome::Accepted => SubmissionReply::Accepted,
+        DaemonWriteOutcome::ConclusionRejected {
+            http, server_code, ..
+        } => SubmissionReply::ConclusionRejected { http, server_code },
         DaemonWriteOutcome::Rejected
         | DaemonWriteOutcome::LockTimeout
         | DaemonWriteOutcome::AnchorMismatch => SubmissionReply::Rejected,
@@ -945,9 +945,29 @@ fn formal_attachment_ids(node: &DaemonIssueNode) -> Option<Vec<&String>> {
 /// The claimed node's latest round as the issue detail lists it (F5).
 pub(super) fn node_state_from_issue(
     detail: &DaemonIssueDetail,
+    rules: Option<NodeRules>,
     flow_node_id: &str,
 ) -> Option<NodeState> {
     let node = issue_node(detail, flow_node_id)?;
+    // A structured node may submit just a note. Without the claim, only infer the
+    // submitted note from an unambiguous wire shape, never a mixed output.
+    let note = match &node.output {
+        None => None,
+        Some(output) if rules.map_or(output.text.is_some(), |rules| rules.require_output) => {
+            if output.note.is_some() || output.fields.is_some() {
+                return None;
+            }
+            output.text.clone()
+        }
+        Some(output) => {
+            if output.text.is_some()
+                || (output.note.is_some() && rules.is_some_and(|rules| !rules.output_note))
+            {
+                return None;
+            }
+            output.note.clone()
+        }
+    };
     Some(NodeState {
         task_id: node.task.as_ref().and_then(|task| task.id.clone()),
         attachment_ids: formal_attachment_ids(node).map(|ids| ids.into_iter().cloned().collect()),
@@ -958,7 +978,7 @@ pub(super) fn node_state_from_issue(
             .output
             .as_ref()
             .and_then(|output| output.fields.clone()),
-        note: node.output.as_ref().and_then(|output| output.note.clone()),
+        note,
     })
 }
 
@@ -1373,6 +1393,7 @@ impl<R: Runtime> HttpGateway<R> {
                 match client.daemon_prepare_lease(&runtime_id, &task_id).await {
                     DaemonWriteOutcome::Accepted | DaemonWriteOutcome::Unknown => {}
                     DaemonWriteOutcome::Rejected
+                    | DaemonWriteOutcome::ConclusionRejected { .. }
                     | DaemonWriteOutcome::LockTimeout
                     | DaemonWriteOutcome::AnchorMismatch => break,
                 }
@@ -1718,40 +1739,27 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
         };
         let task_client = client.with_token(token);
         let workspace_id = &request.task.owner.workspace_id;
-        let mut retries = 0;
-        let written = loop {
-            // A copied task client grants no authority after cancellation. The
-            // same task key may already represent a fresh claim after backoff.
-            if self.registration_check(target, &registration_id).is_err()
-                || !self.claims.lock().is_ok_and(|mut table| {
-                    table
-                        .get(&key, Instant::now())
-                        .is_some_and(|claim| Arc::ptr_eq(&lease, &claim.lease_stop))
-                })
-            {
-                return SubmissionReply::Rejected;
-            }
-            let written = match &body {
-                SubmissionBody::Complete(body) => tauri::async_runtime::block_on(
-                    task_client.flow_complete(workspace_id, &issue_id, body),
-                ),
-                SubmissionBody::RoundFail(body) => tauri::async_runtime::block_on(
-                    task_client.flow_round_conclusion(workspace_id, &issue_id, body),
-                ),
-                SubmissionBody::Blocked(body) => tauri::async_runtime::block_on(
-                    task_client.update_issue_blocked(workspace_id, &issue_id, body),
-                )
-                .into(),
-            };
-            if written.outcome != DaemonWriteOutcome::LockTimeout
-                || retries >= LOCK_TIMEOUT_MAX_RETRIES
-            {
-                break written;
-            }
-            std::thread::sleep(Duration::from_millis(
-                LOCK_TIMEOUT_RETRY_BASE_MS * (1u64 << retries),
-            ));
-            retries += 1;
+        // A copied task client grants no authority after cancellation or replacement.
+        if self.registration_check(target, &registration_id).is_err()
+            || !self.claims.lock().is_ok_and(|mut table| {
+                table
+                    .get(&key, Instant::now())
+                    .is_some_and(|claim| Arc::ptr_eq(&lease, &claim.lease_stop))
+            })
+        {
+            return SubmissionReply::Rejected;
+        }
+        let written = match &body {
+            SubmissionBody::Complete(body) => tauri::async_runtime::block_on(
+                task_client.flow_complete(workspace_id, &issue_id, body),
+            ),
+            SubmissionBody::RoundFail(body) => tauri::async_runtime::block_on(
+                task_client.flow_round_conclusion(workspace_id, &issue_id, body),
+            ),
+            SubmissionBody::Blocked(body) => tauri::async_runtime::block_on(
+                task_client.update_issue_blocked(workspace_id, &issue_id, body),
+            )
+            .into(),
         };
         let outcome = written.outcome;
         // F5 remains diagnostic unless E1 actually sent a list. Only a matching
@@ -1783,11 +1791,17 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
                 );
             }
         }
-        if outcome == DaemonWriteOutcome::AnchorMismatch {
-            // T was replaced by a new task; the old task token is no longer a
-            // viable same-process authority for manual follow-up.
+        if matches!(
+            outcome,
+            DaemonWriteOutcome::AnchorMismatch
+                | DaemonWriteOutcome::ConclusionRejected {
+                    anchor_mismatch: true,
+                    ..
+                }
+        ) {
+            // The server replaced the task. Its old token no longer authorizes follow-up.
             self.remove_claim(target);
-            return SubmissionReply::Rejected;
+            return submission_reply(outcome);
         }
         let reply = submission_reply(outcome);
         if reply == SubmissionReply::Accepted && matches!(body, SubmissionBody::Blocked(_)) {
@@ -2072,11 +2086,10 @@ impl<R: Runtime> Gateway for HttpGateway<R> {
         if detail.flow.as_ref()?.run.as_ref()?.id.as_ref()? != &task.flow_run_id {
             return None;
         }
-        let mut node = node_state_from_issue(&detail, &task.flow_node_id);
+        let rules = self.node_rules(target);
+        let mut node = node_state_from_issue(&detail, rules, &task.flow_node_id);
         if let Some(node) = &mut node
-            && self
-                .node_rules(target)
-                .is_some_and(|rules| rules.attachment_list)
+            && rules.is_some_and(|rules| rules.attachment_list)
         {
             // E1: no list means no confirmed attachment, not a field-only receipt.
             node.attachment_ids.get_or_insert_with(Vec::new);

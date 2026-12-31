@@ -63,7 +63,7 @@ impl DeliveryTurn {
                 .map(|shared| shared.output.files_path())
                 .as_deref(),
             &self.rules,
-            self.schema.accepts_output(&self.rules),
+            self.schema.accepts_fields(&self.rules),
             inputs_dir,
         )
     }
@@ -77,7 +77,7 @@ fn render_section(
     previous: &[ReviewAttachment],
     shared_files: Option<&Path>,
     rules: &NodeRules,
-    accepts_output: bool,
+    accepts_fields: bool,
     inputs_dir: Option<&Path>,
 ) -> Result<PromptHiddenSection, DeliveryPromptError> {
     let shared_files = shared_files.map(text).transpose()?;
@@ -113,7 +113,8 @@ fn render_section(
             "attachment_mib": MAX_ATTACHMENT_BYTES / (1024 * 1024),
             "can_fail": rules.can_fail,
             "require_output": rules.require_output,
-            "accepts_output": accepts_output,
+            "output_note": rules.output_note,
+            "accepts_fields": accepts_fields,
             "accepts_files": rules.attachment_list,
             "inputs_dir": inputs_dir,
             "output_chars": MAX_OUTPUT_CHARS,
@@ -241,18 +242,20 @@ mod tests {
                 b"[]",
                 &[],
                 Some(Path::new(shared)),
-                // A node that requires a written result takes output without fields.
                 &NodeRules {
                     require_output: true,
+                    attachment_list: true,
                     ..NodeRules::default()
                 },
-                true,
+                false,
                 None,
             )
             .unwrap();
             assert_eq!(section.content.matches(turn).count(), 1);
             assert_eq!(section.content.matches(shared).count(), 1);
-            assert!(section.content.contains(r#"{"file":"report.html"}"#));
+            assert!(section.content.contains("`files`"));
+            assert!(section.content.contains(r#"{"file":""#));
+            assert!(!section.content.contains("[]"));
             assert!(!section.content.contains("files/"));
             assert!(!section.content.contains("material_id"));
         }
@@ -264,18 +267,20 @@ mod tests {
         let single = NodeRules {
             can_fail: false,
             require_output: true,
-            attachment_list: false,
+            ..NodeRules::default()
         };
-        for (template, refusal, written) in [
+        for (template, refusal, written, no_fields) in [
             (
                 RUNTIME_REMOTE_TASK_DELIVERY.zh_cn,
                 "不能提交 `fail`",
                 "必须写非空 `note`",
+                "不写 `fields`",
             ),
             (
                 RUNTIME_REMOTE_TASK_DELIVERY.en,
                 "does not accept `fail`",
                 "must include a nonblank `note`",
+                "omit `fields`",
             ),
         ] {
             let section = render_section(
@@ -285,31 +290,52 @@ mod tests {
                 &[],
                 None,
                 &single,
-                true,
+                false,
                 None,
             )
             .unwrap();
             assert!(!section.content.contains("- `fail`"), "{}", section.content);
             // A single-round prompt may mention fail only in the explicit prohibition.
             assert_eq!(section.content.matches("`fail`").count(), 1);
-            for marker in [refusal, written, "16000"] {
+            for marker in [refusal, written, no_fields, "16000"] {
                 assert!(section.content.contains(marker), "missing {marker}");
             }
-            let open = NodeRules::default();
-            let section = render_section(
-                template,
-                Path::new("turn"),
-                b"[]",
-                &[],
-                None,
-                &open,
-                true,
-                None,
-            )
-            .unwrap();
-            assert!(section.content.contains("- `fail`"), "{}", section.content);
-            assert!(!section.content.contains(refusal), "{}", section.content);
-            assert!(!section.content.contains(written), "{}", section.content);
+            for excluded in ["[]", "`required`", "files/"] {
+                assert!(!section.content.contains(excluded), "unexpected {excluded}");
+            }
+            for output_note in [true, false] {
+                let section = render_section(
+                    template,
+                    Path::new("turn"),
+                    br#"[{"key":"report","type":"file"}]"#,
+                    &[],
+                    None,
+                    &NodeRules {
+                        output_note,
+                        ..Default::default()
+                    },
+                    true,
+                    None,
+                )
+                .unwrap();
+                let text = section.content;
+                assert!(
+                    text.contains("- `fail`") && !text.contains(refusal),
+                    "{text}"
+                );
+                assert!(
+                    !text.contains(written) && text.contains("`required`"),
+                    "{text}"
+                );
+                assert_eq!(
+                    text.contains("不写 `note`") || text.contains("omit `note`"),
+                    !output_note
+                );
+                assert_eq!(
+                    text.contains("补充说明") || text.contains("`note` is optional"),
+                    output_note
+                );
+            }
         }
     }
 
@@ -353,7 +379,7 @@ mod tests {
                     );
                 }
                 // The general limits and the other conclusions are still stated.
-                for kept in ["result.json", "`blocked`", "`block_issue_id`", "16000"] {
+                for kept in ["result.json", "`blocked`", "`block_issue_id`", "256 KiB"] {
                     assert!(section.content.contains(kept), "missing {kept}");
                 }
                 assert!(!section.content.contains("{{"), "{}", section.content);
@@ -380,7 +406,7 @@ mod tests {
 
     /// The turn derives the flag from its own validated schema and rules.
     #[test]
-    fn accepts_output_follows_the_schema_and_the_written_result_requirement() {
+    fn accepts_fields_follows_the_schema_and_the_written_result_requirement() {
         let empty = crate::multica_delivery::local::checked_schema(None).unwrap();
         let fields = crate::multica_delivery::local::checked_schema(Some(
             b"[{\"key\":\"x\",\"type\":\"text\"}]",
@@ -390,9 +416,10 @@ mod tests {
             require_output: true,
             ..NodeRules::default()
         };
-        assert!(!empty.accepts_output(&NodeRules::default()));
-        assert!(empty.accepts_output(&written));
-        assert!(fields.accepts_output(&NodeRules::default()));
+        assert!(!empty.accepts_fields(&NodeRules::default()));
+        assert!(!empty.accepts_fields(&written));
+        assert!(!fields.accepts_fields(&written));
+        assert!(fields.accepts_fields(&NodeRules::default()));
     }
 
     #[test]
@@ -544,7 +571,8 @@ mod tests {
                 None,
             )
             .unwrap();
-            for marker in [offered, entry, bare, plain, " 10 "] {
+            assert!(!alone.content.contains(offered) && !alone.content.contains(entry));
+            for marker in [bare, plain, r#"{"file":""#, " 10 "] {
                 assert!(
                     alone.content.contains(marker),
                     "missing {marker}: {}",

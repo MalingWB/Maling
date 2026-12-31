@@ -12,7 +12,7 @@ use uuid::{Uuid, Variant};
 use super::{ReviewAttachment, StoreError};
 use crate::multica_delivery::{
     DeliveryError, FieldValue, MAX_DELIVERY_BYTES, MAX_LOCAL_ATTACHMENTS, Manifest, NodeRules,
-    OutputSchema, SchemaError, decode_v1, parse_v1,
+    OutputSchema, SchemaError, decode_v1, normalize_output, parse_v1,
 };
 
 #[cfg(test)]
@@ -353,31 +353,33 @@ impl OutputDir {
                 self.check_anchors(root)?;
                 return Ok(None);
             }
-            Err(error) => return Err(FileError::from(error).into()),
+            Err(error) => return Err(StoreError::ResultFile(error.into())),
         };
-        let mut candidate = Source::open_observed(&self.turn, RESULT, meta)?;
+        let mut candidate =
+            Source::open_observed(&self.turn, RESULT, meta).map_err(StoreError::ResultFile)?;
         if candidate.stamp.bytes > MAX_DELIVERY_BYTES as u64 {
             return Err(FileError::Delivery(DeliveryError::TooLarge).into());
         }
         let mut result = Vec::with_capacity(candidate.stamp.bytes as usize);
         let mut buffer = vec![0; BUFFER_BYTES];
-        let result_digest = candidate.stream(&mut result, &mut buffer)?;
+        let result_digest = candidate
+            .stream(&mut result, &mut buffer)
+            .map_err(StoreError::ResultFile)?;
         let mut document = decode_v1(&result).map_err(FileError::Delivery)?;
         let reused = match previous {
             Some(prior) => prior.resolve(&mut document)?,
             None => BTreeMap::new(),
         };
-        if !reused.is_empty() {
-            // Persist the ordinary v1 representation, independent of the retired snapshot.
+        let normalized =
+            normalize_output(&mut document, schema, rules).map_err(FileError::Delivery)?;
+        if normalized || !reused.is_empty() {
+            // Freeze the submitted shape, but verify the Agent's original bytes below.
             result = super::store::encode(&document)?;
             if result.len() > MAX_DELIVERY_BYTES {
                 return Err(FileError::Delivery(DeliveryError::TooLarge).into());
             }
         }
         let manifest = parse_v1(document, true).map_err(FileError::Delivery)?;
-        schema
-            .validate(&manifest.delivery)
-            .map_err(FileError::from)?;
         rules
             .validate_manifest(schema, &manifest)
             .map_err(FileError::from)?;
@@ -394,7 +396,9 @@ impl OutputDir {
                     .verify(files, &input.name, attachment.digest, &mut buffer)?;
             }
         }
-        candidate.verify(&self.turn, RESULT, result_digest, &mut buffer)?;
+        candidate
+            .verify(&self.turn, RESULT, result_digest, &mut buffer)
+            .map_err(StoreError::ResultFile)?;
         self.check_anchors(root)?;
         if let Some(shared) = shared {
             shared.check_anchors(root)?;

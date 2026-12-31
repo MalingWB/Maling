@@ -101,8 +101,7 @@ pub enum SchemaError {
     MissingNote,
     #[error("output_too_long")]
     OutputTooLong,
-    /// The node has neither field definitions nor a required written result, so the
-    /// server answers 400 to a conclusion that carries any `fields` or `note`.
+    /// The conclusion includes fields or a note the claimed node does not accept.
     #[error("output_not_accepted")]
     OutputNotAccepted,
     /// The node binds files only through its `file` fields, so a standalone file
@@ -129,13 +128,18 @@ impl NodeRules {
         if self.require_output && note.is_none_or(|text| text.trim().is_empty()) {
             return Err(SchemaError::MissingNote);
         }
+        if !self.require_output && !self.output_note && note.is_some() {
+            return Err(SchemaError::OutputNotAccepted);
+        }
         let characters = |text: &str| text.chars().count();
         let written = note.map_or(0, characters)
             + fields
                 .values()
                 .map(|value| match value {
                     FieldValue::Number(number) => number.to_string().chars().count(),
-                    FieldValue::Text(text) | FieldValue::File(text) => characters(text),
+                    FieldValue::Text(text) => characters(text),
+                    // Submission replaces a local filename with its uploaded attachment ID.
+                    FieldValue::File(_) => uuid::fmt::Hyphenated::LENGTH,
                 })
                 .sum::<usize>();
         if written > super::MAX_OUTPUT_CHARS {
@@ -144,26 +148,26 @@ impl NodeRules {
         Ok(())
     }
 
-    /// `validate`, plus the one rule that also needs the node's field definitions: a
-    /// node without output takes `pass` and `fail` with neither `note` nor `fields`.
+    /// Validate the final projection, not the Agent's unadapted candidate.
     pub fn validate_with_schema(
         &self,
         schema: &OutputSchema,
         delivery: &Delivery,
     ) -> Result<(), SchemaError> {
         self.validate(delivery)?;
-        match delivery {
-            Delivery::Pass { fields, note } | Delivery::Fail { fields, note, .. } => {
-                // Parsing and saving drop a blank note, so none here means none at all.
-                let bare = fields.is_empty() && note.is_none();
-                if bare || schema.accepts_output(self) {
-                    return Ok(());
-                }
-                Err(SchemaError::OutputNotAccepted)
-            }
-            // A block carries no completion output.
-            Delivery::Blocked { .. } => Ok(()),
+        let (Delivery::Pass { fields, note } | Delivery::Fail { fields, note, .. }) = delivery
+        else {
+            return Ok(());
+        };
+        if note.is_some() && !schema.accepts_note(self) {
+            return Err(SchemaError::OutputNotAccepted);
         }
+        if schema.accepts_fields(self) {
+            schema.validate(delivery)?;
+        } else if !fields.is_empty() {
+            return Err(SchemaError::OutputNotAccepted);
+        }
+        Ok(())
     }
 
     /// `validate_with_schema`, plus the one rule that needs the whole manifest: a
@@ -206,10 +210,13 @@ pub(super) enum AttachmentRef {
 }
 
 impl OutputSchema {
-    /// Whether the server takes any completion output from the node: fields it
-    /// defines, or a written result it requires. Any other node takes a bare conclusion.
-    pub fn accepts_output(&self, rules: &NodeRules) -> bool {
-        !self.0.is_empty() || rules.require_output
+    /// Multica checks free text first, even if the claim also lists fields.
+    pub fn accepts_fields(&self, rules: &NodeRules) -> bool {
+        !rules.require_output && !self.0.is_empty()
+    }
+
+    pub(super) fn accepts_note(&self, rules: &NodeRules) -> bool {
+        rules.require_output || (!self.0.is_empty() && rules.output_note)
     }
 
     /// Checks shape only; the Runtime still resolves filenames and verifies ownership.
@@ -377,7 +384,7 @@ mod tests {
             rules.validate_with_schema(schema, &draft)
         };
         let output_not_accepted = Err(SchemaError::OutputNotAccepted);
-        assert!(!empty.accepts_output(&free));
+        assert!(!empty.accepts_fields(&free));
         for bare in [
             json!({"conclusion":"pass"}),
             json!({"conclusion":"pass","fields":{}}),
@@ -408,7 +415,7 @@ mod tests {
             require_output: true,
             ..NodeRules::default()
         };
-        assert!(empty.accepts_output(&written));
+        assert!(empty.accepts_note(&written));
         let noted = json!({"conclusion":"pass","note":"done"});
         assert_eq!(conclude(&free, &empty, noted.clone()), output_not_accepted);
         conclude(&written, &empty, noted).unwrap();
@@ -420,7 +427,7 @@ mod tests {
         // Field definitions are output too, with every other rule unchanged.
         let fields: OutputSchema =
             serde_json::from_str(r#"[{"key":"summary","type":"text"}]"#).unwrap();
-        assert!(fields.accepts_output(&free));
+        assert!(fields.accepts_fields(&free));
         conclude(&free, &fields, json!({"conclusion":"pass","note":"done"})).unwrap();
         conclude(
             &free,

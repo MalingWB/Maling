@@ -144,6 +144,14 @@ fn refused(store: &DeliveryStore, task: &DeliveryTask, revision: u64) -> Submiss
 
 /// A row whose conclusion's answer was lost after its file was uploaded.
 fn unknown_report(store: &DeliveryStore, task: &DeliveryTask) -> (DirectFixture, u64) {
+    submit_report(store, task, SubmissionReply::Unknown)
+}
+
+fn submit_report(
+    store: &DeliveryStore,
+    task: &DeliveryTask,
+    reply: SubmissionReply,
+) -> (DirectFixture, u64) {
     let f = DirectFixture::new(&task.owner, "prompt-1", 0);
     let turn = store
         .begin(task, Some(REPORT_SCHEMA), f.source.clone(), 0)
@@ -155,7 +163,7 @@ fn unknown_report(store: &DeliveryStore, task: &DeliveryTask) -> (DirectFixture,
     );
     let revision = store.promote(turn, &f.finish()).unwrap();
     let auth = authority(task, &f, Some(REPORT_SCHEMA));
-    let unknown = store
+    let submission = store
         .submit(
             task,
             revision,
@@ -163,11 +171,52 @@ fn unknown_report(store: &DeliveryStore, task: &DeliveryTask) -> (DirectFixture,
             |_| unreachable!(),
             |request| receive_upload_at(request, Uuid::parse_str(UPLOAD).unwrap(), Some(LINK)),
             |_| unreachable!(),
-            |_| SubmissionReply::Unknown,
+            |_| reply,
         )
         .unwrap();
-    assert_eq!(unknown.state, SubmissionState::Unknown);
+    if reply == SubmissionReply::Unknown {
+        assert_eq!(submission.state, SubmissionState::Unknown);
+    }
     (f, revision)
+}
+
+#[test]
+fn conclusion_rejection_after_upload_never_releases_or_replays() {
+    for (http, server_code) in [
+        (400, None),
+        (422, Some("invalid_attachment_id")),
+        (409, None),
+    ] {
+        let (_tmp, paths, task) = setup();
+        let store = DeliveryStore::open(&paths).unwrap();
+        let reply = SubmissionReply::ConclusionRejected { http, server_code };
+        let (_, revision) = submit_report(&store, &task, reply);
+        let before = record(&store, &task);
+        assert_eq!(before.created.0.len(), 1);
+        assert!(!before.replaceable());
+        assert_eq!(before.submission.state, SubmissionState::Failed);
+        assert_eq!(
+            before.submission.detail,
+            Some(Stop::SendRejected {
+                http: Some(http),
+                server_code: server_code.map(str::to_owned),
+            })
+        );
+        let mut fake = Fake::live(http != 409);
+        let result = store.settle_incomplete(&task, revision, &mut fake).unwrap();
+        assert_eq!(fake.counts(), (0, 0, false));
+        if http == 409 {
+            assert_eq!(fake.status_reads, 1);
+            let (closed, settlement) = result.unwrap();
+            assert_eq!(settlement, Settlement::RemoteEnded);
+            assert_eq!(closed.detail, Some(Stop::RemoteEnded));
+            assert_eq!(record(&store, &task).submission, closed);
+        } else {
+            assert_eq!(fake.status_reads, 0);
+            assert!(result.is_none());
+            assert_eq!(record(&store, &task), before);
+        }
+    }
 }
 
 fn snapshot_dir(store: &DeliveryStore, saved: &DeliveryRecord) -> std::path::PathBuf {
@@ -194,6 +243,18 @@ fn non_replayable_rows_refuse_resend_and_new_turns() {
             false,
             false,
             SubmissionReply::Unknown,
+            None,
+        ),
+        (
+            "conclusion conflict",
+            None,
+            PASS,
+            false,
+            false,
+            SubmissionReply::ConclusionRejected {
+                http: 409,
+                server_code: None,
+            },
             None,
         ),
         (
@@ -609,7 +670,7 @@ fn landed_requires_the_claimed_round_and_this_conclusion() {
     unsent.created.0.clear();
     assert!(!closing::landed(&done(1), &unsent, 1));
 
-    for detail in [Stop::Interrupted, Stop::SendRejected] {
+    for detail in [Stop::Interrupted, GENERIC_REJECTION] {
         let mut not_sent = report.clone();
         not_sent.submission.detail = Some(detail);
         assert!(!closing::landed(&done(1), &not_sent, 1));

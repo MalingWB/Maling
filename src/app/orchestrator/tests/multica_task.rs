@@ -969,7 +969,7 @@ fn manual_runs_leave_every_conclusion_in_the_original_session_without_submission
         ("direct-delivery-fail-defects", direct_command()),
         ("direct-delivery-blocked", direct_command()),
     ] {
-        // Only a node that requires a written result takes the Workflow fixture's note.
+        // The Workflow fixture targets a free-output node; the others take bare conclusions.
         let (_temp, app, command, remote) = configured_remote(fixture, command, |remote| {
             remote.claim.node_rules.require_output = fixture == "delivery-workflow";
         });
@@ -1178,10 +1178,12 @@ fn claim_lost_after_the_confirmed_start_keeps_the_registered_run_without_executi
 /// An automatic execution owes the server a conclusion. When the Run succeeds with
 /// nothing it could submit, the entry ends the task as a technical failure exactly
 /// once, with the reason the server does not retry; the Run itself stays a success.
-fn assert_reports_empty_output(
+fn assert_preparation_failure(
     fixture: &str,
     command: CreateConversationTaskCommand,
     configure: impl FnOnce(&mut Remote),
+    diagnostic: &str,
+    reason: &str,
 ) {
     let (_temp, app, command, remote) = configured_remote(fixture, command, configure);
     let outcome = remote
@@ -1195,23 +1197,114 @@ fn assert_reports_empty_output(
     assert_eq!(record.submission.state, SubmissionState::None);
     assert_eq!(remote.reopen().unwrap(), record);
     assert_eq!(remote.trail(), "ready claim register start live fail");
-    assert_eq!(
-        *remote.failures.lock().unwrap(),
-        [(
-            "execution produced no result".to_owned(),
-            "agent_error.empty_or_unparseable_output".to_owned()
-        )]
-    );
+    let failures = remote.failures.lock().unwrap();
+    let [(error, failure_reason)] = failures.as_slice() else {
+        panic!("expected one failure report, got {failures:?}");
+    };
+    assert_eq!(failure_reason, reason);
+    assert_eq!(error, diagnostic);
     assert!(remote.intent.get().is_none());
     assert_eq!(remote.release_count(), 0);
 }
 
 #[test]
 fn automatic_run_without_a_result_reports_an_empty_output_failure_once() {
-    // The Agent finished the business work without writing any result.
-    assert_reports_empty_output("role-command", direct_command(), |_| {});
-    // The result it wrote is one the node cannot take, so nothing was published.
-    assert_reports_empty_output("delivery-workflow", single_worker_command(None), |_| {});
+    assert_preparation_failure(
+        "role-command",
+        direct_command(),
+        |_| {},
+        "[delivery.missing_result]",
+        "agent_error.empty_or_unparseable_output",
+    );
+}
+
+#[test]
+fn automatic_run_reports_nonfile_result() {
+    assert_preparation_failure(
+        "direct-delivery-nonfile",
+        direct_command(),
+        |_| {},
+        "[delivery.invalid_result]",
+        "agent_error.empty_or_unparseable_output",
+    );
+}
+
+fn require_pass_rate(remote: &mut Remote) {
+    remote.claim.output_schema =
+        Some(br#"[{"key":"pass_rate","type":"number","required":true}]"#.to_vec());
+}
+
+#[test]
+fn automatic_run_reports_the_missing_schema_field() {
+    assert_preparation_failure(
+        "delivery-workflow",
+        single_worker_command(None),
+        require_pass_rate,
+        "[delivery.schema_mismatch] field=pass_rate",
+        "agent_error.empty_or_unparseable_output",
+    );
+}
+
+#[test]
+fn automatic_run_omits_unsafe_schema_keys_from_the_report() {
+    assert_preparation_failure(
+        "direct-delivery",
+        direct_command(),
+        |remote| {
+            remote.claim.output_schema =
+                Some(br#"[{"key":"rate http=422","type":"number","required":true}]"#.to_vec());
+        },
+        "[delivery.schema_mismatch]",
+        "agent_error.empty_or_unparseable_output",
+    );
+}
+
+#[test]
+fn automatic_run_reports_missing_free_output_text() {
+    assert_preparation_failure(
+        "direct-delivery",
+        direct_command(),
+        |remote| remote.claim.node_rules.require_output = true,
+        "[delivery.missing_note] field=note",
+        "agent_error.empty_or_unparseable_output",
+    );
+}
+
+#[test]
+fn automatic_run_reports_node_cannot_fail() {
+    assert_preparation_failure(
+        "direct-delivery-fail",
+        direct_command(),
+        |remote| remote.claim.node_rules.can_fail = false,
+        "[delivery.node_cannot_fail]",
+        "agent_error.empty_or_unparseable_output",
+    );
+}
+
+#[test]
+fn automatic_run_reports_output_too_long() {
+    assert_preparation_failure(
+        "direct-delivery-long",
+        direct_command(),
+        |remote| remote.claim.node_rules.require_output = true,
+        "[delivery.output_too_long]",
+        "agent_error.empty_or_unparseable_output",
+    );
+}
+
+#[test]
+fn automatic_run_reports_a_missing_attachment_as_unknown() {
+    assert_preparation_failure(
+        "delivery-workflow-shared-absent",
+        single_worker_command(None),
+        |remote| {
+            remote.claim.output_schema = Some(
+                br#"[{"key":"report","type":"file"},{"key":"checks","type":"file"}]"#.to_vec(),
+            );
+        },
+        "[delivery.attachment_failed]",
+        "agent_error.unknown",
+    );
 }
 
 /// A manual launch keeps the decision with the user: an empty result is not reported.
@@ -1230,9 +1323,8 @@ fn manual_run_without_a_result_reports_nothing() {
     assert_eq!(remote.release_count(), 0);
 }
 
-/// A node with neither field definitions nor a required written result takes a bare
-/// conclusion only: the server answers 400 to any `fields` or `note`. The prompt says
-/// so, a bare `pass` still publishes, and one that carries a note never does.
+/// Without output or attachment support the prompt requests only a conclusion.
+/// An extra note must be discarded before publication, not rejected or sent.
 #[test]
 fn node_without_output_publishes_only_a_bare_conclusion() {
     let (_temp, app, command, remote) =
@@ -1253,9 +1345,17 @@ fn node_without_output_publishes_only_a_bare_conclusion() {
     assert!(!wire.contains("`fields` is an object"), "{wire}");
     assert_eq!(remote.trail(), "ready claim register start live");
 
-    // The same node with a draft that carries a note: the Workflow fixture writes one.
-    let (_temp, app, command, remote) =
-        configured_remote("delivery-workflow", single_worker_command(None), |_| {});
+    // The Workflow fixture always writes a note, even on a node without output.
+    assert_submitted("delivery-workflow", single_worker_command(None), None);
+}
+
+#[test]
+fn manual_run_with_a_missing_schema_field_neither_publishes_nor_reports_failure() {
+    let (_temp, app, command, remote) = configured_remote(
+        "delivery-workflow",
+        single_worker_command(None),
+        require_pass_rate,
+    );
     let outcome = remote
         .execute(&app, command, LaunchMode::Manual, None)
         .unwrap();
@@ -1459,31 +1559,40 @@ fn automatic_submission_failure_keeps_execution_success_and_records_the_stop() {
     assert_eq!(remote.trail(), "ready claim register start live verify");
 }
 
-/// An automatic execution whose conclusion the server definitively refused, with
-/// nothing written, owes one failure report. The row is then closed as ended and
-/// nothing is ever sent for it again.
+/// A validation refusal allows correction; a conflict only checks whether the task ended.
 #[test]
-fn automatic_rejected_conclusion_is_reported_once_and_closed() {
-    let (_temp, remote, outcome) = execute_automatic("direct-delivery", |remote| {
-        remote.reply = SubmissionReply::Rejected;
-    });
-    assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
-    assert_eq!(remote.release_count(), 0);
-    assert_eq!(remote.trail(), "ready claim register start live send fail");
-    let record = outcome.record.unwrap();
-    assert_eq!(&record.task, remote.task());
-    assert_eq!(record.submission.state, SubmissionState::Failed);
-    assert_eq!(record.submission.step, Some(SubmissionStep::Conclusion));
-    assert_eq!(record.submission.detail, Some(Stop::RemoteEnded));
-    assert_eq!(remote.reopen().unwrap().submission, record.submission);
-    assert_eq!(
-        *remote.failures.lock().unwrap(),
-        [(
-            "conclusion rejected".to_owned(),
-            "agent_error.unknown".to_owned()
-        )]
-    );
-    assert!(remote.releases_with_output.lock().unwrap().is_empty());
+fn automatic_validation_rejection_and_conflict_never_fail_or_release_the_task() {
+    for (http, trail, replaceable) in [
+        (422, "ready claim register start live send", true),
+        (409, "ready claim register start live send task_live", false),
+    ] {
+        let (_temp, remote, outcome) = execute_automatic("direct-delivery", |remote| {
+            remote.reply = SubmissionReply::ConclusionRejected {
+                http,
+                server_code: None,
+            };
+            remote.task_live = Some(true);
+        });
+        assert_eq!(outcome.run.outcome, Some(RunOutcome::Success));
+        assert_eq!(remote.release_count(), 0);
+        assert_eq!(remote.trail(), trail, "HTTP {http}");
+        assert!(remote.failures.lock().unwrap().is_empty());
+        assert!(remote.releases_with_output.lock().unwrap().is_empty());
+        let record = outcome.record.unwrap();
+        assert_eq!(&record.task, remote.task());
+        assert_eq!(record.submission.state, SubmissionState::Failed);
+        assert_eq!(record.submission.step, Some(SubmissionStep::Conclusion));
+        assert_eq!(
+            record.submission.detail,
+            Some(Stop::SendRejected {
+                http: Some(http),
+                server_code: None,
+            })
+        );
+        assert!(record.draft.is_some());
+        assert_eq!(record.replaceable(), replaceable, "HTTP {http}");
+        assert_eq!(remote.reopen().unwrap(), record);
+    }
 }
 
 /// A manual launch never reports: a refused conclusion stays with the user. The
@@ -1517,7 +1626,13 @@ fn manual_launch_leaves_a_refused_conclusion_to_the_user() {
             |_| SubmissionReply::Rejected,
         )
         .unwrap();
-    assert_eq!(refused.detail, Some(Stop::SendRejected));
+    assert_eq!(
+        refused.detail,
+        Some(Stop::SendRejected {
+            http: None,
+            server_code: None,
+        })
+    );
     let target = remote.claim.target.clone();
     let gateway: Arc<dyn Gateway> = remote.clone();
     // Manual: nothing is reported and the row stays as it stopped.

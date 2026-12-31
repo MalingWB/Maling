@@ -66,6 +66,9 @@ pub enum StoreError {
     Unavailable,
     #[error("delivery.corrupt")]
     Corrupt,
+    /// Reading the manifest itself, distinct from resolving its attachments.
+    #[error("delivery.file")]
+    ResultFile(#[source] FileError),
     #[error("delivery.file")]
     File(#[from] FileError),
     #[error("delivery.io")]

@@ -183,8 +183,7 @@ fn node_rules_refuse_fail_missing_note_and_oversized_output() {
         parse(json!({"conclusion":"blocked","category":"upstream","reason":"waiting"})).unwrap();
     let single_round = NodeRules {
         can_fail: false,
-        require_output: false,
-        attachment_list: false,
+        ..NodeRules::default()
     };
     assert_eq!(
         single_round.validate(&fail),
@@ -193,9 +192,8 @@ fn node_rules_refuse_fail_missing_note_and_oversized_output() {
     assert_eq!(single_round.validate(&pass), Ok(()));
     assert_eq!(single_round.validate(&blocked), Ok(()));
     let written = NodeRules {
-        can_fail: true,
         require_output: true,
-        attachment_list: false,
+        ..NodeRules::default()
     };
     assert_eq!(written.validate(&fail), Err(SchemaError::MissingNote));
     assert_eq!(written.validate(&pass), Err(SchemaError::MissingNote));
@@ -209,6 +207,17 @@ fn node_rules_refuse_fail_missing_note_and_oversized_output() {
     assert_eq!(NodeRules::default().validate(&fits), Ok(()));
     assert_eq!(
         NodeRules::default().validate(&over),
+        Err(SchemaError::OutputTooLong)
+    );
+    // Submission replaces the one-character filename with the attachment UUID.
+    let schema = serde_json::from_value(json!([{"key":"report","type":"file"}])).unwrap();
+    let local = parse(json!({
+        "conclusion":"pass", "note":"字".repeat(MAX_OUTPUT_CHARS - 1),
+        "fields":{"report":{"file":"a"}}
+    }))
+    .unwrap();
+    assert_eq!(
+        NodeRules::default().validate_with_schema(&schema, &local),
         Err(SchemaError::OutputTooLong)
     );
 }

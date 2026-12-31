@@ -32,12 +32,12 @@ use crate::{
     dsl::{NodeDsl, ValidatedWorkflow, validate_workflow_snapshot},
     execution_plan::load_workflow_projection,
     multica_delivery::{
-        NodeRules,
+        DeliveryError, NodeRules, SchemaError,
         local::{
             DeliveryCompletion, DeliveryControl, DeliveryFinish, DeliveryInvocation,
-            DeliverySource, DeliveryStore, DeliveryTask, DeliveryTurn, DirectDeliveryTurn,
-            FrozenDelivery, StoreError, WorkflowFiles, direct_event_matches, final_worker,
-            successful_final_worker,
+            DeliveryRecord, DeliverySource, DeliveryStore, DeliveryTask, DeliveryTurn,
+            DirectDeliveryTurn, FileError, FrozenDelivery, StoreError, WorkflowFiles,
+            direct_event_matches, final_worker, successful_final_worker,
         },
         safe_file_name,
     },
@@ -122,6 +122,62 @@ impl Drop for QueuedDirectInput<'_> {
 enum AuthorOutput {
     Frozen(FrozenDelivery),
     Published(DeliverySource, u64),
+    Rejected(DeliveryFailure),
+}
+
+/// Retain neither the manifest nor arbitrary parser, path or provider text.
+#[derive(Clone)]
+pub(super) enum DeliveryFailure {
+    MissingResult,
+    InvalidJson,
+    InvalidResult,
+    MissingNote,
+    NodeCannotFail,
+    OutputTooLong,
+    SchemaMismatch(Option<String>),
+    Attachment,
+    Unavailable,
+}
+
+impl DeliveryFailure {
+    fn from_freeze(error: &StoreError) -> Self {
+        match error {
+            StoreError::ResultFile(FileError::UnsafeFile) => Self::InvalidResult,
+            StoreError::File(FileError::Schema(schema)) | StoreError::NodeRule(schema) => {
+                match schema {
+                    SchemaError::MissingNote => Self::MissingNote,
+                    SchemaError::NodeCannotFail => Self::NodeCannotFail,
+                    SchemaError::OutputTooLong => Self::OutputTooLong,
+                    SchemaError::FilesNotAccepted => Self::Attachment,
+                    SchemaError::MissingField { key }
+                    | SchemaError::InvalidField { key }
+                    | SchemaError::UnexpectedField { key } => Self::field(key),
+                    _ => Self::SchemaMismatch(None),
+                }
+            }
+            StoreError::File(FileError::Delivery(error)) => match error {
+                DeliveryError::InvalidJson | DeliveryError::InvalidUtf8 => Self::InvalidJson,
+                DeliveryError::InvalidField { field } => Self::field(field),
+                DeliveryError::InvalidFiles
+                | DeliveryError::InvalidFile { .. }
+                | DeliveryError::UnsafeFileName { .. }
+                | DeliveryError::TooManyLocalAttachments => Self::Attachment,
+                _ => Self::InvalidResult,
+            },
+            StoreError::File(FileError::DirectoryCapacity) => Self::Unavailable,
+            StoreError::File(_) => Self::Attachment,
+            _ => Self::Unavailable,
+        }
+    }
+
+    fn field(key: &str) -> Self {
+        let safe = !key.is_empty()
+            && key.len() <= 64
+            && key
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'));
+        Self::SchemaMismatch(safe.then(|| key.to_owned()))
+    }
 }
 
 impl Candidate {
@@ -588,6 +644,37 @@ impl App {
         };
         (run.uuid.as_ref() == Some(&source.run_uuid) && matches_locator(run, &source.locator))
             .then(|| (source.clone(), *version))
+    }
+
+    /// An unpublished, draftless row retains its begin source and revision. A verified
+    /// absence instead belongs to the publication receipt, one revision later.
+    pub(super) fn delivery_failure(
+        &self,
+        run: &RunState,
+        row: &DeliveryRecord,
+    ) -> Option<DeliveryFailure> {
+        let binding = self.delivery.as_ref()?;
+        if row.task != binding.task
+            || row.draft.is_some()
+            || run.uuid.as_ref() != Some(&row.source.run_uuid)
+            || !matches_locator(run, &row.source.locator)
+        {
+            return None;
+        }
+        let candidate = binding.candidate.lock().ok()?;
+        match candidate.frozen.as_ref()? {
+            AuthorOutput::Rejected(reason) if candidate.revision == row.revision => {
+                Some(reason.clone())
+            }
+            AuthorOutput::Published(source, revision)
+                if row.has_missing_result()
+                    && *source == row.source
+                    && *revision == row.revision =>
+            {
+                Some(DeliveryFailure::MissingResult)
+            }
+            _ => None,
+        }
     }
 
     /// Manual UserMessage preparation never grants authority on its own. Only an
@@ -1287,14 +1374,23 @@ impl DeliveryHandle {
             &binding.call(&run, &self.locator, &prompt),
             &header,
             None,
-        )?;
+        );
         let mut candidate = binding
             .candidate
             .lock()
             .map_err(|_| StoreError::Unavailable)?;
         ensure!(candidate.revision == revision, StoreError::Conflict);
-        candidate.frozen = Some(AuthorOutput::Frozen(frozen));
-        Ok(revision)
+        match frozen {
+            Ok(frozen) => {
+                candidate.frozen = Some(AuthorOutput::Frozen(frozen));
+                Ok(revision)
+            }
+            Err(error) => {
+                candidate.frozen =
+                    Some(AuthorOutput::Rejected(DeliveryFailure::from_freeze(&error)));
+                Err(error.into())
+            }
+        }
     }
 }
 

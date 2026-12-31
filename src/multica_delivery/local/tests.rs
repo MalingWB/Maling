@@ -995,9 +995,82 @@ fn schema_is_strict_before_reservation_and_enforced_at_freeze() {
     assert!(!saved.has_missing_result());
 }
 
-/// The server answers 400 to a conclusion with output from a node that has neither
-/// field definitions nor a required written result. Publication refuses it first;
-/// a bare conclusion publishes, and so does a note on a node that requires one.
+#[test]
+fn structured_output_honors_output_note_and_still_checks_required_fields() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let schema = br#"[{"key":"count","type":"number","required":true}]"#;
+    let rules = NodeRules {
+        output_note: false,
+        ..Default::default()
+    };
+    let f = DirectFixture::new(&task.owner, "structured", 0);
+    let turn = store
+        .begin(&task, Some(schema), f.source.clone(), 0)
+        .unwrap()
+        .with_rules(rules);
+    write_result(
+        &turn,
+        br#"{"conclusion":"fail","reason":"failed","fields":{"count":0},"note":"omit"}"#,
+    );
+    let rev = store.promote(turn, &f.finish()).unwrap();
+    assert!(matches!(record(&store, &task).draft,
+        Some(Delivery::Fail { fields, note: None, reason, .. }) if reason == "failed" && fields["count"] == FieldValue::Number(0.into())
+    ));
+    let next = DirectFixture::new(&task.owner, "missing", 0);
+    let turn = store
+        .begin(&task, Some(schema), next.source.clone(), rev)
+        .unwrap()
+        .with_rules(rules);
+    write_result(
+        &turn,
+        br#"{"conclusion":"pass","note":"cannot replace fields"}"#,
+    );
+    assert!(matches!(
+        store.promote(turn, &next.finish()),
+        Err(StoreError::File(FileError::Schema(
+            SchemaError::MissingField { .. }
+        )))
+    ));
+}
+
+#[test]
+fn free_output_summarizes_scalar_fields_when_note_is_blank() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let f = DirectFixture::new(&task.owner, "summary", 0);
+    // Even a conflicting claim must not advertise or require structured fields.
+    let turn = store
+        .begin(&task, Some(REPORT_SCHEMA), f.source.clone(), 0)
+        .unwrap()
+        .with_rules(written(NodeRules {
+            output_note: false,
+            attachment_list: true,
+            ..Default::default()
+        }));
+    for lang in [DesktopLanguage::ZhCn, DesktopLanguage::En] {
+        let text = turn.system_section(lang, None).unwrap().content;
+        assert!(!text.contains("`required`") && !text.contains(r#""key":"report""#));
+    }
+    write_result(
+        &turn,
+        br#"{"conclusion":"pass","note":" ","fields":{"pass_rate":100,"total_cases":9}}"#,
+    );
+    store.promote(turn, &f.finish()).unwrap();
+    let Some(Delivery::Pass {
+        fields,
+        note: Some(note),
+    }) = record(&store, &task).draft
+    else {
+        panic!("missing written result");
+    };
+    assert!(fields.is_empty());
+    for part in ["pass_rate", "100", "total_cases", "9"] {
+        assert!(note.contains(part), "{note}");
+    }
+}
+
+/// A bare conclusion may retain its reason but never fields or a note.
 #[test]
 fn node_without_output_publishes_only_a_bare_conclusion() {
     let (_tmp, paths, task) = setup();
@@ -1012,59 +1085,60 @@ fn node_without_output_publishes_only_a_bare_conclusion() {
         Some(Delivery::Pass { fields, note }) if fields.is_empty() && note.is_none()
     ));
 
-    let mut current = revision;
-    for (retry, result, refused) in [
+    let next = DirectFixture::new(&task.owner, "prompt-2", 0);
+    let turn = store
+        .begin(&task, None, next.source.clone(), revision)
+        .unwrap();
+    write_result(
+        &turn,
+        br#"{"conclusion":"fail","reason":"missed","note":"why","fields":{"count":0}}"#,
+    );
+    assert_eq!(store.promote(turn, &next.finish()).unwrap(), revision + 2);
+    assert!(matches!(
+        record(&store, &task).draft,
+        Some(Delivery::Fail { fields, note: None, reason, .. }) if fields.is_empty() && reason == "missed"
+    ));
+}
+
+#[test]
+fn free_output_rejects_unusable_text_and_unsupported_attachments_without_replacing_draft() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let f = DirectFixture::new(&task.owner, "written", 0);
+    let rules = written(NodeRules::default());
+    let turn = store
+        .begin(&task, None, f.source.clone(), 0)
+        .unwrap()
+        .with_rules(rules);
+    write_result(&turn, br#"{"conclusion":"pass","note":"done"}"#);
+    let mut current = store.promote(turn, &f.finish()).unwrap();
+    for (retry, result, expected) in [
         (
             1,
-            br#"{"conclusion":"pass","note":"done"}"#.as_slice(),
-            SchemaError::OutputNotAccepted,
+            r#"{"conclusion":"fail","reason":"missed","fields":{"blank":" "}}"#,
+            SchemaError::MissingNote,
         ),
         (
             2,
-            // A field the node never defined is refused by the schema first.
-            br#"{"conclusion":"pass","fields":{"summary":"done"}}"#,
-            SchemaError::UnexpectedField {
-                key: "summary".into(),
-            },
-        ),
-        (
-            3,
-            br#"{"conclusion":"fail","reason":"missed","note":"why"}"#,
-            SchemaError::OutputNotAccepted,
+            r#"{"conclusion":"pass","note":"done","fields":{"report":{"file":"a"}}}"#,
+            SchemaError::FilesNotAccepted,
         ),
     ] {
-        let next = DirectFixture::new(&task.owner, "prompt-2", retry);
+        let next = DirectFixture::new(&task.owner, "retry", retry);
         let turn = store
             .begin(&task, None, next.source.clone(), current)
-            .unwrap();
+            .unwrap()
+            .with_rules(rules);
         current = turn.revision();
-        write_result(&turn, result);
+        write_result(&turn, result.as_bytes());
         assert!(
-            matches!(
-                store.promote(turn, &next.finish()),
-                Err(StoreError::File(FileError::Schema(error))) if error == refused
-            ),
-            "retry {retry}"
+            matches!(store.promote(turn, &next.finish()), Err(StoreError::File(FileError::Schema(error))) if error == expected)
         );
-        // A refused result is no publication: the bare draft is still the current one.
         let saved = record(&store, &task);
         assert_eq!(saved.revision, current);
-        assert_eq!(saved.source, bare.source);
+        assert_eq!(saved.source, f.source);
         assert!(!saved.has_missing_result());
     }
-
-    let f = DirectFixture::new(&task.owner, "prompt-3", 0);
-    let turn = store
-        .begin(&task, None, f.source.clone(), current)
-        .unwrap()
-        .with_rules(written(NodeRules::default()));
-    write_result(&turn, br#"{"conclusion":"pass","note":"done"}"#);
-    let noted = store.promote(turn, &f.finish()).unwrap();
-    // A turn reserves one revision and its publication takes the next.
-    assert_eq!(noted, current + 2);
-    assert!(
-        matches!(record(&store, &task).draft, Some(Delivery::Pass { note: Some(note), .. }) if note == "done")
-    );
 }
 
 /// Attachment metadata outlives the local copy on an accepted row only. In any other

@@ -49,41 +49,76 @@ fn confirmed_with(
 }
 
 #[test]
+fn whrd_free_output_keeps_note_and_submits_report_without_fields() {
+    assert_standalone_report(
+        true,
+        r#"{"conclusion":"pass","note":"测试执行完成，9 个用例全部通过。","fields":{"pass_rate":100,"total_cases":9,"test_report":{"file":"test-report.md"}}}"#,
+        Some("测试执行完成，9 个用例全部通过。"),
+    );
+}
+
+#[test]
+fn node_without_output_drops_note_and_fields_but_submits_files() {
+    assert_standalone_report(
+        false,
+        r#"{"conclusion":"pass","note":"done","fields":{"total_cases":9},"files":[{"file":"test-report.md"}]}"#,
+        None,
+    );
+}
+
+#[test]
 fn standalone_file_without_schema_survives_reopen_and_is_submitted_once() {
+    assert_standalone_report(
+        false,
+        r#"{"conclusion":"pass","files":[{"file":"test-report.md"}]}"#,
+        None,
+    );
+}
+
+fn assert_standalone_report(require_output: bool, result: &str, expected_note: Option<&str>) {
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
     let f = DirectFixture::new(&task.owner, "standalone", 0);
     let turn = store
         .begin(&task, None, f.source.clone(), 0)
         .unwrap()
-        .with_rules(crate::multica_delivery::NodeRules {
+        .with_rules(NodeRules {
+            require_output,
             attachment_list: true,
             ..Default::default()
         });
-    fs::write(turn.path().join("files/report.bin"), BODY).unwrap();
-    write_result(
-        &turn,
-        br#"{"conclusion":"pass","files":[{"file":"report.bin"}]}"#,
-    );
+    fs::write(turn.path().join("files/test-report.md"), BODY).unwrap();
+    write_result(&turn, result.as_bytes());
     let revision = store.promote(turn, &f.finish()).unwrap();
     drop(store);
     let store = DeliveryStore::open(&paths).unwrap();
+    let saved = record(&store, &task);
+    let expected = Delivery::Pass {
+        fields: Default::default(),
+        note: expected_note.map(str::to_owned),
+    };
+    assert_eq!(saved.draft.as_ref(), Some(&expected));
+    assert_eq!(saved.files, ["test-report.md"]);
     let mut uploads = 0;
-    let result = store.submit(
-        &task, revision, || Some(authority(&task, &f, None)),
-        |_| unreachable!(),
-        |request| {
-            uploads += 1;
-            assert_eq!(request.name, "report.bin");
-            receive_upload_at(request, Uuid::parse_str(UPLOAD).unwrap(), Some(LINK))
-        },
-        |_| unreachable!(),
-        |request| {
-            assert!(matches!(request.delivery, Delivery::Pass { fields, note: None } if fields.is_empty()));
-            assert_eq!(request.attachment_ids, [UPLOAD]);
-            SubmissionReply::Accepted
-        },
-    ).unwrap();
+    let result = store
+        .submit(
+            &task,
+            revision,
+            || Some(authority(&task, &f, None)),
+            |_| unreachable!(),
+            |request| {
+                uploads += 1;
+                assert_eq!(request.name, "test-report.md");
+                receive_upload_at(request, Uuid::parse_str(UPLOAD).unwrap(), Some(LINK))
+            },
+            |_| unreachable!(),
+            |request| {
+                assert_eq!(request.delivery, &expected);
+                assert_eq!(request.attachment_ids, [UPLOAD]);
+                SubmissionReply::Accepted
+            },
+        )
+        .unwrap();
     assert_eq!(uploads, 1);
     assert_eq!(result.state, SubmissionState::Accepted);
 }
@@ -358,7 +393,7 @@ fn a_refused_conclusion_after_an_upload_cannot_be_resubmitted() {
         )
         .unwrap();
     assert_eq!(rejected.state, SubmissionState::Failed);
-    assert_eq!(rejected.detail, Some(Stop::SendRejected));
+    assert_eq!(rejected.detail, Some(GENERIC_REJECTION));
     let saved = record(&store, &task);
     assert_eq!(
         saved.created.0,

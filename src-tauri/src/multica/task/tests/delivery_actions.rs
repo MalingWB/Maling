@@ -919,26 +919,30 @@ async fn claim_rules_guard_submissions_before_any_transport() {
                 ..Seed::new("fail", "none", None, 1)
             },
             Seed {
-                result: Some(REPORT),
-                output_schema: Some(FILE_SCHEMA),
-                ..Seed::new("upload", "none", None, 2)
+                output_schema: Some(b"[]"),
+                ..Seed::new("free", "none", None, 2)
             },
             Seed {
                 result: Some(&long),
                 ..Seed::new("length", "none", None, 3)
             },
+            Seed {
+                output_schema: Some(FIELDS_SCHEMA),
+                result: Some(FIELDS),
+                ..Seed::new("no-note", "none", None, 4)
+            },
         ],
     );
-    freeze_report(&app, &target.scope.origin, "upload", b"body");
+    freeze_report(&app, &target.scope.origin, "no-note", b"body");
     let registration = registration_id(&app);
     *gateway.rules.lock().unwrap() = NodeRules {
         can_fail: false,
         require_output: true,
-        attachment_list: false,
+        ..Default::default()
     };
     for (task, code) in [
         ("fail", "delivery.node_cannot_fail"),
-        ("upload", "delivery.missing_output_note"),
+        ("free", "delivery.missing_output_note"),
         ("length", "delivery.output_too_long"),
     ] {
         let request = for_task(&target, &registration, task, 1);
@@ -948,6 +952,13 @@ async fn claim_rules_guard_submissions_before_any_transport() {
             "none"
         );
     }
+    *gateway.rules.lock().unwrap() = NodeRules {
+        output_note: false,
+        ..Default::default()
+    };
+    let request = for_task(&target, &registration, "no-note", 1);
+    let result = submit(handle, request).await;
+    expect_error(result, "delivery.output_not_accepted");
     assert!(gateway.calls().is_empty());
 }
 

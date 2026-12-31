@@ -105,8 +105,13 @@ impl SubmissionStep {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmissionReply {
     Accepted,
-    /// Only a definitive refusal is Rejected; ambiguous or lost replies are Unknown.
+    /// A generic refusal without a classified conclusion response.
     Rejected,
+    /// The conclusion endpoint rejected the payload (400/422) or reported a conflict (409).
+    ConclusionRejected {
+        http: u16,
+        server_code: Option<&'static str>,
+    },
     Unknown,
 }
 
@@ -131,7 +136,12 @@ pub enum Stop {
     #[serde(rename = "delivery.create_defect_unknown")]
     CreateDefectUnknown { ordinal: usize },
     #[serde(rename = "delivery.send_rejected")]
-    SendRejected,
+    SendRejected {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        http: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_code: Option<String>,
+    },
     #[serde(rename = "delivery.send_unknown")]
     SendUnknown,
     /// A frozen attachment could not be read before its upload; `reason` is the file error code.
@@ -157,7 +167,7 @@ impl Stop {
             Self::UploadUnknown { .. } => "delivery.upload_unknown",
             Self::CreateDefectRejected { .. } => "delivery.create_defect_rejected",
             Self::CreateDefectUnknown { .. } => "delivery.create_defect_unknown",
-            Self::SendRejected => "delivery.send_rejected",
+            Self::SendRejected { .. } => "delivery.send_rejected",
             Self::SendUnknown => "delivery.send_unknown",
             Self::File { .. } => "delivery_file",
             Self::Released => "delivery.released",

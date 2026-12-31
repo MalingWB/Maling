@@ -7,6 +7,10 @@ use super::*;
 
 pub(super) const EXISTING: &str = "153154f9-aa5f-49ea-b808-bb495d4614d7";
 pub(super) const FIXED: &str = "6b8f1d3e-4a25-4c7b-9d0e-2f3a4b5c6d7e";
+const GENERIC_REJECTION: Stop = Stop::SendRejected {
+    http: None,
+    server_code: None,
+};
 
 mod creation;
 mod pending;
@@ -232,7 +236,7 @@ fn conclusion_rejection_allows_a_resubmission_but_a_lost_answer_does_not() {
     let rejected = submit(|| SubmissionReply::Rejected).unwrap();
     assert_eq!(rejected.state, SubmissionState::Failed);
     assert_eq!(rejected.step, Some(SubmissionStep::Conclusion));
-    assert_eq!(rejected.detail, Some(Stop::SendRejected));
+    assert_eq!(rejected.detail, Some(GENERIC_REJECTION));
     let accepted = submit(|| SubmissionReply::Accepted).unwrap();
     assert_eq!(accepted.state, SubmissionState::Accepted);
     assert_eq!(accepted.step, None);
@@ -494,7 +498,7 @@ fn stop_codes_serde_and_unknown_classification() {
             "delivery.create_defect_unknown",
             true,
         ),
-        (Stop::SendRejected, "delivery.send_rejected", false),
+        (GENERIC_REJECTION, "delivery.send_rejected", false),
         (Stop::SendUnknown, "delivery.send_unknown", true),
         (
             Stop::File {
@@ -515,6 +519,10 @@ fn stop_codes_serde_and_unknown_classification() {
         let decoded: Stop = serde_json::from_value(value).unwrap();
         assert_eq!(decoded, stop);
     }
+    assert_eq!(
+        serde_json::to_value(GENERIC_REJECTION).unwrap(),
+        serde_json::json!({"code": "delivery.send_rejected"})
+    );
     assert_eq!(
         serde_json::to_value(Stop::CreateDefectUnknown { ordinal: 2 }).unwrap(),
         serde_json::json!({"code": "delivery.create_defect_unknown", "ordinal": 2})

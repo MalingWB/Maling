@@ -112,6 +112,8 @@ pub struct NodeRules {
     pub can_fail: bool,
     /// The node requires a written result: "pass" and "fail" then need a note.
     pub require_output: bool,
+    /// A structured node may accept an optional note alongside its fields.
+    pub output_note: bool,
     /// The node binds a standalone file list to its conclusion (`files` in the manifest).
     pub attachment_list: bool,
 }
@@ -122,6 +124,7 @@ impl Default for NodeRules {
         Self {
             can_fail: true,
             require_output: false,
+            output_note: true,
             attachment_list: false,
         }
     }
@@ -199,6 +202,55 @@ fn decode_v1(bytes: &[u8]) -> Result<Map<String, Value>, DeliveryError> {
         return Err(DeliveryError::ExpectedObject);
     };
     Ok(root)
+}
+
+/// Adapt only an Agent candidate, never a published manifest. Parse anything we remove
+/// strictly; the ordinary v1 parser then checks the remaining data and combined file limit.
+fn normalize_output(
+    root: &mut Map<String, Value>,
+    schema: &OutputSchema,
+    rules: &NodeRules,
+) -> Result<bool, DeliveryError> {
+    if !matches!(
+        root.get("conclusion").and_then(Value::as_str),
+        Some("pass" | "fail")
+    ) {
+        return Ok(false);
+    }
+    let structured = schema.accepts_fields(rules);
+    let mut changed = false;
+    if !schema.accepts_note(rules) && root.contains_key("note") {
+        parse_note(root.remove("note"))?;
+        changed = true;
+    }
+    if structured || !root.contains_key("fields") {
+        return Ok(changed);
+    }
+    let fields = parse_fields(root.remove("fields"))?;
+    let summarize = rules.require_output
+        && root
+            .get("note")
+            .is_none_or(|v| v.as_str().is_some_and(|s| s.trim().is_empty()));
+    let mut summary = Vec::new();
+    for (key, value) in fields {
+        match value {
+            FieldValue::File(name) => root
+                .entry("files")
+                .or_insert_with(|| Value::Array(Vec::new()))
+                .as_array_mut()
+                .ok_or(DeliveryError::InvalidFiles)?
+                .push(serde_json::json!({"file": name})),
+            FieldValue::Number(n) if summarize => summary.push(format!("{key}: {n}")),
+            FieldValue::Text(s) if summarize && !s.trim().is_empty() => {
+                summary.push(format!("{key}: {s}"));
+            }
+            _ => {}
+        }
+    }
+    if !summary.is_empty() {
+        root.insert("note".into(), summary.join("\n").into());
+    }
+    Ok(true)
 }
 
 fn parse_v1(mut root: Map<String, Value>, manifest: bool) -> Result<Manifest, DeliveryError> {

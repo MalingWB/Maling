@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, ensure};
 
+use super::delivery::DeliveryFailure;
 use super::runtime_resume::{
     RuntimeResumeAdmission, RuntimeResumeInput, RuntimeResumeKind, RuntimeResumeOffer,
 };
@@ -78,6 +79,8 @@ pub struct Claim {
     pub flow_node_run_id: Option<String>,
     pub flow_round: u32,
     pub content: String,
+    /// The gateway binds this effective schema to the claim and submission authority.
+    /// When `require_output` wins, pass no field definitions, not the conflicting raw schema.
     pub output_schema: Option<Vec<u8>>,
     pub node_rules: NodeRules,
     /// The upstream deliveries and Issue attachments this task is to work from.
@@ -256,8 +259,31 @@ pub trait Gateway: Send + Sync + 'static {
 /// run is an Agent timeout, anything else technical is an unknown Agent error.
 const FAIL_AGENT_TIMEOUT: &str = "agent_error.agent_timeout";
 const FAIL_UNKNOWN: &str = "agent_error.unknown";
-/// An execution that succeeded without any conclusion it could submit.
+/// Missing or invalid output, not an attachment or infrastructure failure.
 const FAIL_NO_OUTPUT: &str = "agent_error.empty_or_unparseable_output";
+
+/// Multica accepts the diagnostic and its field only in the `error` string.
+fn preparation_failure(failure: DeliveryFailure) -> (String, &'static str) {
+    use DeliveryFailure::*;
+    let (code, reason) = match failure {
+        MissingResult => ("[delivery.missing_result]", FAIL_NO_OUTPUT),
+        InvalidJson => ("[delivery.invalid_json]", FAIL_NO_OUTPUT),
+        InvalidResult => ("[delivery.invalid_result]", FAIL_NO_OUTPUT),
+        MissingNote => ("[delivery.missing_note] field=note", FAIL_NO_OUTPUT),
+        NodeCannotFail => ("[delivery.node_cannot_fail]", FAIL_NO_OUTPUT),
+        OutputTooLong => ("[delivery.output_too_long]", FAIL_NO_OUTPUT),
+        SchemaMismatch(Some(field)) => {
+            return (
+                format!("[delivery.schema_mismatch] field={field}"),
+                FAIL_NO_OUTPUT,
+            );
+        }
+        SchemaMismatch(None) => ("[delivery.schema_mismatch]", FAIL_NO_OUTPUT),
+        Attachment => ("[delivery.attachment_failed]", FAIL_UNKNOWN),
+        Unavailable => ("[delivery.preparation_failed]", FAIL_UNKNOWN),
+    };
+    (code.to_owned(), reason)
+}
 
 /// The server's `failure_reason` of an execution that did not succeed.
 pub(super) fn failure_reason(outcome: Option<RunOutcome>) -> &'static str {
@@ -340,11 +366,9 @@ impl RemoteState for RemoteProbe<'_> {
     }
 }
 
-/// Closes a submission that did not end in acceptance. One that may have written
-/// remotely is settled against the remote and never sent again. One the server
-/// definitively refused, with nothing written, may still be revised by hand; an
-/// automatic launch owes the server a failure report instead, sent once, after
-/// which the row is closed as ended. `None` when there was nothing to close.
+/// Reconcile an unfinished submission without replaying remote writes. A validation
+/// rejection or conflict is not a task failure, even on an automatic launch.
+/// `None` when there was nothing to close.
 pub fn close_unfinished(
     store: &DeliveryStore,
     gateway: &Arc<dyn Gateway>,
@@ -367,11 +391,13 @@ pub fn close_unfinished(
     let Some(row) = store.load(&task.owner, &task.remote_task_id)? else {
         return Ok(None);
     };
-    // Only a definite refusal at the conclusion itself, with no remote write, is a
-    // technical failure of an automatic execution. Anything else stays with the user.
+    // Only a generic refusal with no prior remote write is a technical failure.
     let refused = row.revision == revision
         && row.submission.state == SubmissionState::Failed
-        && row.submission.detail == Some(Stop::SendRejected)
+        && matches!(
+            row.submission.detail,
+            Some(Stop::SendRejected { http: None, .. })
+        )
         && row.created.0.is_empty();
     if !(automatic && refused) {
         return Ok(None);
@@ -667,7 +693,12 @@ pub fn run<Guard>(
         // there is nothing to submit and nobody is waiting to confirm a draft, so the
         // task ends as a technical failure exactly once. The Run stays what it was: a
         // success whose record keeps the missing or refused result.
-        report("execution produced no result", FAIL_NO_OUTPUT);
+        let failure = record
+            .as_ref()
+            .and_then(|row| worker.delivery_failure(&run, row))
+            .unwrap_or(DeliveryFailure::Unavailable);
+        let (error, reason) = preparation_failure(failure);
+        report(&error, reason);
     }
     Ok(Outcome { task, run, record })
 }

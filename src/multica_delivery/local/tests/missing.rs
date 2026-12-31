@@ -331,7 +331,7 @@ fn non_file_result_is_not_absence() {
     fs::create_dir(turn.path().join("result.json")).unwrap();
     assert!(matches!(
         store.promote(turn, &f.finish()),
-        Err(StoreError::File(FileError::UnsafeFile))
+        Err(StoreError::ResultFile(FileError::UnsafeFile))
     ));
     assert_pending(&store, &task, 1);
 }

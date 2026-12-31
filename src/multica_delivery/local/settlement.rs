@@ -12,6 +12,8 @@ use super::{
 };
 use crate::multica_delivery::{Delivery, FieldValue};
 
+const HTTP_CONFLICT: u16 = 409;
+
 /// How many matching running-node reads must precede a possible release.
 pub const SETTLE_ATTEMPTS: u8 = 3;
 /// The task's release takes a summary of at most this many characters.
@@ -57,8 +59,8 @@ pub trait RemoteState: Send {
     fn release(&mut self, output: &str) -> bool;
 }
 
-/// Admission and publication may replace a stale draft, never a row that wrote
-/// remotely, lost an answer or has already been closed.
+/// A conflict invalidates the submission even if it created nothing. Like a lost
+/// reply, remote write or closed row, it blocks both replacement and replay.
 pub(super) fn replaceable(
     state: SubmissionState,
     detail: Option<&Stop>,
@@ -67,6 +69,13 @@ pub(super) fn replaceable(
     matches!(state, SubmissionState::None | SubmissionState::Failed)
         && !has_created
         && !detail.is_some_and(Stop::settled)
+        && !matches!(
+            detail,
+            Some(Stop::SendRejected {
+                http: Some(HTTP_CONFLICT),
+                ..
+            })
+        )
 }
 
 /// Under the writer, before a reservation, publication or submit touches the row.
@@ -355,6 +364,20 @@ impl DeliveryStore {
             self.close_row(&record, false, Some(&Stop::RemoteEnded))
                 .map(|closed| Some((closed, Settlement::RemoteEnded)))
         };
+        // Validation rejections keep the draft even after an upload. A conflict
+        // permits just one status check, never a node lookup or a release.
+        if let Some(Stop::SendRejected {
+            http: Some(http), ..
+        }) = &submission.detail
+        {
+            if *http != HTTP_CONFLICT {
+                return Ok(None);
+            }
+            return match remote.task_live() {
+                Some(false) => ended(remote),
+                Some(true) | None => unconfirmed(),
+            };
+        }
         match remote.task_live() {
             None => return unconfirmed(),
             Some(false) => return ended(remote),

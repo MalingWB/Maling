@@ -486,6 +486,7 @@ fn claim_mapping_requires_inputs_only_when_the_registration_negotiated_them() {
         NodeRules {
             can_fail: false,
             require_output: false,
+            output_note: true,
             attachment_list: true,
         }
     );
@@ -601,10 +602,31 @@ fn input_file_name_falls_back_to_the_attachment_id() {
 }
 
 #[test]
-fn claim_mapping_serializes_explicit_output_schema() {
-    let schema = json!({"type": "object", "required": ["summary"]});
+fn free_output_claim_ignores_conflicting_schema_in_both_claims() {
     let mut task = daemon_task();
-    task.flow.as_mut().unwrap().output_schema = Some(schema.clone());
+    let flow = task.flow.as_mut().unwrap();
+    flow.require_output = Some(true);
+    flow.output_schema = Some(json!([{"key": "summary", "type": "text", "required": true}]));
+    let (claim, stored) = map_claim(
+        &target(),
+        task,
+        Instant::now(),
+        CLAIM_TTL,
+        Negotiated::default(),
+    )
+    .unwrap();
+    assert!(claim.node_rules.require_output);
+    assert_eq!(claim.output_schema.as_deref(), Some(&b"[]"[..]));
+    assert_eq!(stored.schema, claim.output_schema);
+}
+
+#[test]
+fn claim_mapping_serializes_explicit_output_schema() {
+    let schema = json!([{"key": "summary", "type": "text", "required": true}]);
+    let mut task = daemon_task();
+    let flow = task.flow.as_mut().unwrap();
+    flow.output_schema = Some(schema.clone());
+    flow.output_note = Some(false);
     let (claim, stored) = map_claim(
         &target(),
         task,
@@ -614,6 +636,8 @@ fn claim_mapping_serializes_explicit_output_schema() {
     )
     .unwrap();
     let expected = serde_json::to_vec(&schema).unwrap();
+    assert!(!claim.node_rules.output_note);
+    assert_eq!(stored.node_rules, claim.node_rules);
     assert_eq!(claim.output_schema.as_deref(), Some(expected.as_slice()));
     assert_eq!(stored.schema.as_deref(), Some(expected.as_slice()));
 }
@@ -643,6 +667,7 @@ fn claim_mapping_takes_the_node_rules_from_the_claim() {
         NodeRules {
             can_fail: false,
             require_output: false,
+            output_note: true,
             attachment_list: false,
         }
     );
@@ -651,6 +676,7 @@ fn claim_mapping_takes_the_node_rules_from_the_claim() {
         NodeRules {
             can_fail: true,
             require_output: true,
+            output_note: true,
             attachment_list: false,
         }
     );
@@ -1013,6 +1039,35 @@ fn task_live_ends_on_a_terminal_status_or_an_unknown_task() {
     assert_eq!(task_live_from_status(None), Some(false));
 }
 
+#[test]
+fn free_output_readback_uses_claim_rules_or_unambiguous_wire_shape() {
+    let read = |rules, output| {
+        let detail =
+            serde_json::from_value(json!({"flow":{"nodes":[{"id":"n", "output":output}]}}))
+                .unwrap();
+        node_state_from_issue(&detail, rules, "n")
+    };
+    let free = Some(NodeRules {
+        require_output: true,
+        ..Default::default()
+    });
+    let structured = Some(NodeRules::default());
+    let note = json!({"note":"optional"});
+    assert_eq!(read(free, note.clone()), None);
+    assert_eq!(read(structured, json!({"text":"free"})), None);
+    for rules in [structured, None] {
+        assert_eq!(
+            read(rules, note.clone()).unwrap().note.as_deref(),
+            Some("optional")
+        );
+    }
+    assert_eq!(
+        read(None, json!({"text":"free"})).unwrap().note.as_deref(),
+        Some("free")
+    );
+    assert_eq!(read(None, json!({"text":"free", "note":"ambiguous"})), None);
+}
+
 /// T4: the claimed node is found by its id or by its key and reported as the issue lists it.
 #[test]
 fn node_state_is_read_from_the_issue_by_node_id_or_key() {
@@ -1033,6 +1088,7 @@ fn node_state_is_read_from_the_issue_by_node_id_or_key() {
             }]),
             fields: Some(json!({"report": INPUT_ID})),
             note: Some("done".into()),
+            text: None,
         }),
     };
     let waiting = DaemonIssueNode {
@@ -1055,10 +1111,13 @@ fn node_state_is_read_from_the_issue_by_node_id_or_key() {
         fields: Some(json!({"report": INPUT_ID})),
         note: Some("done".into()),
     };
-    assert_eq!(node_state_from_issue(&detail, "n1"), Some(expected.clone()));
-    assert_eq!(node_state_from_issue(&detail, "dev"), Some(expected));
+    assert_eq!(
+        node_state_from_issue(&detail, None, "n1"),
+        Some(expected.clone())
+    );
+    assert_eq!(node_state_from_issue(&detail, None, "dev"), Some(expected));
     // A round still waiting for its executor has a state and nothing else.
-    let pending = node_state_from_issue(&detail, "n2").unwrap();
+    let pending = node_state_from_issue(&detail, None, "n2").unwrap();
     assert_eq!(pending.state, "pending");
     assert_eq!(pending.task_id, None);
     assert_eq!(pending.attachment_ids, None);
@@ -1072,10 +1131,10 @@ fn node_state_is_read_from_the_issue_by_node_id_or_key() {
         (None, None, None, None)
     );
     // A node the issue does not list, or an issue outside any workflow.
-    assert_eq!(node_state_from_issue(&detail, "unknown"), None);
-    assert_eq!(node_state_from_issue(&detail, "n"), None);
+    assert_eq!(node_state_from_issue(&detail, None, "unknown"), None);
+    assert_eq!(node_state_from_issue(&detail, None, "n"), None);
     assert_eq!(
-        node_state_from_issue(&DaemonIssueDetail::default(), "dev"),
+        node_state_from_issue(&DaemonIssueDetail::default(), None, "dev"),
         None
     );
 }
@@ -1289,6 +1348,12 @@ fn send_refuses_unknown_claim_and_unsubmitted_defects_without_network() {
 fn claims_are_retained_after_every_non_accepted_send_reply() {
     assert!(!retain_claim_after_send(SubmissionReply::Accepted));
     assert!(retain_claim_after_send(SubmissionReply::Rejected));
+    assert!(retain_claim_after_send(
+        SubmissionReply::ConclusionRejected {
+            http: 422,
+            server_code: Some("invalid_attachment_id"),
+        }
+    ));
     assert!(retain_claim_after_send(SubmissionReply::Unknown));
 }
 
@@ -2204,7 +2269,7 @@ fn upload_and_defect_reply_ids_must_be_uuids() {
 }
 
 #[test]
-fn send_aborts_lock_timeout_retry_when_the_original_claim_is_forgotten() {
+fn send_preserves_409_without_reviving_a_forgotten_claim() {
     use crate::multica::client::tests::mock_http_responses;
     use std::sync::OnceLock;
     let Some(home) = super::isolated_home() else {
@@ -2256,7 +2321,10 @@ fn send_aborts_lock_timeout_retry_when_the_original_claim_is_forgotten() {
     };
     assert_eq!(
         gateway.send(&target, request_with(&task, &pass)),
-        SubmissionReply::Rejected
+        SubmissionReply::ConclusionRejected {
+            http: 409,
+            server_code: None
+        }
     );
     assert_eq!(server.join().unwrap().len(), 1);
     assert!(!gateway.holds_claim(&target));
