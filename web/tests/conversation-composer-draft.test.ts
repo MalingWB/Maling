@@ -54,8 +54,10 @@ describe('ConversationComposer draft cross-page retention', () => {
     vi.restoreAllMocks();
   });
 
+  const emptyDraft = { inputId: expect.any(Symbol), content: '', attachments: [], workspaceFiles: [], quotes: [], forge: null, submission: { kind: 'send' } };
+
   it('initial draft is empty', () => {
-    expect(createInitialConversationComposerDraft()).toEqual({ content: '', attachments: [], workspaceFiles: [], quotes: [], forge: null, submission: { kind: 'send' } });
+    expect(createInitialConversationComposerDraft()).toEqual(emptyDraft);
   });
 
   it('keeps an editable remote task distinct from scheduled tasks and Forge, including across workspace changes', () => {
@@ -103,7 +105,7 @@ describe('ConversationComposer draft cross-page retention', () => {
     expect(remote.role).toBeUndefined();
     expect(conversationComposerDraftReducer(remote, { type: 'changeWorkspace', projectId: 'two' })).toBe(remote);
     const removed = conversationComposerDraftReducer(remote, { type: 'changeWorkspace', projectId: 'two', removedProjectId: 'one' });
-    expect(conversationComposerDraftReducer(removed, { type: 'reset' })).toEqual(createInitialConversationComposerDraft());
+    expect(conversationComposerDraftReducer(removed, { type: 'reset' })).toEqual(emptyDraft);
     const edited = { ...remote, content: 'my A edits', attachments: [makeAttachment('A')] };
     for (const changed of [
       ...Object.keys(locator).map(key => ({ ...task, locator: { ...locator, [key]: key === 'bindingGeneration' ? 2 : 'other' } })),
@@ -133,19 +135,18 @@ describe('ConversationComposer draft cross-page retention', () => {
 
   it('prefillForge replaces the ordinary draft and its attachments', () => {
     const state: ConversationComposerDraftState = {
+      ...createInitialConversationComposerDraft(),
       content: '旧正文',
       attachments: [makeAttachment('a1')],
-      workspaceFiles: [],
-      quotes: [],
-      forge: null,
-      submission: { kind: 'send' },
     };
     const next = conversationComposerDraftReducer(state, {
       type: 'prefillForge',
       content: '基于以下源会话铸造工作流',
       forge: { sourceTaskId: 'task-001', sourceProjectId: 'project-a', title: '源会话' },
     });
+    expect(next.inputId).not.toBe(state.inputId);
     expect(next).toEqual({
+      inputId: expect.any(Symbol),
       content: '基于以下源会话铸造工作流',
       attachments: [],
       workspaceFiles: [],
@@ -157,12 +158,9 @@ describe('ConversationComposer draft cross-page retention', () => {
 
   it('clearForge keeps the body and downgrades the draft to a normal local conversation', () => {
     const state: ConversationComposerDraftState = {
+      ...createInitialConversationComposerDraft(),
       content: '基于以下源会话铸造工作流',
-      attachments: [],
-      workspaceFiles: [],
-      quotes: [],
       forge: { sourceTaskId: 'task-001', sourceProjectId: 'project-a', title: '源会话' },
-      submission: { kind: 'send' },
     };
     const next = conversationComposerDraftReducer(state, { type: 'clearForge' });
     expect(next.content).toBe('基于以下源会话铸造工作流');
@@ -201,14 +199,14 @@ describe('ConversationComposer draft cross-page retention', () => {
   });
 
   it('setContent stores text without losing attachments', () => {
-    const state: ConversationComposerDraftState = { content: '', attachments: [makeAttachment('a1')], workspaceFiles: [], quotes: [], forge: null, submission: { kind: 'send' } };
+    const state: ConversationComposerDraftState = { ...createInitialConversationComposerDraft(), attachments: [makeAttachment('a1')] };
     const next = conversationComposerDraftReducer(state, { type: 'setContent', content: 'hello' });
     expect(next.content).toBe('hello');
     expect(next.attachments).toHaveLength(1);
   });
 
   it('setAttachments stores attachments without losing text', () => {
-    const state: ConversationComposerDraftState = { content: 'hello', attachments: [], workspaceFiles: [], quotes: [], forge: null, submission: { kind: 'send' } };
+    const state: ConversationComposerDraftState = { ...createInitialConversationComposerDraft(), content: 'hello' };
     const next = conversationComposerDraftReducer(state, { type: 'setAttachments', attachments: [makeAttachment('a1'), makeAttachment('a2')] });
     expect(next.content).toBe('hello');
     expect(next.attachments.map((a) => a.id)).toEqual(['a1', 'a2']);
@@ -216,15 +214,13 @@ describe('ConversationComposer draft cross-page retention', () => {
 
   it('changing workspace keeps references from other workspaces', () => {
     const state: ConversationComposerDraftState = {
+      ...createInitialConversationComposerDraft(),
       content: '继续处理',
       attachments: [makeAttachment('a1')],
       workspaceFiles: [
         makeWorkspaceFile('project-a-file', 'project-a', 'src/a.ts'),
         makeWorkspaceFile('project-b-file', 'project-b', 'src/b.ts'),
       ],
-      quotes: [],
-      forge: null,
-      submission: { kind: 'send' },
     };
 
     const next = conversationComposerDraftReducer(state, {
@@ -238,12 +234,9 @@ describe('ConversationComposer draft cross-page retention', () => {
 
   it('changing to the same workspace is a no-op (stable reference)', () => {
     const state: ConversationComposerDraftState = {
+      ...createInitialConversationComposerDraft(),
       content: 'keep',
-      attachments: [],
       workspaceFiles: [makeWorkspaceFile('project-a-file', 'project-a', 'src/a.ts')],
-      quotes: [],
-      forge: null,
-      submission: { kind: 'send' },
     };
 
     const next = conversationComposerDraftReducer(state, {
@@ -266,7 +259,7 @@ describe('ConversationComposer draft cross-page retention', () => {
   });
 
   it('setContent with identical value is a no-op (stable reference)', () => {
-    const state: ConversationComposerDraftState = { content: 'same', attachments: [], workspaceFiles: [], quotes: [], forge: null, submission: { kind: 'send' } };
+    const state: ConversationComposerDraftState = { ...createInitialConversationComposerDraft(), content: 'same' };
     const next = conversationComposerDraftReducer(state, { type: 'setContent', content: 'same' });
     expect(next).toBe(state);
   });
@@ -325,13 +318,13 @@ describe('ConversationComposer draft cross-page retention', () => {
     state = conversationComposerDraftReducer(state, { type: 'enterScheduledTask' });
     state = conversationComposerDraftReducer(state, { type: 'exitScheduledTask' });
 
-    expect(state).toEqual({ content: '保留正文', attachments: [], workspaceFiles: [], quotes: [], forge: null, submission: { kind: 'send' } });
+    expect(state).toEqual({ ...emptyDraft, content: '保留正文' });
   });
 
   it('does not revoke image preview URLs during ordinary cross-page retention', () => {
     const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
     const attachment = makeImageAttachment('img');
-    let state: ConversationComposerDraftState = { content: 'x', attachments: [attachment], workspaceFiles: [], quotes: [], forge: null, submission: { kind: 'send' } };
+    let state: ConversationComposerDraftState = { ...createInitialConversationComposerDraft(), content: 'x', attachments: [attachment] };
 
     state = conversationComposerDraftReducer(state, { type: 'setContent', content: 'x after navigation' });
 
@@ -349,15 +342,15 @@ describe('ConversationComposer draft cross-page retention', () => {
   });
 
   it('reset clears content and attachments (used after successful create)', () => {
-    let state: ConversationComposerDraftState = { content: 'x', attachments: [makeAttachment('a1')], workspaceFiles: [], quotes: [], forge: null, submission: { kind: 'send' } };
+    let state: ConversationComposerDraftState = { ...createInitialConversationComposerDraft(), content: 'x', attachments: [makeAttachment('a1')] };
     state = conversationComposerDraftReducer(state, { type: 'reset' });
-    expect(state).toEqual({ content: '', attachments: [], workspaceFiles: [], quotes: [], forge: null, submission: { kind: 'send' } });
+    expect(state).toEqual(emptyDraft);
   });
 
   it('reset clears a scheduled-task submission mode as well', () => {
-    let state: ConversationComposerDraftState = { content: 'x', attachments: [makeAttachment('a1')], workspaceFiles: [], quotes: [], forge: null, submission: { kind: 'scheduled-task', config: null } };
+    let state: ConversationComposerDraftState = { ...createInitialConversationComposerDraft(), content: 'x', attachments: [makeAttachment('a1')], submission: { kind: 'scheduled-task', config: null } };
     state = conversationComposerDraftReducer(state, { type: 'reset' });
-    expect(state).toEqual({ content: '', attachments: [], workspaceFiles: [], quotes: [], forge: null, submission: { kind: 'send' } });
+    expect(state).toEqual(emptyDraft);
   });
 
   it('does not reset the shared draft from either workspace selector path', () => {

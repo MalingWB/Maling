@@ -220,6 +220,7 @@ export function useAttachmentPicker(options: UseAttachmentPickerOptions = {}) {
   const [previewImage, setPreviewImage] = useState<AttachmentItem | null>(null);
   const [textPreview, setTextPreview] = useState<{ name: string; content: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const inputOwner = useRef<typeof setAttachments | null>(null);
   const latestAttachmentsRef = useRef<AttachmentItem[]>(attachments);
   const dropCounterRef = useRef(0);
 
@@ -286,7 +287,7 @@ export function useAttachmentPicker(options: UseAttachmentPickerOptions = {}) {
       }
       if (fileInputRef.current) fileInputRef.current.value = '';
     },
-    [t, maxCount, maxTotalSize, maxFileSize, acceptMimePrefix, acceptedMimes],
+    [t, setAttachments, maxCount, maxTotalSize, maxFileSize, acceptMimePrefix, acceptedMimes],
   );
 
   // -- Direct add (paste / drop / programmatic) --
@@ -319,15 +320,23 @@ export function useAttachmentPicker(options: UseAttachmentPickerOptions = {}) {
         // fallback to file input
       }
     }
+    // Unlike the native promise, change runs with the latest render's handler.
+    inputOwner.current = setAttachments;
     fileInputRef.current?.click();
-  }, [validateAndAdd]);
+  }, [setAttachments, validateAndAdd]);
 
   // ── File input handler (browser fallback) ──
   const handleFilesFromInput = useCallback(() => {
     const input = fileInputRef.current;
+    const owner = inputOwner.current;
+    inputOwner.current = null;
     if (!input?.files?.length) return;
+    if (owner && owner !== setAttachments) {
+      input.value = '';
+      return;
+    }
     validateAndAdd(filesToItems(Array.from(input.files), 'browser-file'));
-  }, [validateAndAdd]);
+  }, [setAttachments, validateAndAdd]);
 
   // ── Drag & drop ──
   const handleDragEnter = useCallback((e: React.DragEvent) => {
@@ -412,14 +421,14 @@ export function useAttachmentPicker(options: UseAttachmentPickerOptions = {}) {
       if (removed) revokeAttachmentPreviewUrls([removed]);
       return prev.filter((a) => a.id !== id);
     });
-  }, []);
+  }, [setAttachments]);
 
   const clearAttachments = useCallback(() => {
     setAttachments((prev) => {
       revokeAttachmentPreviewUrls(prev);
       return [];
     });
-  }, []);
+  }, [setAttachments]);
 
   useEffect(() => {
     latestAttachmentsRef.current = attachments;

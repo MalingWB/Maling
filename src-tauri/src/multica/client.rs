@@ -1679,13 +1679,14 @@ impl MulticaClient {
             "multica claim response"
         );
         if status.is_success() {
-            let parsed = resp.json::<DaemonClaimResponse>().await.map_err(|error| {
-                if error.is_decode() {
-                    MulticaError::ClaimInvalidResponse
-                } else {
-                    MulticaError::ClaimUnconfirmed
-                }
-            })?;
+            // reqwest marks both interrupted reads and malformed JSON as decode errors.
+            // Only a fully received response can establish a task-specific failure.
+            let body = resp
+                .bytes()
+                .await
+                .map_err(|_| MulticaError::ClaimUnconfirmed)?;
+            let parsed = serde_json::from_slice::<DaemonClaimResponse>(&body)
+                .map_err(|_| MulticaError::ClaimInvalidResponse)?;
             return Ok(parsed.task);
         }
         if automatic
@@ -3168,6 +3169,12 @@ pub(crate) mod tests {
     pub(crate) fn mock_http_responses(
         responses: Vec<(u16, impl AsRef<str> + Send + 'static)>,
     ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        mock_http_with_lengths(responses.into_iter().map(|(s, b)| (s, b, None)).collect())
+    }
+
+    pub(crate) fn mock_http_with_lengths(
+        responses: Vec<(u16, impl AsRef<str> + Send + 'static, Option<usize>)>,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -3175,7 +3182,7 @@ pub(crate) mod tests {
         let handle = std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             let mut requests = Vec::new();
-            for (status, body) in responses {
+            for (status, body, length) in responses {
                 let mut stream = loop {
                     match listener.accept() {
                         Ok((stream, _)) => break stream,
@@ -3236,7 +3243,7 @@ pub(crate) mod tests {
                 };
                 let response = format!(
                     "HTTP/1.1 {status} {reason}\r\n{location}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
+                    length.unwrap_or(body.len())
                 );
                 stream.write_all(response.as_bytes()).unwrap();
             }

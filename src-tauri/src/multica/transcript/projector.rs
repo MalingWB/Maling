@@ -405,7 +405,7 @@ impl Projector {
                 _ => {}
             }
         }
-        let terminal = event.status.as_deref().is_some_and(is_terminal_tool_status);
+        let terminal = event.status.as_deref().and_then(terminal_tool_status);
         // 流式适配器（codebuddy 等）首个 `tool_call` 只是空占位，参数由后续
         // `tool_call_update` 补齐。`tool_use` 一行定终身，必须等到「有实质输入」或
         // 「已到终态」才能入队；占位帧入队会把空命令永久锁死（并在 drain 时冻结）。
@@ -413,7 +413,8 @@ impl Projector {
 
         // `use` 每个工具调用只发一次：输入在 drain 时冻结（见 `OutboxEntry`）。
         // 先收起进行中的文本段，保证工具行排在它之前的文本之后。
-        if !self.tools.get(&key).is_some_and(|state| state.use_queued) && (substantive || terminal)
+        if !self.tools.get(&key).is_some_and(|state| state.use_queued)
+            && (substantive || terminal.is_some())
         {
             self.close_segment();
             self.mark_tool(&key, |state| state.use_queued = true);
@@ -423,13 +424,13 @@ impl Projector {
             });
         }
 
-        if terminal && !self.tools.get(&key).is_some_and(|state| state.result_sent) {
+        if let Some(status) = terminal
+            && !self.tools.get(&key).is_some_and(|state| state.result_sent)
+        {
             // 先落该工具之后、终态之前的文本，再发结果，保持 seq 顺序 = 事件顺序。
             self.close_segment();
             self.mark_tool(&key, |state| state.result_sent = true);
-            let output = event_tool_output(event)
-                .map(|output| truncate_chars(&sanitize_text(&output), MAX_TOOL_OUTPUT_CHARS))
-                .unwrap_or_default();
+            let output = event_tool_output(event).unwrap_or_else(|| status.to_owned());
             self.push(TranscriptMessage::tool_result(name, output));
         }
     }
@@ -527,9 +528,11 @@ impl Projector {
     }
 }
 
-fn is_terminal_tool_status(status: &str) -> bool {
-    let status = status.trim().to_ascii_lowercase();
-    TERMINAL_TOOL_STATUSES.contains(&status.as_str())
+fn terminal_tool_status(status: &str) -> Option<&'static str> {
+    let status = status.trim();
+    TERMINAL_TOOL_STATUSES
+        .into_iter()
+        .find(|s| s.eq_ignore_ascii_case(status))
 }
 
 /// 工具名优先级与 Gold Band 前端一致，另加 agent transcript 元数据兜底：
@@ -623,23 +626,44 @@ fn has_substantive_value(value: &Value) -> bool {
 /// `rawOutput` 在 ACP 里可能是字符串、`{text}`、`[{type:"text",text}]` 或
 /// `{content:[{type:"text",text}]}`，统一取纯文本。
 fn value_to_text(value: &Value) -> Option<String> {
-    match value {
-        Value::String(text) => (!text.is_empty()).then(|| text.clone()),
-        Value::Array(items) => {
-            let parts: Vec<String> = items.iter().filter_map(value_to_text).collect();
-            (!parts.is_empty()).then(|| parts.join("\n"))
-        }
-        Value::Object(object) => {
-            if let Some(text) = object.get("text").and_then(Value::as_str) {
-                return (!text.is_empty()).then(|| text.to_string());
+    // 所有嵌套文本块共用字符预算，换行计入预算，NUL 不计。用完即停，不复制剩余正文。
+    fn append(value: &Value, output: &mut Option<String>, remaining: &mut usize) {
+        match value {
+            Value::String(text) if !text.is_empty() => {
+                let separator = output.is_some().then_some('\n');
+                let output = output.get_or_insert_with(String::new);
+                let chars = separator
+                    .into_iter()
+                    .chain(text.chars().filter(|&c| c != '\0'));
+                for ch in chars.take(*remaining) {
+                    output.push(ch);
+                    *remaining -= 1;
+                }
             }
-            if let Some(content) = object.get("content").and_then(value_to_text) {
-                return Some(content);
+            Value::Array(items) => {
+                for item in items {
+                    if *remaining == 0 {
+                        break;
+                    }
+                    append(item, output, remaining);
+                }
             }
-            None
+            Value::Object(object) => {
+                if let Some(content) = object
+                    .get("text")
+                    .filter(|v| v.is_string())
+                    .or_else(|| object.get("content"))
+                {
+                    append(content, output, remaining);
+                }
+            }
+            _ => {}
         }
-        _ => None,
     }
+    let mut output = None;
+    let mut remaining = MAX_TOOL_OUTPUT_CHARS;
+    append(value, &mut output, &mut remaining);
+    output.filter(|text| !text.trim().is_empty())
 }
 
 #[cfg(test)]
@@ -1449,24 +1473,44 @@ mod tests {
     }
 
     #[test]
+    fn tool_result_uses_status_only_without_usable_output() {
+        routed(None, |observe, r| {
+            for (id, output, expected) in [
+                ("failed", Value::Null, "failed"),
+                ("cancelled", json!(" \0\n"), "cancelled"),
+                ("completed", json!("a\0b"), "ab"),
+            ] {
+                let frame = wire_tool(
+                    1,
+                    json!({"sessionUpdate":"tool_call", "toolCallId":id, "status":id, "rawOutput":output}),
+                );
+                observe("a", &frame);
+                let rows = drain(&mut r.lock().project);
+                assert_eq!(rows[1].output.as_deref(), Some(expected));
+            }
+        });
+    }
+
+    #[test]
     fn tool_output_is_capped() {
-        let mut projector = Projector::new(None);
-        projector.observe(&wire_tool(
-            1,
-            json!({
-                "sessionUpdate": "tool_call",
-                "toolCallId": "call-1",
-                "title": "Bash",
-                "status": "completed",
-                "rawInput": {"command": "x"},
-                "rawOutput": {"formatted_output": "y".repeat(MAX_TOOL_OUTPUT_CHARS * 2)},
-            }),
-        ));
-        let batch = drain(&mut projector);
-        assert_eq!(
-            batch[1].output.as_deref().map(str::len),
-            Some(MAX_TOOL_OUTPUT_CHARS)
-        );
+        routed(None, |observe, r| {
+            let frame = wire_tool(
+                1,
+                json!({
+                    "sessionUpdate": "tool_call", "toolCallId": "call-1",
+                    "title": "Bash", "status": "completed",
+                    "rawOutput": {"formatted_output": [
+                        {"text":"首\0行"}, {"content":[{"text":"界".repeat(MAX_TOOL_OUTPUT_CHARS)}]},
+                        {"text":"ignored"}
+                    ]},
+                    "toolResult": "lower priority"
+                }),
+            );
+            observe("a", &frame);
+            let rows = drain(&mut r.lock().project);
+            let expected = format!("首行\n{}", "界".repeat(MAX_TOOL_OUTPUT_CHARS - 3));
+            assert_eq!(rows[1].output.as_deref(), Some(expected.as_str()));
+        });
     }
 
     #[test]

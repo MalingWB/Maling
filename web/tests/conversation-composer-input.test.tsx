@@ -1,9 +1,10 @@
 /** @vitest-environment jsdom */
 
-import { act } from 'react';
+import { act, createRef, useImperativeHandle } from 'react';
 import { ReadOnlyExperience } from '@/components/ReadOnlyExperience';
 import { ConversationComposer } from '@/components/conversation/ConversationComposer';
 import { ConversationComposerDraftBoundary } from '@/components/conversation/ConversationComposerDraftBoundary';
+import { useConversationComposerDraft } from '@/lib/conversation-composer-draft';
 import { mockAgentRegistry } from '@/mockData';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -11,8 +12,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { TooltipProvider } from '@/components/ui/tooltip';
 
 const materialize = vi.hoisted(() => vi.fn());
+const pickAttachmentFiles = vi.hoisted(() => vi.fn());
 vi.mock('@/api', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/api')>(),
+  pickAttachmentFiles,
   materializeConversationAttachments: materialize,
   getAgentCommandCatalog: async (agentType: string, _path: string, projectId: string, includeSkills: boolean) => ({
     agentType, projectId, skillCommands: includeSkills ? [{ name: 'review', description: 'Local Skill' }] : [], acpCommands: [{ name: 'status', description: 'Show status' }],
@@ -38,6 +41,7 @@ describe('conversation composer input', () => {
     document.body.replaceChildren();
     vi.unstubAllGlobals();
     materialize.mockReset();
+    pickAttachmentFiles.mockReset();
   });
 
   async function renderComposer(
@@ -47,7 +51,14 @@ describe('conversation composer input', () => {
     container = document.body.appendChild(document.createElement('div'));
     root = createRoot(container);
     vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+    const draft = createRef<ReturnType<typeof useConversationComposerDraft>>();
+    function DraftAccess() {
+      const owner = useConversationComposerDraft();
+      useImperativeHandle(draft, () => owner);
+      return null;
+    }
     await act(async () => root.render(<TooltipProvider><ConversationComposerDraftBoundary>
+      <DraftAccess />
       <ReadOnlyExperience.Provider value={readOnly}>
         <ConversationComposer projectId="project" workspaceName="Project" workspaces={[{ projectId: 'project', workspacePath: 'C:/project', name: 'Project' }]}
           runMode={{ mode: 'direct', directConfig: { agentType: mockAgentRegistry.agents[0].agentType } }}
@@ -67,8 +78,74 @@ describe('conversation composer input', () => {
       await act(async () => { textarea.dispatchEvent(event); });
       return event.defaultPrevented;
     };
-    return { textarea, input, paste, send: container.querySelector('.lucide-send')!.closest('button')! };
+    const openTask = (remoteTaskId: string) => act(async () => draft.current!.prefillRemoteTask(remoteTaskId, {
+      locator: { workspaceId: 'ws', runtimeId: 'rt', registrationId: 'reg', bindingGeneration: 1, remoteTaskId },
+      sourceContent: remoteTaskId, title: remoteTaskId,
+    }, { projectId: 'project', connection: null }));
+    return { textarea, input, paste, openTask, draft, send: container.querySelector('.lucide-send')!.closest('button')! };
   }
+
+  const chip = () => container.querySelector('[data-composer-attachment-chip]');
+  const pick = () => act(async () => container.querySelector('.lucide-paperclip')!.closest('button')!.click());
+
+  async function pickNativeFile(name: string) {
+    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    let finish!: () => void;
+    pickAttachmentFiles.mockReturnValueOnce(new Promise(resolve => {
+      finish = () => resolve([{ name, path: `C:/project/${name}`, size: 1 }]);
+    }));
+    await pick();
+    expect(pickAttachmentFiles).toHaveBeenCalled();
+    return finish;
+  }
+
+  it('keeps a pending attachment when saving schedule settings on the same draft', async () => {
+    const { draft } = await renderComposer(vi.fn());
+    await act(async () => draft.current!.enterScheduledTask());
+    const finish = await pickNativeFile('schedule.txt');
+    await act(async () => draft.current!.setScheduledTaskConfig({
+      schedule: { kind: 'Repeat', preset: 'Daily', hour: 9, minute: 0, timezone: 'Asia/Hong_Kong' },
+      overlapPolicy: 'skip_when_running', sessionPolicy: 'new',
+    }));
+    await act(async () => finish());
+    expect(chip()?.textContent).toBe('schedule.txt');
+  });
+
+  it('discards an attachment after resetting to a fresh input in the same mode', async () => {
+    const { draft } = await renderComposer(vi.fn());
+    const finish = await pickNativeFile('old.txt');
+    await act(async () => draft.current!.reset());
+    await act(async () => finish());
+    expect(chip()).toBeNull();
+  });
+
+  it('discards a late attachment from task A but accepts and removes a selection after editing task B', async () => {
+    const { openTask, input, textarea } = await renderComposer(vi.fn());
+    await openTask('A');
+    const finishA = await pickNativeFile('A.txt');
+    await openTask('B');
+    await act(async () => finishA());
+    expect(textarea.value).toBe('B');
+    expect(chip()).toBeNull();
+
+    const finishB = await pickNativeFile('B.txt');
+    await input('edited B');
+    await act(async () => finishB());
+    expect(chip()?.textContent).toContain('B.txt');
+    await act(async () => chip()!.querySelector('.lucide-x')!.closest('button')!.click());
+    expect(chip()).toBeNull();
+  });
+
+  it('ignores a browser file input change belonging to the previous task', async () => {
+    const { openTask } = await renderComposer(vi.fn());
+    await openTask('A');
+    const fileInput = container.querySelector<HTMLInputElement>('input[type=file]')!;
+    await pick();
+    await openTask('B');
+    Object.defineProperty(fileInput, 'files', { value: [new File(['a'], 'A.txt')] });
+    await act(async () => { fileInput.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(container.querySelector('[data-composer-attachment-chip]')).toBeNull();
+  });
 
   it('shows the mention hint and adds the slash hint when commands load', async () => {
     const { textarea, input } = await renderComposer(vi.fn());

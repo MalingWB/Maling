@@ -954,6 +954,7 @@ fn write_if_connected(
 pub(super) async fn run_worker(reporter: Arc<Reporter>) {
     let mut ticker = tokio::time::interval(FLUSH_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut closing_usage_attempted = false;
     loop {
         tokio::select! {
             _ = ticker.tick() => {}
@@ -998,13 +999,21 @@ pub(super) async fn run_worker(reporter: Arc<Reporter>) {
             return;
         }
 
+        // Close may have started during the message send. Count this usage attempt
+        // toward the final snapshot, but still finalize messages on a closing tick.
+        let (dirty, closing_now) = {
+            let mut state = reporter.lock();
+            (std::mem::take(&mut state.usage_dirty), state.closing)
+        };
+        if dirty || (closing && batch.is_empty() && !closing_usage_attempted) {
+            closing_usage_attempted = closing_now;
+            if !report_usage(&reporter).await {
+                return;
+            }
+        }
         if closing && !batch.is_empty() {
             reporter.notify.notify_one();
             continue;
-        }
-        let dirty = std::mem::take(&mut reporter.lock().usage_dirty);
-        if (closing || dirty) && !report_usage(&reporter).await {
-            return;
         }
         if closing {
             let changes = reporter.lock().git_changes.take();
@@ -1700,6 +1709,62 @@ mod tests {
             assert_eq!(seqs, (1..=450).collect::<Vec<_>>());
         }
     }
+    #[tokio::test]
+    async fn close_reports_new_usage_once_between_message_batches() {
+        use super::super::model::MAX_BATCH_MESSAGES;
+        use crate::multica::client::{test_client, tests::mock_http_responses};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(temp.path()).unwrap().to_owned();
+        let dir = root.join("rounds/r/nodes/n/attempt-1");
+        write_usage_turn(&dir, 1, 10);
+        write_usage_turn(&dir, 2, 32);
+        for close_during_send in [false, true] {
+            let (url, requests) = mock_http_responses(vec![(200, REPORT_OK); 3]);
+            let client = test_client(url);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let checked = calls.clone();
+            let reporter = Arc::new_cyclic(|worker: &std::sync::Weak<Reporter>| {
+                let worker = worker.clone();
+                Reporter::with_run_root(
+                    "task".into(),
+                    "runtime",
+                    Arc::new(move || {
+                        if checked.fetch_add(1, Ordering::SeqCst) == 0 && close_during_send {
+                            worker.upgrade().unwrap().request_finish();
+                        }
+                        Some(client.clone())
+                    }),
+                    Some("first"),
+                    None,
+                    root.clone(),
+                )
+            });
+            for _ in 0..MAX_BATCH_MESSAGES {
+                reporter.lock().project.push_error("more");
+            }
+            reporter.lock().usage_pending.insert(dir.to_string());
+            if !close_during_send {
+                reporter.request_finish();
+            }
+            run_worker(reporter).await;
+            let reports: Vec<serde_json::Value> = requests
+                .join()
+                .unwrap()
+                .iter()
+                .map(|r| serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap())
+                .collect();
+            assert_eq!(reports[0]["messages"][0]["seq"], 1);
+            assert_eq!(reports[1]["usage"][0]["input_tokens"], 42);
+            assert_eq!(reports[2]["messages"][0]["seq"], MAX_BATCH_MESSAGES + 1);
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                3,
+                "close during send: {close_during_send}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn usage_reports_split_at_row_and_encoded_body_limits_without_losing_neighbors() {
         use crate::multica::client::{test_client, tests::mock_http_responses};

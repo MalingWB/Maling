@@ -70,6 +70,8 @@ export interface ConversationComposerDraftState extends ComposerInput {
 }
 
 interface ComposerInput {
+  // Local to this input, unlike submission which changes when editing a schedule.
+  readonly inputId: symbol;
   content: string;
   role?: UserPromptRole | null;
   attachments: AttachmentItem[];
@@ -87,7 +89,7 @@ interface ComposerInput {
 }
 
 export function createInitialConversationComposerDraft(): ConversationComposerDraftState {
-  return { content: '', attachments: [], workspaceFiles: [], quotes: [], forge: null, submission: { kind: 'send' } };
+  return { inputId: Symbol(), content: '', attachments: [], workspaceFiles: [], quotes: [], forge: null, submission: { kind: 'send' } };
 }
 
 /**
@@ -263,20 +265,20 @@ export function resetConversationComposerDraft(
  */
 export function useConversationComposerDraftOwner(): ConversationComposerDraftContextValue {
   const [draft, setDraft] = useState<ConversationComposerDraftState>(() => createInitialConversationComposerDraft());
-  const { attachments, parked, submission } = draft;
-  const latest = useRef({ attachments, parked, submission });
+  const { attachments, parked, inputId, submission } = draft;
+  const latest = useRef({ attachments, parked, inputId });
 
   useEffect(() => {
     // The picker manages individual removals. On replacement, release only the discarded input.
     const previous = latest.current;
-    if (previous.submission !== submission && previous.attachments !== attachments && previous.attachments !== parked?.draft.attachments) {
+    if (previous.inputId !== inputId && previous.inputId !== parked?.draft.inputId) {
       revokeAttachmentPreviewUrls(previous.attachments);
     }
-    if (previous.parked && previous.parked !== parked && previous.parked.draft.attachments !== attachments) {
+    if (previous.parked && previous.parked !== parked && previous.parked.draft.inputId !== inputId) {
       revokeAttachmentPreviewUrls(previous.parked.draft.attachments);
     }
-    latest.current = { attachments, parked, submission };
-  }, [attachments, parked, submission]);
+    latest.current = { attachments, parked, inputId };
+  }, [attachments, parked, inputId]);
 
   useEffect(() => () => {
     revokeAttachmentPreviewUrls(latest.current.attachments);
@@ -292,14 +294,16 @@ export function useConversationComposerDraftOwner(): ConversationComposerDraftCo
 
   const setAttachments = useCallback(
     (next: AttachmentItem[] | ((prev: AttachmentItem[]) => AttachmentItem[])) => {
-      setDraft((prev) =>
-        conversationComposerDraftReducer(prev, {
+      setDraft((prev) => {
+        // A native picker can resolve after this draft has been replaced.
+        if (prev.inputId !== inputId) return prev;
+        return conversationComposerDraftReducer(prev, {
           type: 'setAttachments',
-          attachments: typeof next === 'function' ? (next as (p: AttachmentItem[]) => AttachmentItem[])(prev.attachments) : next,
-        }),
-      );
+          attachments: typeof next === 'function' ? next(prev.attachments) : next,
+        });
+      });
     },
-    [],
+    [inputId],
   );
 
   const setWorkspaceFiles = useCallback(

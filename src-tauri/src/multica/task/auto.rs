@@ -312,20 +312,21 @@ impl ProjectProgress {
     }
 
     fn record(&mut self, remote: &str, error: Option<&CommandErrorVm>) -> bool {
-        // All input reasons share the same typed public code. Claim contention
-        // (including auto_claim_conflict) says nothing about this machine's setup.
-        let inputs = error.is_some_and(|e| {
+        // Malformed claims and unusable inputs belong to this task only. A transport
+        // failure does not establish that the task is bad and must remain retryable.
+        let task_failure = error.is_some_and(|e| {
             e.code == InputsError::Unavailable.to_string()
                 || e.code == super::gateway::ClaimRejection::CODE
+                || e.code == MulticaError::ClaimInvalidResponse.code()
         });
-        let unavailable = !inputs
+        let unavailable = !task_failure
             && error.is_some_and(|e| {
                 e.code != StoreError::InvalidClaim.to_string()
                     && e.code != LaunchError::NotClaimable.to_string()
                     && e.code != LaunchError::TaskChanged.to_string()
                     && e.code != MulticaError::RuntimeBusy.code()
             });
-        let added = inputs && !self.paused() && self.failed_inputs.insert(remote.to_owned());
+        let added = task_failure && !self.paused() && self.failed_inputs.insert(remote.to_owned());
         self.set_unavailable(unavailable) || added
     }
 
@@ -987,6 +988,36 @@ mod tests {
         assert!(progress.set_unavailable(true));
         assert!(progress.record("next", None));
         assert!(!progress.unavailable);
+    }
+
+    #[tokio::test]
+    async fn malformed_auto_claim_skips_only_the_bad_task() {
+        use crate::multica::client::{test_client, tests::mock_http_with_lengths};
+        let (url, requests) = mock_http_with_lengths(vec![
+            (200, r#"{"task":"#, Some(32)), // connection closed before Content-Length
+            (200, r#"{"task":5}"#, None),
+        ]);
+        let client = test_client(url);
+        let unknown = client
+            .daemon_claim_task_auto("runtime", "unknown")
+            .await
+            .expect_err("incomplete body");
+        let error = client
+            .daemon_claim_task_auto("runtime", "broken")
+            .await
+            .expect_err("malformed claim");
+        assert_eq!(requests.join().unwrap().len(), 2);
+        assert!(
+            matches!(unknown, MulticaError::ClaimUnconfirmed),
+            "{unknown:?}"
+        );
+        assert!(matches!(error, MulticaError::ClaimInvalidResponse));
+        let mut progress = ProjectProgress::default();
+        progress.record("unknown", Some(&execute::start_error(unknown.into())));
+        assert!(progress.unavailable && progress.can_preview("unknown"));
+        progress.record("broken", Some(&execute::start_error(error.into())));
+        assert!(!progress.can_preview("broken"));
+        assert!(!progress.unavailable && progress.can_preview("sibling"));
     }
 
     #[test]
