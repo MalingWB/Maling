@@ -3832,7 +3832,7 @@
         "finished": "終了済み"
       },
       "status": {
-        "queued": "引き受け待ち",
+        "queued": "実行待ち",
         "dispatched": "割り当て済み",
         "running": "実行中",
         "waiting_local_directory": "ローカルディレクトリ待ち",

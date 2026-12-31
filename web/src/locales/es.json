@@ -3832,7 +3832,7 @@
         "finished": "Finalizadas"
       },
       "status": {
-        "queued": "Pendiente de aceptación",
+        "queued": "Pendiente de ejecución",
         "dispatched": "Enviada",
         "running": "En ejecución",
         "waiting_local_directory": "En espera de un directorio local",

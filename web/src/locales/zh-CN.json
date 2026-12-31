@@ -3832,7 +3832,7 @@
         "finished": "已结束"
       },
       "status": {
-        "queued": "待领取",
+        "queued": "待执行",
         "dispatched": "已派发",
         "running": "执行中",
         "waiting_local_directory": "等待本地目录",

@@ -111,6 +111,7 @@ describe('task board', () => {
     for (const text of ['GB-7', 'Refunds', 'Billing', 'December']) expect(section.textContent).toContain(text);
     expect(section.querySelectorAll('[data-testid^="remote-task-"]')).toHaveLength(tasks.length);
     const row = byId('remote-task-two');
+    expect(row.textContent).toContain('待执行');
     const heading = row.querySelector('h3')!;
     expect(heading.textContent).toBe('Review');
     const metadata = heading.parentElement!.nextElementSibling!;

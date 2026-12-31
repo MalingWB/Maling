@@ -3832,7 +3832,7 @@
         "finished": "已結束"
       },
       "status": {
-        "queued": "待認領",
+        "queued": "待執行",
         "dispatched": "已派發",
         "running": "執行中",
         "waiting_local_directory": "等待本機目錄",
